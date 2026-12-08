@@ -1,0 +1,13 @@
+[package]
+name = "agent-desk-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "agent-desk"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+agent-desk-core = { path = "../core" }
+agent-desk-server = { path = "../server" }
