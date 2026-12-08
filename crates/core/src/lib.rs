@@ -1,0 +1,57 @@
+use std::path::{Path, PathBuf};
+
+/// Basic application identity and storage path metadata shared across crates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppInfo {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub default_data_dir_name: &'static str,
+}
+
+impl Default for AppInfo {
+    fn default() -> Self {
+        Self {
+            name: "Agent Desk",
+            version: env!("CARGO_PKG_VERSION"),
+            default_data_dir_name: ".agent-manager",
+        }
+    }
+}
+
+impl AppInfo {
+    /// Returns the default data directory path under `home_dir`.
+    pub fn default_data_dir(&self, home_dir: &Path) -> PathBuf {
+        home_dir.join(self.default_data_dir_name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn default_app_info_matches_spec() {
+        let info = AppInfo::default();
+        assert_eq!(info.name, "Agent Desk");
+        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(info.default_data_dir_name, ".agent-manager");
+    }
+
+    #[test]
+    fn default_data_dir_joins_home_cleanly() {
+        let info = AppInfo::default();
+        assert_eq!(
+            info.default_data_dir(Path::new("/Users/dev")),
+            PathBuf::from("/Users/dev/.agent-manager")
+        );
+        assert_eq!(
+            info.default_data_dir(Path::new("/Users/dev/")),
+            PathBuf::from("/Users/dev/.agent-manager")
+        );
+        assert_eq!(
+            info.default_data_dir(Path::new("")),
+            PathBuf::from(".agent-manager")
+        );
+    }
+}
