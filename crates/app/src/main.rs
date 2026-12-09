@@ -29,9 +29,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_, cx| {
-                cx.new(|_| AgentDeskView::new(AgentDeskState::new(app_info, server_config)))
-            },
+            |_, cx| cx.new(|_| AgentDeskView::new(AgentDeskState::new(app_info, server_config))),
         )
         .expect("failed to open Agent Desk window");
 
