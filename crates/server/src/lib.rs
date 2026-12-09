@@ -49,7 +49,12 @@ impl ServerConfig {
 
     /// Formats a short startup banner combining app identity and local URL.
     pub fn banner(&self, app_info: &AppInfo) -> String {
-        format!("{} v{} — {}", app_info.name, app_info.version, self.local_url())
+        format!(
+            "{} v{} — {}",
+            app_info.name,
+            app_info.version,
+            self.local_url()
+        )
     }
 }
 

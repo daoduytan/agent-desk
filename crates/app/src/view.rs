@@ -45,7 +45,10 @@ impl AgentDeskView {
 
 impl Render for AgentDeskView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = format!("{} v{}", self.state.app_info.name, self.state.app_info.version);
+        let title = format!(
+            "{} v{}",
+            self.state.app_info.name, self.state.app_info.version
+        );
         let server_subtitle = format!("Server planned at {}", self.state.server_config.local_url());
         let counter_text = self.state.counter_label();
 
@@ -71,7 +74,12 @@ impl Render for AgentDeskView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
                     )
-                    .child(div().text_sm().text_color(rgb(0xa1a1aa)).child(server_subtitle)),
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(0xa1a1aa))
+                            .child(server_subtitle),
+                    ),
             )
             .child(
                 div()
