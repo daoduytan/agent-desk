@@ -1,0 +1,583 @@
+use std::fmt;
+
+use serde::de::{self, Deserializer};
+use serde::{Deserialize, Serialize, Serializer};
+
+use crate::time_parse::{epoch_float_to_millis, epoch_int_to_millis, parse_flexible_timestamp_ms};
+
+/// Errors returned by read-only storage and transcript loaders in `agent-desk-core`.
+#[derive(Debug)]
+pub enum CoreError {
+    Io(std::io::Error),
+    Sqlite(String),
+}
+
+impl fmt::Display for CoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "I/O error: {err}"),
+            Self::Sqlite(msg) => write!(f, "SQLite error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Sqlite(_) => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for CoreError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// Supported coding agent backends, preserving unknown future identifiers via `Other`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum AgentType {
+    #[default]
+    Antigravity,
+    OpenCode,
+    Codex,
+    Cline,
+    Cursor,
+    Devin,
+    Other(String),
+}
+
+impl AgentType {
+    /// Returns the wire-format identifier used in `hub.db` and protocol JSON.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::OpenCode => "opencode",
+            Self::Codex => "codex",
+            Self::Cline => "cline",
+            Self::Cursor => "cursor",
+            Self::Devin => "devin",
+            Self::Other(raw) => raw.as_str(),
+        }
+    }
+
+    /// Returns the user-facing display label (`Cursor` renders as `"Grok Build"`).
+    pub fn display_name(&self) -> &str {
+        match self {
+            Self::Antigravity => "Antigravity",
+            Self::OpenCode => "OpenCode",
+            Self::Codex => "Codex",
+            Self::Cline => "Cline",
+            Self::Cursor => "Grok Build",
+            Self::Devin => "Devin",
+            Self::Other(raw) => raw.as_str(),
+        }
+    }
+}
+
+impl Serialize for AgentType {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let Some(raw) = Option::<String>::deserialize(deserializer)? else {
+            return Ok(Self::Antigravity);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::Antigravity);
+        }
+        Ok(match trimmed.to_ascii_lowercase().as_str() {
+            "antigravity" => Self::Antigravity,
+            "opencode" => Self::OpenCode,
+            "codex" => Self::Codex,
+            "cline" => Self::Cline,
+            "cursor" => Self::Cursor,
+            "devin" => Self::Devin,
+            _ => Self::Other(trimmed.to_string()),
+        })
+    }
+}
+
+/// Live execution status of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Running,
+    WaitingPermission,
+    #[default]
+    Idle,
+    Error,
+}
+
+impl SessionStatus {
+    /// Returns the wire-format status string.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::WaitingPermission => "waiting_permission",
+            Self::Idle => "idle",
+            Self::Error => "error",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionStatus {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_enum_or_default(deserializer, |s| match s {
+            "running" => Self::Running,
+            "waiting_permission" => Self::WaitingPermission,
+            "idle" => Self::Idle,
+            "error" => Self::Error,
+            _ => Self::Idle,
+        })
+    }
+}
+
+/// User-assigned workflow lifecycle state for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLifecycleState {
+    #[default]
+    Active,
+    OnHold,
+    Complete,
+    Dropped,
+}
+
+impl SessionLifecycleState {
+    /// Returns the wire-format lifecycle state string.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::OnHold => "on_hold",
+            Self::Complete => "complete",
+            Self::Dropped => "dropped",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionLifecycleState {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_enum_or_default(deserializer, |s| match s {
+            "active" => Self::Active,
+            "on_hold" => Self::OnHold,
+            "complete" => Self::Complete,
+            "dropped" => Self::Dropped,
+            _ => Self::Active,
+        })
+    }
+}
+
+/// Workspace project entry stored in `hub.db` or derived from active sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Project {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub path: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub node_id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub source: String,
+    #[serde(
+        rename = "createdAt",
+        alias = "createdAtMs",
+        alias = "created_at_ms",
+        deserialize_with = "deserialize_timestamp_ms"
+    )]
+    pub created_at_ms: i64,
+}
+
+/// Color-coded session label definition.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SessionLabel {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub color: String,
+}
+
+/// Named session group scoped to a project.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SessionGroup {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub project_id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub name: String,
+}
+
+/// File or image attachment bound to a chat message.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PromptAttachment {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub kind: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub rel_path: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub mime_type: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub size_bytes: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub is_image: bool,
+}
+
+/// Unified coding agent session after merging `hub.db` overlays and Antigravity summaries.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Session {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub node_id: String,
+    pub agent_type: AgentType,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub workspace_path: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub project_name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub title: String,
+    pub status: SessionStatus,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub summary: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub activity: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub parent_session_id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub label_ids: Vec<String>,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub group_id: String,
+    #[serde(
+        rename = "pinnedAt",
+        alias = "pinnedAtMs",
+        alias = "pinned_at_ms",
+        deserialize_with = "deserialize_opt_timestamp_ms"
+    )]
+    pub pinned_at_ms: Option<i64>,
+    pub lifecycle_state: SessionLifecycleState,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub model: String,
+    #[serde(
+        rename = "lastCompletedAt",
+        alias = "lastCompletedAtMs",
+        alias = "last_completed_at_ms",
+        deserialize_with = "deserialize_opt_timestamp_ms"
+    )]
+    pub last_completed_at_ms: Option<i64>,
+    #[serde(
+        rename = "updatedAt",
+        alias = "updatedAtMs",
+        alias = "updated_at_ms",
+        deserialize_with = "deserialize_timestamp_ms"
+    )]
+    pub updated_at_ms: i64,
+}
+
+/// Normalized chat message from `hub.db` or Antigravity `transcript.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChatMessage {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub session_id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub step_index: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub role: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub content: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub attachments: Vec<PromptAttachment>,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub thinking: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub tool_name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub tool_args: String,
+    pub agent_type: Option<AgentType>,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub model: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub is_branch_context: bool,
+    #[serde(
+        rename = "createdAt",
+        alias = "createdAtMs",
+        alias = "created_at_ms",
+        deserialize_with = "deserialize_timestamp_ms"
+    )]
+    pub created_at_ms: i64,
+}
+
+/// Read-only snapshot loaded for the desktop workspace view.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WorkspaceSnapshot {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub projects: Vec<Project>,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub labels: Vec<SessionLabel>,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub groups: Vec<SessionGroup>,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub sessions: Vec<Session>,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub warnings: Vec<String>,
+}
+
+fn deserialize_enum_or_default<'de, D, T>(
+    deserializer: D,
+    map_str: fn(&str) -> T,
+) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default,
+{
+    let Some(raw) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(T::default());
+    };
+    Ok(map_str(&raw.trim().to_ascii_lowercase()))
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+struct OptTimestampVisitor;
+
+impl<'de> de::Visitor<'de> for OptTimestampVisitor {
+    type Value = Option<i64>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an RFC3339 timestamp string, epoch number, or null")
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(parse_flexible_timestamp_ms(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(epoch_int_to_millis(v))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(i64::try_from(v).ok().and_then(epoch_int_to_millis))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(epoch_float_to_millis(v))
+    }
+}
+
+fn deserialize_opt_timestamp_ms<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserializer.deserialize_any(OptTimestampVisitor)
+}
+
+fn deserialize_timestamp_ms<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(deserialize_opt_timestamp_ms(deserializer)?.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn agent_type_parses_all_six_and_unknown_strings() {
+        let cases = [
+            ("\"antigravity\"", AgentType::Antigravity, "Antigravity"),
+            ("\"opencode\"", AgentType::OpenCode, "OpenCode"),
+            ("\"codex\"", AgentType::Codex, "Codex"),
+            ("\"cline\"", AgentType::Cline, "Cline"),
+            ("\"cursor\"", AgentType::Cursor, "Grok Build"),
+            ("\"devin\"", AgentType::Devin, "Devin"),
+            (
+                "\"future-bot\"",
+                AgentType::Other("future-bot".into()),
+                "future-bot",
+            ),
+        ];
+        for (raw, expected, label) in cases {
+            let parsed: AgentType = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.display_name(), label);
+        }
+    }
+
+    #[test]
+    fn agent_type_handles_empty_null_and_serializes_wire_strings() {
+        let empty: AgentType = serde_json::from_str("\"\"").unwrap();
+        assert_eq!(empty, AgentType::Antigravity);
+
+        let null_val: AgentType = serde_json::from_str("null").unwrap();
+        assert_eq!(null_val, AgentType::Antigravity);
+
+        assert_eq!(AgentType::Cursor.as_str(), "cursor");
+        assert_eq!(
+            serde_json::to_string(&AgentType::Cursor).unwrap(),
+            "\"cursor\""
+        );
+        assert_eq!(
+            serde_json::to_string(&AgentType::Other("future-bot".into())).unwrap(),
+            "\"future-bot\""
+        );
+    }
+
+    #[test]
+    fn status_and_lifecycle_deserialize_known_and_fallback_defaults() {
+        assert_eq!(
+            serde_json::from_str::<SessionStatus>("\"running\"").unwrap(),
+            SessionStatus::Running
+        );
+        assert_eq!(
+            serde_json::from_str::<SessionStatus>("\"waiting_permission\"").unwrap(),
+            SessionStatus::WaitingPermission
+        );
+        assert_eq!(
+            serde_json::from_str::<SessionStatus>("\"error\"").unwrap(),
+            SessionStatus::Error
+        );
+        assert_eq!(
+            serde_json::from_str::<SessionStatus>("\"mystery\"").unwrap(),
+            SessionStatus::Idle
+        );
+        assert_eq!(
+            serde_json::from_str::<SessionStatus>("\"\"").unwrap(),
+            SessionStatus::Idle
+        );
+        assert_eq!(
+            serde_json::from_str::<SessionStatus>("null").unwrap(),
+            SessionStatus::Idle
+        );
+
+        assert_eq!(
+            serde_json::from_str::<SessionLifecycleState>("\"on_hold\"").unwrap(),
+            SessionLifecycleState::OnHold
+        );
+        assert_eq!(
+            serde_json::from_str::<SessionLifecycleState>("\"complete\"").unwrap(),
+            SessionLifecycleState::Complete
+        );
+        assert_eq!(
+            serde_json::from_str::<SessionLifecycleState>("\"dropped\"").unwrap(),
+            SessionLifecycleState::Dropped
+        );
+        assert_eq!(
+            serde_json::from_str::<SessionLifecycleState>("\"unknown\"").unwrap(),
+            SessionLifecycleState::Active
+        );
+        assert_eq!(
+            serde_json::from_str::<SessionLifecycleState>("null").unwrap(),
+            SessionLifecycleState::Active
+        );
+    }
+
+    #[test]
+    fn session_and_message_tolerate_missing_and_extra_json_fields() {
+        let raw_sess = r#"{"id":"s1","agentType":"cursor","title":"Hello","unknownField":123}"#;
+        let sess: Session = serde_json::from_str(raw_sess).unwrap();
+        assert_eq!(sess.id, "s1");
+        assert_eq!(sess.agent_type, AgentType::Cursor);
+        assert_eq!(sess.status, SessionStatus::Idle);
+        assert_eq!(sess.lifecycle_state, SessionLifecycleState::Active);
+
+        let raw_msg = r#"{
+            "id":"m1","sessionId":"s1","stepIndex":3,"role":"user","content":"hi",
+            "attachments":[{"id":"a1","kind":"upload","name":"spec.png","isImage":true}],
+            "isBranchContext":true,"createdAt":"2026-12-09T11:30:00Z"
+        }"#;
+        let msg: ChatMessage = serde_json::from_str(raw_msg).unwrap();
+        assert_eq!(msg.attachments.len(), 1);
+        assert_eq!(msg.attachments[0].name, "spec.png");
+        assert!(msg.is_branch_context);
+        assert_eq!(msg.created_at_ms, 1_796_815_800_000);
+    }
+
+    #[test]
+    fn domain_structs_parse_flexible_timestamps_and_null_fields() {
+        let raw_proj = r#"{
+            "id":"p1","name":"agent-desk","path":"/tmp/p1","nodeId":"n1",
+            "source":"local_import","createdAt":1796815800
+        }"#;
+        let proj: Project = serde_json::from_str(raw_proj).unwrap();
+        assert_eq!(proj.created_at_ms, 1_796_815_800_000);
+
+        let raw_sess = r#"{
+            "id":"s2","labelIds":null,"pinnedAt":"2026-12-09T11:30:00Z",
+            "lastCompletedAt":"0001-01-01T00:00:00Z","updatedAt":1796815800123
+        }"#;
+        let sess: Session = serde_json::from_str(raw_sess).unwrap();
+        assert!(sess.label_ids.is_empty());
+        assert_eq!(sess.pinned_at_ms, Some(1_796_815_800_000));
+        assert_eq!(sess.last_completed_at_ms, None);
+        assert_eq!(sess.updated_at_ms, 1_796_815_800_123);
+
+        let label: SessionLabel =
+            serde_json::from_str(r#"{"id":"l1","name":"Bug","color":"red"}"#).unwrap();
+        assert_eq!(label.color, "red");
+
+        let group: SessionGroup =
+            serde_json::from_str(r#"{"id":"g1","projectId":"p1","name":"Sprint"}"#).unwrap();
+        assert_eq!(group.project_id, "p1");
+
+        let snapshot = WorkspaceSnapshot::default();
+        assert!(snapshot.sessions.is_empty());
+        assert!(snapshot.warnings.is_empty());
+    }
+
+    #[test]
+    fn core_error_formats_display_and_exposes_io_source() {
+        let io_err = CoreError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"));
+        assert!(io_err.to_string().contains("missing"));
+        assert!(io_err.source().is_some());
+
+        let sql_err = CoreError::Sqlite("database locked".to_string());
+        assert!(sql_err.to_string().contains("database locked"));
+        assert!(sql_err.source().is_none());
+    }
+}
