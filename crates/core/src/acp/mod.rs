@@ -1,5 +1,9 @@
+pub mod client;
 pub mod wire;
 
+pub use client::{
+    AcpProcess, AcpStarter, AcpTransport, DefaultAcpStarter, build_acp_args, resolve_agy_binary,
+};
 pub use wire::{
     AcpPermissionOption, AcpUpdateKind, ParsedPermissionRequest, ParsedSessionUpdate,
     PendingPermissionInfo, RpcError, RpcIncoming, RpcNotification, RpcOutgoingResponse, RpcRequest,
