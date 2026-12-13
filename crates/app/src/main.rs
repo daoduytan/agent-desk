@@ -1,13 +1,14 @@
-#[allow(dead_code)]
 mod state;
 mod view;
 
+use std::path::PathBuf;
+
 use agent_desk_core::AppInfo;
-use agent_desk_server::ServerConfig;
+use agent_desk_core::workspace::WorkspacePaths;
 use gpui::{
     App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
-use view::{AgentDeskState, AgentDeskView};
+use view::AgentDeskView;
 
 fn main() {
     Application::new().run(|cx: &mut App| {
@@ -19,8 +20,11 @@ fn main() {
         .detach();
 
         let app_info = AppInfo::default();
-        let server_config = ServerConfig::default();
-        let bounds = Bounds::centered(None, size(px(720.0), px(480.0)), cx);
+        let home_dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let paths = WorkspacePaths::from_home(&home_dir);
+        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
 
         cx.open_window(
             WindowOptions {
@@ -31,7 +35,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| AgentDeskView::new(AgentDeskState::new(app_info, server_config))),
+            |window, cx| cx.new(|cx| AgentDeskView::new(paths, window, cx)),
         )
         .expect("failed to open Agent Desk window");
 
