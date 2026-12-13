@@ -1,3 +1,5 @@
+#[allow(dead_code)]
+mod state;
 mod view;
 
 use agent_desk_core::AppInfo;
