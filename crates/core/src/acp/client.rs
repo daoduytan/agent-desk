@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -234,6 +234,25 @@ impl AcpProcessInner {
         drop(writer);
     }
 
+    fn try_close_writer(&self) -> bool {
+        let writer = match self.writer.try_lock() {
+            Ok(mut guard) => guard.take(),
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().take(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        drop(writer);
+        true
+    }
+
+    fn close_writer_and_shutdown(&self) {
+        if self.try_close_writer() {
+            self.run_shutdown();
+        } else {
+            self.run_shutdown();
+            self.close_writer();
+        }
+    }
+
     fn run_shutdown(&self) {
         let shutdown = {
             let mut guard = lock_unpoisoned(&self.shutdown);
@@ -357,8 +376,7 @@ impl AcpProcess {
             .spawn(move || {
                 let read_err =
                     run_stdout_loop(stdout, &inner_reader, &on_request, &on_notification);
-                inner_reader.close_writer();
-                inner_reader.run_shutdown();
+                inner_reader.close_writer_and_shutdown();
                 inner_reader.join_stderr_if_not_current();
 
                 let tail = format_stderr_tail(&inner_reader.stderr_ring);
@@ -383,8 +401,7 @@ impl AcpProcess {
             }
             Err(err) => {
                 let reason = format!("failed to spawn acp stdout reader: {err}");
-                inner.close_writer();
-                inner.run_shutdown();
+                inner.close_writer_and_shutdown();
                 inner.join_stderr_if_not_current();
                 inner.mark_closed_and_drain(&reason);
                 if !inner.exit_notified.swap(true, Ordering::AcqRel) {
@@ -500,8 +517,7 @@ impl AcpProcess {
             format!("acp process closed (stderr: {tail})")
         };
         self.inner.mark_closed_and_drain(&reason);
-        self.inner.close_writer();
-        self.inner.run_shutdown();
+        self.inner.close_writer_and_shutdown();
         self.inner.join_reader_if_not_current();
     }
 
@@ -1394,5 +1410,103 @@ mod tests {
             )
             .expect_err("missing binary must return CoreError::Acp");
         assert!(matches!(err, CoreError::Acp(_)));
+    }
+
+    struct BlockedUntilShutdownWriter {
+        started_tx: Option<mpsc::Sender<()>>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Write for BlockedUntilShutdownWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            if let Some(tx) = self.started_tx.take() {
+                let _ = tx.send(());
+            }
+            let (lock, cvar) = &*self.gate;
+            let mut unblocked = lock.lock().expect("writer gate lock");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !*unblocked {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (next_guard, wait_res) = cvar
+                    .wait_timeout(unblocked, remaining)
+                    .expect("writer gate wait");
+                unblocked = next_guard;
+                if wait_res.timed_out() && !*unblocked {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "test safety timeout before shutdown ran",
+                    ));
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "pipe closed by shutdown",
+            ))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn acp_process_close_unblocks_when_stdin_write_is_blocked() {
+        let (stdout_r, _stdout_w, stdout_ctrl) = mem_pipe();
+        let (started_tx, started_rx) = mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_for_shutdown = Arc::clone(&gate);
+
+        let transport = AcpTransport {
+            stdin: Box::new(BlockedUntilShutdownWriter {
+                started_tx: Some(started_tx),
+                gate,
+            }),
+            stdout: Box::new(stdout_r),
+            stderr: None,
+            shutdown: Box::new(move || {
+                let (lock, cvar) = &*gate_for_shutdown;
+                let mut unblocked = lock.lock().expect("shutdown gate lock");
+                *unblocked = true;
+                cvar.notify_all();
+                drop(unblocked);
+                stdout_ctrl.force_close();
+            }),
+        };
+
+        let proc = Arc::new(AcpProcess::spawn(
+            transport,
+            Arc::new(|_, _, _| {}),
+            Arc::new(|_, _| {}),
+            Arc::new(|_| {}),
+        ));
+
+        let proc_writer = Arc::clone(&proc);
+        let write_handle =
+            thread::spawn(move || proc_writer.notify("session/prompt", json!({ "text": "big" })));
+
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("write should enter BlockedUntilShutdownWriter");
+
+        let proc_closer = Arc::clone(&proc);
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let close_handle = thread::spawn(move || {
+            proc_closer.close();
+            let _ = closed_tx.send(());
+        });
+
+        closed_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("close() must run shutdown without deadlocking on blocked writer");
+
+        close_handle.join().expect("close thread joins");
+        let write_err = write_handle
+            .join()
+            .expect("write thread joins")
+            .expect_err("blocked write must fail after shutdown");
+        assert!(matches!(write_err, CoreError::Acp(_)));
+        assert!(proc.is_closed());
     }
 }
