@@ -879,11 +879,21 @@ fn handle_server_request(
 
     let auto_cancelled = {
         let mut state = lock_unpoisoned(&inner.state);
-        let turn_cancelled = state
-            .active_turns
-            .get(&parsed.session_id)
-            .is_some_and(|t| t.cancel_flag.load(Ordering::Acquire));
-        if state.closed || inner.shutting_down.load(Ordering::Acquire) || turn_cancelled {
+        let has_active_uncancelled_turn = if parsed.session_id.is_empty() {
+            state
+                .active_turns
+                .values()
+                .any(|t| !t.cancel_flag.load(Ordering::Acquire))
+        } else {
+            state
+                .active_turns
+                .get(&parsed.session_id)
+                .is_some_and(|t| !t.cancel_flag.load(Ordering::Acquire))
+        };
+        if state.closed
+            || inner.shutting_down.load(Ordering::Acquire)
+            || !has_active_uncancelled_turn
+        {
             true
         } else {
             state.pending_permissions.insert(
@@ -2569,6 +2579,200 @@ mod tests {
             cancelled: false,
             error: None,
         }));
+
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn late_permission_after_cancel_and_turn_completed_is_auto_cancelled() {
+        let (completed_tx, completed_rx) = mpsc::channel();
+        let (late_checked_tx, late_checked_rx) = mpsc::channel();
+        let completed_rx = Arc::new(Mutex::new(completed_rx));
+
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let completed_rx = Arc::clone(&completed_rx);
+            let late_checked_tx = late_checked_tx.clone();
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+                let load_req = read_json_line(&mut reader).expect("session/load");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": load_req["id"],
+                        "result": {}
+                    }),
+                );
+
+                // 1. Read prompt 1, emit an update so test knows prompt 1 is in flight, then read session/cancel.
+                let p1 = read_json_line(&mut reader).expect("prompt 1");
+                assert_eq!(p1["method"], "session/prompt");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "sess-late",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "in-flight" }
+                            }
+                        }
+                    }),
+                );
+                let cancel_notif = read_json_line(&mut reader).expect("session/cancel");
+                assert_eq!(cancel_notif["method"], "session/cancel");
+
+                // Wait until test confirms TurnCompleted already ran on client (`active_turns` removed).
+                completed_rx
+                    .lock()
+                    .expect("completed_rx lock")
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("test signals TurnCompleted observed");
+
+                // 2. Send a late pipelined permission request for the already-completed session.
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 601,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sess-late",
+                            "toolCall": { "toolCallId": "tc-late", "title": "Late tool" },
+                            "options": [
+                                { "optionId": "allow-1", "name": "Allow", "kind": "allow_once" }
+                            ]
+                        }
+                    }),
+                );
+                let late_resp = read_json_line(&mut reader).expect("late perm cancelled resp");
+                assert_eq!(late_resp["id"], 601);
+                assert_eq!(
+                    late_resp["result"],
+                    json!({ "outcome": { "outcome": "cancelled" } })
+                );
+
+                // 3. Also verify empty sessionId permission with no active turns is auto-cancelled.
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 602,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "",
+                            "toolCall": { "toolCallId": "tc-empty", "title": "Orphan empty sid" },
+                            "options": [
+                                { "optionId": "allow-1", "name": "Allow", "kind": "allow_once" }
+                            ]
+                        }
+                    }),
+                );
+                let empty_resp =
+                    read_json_line(&mut reader).expect("empty sid perm cancelled resp");
+                assert_eq!(empty_resp["id"], 602);
+                assert_eq!(
+                    empty_resp["result"],
+                    json!({ "outcome": { "outcome": "cancelled" } })
+                );
+
+                let _ = late_checked_tx.send(());
+
+                // 4. Subsequent prompt on the same session completes cleanly with no leaked perms.
+                let p2 = read_json_line(&mut reader).expect("prompt 2");
+                assert_eq!(p2["method"], "session/prompt");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": p2["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        manager
+            .send_prompt(
+                "sess-late".to_string(),
+                "/ws/repo".to_string(),
+                "turn 1".to_string(),
+            )
+            .expect("send_prompt 1 succeeds");
+
+        recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::Update { .. })
+        });
+        manager
+            .cancel_session("sess-late")
+            .expect("cancel_session succeeds");
+
+        let turn1_done = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert_eq!(
+            turn1_done,
+            vec![AcpEvent::TurnCompleted {
+                session_id: "sess-late".to_string(),
+                cancelled: true,
+                error: None,
+            }]
+        );
+
+        // Now `finish_turn` has already removed `sess-late` from `active_turns`.
+        completed_tx.send(()).expect("signal TurnCompleted");
+
+        // Wait until the server confirms both late permission requests were answered with cancelled.
+        if let Err(err) = late_checked_rx.recv_timeout(Duration::from_secs(1)) {
+            let leaked: Vec<_> = rx.try_iter().collect();
+            panic!("late permissions were not auto-cancelled ({err:?}); leaked events: {leaked:?}");
+        }
+
+        // Follow-up turn on the same process must observe zero leaked PermissionRequested events.
+        manager
+            .send_prompt(
+                "sess-late".to_string(),
+                "/ws/repo".to_string(),
+                "turn 2".to_string(),
+            )
+            .expect("send_prompt 2 succeeds");
+
+        let turn2_events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert_eq!(
+            turn2_events,
+            vec![
+                AcpEvent::TurnStarted {
+                    session_id: "sess-late".to_string(),
+                    prompt: "turn 2".to_string(),
+                },
+                AcpEvent::TurnCompleted {
+                    session_id: "sess-late".to_string(),
+                    cancelled: false,
+                    error: None,
+                },
+            ]
+        );
 
         manager.shutdown();
         starter.join_servers();
