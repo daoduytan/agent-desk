@@ -111,14 +111,14 @@ Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** 
 - [ ] `app`: Khung giao diện 3 cột GPUI (Sidebar Project, Session Inbox có search/filter/pin/label, Chat Stream viewer)
 - [ ] `app`: Hiển thị lịch sử tin nhắn (user/assistant, khối thinking, gom nhóm tool calls, phân trang `beforeStep`)
 
-### Chặng 2 — Điều phối Agent (Antigravity & OpenCode) & Tương tác Chat
-- [ ] `core`: Adapter **Antigravity ACP CLI** (khởi chạy tiến trình, stream sự kiện, gửi prompt, dừng phiên)
+### Chặng 2 — Điều phối Agent (6 Coding Agents) & Tương tác Chat
+- [ ] `core`: Lõi **ACP JSON-RPC over stdio** dùng chung cho các agent hỗ trợ ACP (**Antigravity**, **Cline**, **Grok Build [`cursor`]**, **Devin**)
 - [ ] `core`: **Antigravity Hooks CLI** (`agent-desk hook <event>`, `install-hooks` ghi vào `~/.gemini/config/hooks.json`) & **Language Server client**
-- [ ] `core`: Adapter **OpenCode** (CLI/server runner, đồng bộ phiên, stream kết quả, danh sách model)
-- [ ] `core`: Chuyển đổi agent & model giữa phiên (**Cross-agent handoff** Antigravity ↔ OpenCode) và làm mới danh mục model
-- [ ] `core`: Hàng đợi tin nhắn khi phiên đang bận (**Message Queue**), cơ chế **Auto-Approve** (global / project / session) và **Remote Intercept**
+- [ ] `core`: Adapter **OpenCode** và **Codex** (CLI/server runner, đồng bộ phiên, stream kết quả, danh sách model)
+- [ ] `core`: Chuyển đổi agent & model giữa phiên (**Cross-agent handoff** giữa 6 agent), chuẩn hóa thứ tự tin nhắn (`message_order`), và làm mới danh mục model
+- [ ] `core`: Hàng đợi tin nhắn khi phiên đang bận (**Message Queue**), đính kèm file/ảnh (**Prompt Attachments** + `@` mention file workspace), cơ chế **Auto-Approve** (global / project / session) và **Remote Intercept**
 - [ ] `core`: Bộ sinh **Git Diff** theo session (tóm tắt file thay đổi, lọc file task chạm tới, parse hunk từng file)
-- [ ] `app`: Khung soạn prompt (chọn Agent/Model, Skill Picker, gửi/xếp hàng/dừng phiên)
+- [ ] `app`: Khung soạn prompt (chọn Agent/Model, Skill Picker, đính kèm file, gửi/xếp hàng/dừng phiên)
 - [ ] `app`: Thẻ duyệt **Permission Card**, hộp thoại **Question Wizard** nhiều bước, và **Git Diff Viewer**
 
 ### Chặng 3 — Thay thế hoàn toàn Server Go & Truy cập Điện thoại
@@ -129,14 +129,16 @@ Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** 
 - [ ] `core` / `app`: Phát hiện địa chỉ truy cập (**Local / LAN / Bonjour / Tailscale / ngrok**), **Keep-Awake** chống ngủ máy trên macOS, CLI flags (`up`, `--port`, `--token`, `--roots`, `--name`, `--tunnel`)
 
 ### Chặng 4 — Không gian làm việc nâng cao (Tasks, Workflows, Automations)
-- [ ] `core` + `app` + `server`: Quản lý metadata Session đầy đủ (sửa tiêu đề, đổi project, xóa phiên, CRUD **Labels**, ghim **Pin**, vòng đời `active`/`on_hold`/`complete`/`dropped`, **Sub-conversations** 1 cấp, xem & dừng **Subagents**)
+- [ ] `core` + `app` + `server`: Quản lý metadata Session đầy đủ (sửa tiêu đề, đổi project, xóa phiên, CRUD **Labels**, **Session Groups** theo project, ghim **Pin**, vòng đời `active`/`on_hold`/`complete`/`dropped`, **Sub-conversations** 1 cấp, tách nhánh **Branching**, xem & dừng **Subagents**)
+- [ ] `app`: Nâng cao trải nghiệm desktop — **Spotlight Search (`Cmd+K`)**, **Split Panes**, phím tắt tùy chỉnh và Quote Reply
 - [ ] `core` + `app` + `server`: **Kanban Tasks** (trạng thái `todo`/`reopen`/`doing`/`review`/`done`, lọc theo project, liên kết nhiều session, chạy trực tiếp task với agent)
 - [ ] `core` + `app` + `server`: **Workflows nhiều bước** (CRUD templates, engine chạy step `agent_prompt` continue/new/existing, `checkpoint`, `update_task_status`, pause/resume/retry/skip/cancel, gắn workflow vào composer)
 - [ ] `core` + `app` + `server`: **Scheduled Automations** (lịch `once`/`daily`/`weekly`/`interval`, kích hoạt session hoặc workflow, chuỗi follow-up templates/steps, lịch sử run)
 
-### Chặng 5 — Tích hợp GitHub/GitLab, Quản lý Project & Vận hành
+### Chặng 5 — Tích hợp GitHub/GitLab, Quản lý Project, Extensions & Vận hành
 - [ ] `core` + `app` + `server`: **GitHub & GitLab PR/MR** (quản lý nhiều tài khoản PAT, watched repos, poller nền, xem danh sách & chi tiết PR/MR, diff, bình luận, approve, merge)
-- [ ] `core` + `app` + `server`: **Quản lý Project** (duyệt thư mục local, import project có sẵn, tạo project mới, clone từ GitHub/GitLab có trạng thái live, ẩn/xóa/dọn project)
+- [ ] `core` + `app` + `server`: **Quản lý Project & Editors** (duyệt thư mục local, import project có sẵn, tạo project mới, clone từ GitHub/GitLab có trạng thái live, mở thư mục/Editor, ẩn/xóa/dọn project)
+- [ ] `core` + `app` + `server`: **Extensions & MCP/Skills** (quản lý MCP servers, skills, model bindings)
 - [ ] `core` + `app` + `server`: **Error Logs** (`errors.jsonl` có gom nhóm fingerprint, lọc `backend`/`frontend`/`agent`, resolve/resolve-all, nút tạo phiên "Debug with Agent")
 - [ ] **Mục cân nhắc quyết định ở các chặng sau:** đồng bộ nhiều máy (`hub`/`node`), điều khiển giọng nói (**Voice**), tự rebuild & restart từ UI, và click cửa sổ Antigravity qua macOS Accessibility (**AX**).
 
