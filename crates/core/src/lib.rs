@@ -1,3 +1,6 @@
+pub mod models;
+pub mod time_parse;
+
 use std::path::{Path, PathBuf};
 
 /// Basic application identity and storage path metadata shared across crates.
