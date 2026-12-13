@@ -13,6 +13,11 @@ use gpui::{
 
 use crate::state::{WorkspaceState, format_relative_time};
 
+gpui::actions!(
+    agent_desk,
+    [Quit, CloseWindow, ReloadWorkspace, ToggleSidebar]
+);
+
 const TOOL_SUMMARY_MAX_CHARS: usize = 80;
 const THINKING_PREVIEW_MAX_CHARS: usize = 96;
 const MSG_LOAD_ERR_PREFIX: &str = "Không thể tải tin nhắn:";
@@ -1331,7 +1336,11 @@ impl Render for AgentDeskView {
             .size_full()
             .bg(rgb(0x09090b))
             .text_color(rgb(0xf4f4f5))
-            .track_focus(self.focus_handle());
+            .key_context("AgentDesk")
+            .track_focus(self.focus_handle())
+            .on_action(cx.listener(|this, _: &ReloadWorkspace, _, cx| this.reload(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(|_: &CloseWindow, window, _| window.remove_window());
 
         if !self.state.sidebar_collapsed {
             root = root.child(self.render_sidebar(cx));
@@ -1467,5 +1476,25 @@ mod tests {
             attachment_display_name(&PromptAttachment::default()),
             "attachment"
         );
+    }
+
+    #[test]
+    fn agent_desk_actions_have_distinct_names_under_namespace() {
+        use gpui::Action;
+
+        let names = [
+            Quit::name_for_type(),
+            CloseWindow::name_for_type(),
+            ReloadWorkspace::name_for_type(),
+            ToggleSidebar::name_for_type(),
+        ];
+        let unique: HashSet<&str> = names.into_iter().collect();
+        assert_eq!(unique.len(), 4);
+        for name in names {
+            assert!(
+                name.starts_with("agent_desk::"),
+                "unexpected action namespace in {name}"
+            );
+        }
     }
 }

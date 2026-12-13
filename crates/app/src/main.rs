@@ -6,12 +6,39 @@ use std::path::PathBuf;
 use agent_desk_core::AppInfo;
 use agent_desk_core::workspace::WorkspacePaths;
 use gpui::{
-    App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    App, AppContext, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
+    WindowBounds, WindowOptions, px, size,
 };
-use view::AgentDeskView;
+use view::{AgentDeskView, CloseWindow, Quit, ReloadWorkspace, ToggleSidebar};
+
+fn app_keybindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-r", ReloadWorkspace, None),
+        KeyBinding::new("cmd-b", ToggleSidebar, None),
+    ]
+}
+
+fn app_menus() -> Vec<Menu> {
+    vec![Menu {
+        name: "Agent Desk".into(),
+        items: vec![
+            MenuItem::action("Reload Workspace", ReloadWorkspace),
+            MenuItem::action("Toggle Sidebar", ToggleSidebar),
+            MenuItem::separator(),
+            MenuItem::action("Close Window", CloseWindow),
+            MenuItem::action("Quit Agent Desk", Quit),
+        ],
+    }]
+}
 
 fn main() {
     Application::new().run(|cx: &mut App| {
+        cx.bind_keys(app_keybindings());
+        cx.set_menus(app_menus());
+        cx.on_action(|_: &Quit, cx| cx.quit());
+
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -41,4 +68,71 @@ fn main() {
 
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Action, Keystroke};
+
+    #[test]
+    fn app_keybindings_register_all_four_global_shortcuts() {
+        let bindings = app_keybindings();
+        let expected = [
+            ("cmd-q", Quit::name_for_type()),
+            ("cmd-w", CloseWindow::name_for_type()),
+            ("cmd-r", ReloadWorkspace::name_for_type()),
+            ("cmd-b", ToggleSidebar::name_for_type()),
+        ];
+
+        assert_eq!(bindings.len(), expected.len());
+        for (binding, (shortcut, expected_action)) in bindings.iter().zip(expected) {
+            let keystroke = Keystroke::parse(shortcut).expect("valid test shortcut");
+            assert_eq!(
+                binding.match_keystrokes(&[keystroke]),
+                Some(false),
+                "expected {shortcut} to match binding for {expected_action}"
+            );
+            assert!(
+                binding.predicate().is_none(),
+                "expected {shortcut} binding to be global"
+            );
+            assert_eq!(binding.action().name(), expected_action);
+        }
+    }
+
+    #[test]
+    fn app_menus_define_agent_desk_menu_with_expected_items() {
+        let menus = app_menus();
+        assert_eq!(menus.len(), 1);
+        assert_eq!(menus[0].name, "Agent Desk");
+
+        let expected = [
+            Some(("Reload Workspace", ReloadWorkspace::name_for_type())),
+            Some(("Toggle Sidebar", ToggleSidebar::name_for_type())),
+            None,
+            Some(("Close Window", CloseWindow::name_for_type())),
+            Some(("Quit Agent Desk", Quit::name_for_type())),
+        ];
+        assert_eq!(menus[0].items.len(), expected.len());
+
+        for (item, spec) in menus[0].items.iter().zip(expected) {
+            match (item, spec) {
+                (
+                    MenuItem::Action {
+                        name,
+                        action,
+                        os_action,
+                    },
+                    Some((expected_label, expected_action)),
+                ) => {
+                    assert_eq!(name, expected_label);
+                    assert_eq!(action.name(), expected_action);
+                    assert!(os_action.is_none());
+                }
+                (MenuItem::Separator, None) => {}
+                _ => panic!("menu item did not match expected spec {spec:?}"),
+            }
+        }
+    }
 }
