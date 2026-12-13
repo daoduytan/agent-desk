@@ -1,0 +1,1079 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::de::Deserializer;
+use serde::{Deserialize, de::DeserializeOwned};
+
+use crate::models::{
+    ChatMessage, CoreError, Project, Session, SessionGroup, SessionLabel, SessionLifecycleState,
+};
+use crate::time_parse::{epoch_float_to_millis, epoch_int_to_millis, parse_flexible_timestamp_ms};
+
+const LEGACY_CLIPBOARD_MARKER: &str = "Đã copy tin nhắn vào Clipboard trên Mac";
+
+const HUB_BUCKETS_SQL: &str = "SELECT bucket, id, payload FROM kv_records WHERE bucket IN (
+    'project',
+    'hidden_project',
+    'session',
+    'session_title',
+    'session_project',
+    'session_pin',
+    'session_label_def',
+    'session_labels',
+    'session_group_def',
+    'session_group',
+    'session_lifecycle',
+    'session_parent',
+    'session_completed_at',
+    'deleted_session',
+    'session_agent_meta'
+)";
+
+/// Workspace path and display name override stored in the `session_project` bucket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionProjectOverride {
+    pub workspace_path: String,
+    pub project_name: String,
+}
+
+/// Raw collections and metadata loaded read-only from `hub.db`.
+#[derive(Debug, Clone, Default)]
+pub struct HubData {
+    pub projects: HashMap<String, Project>,
+    pub hidden_projects: HashSet<String>,
+    pub sessions: HashMap<String, Session>,
+    pub session_titles: HashMap<String, String>,
+    pub session_projects: HashMap<String, SessionProjectOverride>,
+    pub session_pins: HashMap<String, i64>,
+    pub labels: HashMap<String, SessionLabel>,
+    pub session_labels: HashMap<String, Vec<String>>,
+    pub groups: HashMap<String, SessionGroup>,
+    pub session_groups: HashMap<String, String>,
+    pub session_lifecycles: HashMap<String, SessionLifecycleState>,
+    pub session_parents: HashMap<String, String>,
+    pub session_completed_at: HashMap<String, i64>,
+    pub deleted_sessions: HashSet<String>,
+    pub multi_agent_sessions: HashSet<String>,
+    pub peer_owner: HashMap<String, String>,
+    pub warnings: Vec<String>,
+}
+
+/// Opens a SQLite database strictly read-only with a 5-second busy timeout.
+pub fn open_sqlite_readonly(path: &Path) -> Result<Connection, CoreError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags).map_err(sqlite_err)?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(sqlite_err)?;
+    Ok(conn)
+}
+
+/// Reads the 15 needed `kv_records` buckets from `hub.db` without loading `permission` or `message`.
+pub fn read_hub_data(db_path: &Path) -> Result<HubData, CoreError> {
+    if !db_path.exists() {
+        return Ok(HubData {
+            warnings: vec![format!("hub.db not found at {}", db_path.display())],
+            ..Default::default()
+        });
+    }
+
+    let conn = open_sqlite_readonly(db_path)?;
+    let mut stmt = match conn.prepare(HUB_BUCKETS_SQL) {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_kv_records_table(&err) => {
+            return Ok(HubData {
+                warnings: vec![format!("kv_records table missing in {}", db_path.display())],
+                ..Default::default()
+            });
+        }
+        Err(err) => return Err(sqlite_err(err)),
+    };
+
+    let mut data = HubData::default();
+    let mut rows = stmt.query([]).map_err(sqlite_err)?;
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        let bucket: String = row.get(0).map_err(sqlite_err)?;
+        let id: String = row.get(1).map_err(sqlite_err)?;
+        let payload: String = row.get(2).map_err(sqlite_err)?;
+        apply_hub_record(&mut data, &bucket, &id, &payload);
+    }
+
+    Ok(data)
+}
+
+/// Lazily loads branch snapshot and live chat messages for a single `session_id` from `hub.db`.
+pub fn load_hub_messages(db_path: &Path, session_id: &str) -> Result<Vec<ChatMessage>, CoreError> {
+    let sid = session_id.trim();
+    if !db_path.exists() || sid.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let conn = open_sqlite_readonly(db_path)?;
+    let mut snapshots = load_branch_snapshot_messages(&conn, sid)?;
+    let mut live_messages = load_live_messages(&conn, sid)?;
+
+    snapshots.sort_by(compare_messages);
+    live_messages.sort_by(|(a, a_row_id), (b, b_row_id)| {
+        compare_messages(a, b).then_with(|| a_row_id.cmp(b_row_id))
+    });
+
+    snapshots.extend(live_messages.into_iter().map(|(msg, _)| msg));
+    Ok(snapshots)
+}
+
+fn load_branch_snapshot_messages(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Vec<ChatMessage>, CoreError> {
+    let mut stmt = match conn
+        .prepare("SELECT payload FROM kv_records WHERE bucket = 'session_branch' AND id = ?1")
+    {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_kv_records_table(&err) => return Ok(Vec::new()),
+        Err(err) => return Err(sqlite_err(err)),
+    };
+
+    let payload: Option<String> = stmt
+        .query_row([session_id], |row| row.get(0))
+        .optional()
+        .map_err(sqlite_err)?;
+
+    let Some(raw) = payload else {
+        return Ok(Vec::new());
+    };
+    let Ok(mut branch) = serde_json::from_str::<SessionBranchPayload>(&raw) else {
+        return Ok(Vec::new());
+    };
+
+    for msg in &mut branch.snapshot_messages {
+        msg.is_branch_context = true;
+    }
+    Ok(branch.snapshot_messages)
+}
+
+fn load_live_messages(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Vec<(ChatMessage, String)>, CoreError> {
+    let mut stmt = match conn.prepare(
+        "SELECT id, payload FROM kv_records WHERE bucket = 'message' AND id LIKE ?1 ESCAPE '\\'",
+    ) {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_kv_records_table(&err) => return Ok(Vec::new()),
+        Err(err) => return Err(sqlite_err(err)),
+    };
+
+    let pattern = format!("{}:%", escape_sql_like(session_id));
+    let mut rows = stmt.query([pattern]).map_err(sqlite_err)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        let row_id: String = row.get(0).map_err(sqlite_err)?;
+        let payload: String = row.get(1).map_err(sqlite_err)?;
+        let Ok(msg) = serde_json::from_str::<ChatMessage>(&payload) else {
+            continue;
+        };
+        if is_legacy_clipboard_system_message(&msg) {
+            continue;
+        }
+        out.push((msg, row_id));
+    }
+
+    Ok(out)
+}
+
+fn apply_hub_record(data: &mut HubData, bucket: &str, id: &str, payload: &str) {
+    let trimmed_id = id.trim();
+    match bucket {
+        "project" => {
+            let Some(mut proj) = parse_payload::<Project>(data, bucket, id, payload) else {
+                return;
+            };
+            let proj_id = proj.id.trim().to_string();
+            if proj_id.is_empty() {
+                return;
+            }
+            proj.id = proj_id.clone();
+            let raw_path = proj.path.trim();
+            proj.path = if raw_path.is_empty() {
+                String::new()
+            } else {
+                clean_unix_path(raw_path)
+            };
+            data.projects.insert(proj_id, proj);
+        }
+        "hidden_project" if !trimmed_id.is_empty() => {
+            data.hidden_projects.insert(trimmed_id.to_lowercase());
+        }
+        "session" => {
+            let Some(mut sess) = parse_payload::<Session>(data, bucket, id, payload) else {
+                return;
+            };
+            let sess_id = sess.id.trim().to_string();
+            if sess_id.is_empty() {
+                return;
+            }
+            sess.id = sess_id.clone();
+            data.sessions.insert(sess_id, sess);
+        }
+        "session_title" => {
+            let Some(rec) = parse_payload::<SessionTitlePayload>(data, bucket, id, payload) else {
+                return;
+            };
+            let title = rec.title.trim();
+            if !trimmed_id.is_empty() && !title.is_empty() {
+                data.session_titles
+                    .insert(trimmed_id.to_string(), title.to_string());
+            }
+        }
+        "session_project" => {
+            let Some(rec) = parse_payload::<SessionProjectPayload>(data, bucket, id, payload)
+            else {
+                return;
+            };
+            let ws_raw = rec.workspace_path.trim();
+            if trimmed_id.is_empty() || ws_raw.is_empty() {
+                return;
+            }
+            let workspace_path = clean_unix_path(ws_raw);
+            let pn_trimmed = rec.project_name.trim();
+            let project_name = if pn_trimmed.is_empty() {
+                path_basename(&workspace_path)
+            } else {
+                pn_trimmed.to_string()
+            };
+            data.session_projects.insert(
+                trimmed_id.to_string(),
+                SessionProjectOverride {
+                    workspace_path,
+                    project_name,
+                },
+            );
+        }
+        "session_pin" => {
+            let Some(rec) = parse_payload::<SessionPinPayload>(data, bucket, id, payload) else {
+                return;
+            };
+            insert_positive_timestamp(&mut data.session_pins, trimmed_id, rec.pinned_at.as_ref());
+        }
+        "session_label_def" => {
+            let Some(mut lbl) = parse_payload::<SessionLabel>(data, bucket, id, payload) else {
+                return;
+            };
+            let lbl_id = lbl.id.trim().to_string();
+            if lbl_id.is_empty() {
+                return;
+            }
+            lbl.id = lbl_id.clone();
+            data.labels.insert(lbl_id, lbl);
+        }
+        "session_labels" => {
+            let Some(rec) = parse_payload::<SessionLabelsPayload>(data, bucket, id, payload) else {
+                return;
+            };
+            if trimmed_id.is_empty() {
+                return;
+            }
+            let deduped = dedupe_trimmed_non_empty(&rec.label_ids);
+            if !deduped.is_empty() {
+                data.session_labels.insert(trimmed_id.to_string(), deduped);
+            }
+        }
+        "session_group_def" => {
+            let Some(mut grp) = parse_payload::<SessionGroup>(data, bucket, id, payload) else {
+                return;
+            };
+            let grp_id = grp.id.trim().to_string();
+            if grp_id.is_empty() {
+                return;
+            }
+            grp.id = grp_id.clone();
+            grp.project_id = grp.project_id.trim().to_string();
+            data.groups.insert(grp_id, grp);
+        }
+        "session_group" => {
+            let Some(rec) = parse_payload::<SessionGroupPayload>(data, bucket, id, payload) else {
+                return;
+            };
+            let group_id = rec.group_id.trim();
+            if !trimmed_id.is_empty() && !group_id.is_empty() {
+                data.session_groups
+                    .insert(trimmed_id.to_string(), group_id.to_string());
+            }
+        }
+        "session_lifecycle" => {
+            let Some(rec) = parse_payload::<SessionLifecyclePayload>(data, bucket, id, payload)
+            else {
+                return;
+            };
+            if trimmed_id.is_empty() {
+                return;
+            }
+            if let Some(state) = parse_lifecycle_state(&rec.state) {
+                data.session_lifecycles
+                    .insert(trimmed_id.to_string(), state);
+            }
+        }
+        "session_parent" => {
+            let Some(rec) = parse_payload::<SessionParentPayload>(data, bucket, id, payload) else {
+                return;
+            };
+            let parent_id = rec.parent_session_id.trim();
+            if !trimmed_id.is_empty() && !parent_id.is_empty() && trimmed_id != parent_id {
+                data.session_parents
+                    .insert(trimmed_id.to_string(), parent_id.to_string());
+            }
+        }
+        "session_completed_at" => {
+            let Some(rec) = parse_payload::<SessionCompletedAtPayload>(data, bucket, id, payload)
+            else {
+                return;
+            };
+            insert_positive_timestamp(
+                &mut data.session_completed_at,
+                trimmed_id,
+                rec.completed_at.as_ref(),
+            );
+        }
+        "deleted_session" => {
+            if parse_payload::<serde_json::Value>(data, bucket, id, payload).is_none() {
+                return;
+            }
+            if !trimmed_id.is_empty() {
+                data.deleted_sessions.insert(trimmed_id.to_string());
+            }
+        }
+        "session_agent_meta" => {
+            let Some(rec) = parse_payload::<SessionAgentMetaPayload>(data, bucket, id, payload)
+            else {
+                return;
+            };
+            if trimmed_id.is_empty() {
+                return;
+            }
+            let Some(peers) = extract_peer_sessions(data, id, rec.peer_sessions) else {
+                return;
+            };
+            if !peers.is_empty() {
+                data.multi_agent_sessions.insert(trimmed_id.to_string());
+                for peer_id in peers {
+                    if peer_id != trimmed_id {
+                        data.peer_owner.insert(peer_id, trimmed_id.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_payload<T: DeserializeOwned>(
+    data: &mut HubData,
+    bucket: &str,
+    id: &str,
+    payload: &str,
+) -> Option<T> {
+    match serde_json::from_str::<T>(payload) {
+        Ok(val) => Some(val),
+        Err(err) => {
+            data.warnings.push(format!(
+                "corrupt JSON in hub.db bucket '{bucket}' id '{id}': {err}"
+            ));
+            None
+        }
+    }
+}
+
+fn extract_peer_sessions(
+    data: &mut HubData,
+    id: &str,
+    raw: Option<serde_json::Value>,
+) -> Option<Vec<String>> {
+    let items: Vec<String> = match raw {
+        None | Some(serde_json::Value::Null) => return Some(Vec::new()),
+        Some(serde_json::Value::Array(arr)) => arr
+            .into_iter()
+            .filter_map(|v| match v {
+                serde_json::Value::String(s) => Some(s),
+                _ => None,
+            })
+            .collect(),
+        Some(serde_json::Value::Object(map)) => map
+            .into_iter()
+            .filter(|(k, _)| !k.trim().is_empty())
+            .filter_map(|(_, v)| match v {
+                serde_json::Value::String(s) => Some(s),
+                _ => None,
+            })
+            .collect(),
+        Some(_) => {
+            data.warnings.push(format!(
+                "unexpected peerSessions shape in hub.db bucket 'session_agent_meta' id '{id}'"
+            ));
+            return None;
+        }
+    };
+    Some(dedupe_trimmed_non_empty(&items))
+}
+
+fn parse_lifecycle_state(raw: &str) -> Option<SessionLifecycleState> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "active" => Some(SessionLifecycleState::Active),
+        "on_hold" => Some(SessionLifecycleState::OnHold),
+        "complete" => Some(SessionLifecycleState::Complete),
+        "dropped" => Some(SessionLifecycleState::Dropped),
+        _ => None,
+    }
+}
+
+fn insert_positive_timestamp(
+    target: &mut HashMap<String, i64>,
+    session_id: &str,
+    raw: Option<&serde_json::Value>,
+) {
+    if session_id.is_empty() {
+        return;
+    }
+    if let Some(ms) = raw.and_then(parse_json_timestamp_ms).filter(|&ms| ms > 0) {
+        target.insert(session_id.to_string(), ms);
+    }
+}
+
+fn parse_json_timestamp_ms(val: &serde_json::Value) -> Option<i64> {
+    match val {
+        serde_json::Value::String(raw) => parse_flexible_timestamp_ms(raw),
+        serde_json::Value::Number(num) => num
+            .as_i64()
+            .and_then(epoch_int_to_millis)
+            .or_else(|| {
+                num.as_u64()
+                    .and_then(|u| i64::try_from(u).ok())
+                    .and_then(epoch_int_to_millis)
+            })
+            .or_else(|| num.as_f64().and_then(epoch_float_to_millis)),
+        _ => None,
+    }
+}
+
+fn dedupe_trimmed_non_empty(raw_ids: &[String]) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(raw_ids.len());
+    let mut out = Vec::with_capacity(raw_ids.len());
+    for raw in raw_ids {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed) {
+            continue;
+        }
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
+fn clean_unix_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let rooted = trimmed.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(&last) = parts.last() {
+                    if last != ".." {
+                        parts.pop();
+                    } else if !rooted {
+                        parts.push("..");
+                    }
+                } else if !rooted {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if rooted {
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+fn path_basename(clean_path: &str) -> String {
+    if clean_path.is_empty() {
+        return String::new();
+    }
+    if clean_path == "/" {
+        return "/".to_string();
+    }
+    clean_path
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(clean_path)
+        .to_string()
+}
+
+fn escape_sql_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_legacy_clipboard_system_message(msg: &ChatMessage) -> bool {
+    msg.role == "system" && msg.content.contains(LEGACY_CLIPBOARD_MARKER)
+}
+
+fn compare_messages(a: &ChatMessage, b: &ChatMessage) -> std::cmp::Ordering {
+    a.step_index
+        .cmp(&b.step_index)
+        .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+fn is_missing_kv_records_table(err: &rusqlite::Error) -> bool {
+    err.to_string()
+        .to_ascii_lowercase()
+        .contains("no such table: kv_records")
+}
+
+fn sqlite_err(err: rusqlite::Error) -> CoreError {
+    CoreError::Sqlite(err.to_string())
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct SessionTitlePayload {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    title: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct SessionProjectPayload {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    workspace_path: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    project_name: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct SessionPinPayload {
+    #[serde(rename = "pinnedAt", alias = "pinnedAtMs")]
+    pinned_at: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct SessionLabelsPayload {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    label_ids: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct SessionGroupPayload {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    group_id: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct SessionLifecyclePayload {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    state: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct SessionParentPayload {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    parent_session_id: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct SessionCompletedAtPayload {
+    #[serde(rename = "completedAt", alias = "completedAtMs")]
+    completed_at: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct SessionAgentMetaPayload {
+    peer_sessions: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct SessionBranchPayload {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    snapshot_messages: Vec<ChatMessage>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AgentType, ChatMessage, SessionLifecycleState, SessionStatus};
+    use rusqlite::Connection;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDb {
+        path: PathBuf,
+    }
+
+    impl TempDb {
+        fn new(label: &str) -> Self {
+            let seq = TEST_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let filename = format!(
+                "agent-desk-hub-reader-{}-{}-{}.db",
+                std::process::id(),
+                seq,
+                label
+            );
+            let path = std::env::temp_dir().join(filename);
+            let _ = std::fs::remove_file(&path);
+            Self { path }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+
+        fn create_kv_db(&self) -> Connection {
+            let conn = Connection::open(&self.path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE kv_records (
+                    bucket TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (bucket, id)
+                );",
+            )
+            .unwrap();
+            conn
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let wal = PathBuf::from(format!("{}-wal", self.path.display()));
+            let shm = PathBuf::from(format!("{}-shm", self.path.display()));
+            let _ = std::fs::remove_file(wal);
+            let _ = std::fs::remove_file(shm);
+        }
+    }
+
+    fn insert_kv(conn: &Connection, bucket: &str, id: &str, payload: &str) {
+        conn.execute(
+            "INSERT INTO kv_records (bucket, id, payload, updated_at) VALUES (?1, ?2, ?3, '2026-12-09T11:30:00Z')",
+            (bucket, id, payload),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn missing_hub_db_returns_empty_data_with_warning() {
+        let missing = TempDb::new("missing");
+        assert!(!missing.path().exists());
+
+        let data = read_hub_data(missing.path()).unwrap();
+        assert!(data.projects.is_empty());
+        assert!(data.hidden_projects.is_empty());
+        assert!(data.sessions.is_empty());
+        assert!(data.session_titles.is_empty());
+        assert!(data.session_projects.is_empty());
+        assert!(data.session_pins.is_empty());
+        assert!(data.labels.is_empty());
+        assert!(data.session_labels.is_empty());
+        assert!(data.groups.is_empty());
+        assert!(data.session_groups.is_empty());
+        assert!(data.session_lifecycles.is_empty());
+        assert!(data.session_parents.is_empty());
+        assert!(data.session_completed_at.is_empty());
+        assert!(data.deleted_sessions.is_empty());
+        assert!(data.multi_agent_sessions.is_empty());
+        assert!(data.peer_owner.is_empty());
+        assert_eq!(data.warnings.len(), 1);
+    }
+
+    #[test]
+    fn reads_needed_buckets_and_ignores_permission_and_corrupt_rows() {
+        let db = TempDb::new("all-buckets");
+        let conn = db.create_kv_db();
+
+        insert_kv(
+            &conn,
+            "project",
+            "p1",
+            r#"{"id":"p1","name":"Alpha","path":" /tmp/ws/../ws/alpha/ ","nodeId":"n1","source":"local","createdAt":"2026-12-09T11:30:00Z"}"#,
+        );
+        insert_kv(&conn, "hidden_project", "  Secret-Proj ", "true");
+        insert_kv(
+            &conn,
+            "session",
+            "s1",
+            r#"{"id":"s1","agentType":"cursor","title":"Orig","status":"running","updatedAt":1796815800}"#,
+        );
+        insert_kv(&conn, "session_title", "s1", r#"{"title":"  New Title  "}"#);
+        insert_kv(
+            &conn,
+            "session_project",
+            "s1",
+            r#"{"workspacePath":" /Users/dev/ws/my-app/ ","projectName":""}"#,
+        );
+        insert_kv(
+            &conn,
+            "session_project",
+            "s2",
+            r#"{"workspacePath":"/Users/dev/ws/other","projectName":"Explicit Name"}"#,
+        );
+        insert_kv(
+            &conn,
+            "session_pin",
+            "s1",
+            r#"{"pinnedAt":"2026-12-09T11:30:00Z"}"#,
+        );
+        insert_kv(
+            &conn,
+            "session_pin",
+            "s_zero",
+            r#"{"pinnedAt":"0001-01-01T00:00:00Z"}"#,
+        );
+        insert_kv(
+            &conn,
+            "session_label_def",
+            "lbl_1",
+            r#"{"id":"lbl_1","name":"Bug","color":"red"}"#,
+        );
+        insert_kv(
+            &conn,
+            "session_labels",
+            "s1",
+            r#"{"labelIds":[" lbl_1 ","","lbl_2","lbl_1"]}"#,
+        );
+        insert_kv(
+            &conn,
+            "session_group_def",
+            "grp_1",
+            r#"{"id":"grp_1","projectId":"p1","name":"Sprint 1"}"#,
+        );
+        insert_kv(&conn, "session_group", "s1", r#"{"groupId":" grp_1 "}"#);
+        insert_kv(&conn, "session_lifecycle", "s1", r#"{"state":"on_hold"}"#);
+        insert_kv(
+            &conn,
+            "session_lifecycle",
+            "s_invalid_lc",
+            r#"{"state":"mystery"}"#,
+        );
+        insert_kv(
+            &conn,
+            "session_parent",
+            "s_child",
+            r#"{"parentSessionId":" s1 "}"#,
+        );
+        insert_kv(&conn, "session_parent", "s1", r#"{"parentSessionId":"s1"}"#);
+        insert_kv(
+            &conn,
+            "session_completed_at",
+            "s1",
+            r#"{"completedAt":1796815800}"#,
+        );
+        insert_kv(
+            &conn,
+            "deleted_session",
+            " s_del ",
+            r#"{"deletedAt":"2026-12-09T11:30:00Z"}"#,
+        );
+        insert_kv(
+            &conn,
+            "session_agent_meta",
+            "s_multi",
+            r#"{"peerSessions":[" s_peer_1 ","s_multi",""]}"#,
+        );
+
+        // Ignored bucket with corrupt JSON must NOT produce any warning.
+        insert_kv(&conn, "permission", "perm_1", "{not valid json");
+        // Corrupt JSON in included bucket MUST produce 1 warning without aborting valid rows.
+        insert_kv(&conn, "session", "s_corrupt", "{corrupt session json");
+        drop(conn);
+
+        let data = read_hub_data(db.path()).unwrap();
+
+        assert_eq!(data.projects.len(), 1);
+        assert_eq!(data.projects["p1"].path, "/tmp/ws/alpha");
+        assert!(data.hidden_projects.contains("secret-proj"));
+        assert_eq!(data.sessions.len(), 1);
+        assert_eq!(data.sessions["s1"].agent_type, AgentType::Cursor);
+        assert_eq!(data.sessions["s1"].status, SessionStatus::Running);
+        assert_eq!(
+            data.session_titles.get("s1").map(String::as_str),
+            Some("New Title")
+        );
+        assert_eq!(
+            data.session_projects.get("s1"),
+            Some(&SessionProjectOverride {
+                workspace_path: "/Users/dev/ws/my-app".to_string(),
+                project_name: "my-app".to_string(),
+            })
+        );
+        assert_eq!(
+            data.session_projects.get("s2"),
+            Some(&SessionProjectOverride {
+                workspace_path: "/Users/dev/ws/other".to_string(),
+                project_name: "Explicit Name".to_string(),
+            })
+        );
+        assert_eq!(data.session_pins.get("s1"), Some(&1_796_815_800_000));
+        assert!(!data.session_pins.contains_key("s_zero"));
+        assert_eq!(data.labels["lbl_1"].name, "Bug");
+        assert_eq!(
+            data.session_labels.get("s1"),
+            Some(&vec!["lbl_1".to_string(), "lbl_2".to_string()])
+        );
+        assert_eq!(data.groups["grp_1"].name, "Sprint 1");
+        assert_eq!(
+            data.session_groups.get("s1").map(String::as_str),
+            Some("grp_1")
+        );
+        assert_eq!(
+            data.session_lifecycles.get("s1"),
+            Some(&SessionLifecycleState::OnHold)
+        );
+        assert!(!data.session_lifecycles.contains_key("s_invalid_lc"));
+        assert_eq!(
+            data.session_parents.get("s_child").map(String::as_str),
+            Some("s1")
+        );
+        assert!(!data.session_parents.contains_key("s1"));
+        assert_eq!(
+            data.session_completed_at.get("s1"),
+            Some(&1_796_815_800_000)
+        );
+        assert!(data.deleted_sessions.contains("s_del"));
+        assert!(data.multi_agent_sessions.contains("s_multi"));
+        assert_eq!(
+            data.peer_owner.get("s_peer_1").map(String::as_str),
+            Some("s_multi")
+        );
+        assert!(!data.peer_owner.contains_key("s_multi"));
+        assert_eq!(data.warnings.len(), 1);
+    }
+
+    #[test]
+    fn load_hub_messages_escapes_like_wildcards_and_prepends_branch_snapshots() {
+        let db = TempDb::new("messages");
+        let conn = db.create_kv_db();
+
+        insert_kv(
+            &conn,
+            "session_branch",
+            "s_1",
+            r#"{"snapshotMessages":[{"id":"s_1:branch:0","sessionId":"s_1","stepIndex":-1,"role":"assistant","content":"branched context","isBranchContext":false,"createdAt":"2026-12-09T11:29:00Z"}]}"#,
+        );
+        insert_kv(
+            &conn,
+            "message",
+            "s_1:0",
+            r#"{"id":"m2","sessionId":"s_1","stepIndex":2,"role":"assistant","content":"later","createdAt":"2026-12-09T11:31:00Z"}"#,
+        );
+        insert_kv(
+            &conn,
+            "message",
+            "s_1:2",
+            r#"{"id":"m1","sessionId":"s_1","stepIndex":0,"role":"user","content":"first","createdAt":"2026-12-09T11:30:00Z"}"#,
+        );
+        insert_kv(
+            &conn,
+            "message",
+            "s_1:clip",
+            r#"{"id":"m_clip","sessionId":"s_1","stepIndex":1,"role":"system","content":"Đã copy tin nhắn vào Clipboard trên Mac!"}"#,
+        );
+        insert_kv(
+            &conn,
+            "message",
+            "sa1:0",
+            r#"{"id":"m_sa1","sessionId":"sa1","stepIndex":0,"role":"user","content":"should not leak sa1"}"#,
+        );
+        insert_kv(
+            &conn,
+            "message",
+            "s%1:0",
+            r#"{"id":"m_pct","sessionId":"s%1","stepIndex":0,"role":"user","content":"should not leak s%1"}"#,
+        );
+        insert_kv(
+            &conn,
+            "message",
+            r"s\1:0",
+            r#"{"id":"m_bs","sessionId":"s\\1","stepIndex":0,"role":"user","content":"should not leak s\\1"}"#,
+        );
+        drop(conn);
+
+        let msgs = load_hub_messages(db.path(), "s_1").unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].content, "branched context");
+        assert!(msgs[0].is_branch_context);
+        assert_eq!(msgs[1].content, "first");
+        assert_eq!(msgs[1].step_index, 0);
+        assert!(!msgs[1].is_branch_context);
+        assert_eq!(msgs[2].content, "later");
+        assert_eq!(msgs[2].step_index, 2);
+        assert!(!msgs[2].is_branch_context);
+
+        let pct_msgs = load_hub_messages(db.path(), "s%1").unwrap();
+        assert_eq!(pct_msgs.len(), 1);
+        assert_eq!(pct_msgs[0].content, "should not leak s%1");
+
+        let bs_msgs = load_hub_messages(db.path(), r"s\1").unwrap();
+        assert_eq!(bs_msgs.len(), 1);
+        assert_eq!(bs_msgs[0].content, r"should not leak s\1");
+    }
+
+    #[test]
+    fn session_agent_meta_supports_go_map_and_empty_payloads() {
+        let db = TempDb::new("agent-meta-map");
+        let conn = db.create_kv_db();
+
+        insert_kv(
+            &conn,
+            "session_agent_meta",
+            "s_map",
+            r#"{"primaryBackendAgent":"antigravity","activeAgent":"opencode","peerSessions":{"opencode":" peer_oc ","codex":"peer_cx"}}"#,
+        );
+        insert_kv(
+            &conn,
+            "session_agent_meta",
+            "s_empty",
+            r#"{"peerSessions":{}}"#,
+        );
+        insert_kv(
+            &conn,
+            "session_agent_meta",
+            "s_null",
+            r#"{"peerSessions":null}"#,
+        );
+        drop(conn);
+
+        let data = read_hub_data(db.path()).unwrap();
+        assert!(data.warnings.is_empty());
+        assert!(data.multi_agent_sessions.contains("s_map"));
+        assert!(!data.multi_agent_sessions.contains("s_empty"));
+        assert!(!data.multi_agent_sessions.contains("s_null"));
+        assert_eq!(
+            data.peer_owner.get("peer_oc").map(String::as_str),
+            Some("s_map")
+        );
+        assert_eq!(
+            data.peer_owner.get("peer_cx").map(String::as_str),
+            Some("s_map")
+        );
+    }
+
+    #[test]
+    fn empty_sqlite_db_without_kv_records_table_degrades_gracefully() {
+        let db = TempDb::new("no-kv-table");
+        let conn = Connection::open(db.path()).unwrap();
+        conn.execute_batch("CREATE TABLE other (x INTEGER);")
+            .unwrap();
+        drop(conn);
+
+        let data = read_hub_data(db.path()).unwrap();
+        assert!(data.sessions.is_empty());
+        assert_eq!(data.warnings.len(), 1);
+
+        let msgs = load_hub_messages(db.path(), "s1").unwrap();
+        assert!(msgs.is_empty());
+
+        let missing = TempDb::new("missing-msgs");
+        assert!(load_hub_messages(missing.path(), "s1").unwrap().is_empty());
+        assert!(load_hub_messages(db.path(), "   ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn load_hub_messages_sorts_snapshots_and_tie_breaks_live_messages() {
+        let db = TempDb::new("msg-sort");
+        let conn = db.create_kv_db();
+
+        insert_kv(
+            &conn,
+            "session_branch",
+            "s1",
+            r#"{"snapshotMessages":[{"id":"b2","stepIndex":0,"content":"snap-2"},{"id":"b1","stepIndex":-1,"content":"snap-1"}]}"#,
+        );
+        insert_kv(
+            &conn,
+            "message",
+            "s1:a",
+            r#"{"id":"m_b","stepIndex":1,"content":"same-time-b","createdAt":1796815800000}"#,
+        );
+        insert_kv(
+            &conn,
+            "message",
+            "s1:b",
+            r#"{"id":"m_a","stepIndex":1,"content":"same-time-a","createdAt":1796815800000}"#,
+        );
+        insert_kv(
+            &conn,
+            "message",
+            "s1:c",
+            r#"{"id":"m_early","stepIndex":1,"content":"earlier-time","createdAt":1796815700000}"#,
+        );
+        insert_kv(&conn, "message", "s1:corrupt", "{bad json");
+        drop(conn);
+
+        let msgs: Vec<ChatMessage> = load_hub_messages(db.path(), "s1").unwrap();
+        let contents: Vec<&str> = msgs.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec![
+                "snap-1",
+                "snap-2",
+                "earlier-time",
+                "same-time-a",
+                "same-time-b"
+            ]
+        );
+        assert!(msgs[0].is_branch_context);
+        assert!(msgs[1].is_branch_context);
+        assert!(!msgs[2].is_branch_context);
+    }
+
+    #[test]
+    fn open_sqlite_readonly_opens_valid_db_and_rejects_writes() {
+        let db = TempDb::new("readonly");
+        let conn = db.create_kv_db();
+        drop(conn);
+
+        let ro = open_sqlite_readonly(db.path()).unwrap();
+        let write_res = ro.execute("DELETE FROM kv_records", []);
+        assert!(write_res.is_err());
+    }
+}
