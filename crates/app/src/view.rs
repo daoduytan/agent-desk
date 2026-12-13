@@ -7,11 +7,14 @@ use agent_desk_core::models::{
 };
 use agent_desk_core::workspace::{WorkspacePaths, load_session_messages, load_workspace_snapshot};
 use gpui::{
-    Context, Div, ElementId, FocusHandle, FontWeight, IntoElement, Render, Rgba, ScrollHandle,
-    SharedString, Stateful, Window, div, prelude::*, px, rgb, rgba,
+    AnyElement, Context, Div, ElementId, Entity, FocusHandle, FontWeight, IntoElement,
+    ListAlignment, ListState, Render, Rgba, ScrollHandle, SharedString, Stateful, Window, div,
+    list, prelude::*, px, rgb, rgba,
 };
 
-use crate::state::{WorkspaceState, format_relative_time};
+use crate::state::{
+    ChatRow, InboxRow, WorkspaceState, chat_load_more_splice, format_relative_time,
+};
 
 gpui::actions!(
     agent_desk,
@@ -71,17 +74,39 @@ pub fn tool_summary_text(tool_name: &str, tool_args: &str) -> String {
 }
 
 fn truncate_chars(raw: &str, max_chars: usize) -> String {
-    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
+    if max_chars == 0 {
         return String::new();
     }
-    let mut chars = normalized.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{prefix}…")
-    } else {
-        prefix
+    let mut out = String::with_capacity(max_chars.min(raw.len()));
+    let mut count = 0usize;
+    let mut truncated = false;
+
+    for word in raw.split_whitespace() {
+        if count > 0 {
+            if count == max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+        }
+        for ch in word.chars() {
+            if count == max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            count += 1;
+        }
+        if truncated {
+            break;
+        }
     }
+
+    if truncated {
+        out.push('…');
+    }
+    out
 }
 
 fn rgb_alpha(hex_rgb: u32, alpha: u8) -> Rgba {
@@ -312,8 +337,11 @@ pub struct AgentDeskView {
     state: WorkspaceState,
     focus_handle: FocusHandle,
     sidebar_scroll: ScrollHandle,
-    inbox_scroll: ScrollHandle,
-    chat_scroll: ScrollHandle,
+    inbox_list: ListState,
+    chat_list: ListState,
+    inbox_rows: Vec<InboxRow>,
+    chat_rows: Vec<ChatRow>,
+    labels_by_id: HashMap<String, SessionLabel>,
 }
 
 impl AgentDeskView {
@@ -332,16 +360,25 @@ impl AgentDeskView {
             state,
             focus_handle,
             sidebar_scroll: ScrollHandle::new(),
-            inbox_scroll: ScrollHandle::new(),
-            chat_scroll: ScrollHandle::new(),
+            inbox_list: ListState::new(0, ListAlignment::Top, px(240.0)),
+            chat_list: ListState::new(0, ListAlignment::Bottom, px(320.0)),
+            inbox_rows: Vec::new(),
+            chat_rows: Vec::new(),
+            labels_by_id: HashMap::new(),
         };
         view.ensure_active_session_messages();
+        view.rebuild_label_index();
+        view.sync_inbox_list(true);
+        view.sync_chat_list_reset();
         view
     }
 
     /// Reloads the workspace snapshot from disk, refreshes active session messages, and notifies UI.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         reload_workspace_state(&self.paths, &mut self.state, now_epoch_ms());
+        self.rebuild_label_index();
+        self.sync_inbox_list(true);
+        self.sync_chat_list_reset();
         cx.notify();
     }
 
@@ -360,13 +397,85 @@ impl AgentDeskView {
         ensure_active_session_messages_in(&self.paths, &mut self.state);
     }
 
+    fn rebuild_label_index(&mut self) {
+        self.labels_by_id = self
+            .state
+            .snapshot
+            .labels
+            .iter()
+            .map(|label| (label.id.clone(), label.clone()))
+            .collect();
+    }
+
+    fn sync_inbox_list(&mut self, force_reset: bool) {
+        let next_rows = self.state.build_inbox_rows();
+        if force_reset || next_rows != self.inbox_rows {
+            let count = next_rows.len();
+            self.inbox_rows = next_rows;
+            self.inbox_list.reset(count);
+        }
+    }
+
+    fn sync_chat_list_reset(&mut self) {
+        let next_rows = self.state.build_chat_rows();
+        let count = next_rows.len();
+        self.chat_rows = next_rows;
+        self.chat_list.reset(count);
+    }
+
+    fn handle_load_more_messages(&mut self, cx: &mut Context<Self>) {
+        let old_len = self.chat_rows.len();
+        self.state.load_more_messages();
+        let next_rows = self.state.build_chat_rows();
+        let new_len = next_rows.len();
+        self.chat_rows = next_rows;
+        if let Some((range, count)) = chat_load_more_splice(old_len, new_len) {
+            self.chat_list.splice(range, count);
+        } else {
+            self.chat_list.reset(new_len);
+        }
+        cx.notify();
+    }
+
+    fn handle_toggle_thinking(&mut self, row_ix: usize, msg_id: &str, cx: &mut Context<Self>) {
+        self.state.toggle_thinking(msg_id);
+        if row_ix < self.chat_rows.len() {
+            self.chat_list.splice(row_ix..row_ix + 1, 1);
+        }
+        cx.notify();
+    }
+
+    fn handle_toggle_tool(&mut self, row_ix: usize, msg_id: &str, cx: &mut Context<Self>) {
+        self.state.toggle_tool(msg_id);
+        if row_ix < self.chat_rows.len() {
+            self.chat_list.splice(row_ix..row_ix + 1, 1);
+        }
+        cx.notify();
+    }
+
+    fn handle_toggle_all_thinking(&mut self, cx: &mut Context<Self>) {
+        self.state.toggle_all_thinking();
+        let count = self.chat_rows.len();
+        if count > 0 {
+            self.chat_list.splice(0..count, count);
+        }
+        cx.notify();
+    }
+
     fn update_selection_and_notify(
         &mut self,
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut WorkspaceState),
     ) {
+        let prev_session_id = self.state.selected_session_id.clone();
         update(&mut self.state);
         self.ensure_active_session_messages();
+        self.sync_inbox_list(false);
+        if self.state.selected_session_id != prev_session_id
+            || self.state.build_chat_rows().len() != self.chat_rows.len()
+        {
+            self.sync_chat_list_reset();
+        }
         cx.notify();
     }
 
@@ -630,55 +739,72 @@ impl AgentDeskView {
             );
         }
 
-        let partitioned = self.state.partitioned_sessions();
-        let labels_by_id: HashMap<&str, &SessionLabel> = self
-            .state
-            .snapshot
-            .labels
-            .iter()
-            .map(|label| (label.id.as_str(), label))
-            .collect();
-
-        let mut list_body = div().flex().flex_col().w_full().gap(px(14.0));
-        if partitioned.pinned.is_empty()
-            && partitioned.active.is_empty()
-            && partitioned.recent.is_empty()
-        {
+        let body: AnyElement = if self.inbox_rows.is_empty() {
             let hint = if self.state.has_active_filters() {
                 "Không có phiên nào khớp bộ lọc hiện tại."
             } else {
                 "Chưa có phiên nào được nạp từ workspace."
             };
-            list_body = list_body.child(empty_state_card(hint));
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .p(px(10.0))
+                .child(empty_state_card(hint))
+                .into_any_element()
         } else {
-            let sections = [
-                ("Đã ghim", "pin", &partitioned.pinned),
-                ("Đang hoạt động", "act", &partitioned.active),
-                ("Gần đây", "rec", &partitioned.recent),
-            ];
-            for (title, prefix, sessions) in sections {
-                if !sessions.is_empty() {
-                    list_body = list_body.child(self.render_inbox_section(
+            let view_entity = cx.entity().clone();
+            list(self.inbox_list.clone(), move |ix, _window, cx| {
+                let view = view_entity.read(cx);
+                let Some(row) = view.inbox_rows.get(ix) else {
+                    return div().into_any_element();
+                };
+                match row {
+                    InboxRow::SectionHeader {
                         title,
-                        prefix,
-                        sessions,
-                        &labels_by_id,
-                        now_ms,
-                        cx,
-                    ));
+                        count,
+                        is_first,
+                    } => div()
+                        .w_full()
+                        .pt(px(if *is_first { 2.0 } else { 10.0 }))
+                        .pb(px(6.0))
+                        .px(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0x71717a))
+                        .child(*title)
+                        .child(count.to_string())
+                        .into_any_element(),
+                    InboxRow::Session {
+                        section_prefix,
+                        session_index,
+                    } => {
+                        let Some(sess) = view.state.snapshot.sessions.get(*session_index) else {
+                            return div().into_any_element();
+                        };
+                        div()
+                            .w_full()
+                            .pb(px(6.0))
+                            .child(view.render_session_card(
+                                section_prefix,
+                                ix,
+                                sess,
+                                now_ms,
+                                view_entity.clone(),
+                            ))
+                            .into_any_element()
+                    }
                 }
-            }
-        }
-
-        let scroll_body = div()
-            .id("inbox-scroll")
+            })
             .flex_1()
             .min_h(px(0.0))
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .track_scroll(&self.inbox_scroll)
-            .p(px(10.0))
-            .child(list_body);
+            .size_full()
+            .px(px(10.0))
+            .py(px(8.0))
+            .into_any_element()
+        };
 
         div()
             .w(px(320.0))
@@ -690,42 +816,7 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .child(header)
-            .child(scroll_body)
-    }
-
-    fn render_inbox_section(
-        &self,
-        title: &'static str,
-        section_prefix: &'static str,
-        sessions: &[&Session],
-        labels_by_id: &HashMap<&str, &SessionLabel>,
-        now_ms: i64,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let mut section = div().flex().flex_col().w_full().gap(px(6.0)).child(
-            div()
-                .px(px(4.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0x71717a))
-                .child(title)
-                .child(sessions.len().to_string()),
-        );
-
-        for (idx, sess) in sessions.iter().enumerate() {
-            section = section.child(self.render_session_card(
-                section_prefix,
-                idx,
-                sess,
-                labels_by_id,
-                now_ms,
-                cx,
-            ));
-        }
-        section
+            .child(body)
     }
 
     fn render_session_card(
@@ -733,9 +824,8 @@ impl AgentDeskView {
         section_prefix: &'static str,
         idx: usize,
         sess: &Session,
-        labels_by_id: &HashMap<&str, &SessionLabel>,
         now_ms: i64,
-        cx: &mut Context<Self>,
+        view_entity: Entity<Self>,
     ) -> Stateful<Div> {
         let is_selected = self.state.selected_session_id.as_deref() == Some(sess.id.as_str());
         let bg = if is_selected {
@@ -847,7 +937,7 @@ impl AgentDeskView {
             .label_ids
             .iter()
             .filter(|id| seen_labels.insert(id.as_str()))
-            .filter_map(|id| labels_by_id.get(id.as_str()).copied())
+            .filter_map(|id| self.labels_by_id.get(id.as_str()))
             .collect();
 
         let mut card = div()
@@ -866,12 +956,14 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .on_click(cx.listener(move |this, _event, _window, cx| {
+            .on_click(move |_event, _window, cx| {
                 let target_id = session_id.clone();
-                this.update_selection_and_notify(cx, move |state| {
-                    state.select_session(target_id);
+                view_entity.update(cx, |this, cx| {
+                    this.update_selection_and_notify(cx, move |state| {
+                        state.select_session(target_id);
+                    });
                 });
-            }))
+            })
             .child(top_row)
             .child(meta_row);
 
@@ -910,60 +1002,92 @@ impl AgentDeskView {
 
     fn render_chat(&self, now_ms: i64, cx: &mut Context<Self>) -> Div {
         let active_session = self.state.active_session();
-        let (visible_msgs, hidden_older) = self.state.visible_messages();
-        let mut stream_body = div().flex().flex_col().w_full().gap(px(12.0));
-
-        if active_session.is_none() {
+        let body: AnyElement = if active_session.is_none() {
             let empty_text = if self.state.snapshot.sessions.is_empty() {
                 "Không có phiên nào khả dụng trong workspace."
             } else {
                 "Chọn một phiên ở danh sách bên trái để xem nội dung hội thoại."
             };
-            stream_body = stream_body.child(empty_state_card(empty_text));
-        } else if visible_msgs.is_empty() {
-            stream_body = stream_body.child(empty_state_card(chat_empty_state_text(
-                self.state.load_error.as_deref(),
-            )));
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .p(px(16.0))
+                .child(empty_state_card(empty_text))
+                .into_any_element()
+        } else if self.chat_rows.is_empty() {
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .p(px(16.0))
+                .child(empty_state_card(chat_empty_state_text(
+                    self.state.load_error.as_deref(),
+                )))
+                .into_any_element()
         } else {
-            if hidden_older > 0 {
-                stream_body = stream_body.child(
-                    div().w_full().flex().justify_center().child(
+            let view_entity = cx.entity().clone();
+            list(self.chat_list.clone(), move |ix, _window, cx| {
+                let view = view_entity.read(cx);
+                let Some(row) = view.chat_rows.get(ix) else {
+                    return div().into_any_element();
+                };
+                match row {
+                    ChatRow::LoadMore { hidden_older } => {
+                        let entity = view_entity.clone();
                         div()
-                            .id("load-more-messages-btn")
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(rgb(0x3f3f46))
-                            .bg(rgb(0x18181b))
-                            .hover(|style| style.bg(rgb(0x27272a)))
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xe4e4e7))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.state.load_more_messages();
-                                cx.notify();
-                            }))
-                            .child(format!("Tải thêm tin nhắn cũ ({hidden_older})")),
-                    ),
-                );
-            }
-
-            for (idx, msg) in visible_msgs.iter().enumerate() {
-                stream_body = stream_body.child(self.render_message_item(idx, msg, now_ms, cx));
-            }
-        }
-
-        let scroll_body = div()
-            .id("chat-scroll")
+                            .w_full()
+                            .pb(px(12.0))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("load-more-messages-btn")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(rgb(0x3f3f46))
+                                    .bg(rgb(0x18181b))
+                                    .hover(|style| style.bg(rgb(0x27272a)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xe4e4e7))
+                                    .on_click(move |_event, _window, cx| {
+                                        entity.update(cx, |this, cx| {
+                                            this.handle_load_more_messages(cx);
+                                        });
+                                    })
+                                    .child(format!("Tải thêm tin nhắn cũ ({hidden_older})")),
+                            )
+                            .into_any_element()
+                    }
+                    ChatRow::Message { message_index } => {
+                        let Some(session_id) = view.state.selected_session_id.as_deref() else {
+                            return div().into_any_element();
+                        };
+                        let Some(msg) = view
+                            .state
+                            .messages_by_session
+                            .get(session_id)
+                            .and_then(|msgs| msgs.get(*message_index))
+                        else {
+                            return div().into_any_element();
+                        };
+                        div()
+                            .w_full()
+                            .pb(px(12.0))
+                            .child(view.render_message_item(ix, msg, now_ms, view_entity.clone()))
+                            .into_any_element()
+                    }
+                }
+            })
             .flex_1()
             .min_h(px(0.0))
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .track_scroll(&self.chat_scroll)
-            .p(px(16.0))
-            .child(stream_body);
+            .size_full()
+            .px(px(16.0))
+            .py(px(14.0))
+            .into_any_element()
+        };
 
         let mut col = div()
             .flex_1()
@@ -978,7 +1102,7 @@ impl AgentDeskView {
             col = col.child(banner);
         }
 
-        col.child(scroll_body)
+        col.child(body)
     }
 
     fn render_chat_header(&self, active_session: Option<&Session>, cx: &mut Context<Self>) -> Div {
@@ -1049,8 +1173,7 @@ impl AgentDeskView {
                 self.state.show_all_thinking,
             )
             .on_click(cx.listener(|this, _event, _window, cx| {
-                this.state.toggle_all_thinking();
-                cx.notify();
+                this.handle_toggle_all_thinking(cx);
             })),
         );
 
@@ -1116,10 +1239,10 @@ impl AgentDeskView {
 
     fn render_message_item(
         &self,
-        idx: usize,
+        row_ix: usize,
         msg: &ChatMessage,
         now_ms: i64,
-        cx: &mut Context<Self>,
+        view_entity: Entity<Self>,
     ) -> Div {
         let role_key = msg.role.trim().to_ascii_lowercase();
         let is_user = role_key == "user";
@@ -1206,7 +1329,7 @@ impl AgentDeskView {
         }
 
         if !msg.thinking.trim().is_empty() {
-            bubble = bubble.child(self.render_message_thinking(idx, msg, cx));
+            bubble = bubble.child(self.render_message_thinking(row_ix, msg, view_entity.clone()));
         }
 
         if !msg.content.trim().is_empty() {
@@ -1225,7 +1348,7 @@ impl AgentDeskView {
         }
 
         if !msg.tool_name.trim().is_empty() {
-            bubble = bubble.child(self.render_message_tool(idx, msg, cx));
+            bubble = bubble.child(self.render_message_tool(row_ix, msg, view_entity));
         }
 
         div()
@@ -1237,9 +1360,9 @@ impl AgentDeskView {
 
     fn render_message_thinking(
         &self,
-        idx: usize,
+        row_ix: usize,
         msg: &ChatMessage,
-        cx: &mut Context<Self>,
+        view_entity: Entity<Self>,
     ) -> Stateful<Div> {
         let expanded = self.state.is_thinking_expanded(&msg.id);
         let msg_id = msg.id.clone();
@@ -1253,7 +1376,7 @@ impl AgentDeskView {
         };
 
         let mut box_el = div()
-            .id(SharedString::from(format!("think-{idx}-{}", msg.id)))
+            .id(SharedString::from(format!("think-{row_ix}-{}", msg.id)))
             .w_full()
             .p(px(8.0))
             .rounded(px(6.0))
@@ -1265,10 +1388,12 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                this.state.toggle_thinking(&msg_id);
-                cx.notify();
-            }))
+            .on_click(move |_event, _window, cx| {
+                let id = msg_id.clone();
+                view_entity.update(cx, |this, cx| {
+                    this.handle_toggle_thinking(row_ix, &id, cx);
+                });
+            })
             .child(
                 div()
                     .w_full()
@@ -1293,9 +1418,9 @@ impl AgentDeskView {
 
     fn render_message_tool(
         &self,
-        idx: usize,
+        row_ix: usize,
         msg: &ChatMessage,
-        cx: &mut Context<Self>,
+        view_entity: Entity<Self>,
     ) -> Stateful<Div> {
         let expanded = self.state.is_tool_expanded(&msg.id);
         let msg_id = msg.id.clone();
@@ -1303,7 +1428,7 @@ impl AgentDeskView {
         let indicator = if expanded { "▾" } else { "▸" };
 
         let mut tool_card = div()
-            .id(SharedString::from(format!("tool-{idx}-{}", msg.id)))
+            .id(SharedString::from(format!("tool-{row_ix}-{}", msg.id)))
             .w_full()
             .p(px(8.0))
             .rounded(px(6.0))
@@ -1315,10 +1440,12 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .on_click(cx.listener(move |this, _event, _window, cx| {
-                this.state.toggle_tool(&msg_id);
-                cx.notify();
-            }))
+            .on_click(move |_event, _window, cx| {
+                let id = msg_id.clone();
+                view_entity.update(cx, |this, cx| {
+                    this.handle_toggle_tool(row_ix, &id, cx);
+                });
+            })
             .child(
                 div()
                     .flex()

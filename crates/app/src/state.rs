@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use agent_desk_core::models::{
     ChatMessage, Session, SessionLabel, SessionLifecycleState, SessionStatus, WorkspaceSnapshot,
@@ -21,6 +22,27 @@ pub struct PartitionedSessions<'a> {
     pub pinned: Vec<&'a Session>,
     pub active: Vec<&'a Session>,
     pub recent: Vec<&'a Session>,
+}
+
+/// Flattened virtualized row entry for the Session Inbox `gpui::list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InboxRow {
+    SectionHeader {
+        title: &'static str,
+        count: usize,
+        is_first: bool,
+    },
+    Session {
+        section_prefix: &'static str,
+        session_index: usize,
+    },
+}
+
+/// Flattened virtualized row entry for the Chat Stream `gpui::list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatRow {
+    LoadMore { hidden_older: usize },
+    Message { message_index: usize },
 }
 
 /// Pure, GPU-free UI state for the 3-column desktop workspace.
@@ -378,6 +400,67 @@ impl WorkspaceState {
         self.expanded_tools.contains(message_id)
     }
 
+    /// Flattens the filtered/partitioned inbox into a cached row list for virtualized `gpui::list`.
+    pub fn build_inbox_rows(&self) -> Vec<InboxRow> {
+        let index_by_id: HashMap<&str, usize> = self
+            .snapshot
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(idx, sess)| (sess.id.as_str(), idx))
+            .collect();
+
+        let partitioned = self.partitioned_sessions();
+        let sections = [
+            ("Đã ghim", "pin", &partitioned.pinned),
+            ("Đang hoạt động", "act", &partitioned.active),
+            ("Gần đây", "rec", &partitioned.recent),
+        ];
+
+        let mut rows = Vec::with_capacity(
+            partitioned.pinned.len() + partitioned.active.len() + partitioned.recent.len() + 3,
+        );
+        let mut is_first_section = true;
+        for (title, section_prefix, sessions) in sections {
+            if sessions.is_empty() {
+                continue;
+            }
+            rows.push(InboxRow::SectionHeader {
+                title,
+                count: sessions.len(),
+                is_first: is_first_section,
+            });
+            is_first_section = false;
+            for sess in sessions {
+                if let Some(&session_index) = index_by_id.get(sess.id.as_str()) {
+                    rows.push(InboxRow::Session {
+                        section_prefix,
+                        session_index,
+                    });
+                }
+            }
+        }
+        rows
+    }
+
+    /// Flattens visible messages (plus optional `LoadMore` header) for virtualized `gpui::list`.
+    pub fn build_chat_rows(&self) -> Vec<ChatRow> {
+        let (visible, hidden_older) = self.visible_messages();
+        if visible.is_empty() {
+            return Vec::new();
+        }
+        let mut rows = Vec::with_capacity(visible.len() + usize::from(hidden_older > 0));
+        if hidden_older > 0 {
+            rows.push(ChatRow::LoadMore { hidden_older });
+        }
+        for offset in 0..visible.len() {
+            rows.push(ChatRow::Message {
+                message_index: hidden_older + offset,
+            });
+        }
+        rows
+    }
+
     fn project_scoped_sessions(&self) -> impl Iterator<Item = &Session> {
         let selected_key = self.selected_project.as_deref().map(normalize_project_key);
         self.snapshot.sessions.iter().filter(move |session| {
@@ -386,6 +469,15 @@ impl WorkspaceState {
                 .is_none_or(|key| normalize_project_key(&session.project_name) == *key)
         })
     }
+}
+
+/// Computes the `ListState::splice` range and replacement count when prepending older chat rows.
+pub fn chat_load_more_splice(old_len: usize, new_len: usize) -> Option<(Range<usize>, usize)> {
+    if old_len == 0 || new_len <= old_len {
+        return None;
+    }
+    let added = new_len - old_len;
+    Some((0..1, added.saturating_add(1)))
 }
 
 /// Formats a millisecond epoch timestamp relative to `now_ms` in concise Vietnamese units.
@@ -846,5 +938,84 @@ mod tests {
         assert_eq!(format_relative_time(now - 5 * 60_000, now), "5p");
         assert_eq!(format_relative_time(now - 2 * 3_600_000, now), "2g");
         assert_eq!(format_relative_time(now - 3 * 86_400_000, now), "3 ngày");
+    }
+
+    #[test]
+    fn builds_flattened_inbox_and_chat_rows_and_load_more_splice() {
+        let mut s_pin = make_session("s_pin");
+        s_pin.project_name = "Alpha".into();
+        s_pin.status = SessionStatus::Idle;
+        s_pin.updated_at_ms = 100;
+        s_pin.pinned_at_ms = Some(900);
+
+        let mut s_act = make_session("s_act");
+        s_act.project_name = "Alpha".into();
+        s_act.status = SessionStatus::Running;
+        s_act.updated_at_ms = 200;
+
+        let mut s_rec = make_session("s_rec");
+        s_rec.project_name = "Alpha".into();
+        s_rec.status = SessionStatus::Idle;
+        s_rec.updated_at_ms = 300;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s_rec, s_pin, s_act],
+            ..WorkspaceSnapshot::default()
+        });
+
+        let inbox_rows = state.build_inbox_rows();
+        assert_eq!(
+            inbox_rows,
+            vec![
+                InboxRow::SectionHeader {
+                    title: "Đã ghim",
+                    count: 1,
+                    is_first: true,
+                },
+                InboxRow::Session {
+                    section_prefix: "pin",
+                    session_index: 1,
+                },
+                InboxRow::SectionHeader {
+                    title: "Đang hoạt động",
+                    count: 1,
+                    is_first: false,
+                },
+                InboxRow::Session {
+                    section_prefix: "act",
+                    session_index: 2,
+                },
+                InboxRow::SectionHeader {
+                    title: "Gần đây",
+                    count: 1,
+                    is_first: false,
+                },
+                InboxRow::Session {
+                    section_prefix: "rec",
+                    session_index: 0,
+                },
+            ]
+        );
+
+        let msgs: Vec<ChatMessage> = (0..40)
+            .map(|i| make_message(&format!("m{i}"), "s_pin", i))
+            .collect();
+        state.set_messages("s_pin".to_string(), msgs);
+
+        let rows_before = state.build_chat_rows();
+        assert_eq!(rows_before.len(), 31);
+        assert_eq!(rows_before[0], ChatRow::LoadMore { hidden_older: 10 });
+        assert_eq!(rows_before[1], ChatRow::Message { message_index: 10 });
+        assert_eq!(rows_before[30], ChatRow::Message { message_index: 39 });
+
+        state.load_more_messages();
+        let rows_after = state.build_chat_rows();
+        assert_eq!(rows_after.len(), 40);
+        assert_eq!(rows_after[0], ChatRow::Message { message_index: 0 });
+        assert_eq!(rows_after[10], ChatRow::Message { message_index: 10 });
+
+        assert_eq!(chat_load_more_splice(31, 40), Some((0..1, 10)));
+        assert_eq!(chat_load_more_splice(31, 61), Some((0..1, 31)));
+        assert_eq!(chat_load_more_splice(10, 10), None);
     }
 }
