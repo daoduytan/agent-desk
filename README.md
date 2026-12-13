@@ -27,20 +27,79 @@ Nếu `xcode-select -p` đang trỏ về `/Library/Developer/CommandLineTools`, 
 
 ---
 
-## 2. Cách chạy & phát triển
+## 2. Bắt đầu phát triển
 
-| Thao tác | Lệnh |
-| :--- | :--- |
-| Chạy ứng dụng desktop GPUI | `cargo run --bin agent-desk` |
-| Build binary (debug) | `cargo build --bin agent-desk` |
-| Build binary (release) | `cargo build --release --bin agent-desk` |
-| Chạy toàn bộ unit tests | `cargo test --workspace` |
-| Chạy test riêng 1 crate | `cargo test -p agent-desk-core` *(hoặc `agent-desk-server`, `agent-desk-app`)* |
-| Format code chuẩn Rust | `cargo fmt --all` |
-| Kiểm tra format (CI/trước commit) | `cargo fmt --all -- --check` |
-| Kiểm tra lint với Clippy | `cargo clippy --workspace --all-targets` |
+Các lệnh dưới đây chạy từ thư mục gốc repo. Ứng dụng hiện chạy native trên macOS; khi clone repo lần đầu, làm lần lượt:
 
-*(Nếu chưa chạy `sudo xcode-select -s ...`, thêm tiền tố `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` trước các lệnh `cargo` có biên dịch `agent-desk-app`.)*
+```bash
+git clone <repo-url>
+cd agent-desk-with-rust
+rustup update stable
+```
+
+Đảm bảo `rustc` và `cargo` đã được cài qua `rustup` (`rustc --version`, `cargo --version`). Dự án dùng Edition 2024. Cài Xcode đầy đủ và chấp nhận license nếu máy chưa thiết lập Xcode:
+
+```bash
+xcode-select -p
+xcodebuild -license
+```
+
+Nếu `xcode-select -p` trả về `/Library/Developer/CommandLineTools`, hãy chọn Xcode đầy đủ một lần:
+
+```bash
+sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+```
+
+### Chạy ứng dụng
+
+```bash
+cargo run --bin agent-desk
+```
+
+Cargo sẽ tải dependency và build lần đầu, nên lần đầu có thể mất vài phút. Những lần sau lệnh này build lại phần thay đổi rồi mở cửa sổ desktop. Nếu muốn build mà chưa mở app:
+
+```bash
+cargo build --bin agent-desk
+```
+
+Nếu cần build bản tối ưu để chạy:
+
+```bash
+cargo build --release --bin agent-desk
+```
+
+### Vòng lặp chỉnh sửa
+
+Sau khi sửa Rust code, chạy lại `cargo run --bin agent-desk` để build và mở app. Kiểm tra nhanh định dạng và lint bằng:
+
+```bash
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+Chạy tests khi cần kiểm tra thay đổi:
+
+```bash
+cargo test --workspace
+cargo test -p agent-desk-core
+```
+
+`-p` có thể đổi thành `agent-desk-server` hoặc `agent-desk-app` để chạy test của crate tương ứng. Trước khi hoàn tất một thay đổi, chạy các cổng kiểm tra trong [AGENTS.md](./AGENTS.md):
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --bin agent-desk
+```
+
+Nếu gặp `xcrun: error: unable to find utility "metal"`, Xcode đầy đủ chưa được chọn hoặc chưa cài. Có thể chọn Xcode chỉ cho một lệnh thay vì đổi cấu hình toàn máy:
+
+```bash
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo run --bin agent-desk
+```
+
+Áp dụng cùng tiền tố `DEVELOPER_DIR=...` cho lệnh `cargo` khác nếu lệnh đó cần build app. Không commit thư mục `target/`; Cargo tự tạo lại khi build.
 
 ---
 
