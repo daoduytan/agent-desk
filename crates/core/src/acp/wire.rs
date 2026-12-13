@@ -1,0 +1,980 @@
+use std::fmt;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+/// JSON-RPC 2.0 protocol version tag required on all ACP messages.
+pub const JSONRPC_VERSION: &str = "2.0";
+
+/// Outgoing JSON-RPC 2.0 request sent from client to ACP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RpcRequest {
+    pub jsonrpc: &'static str,
+    pub id: u64,
+    pub method: String,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub params: Value,
+}
+
+impl RpcRequest {
+    /// Builds a JSON-RPC 2.0 request with `jsonrpc = "2.0"`.
+    pub fn new(id: u64, method: impl Into<String>, params: Value) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION,
+            id,
+            method: method.into(),
+            params,
+        }
+    }
+}
+
+/// Outgoing JSON-RPC 2.0 notification (no `id` field).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RpcNotification {
+    pub jsonrpc: &'static str,
+    pub method: String,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub params: Value,
+}
+
+impl RpcNotification {
+    /// Builds a JSON-RPC 2.0 notification with `jsonrpc = "2.0"`.
+    pub fn new(method: impl Into<String>, params: Value) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION,
+            method: method.into(),
+            params,
+        }
+    }
+}
+
+/// Outgoing JSON-RPC 2.0 response sent to server-initiated requests (e.g. permissions).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RpcOutgoingResponse {
+    pub jsonrpc: &'static str,
+    pub id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+impl RpcOutgoingResponse {
+    /// Builds a successful JSON-RPC 2.0 response with `result`.
+    pub fn ok(id: Value, result: Value) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION,
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    /// Builds an error JSON-RPC 2.0 response with `code` and `message`.
+    pub fn err(id: Value, code: i64, message: impl Into<String>) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION,
+            id,
+            result: None,
+            error: Some(RpcError {
+                code,
+                message: message.into(),
+            }),
+        }
+    }
+}
+
+/// JSON-RPC 2.0 error payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl fmt::Display for RpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "acp rpc error {}: {}", self.code, self.message)
+    }
+}
+
+/// Incoming line-delimited JSON-RPC 2.0 message from the ACP server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RpcIncoming {
+    Response {
+        id: Value,
+        result: Option<Value>,
+        error: Option<RpcError>,
+    },
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
+}
+
+/// Parses one line-delimited JSON-RPC 2.0 message into a response, request, or notification.
+pub fn parse_rpc_line(line: &str) -> Result<RpcIncoming, String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err("empty JSON-RPC line".to_string());
+    }
+
+    let val: Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("invalid JSON-RPC line: {e}"))?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| "JSON-RPC message must be a JSON object".to_string())?;
+
+    let method = match obj.get("method") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return Err("JSON-RPC method must be a string".to_string()),
+    };
+
+    let id = obj.get("id").filter(|v| !v.is_null()).cloned();
+
+    match (method.is_empty(), id) {
+        (false, Some(id)) => Ok(RpcIncoming::Request {
+            id,
+            method,
+            params: obj.get("params").cloned().unwrap_or(Value::Null),
+        }),
+        (false, None) => Ok(RpcIncoming::Notification {
+            method,
+            params: obj.get("params").cloned().unwrap_or(Value::Null),
+        }),
+        (true, Some(id)) => {
+            let result = obj.get("result").cloned();
+            let error = match obj.get("error") {
+                None | Some(Value::Null) => None,
+                Some(err_val) => Some(
+                    serde_json::from_value::<RpcError>(err_val.clone())
+                        .map_err(|e| format!("invalid JSON-RPC error object: {e}"))?,
+                ),
+            };
+            Ok(RpcIncoming::Response { id, result, error })
+        }
+        (true, None) => Err("unrecognized JSON-RPC message: missing method and id".to_string()),
+    }
+}
+
+/// Classification of an ACP `session/update` notification payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AcpUpdateKind {
+    AgentMessageChunk,
+    AgentThoughtChunk,
+    ToolActivity,
+    OtherSummary,
+}
+
+/// Normalized `session/update` payload extracted from server notifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSessionUpdate {
+    pub session_id: String,
+    pub kind: AcpUpdateKind,
+    pub text: String,
+}
+
+/// Candidate decision option advertised in `session/request_permission`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpPermissionOption {
+    #[serde(default, rename = "optionId")]
+    pub option_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+}
+
+/// Parsed `session/request_permission` parameters ready for UI display and decision routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPermissionRequest {
+    pub session_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub summary: String,
+    pub args_json: String,
+    pub allow_option_id: String,
+    pub deny_option_id: String,
+}
+
+/// Public permission metadata tracked by `AcpManager` and displayed in the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPermissionInfo {
+    pub id: String,
+    pub session_id: String,
+    pub tool_name: String,
+    pub summary: String,
+    pub args_json: String,
+    pub created_at_ms: i64,
+}
+
+/// Builds `initialize` params (`protocolVersion: 1`, `clientCapabilities: {}`).
+pub fn build_initialize_params() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "clientCapabilities": {},
+    })
+}
+
+/// Builds `session/new` params (`cwd`, `mcpServers: []`).
+pub fn build_session_new_params(cwd: &str) -> Value {
+    json!({
+        "cwd": cwd,
+        "mcpServers": [],
+    })
+}
+
+/// Builds `session/load` params (`sessionId`, `cwd`, `mcpServers: []`).
+pub fn build_session_load_params(session_id: &str, cwd: &str) -> Value {
+    json!({
+        "sessionId": session_id,
+        "cwd": cwd,
+        "mcpServers": [],
+    })
+}
+
+/// Builds `session/prompt` params (`sessionId`, single text block in `prompt`).
+pub fn build_session_prompt_params(session_id: &str, prompt: &str) -> Value {
+    json!({
+        "sessionId": session_id,
+        "prompt": [{
+            "type": "text",
+            "text": prompt,
+        }],
+    })
+}
+
+/// Builds `session/cancel` notification params (`sessionId`).
+pub fn build_session_cancel_params(session_id: &str) -> Value {
+    json!({
+        "sessionId": session_id,
+    })
+}
+
+/// Builds a `session/request_permission` response result selecting `option_id`.
+pub fn build_permission_selected_result(option_id: &str) -> Value {
+    json!({
+        "outcome": {
+            "outcome": "selected",
+            "optionId": option_id,
+        },
+    })
+}
+
+/// Builds a `session/request_permission` response result cancelling the request.
+pub fn build_permission_cancelled_result() -> Value {
+    json!({
+        "outcome": {
+            "outcome": "cancelled",
+        },
+    })
+}
+
+/// Selects `(allow_option_id, deny_option_id)` matching Go's `selectPermissionOptions` priority rules.
+pub fn select_permission_options(options: &[AcpPermissionOption]) -> (String, String) {
+    let mut allow_id = String::new();
+    let mut deny_id = String::new();
+
+    for opt in options {
+        match opt.kind.trim().to_ascii_lowercase().as_str() {
+            "allow_once" if allow_id.is_empty() => allow_id = opt.option_id.clone(),
+            "reject_once" if deny_id.is_empty() => deny_id = opt.option_id.clone(),
+            _ => {}
+        }
+    }
+
+    for opt in options {
+        match opt.kind.trim().to_ascii_lowercase().as_str() {
+            "allow_always" if allow_id.is_empty() => allow_id = opt.option_id.clone(),
+            "reject_always" if deny_id.is_empty() => deny_id = opt.option_id.clone(),
+            _ => {}
+        }
+    }
+
+    for opt in options {
+        let name = opt.name.trim().to_ascii_lowercase();
+        if allow_id.is_empty() && matches_allow_name(&name) {
+            allow_id = opt.option_id.clone();
+        }
+        if deny_id.is_empty() && matches_deny_name(&name) {
+            deny_id = opt.option_id.clone();
+        }
+    }
+
+    if allow_id.is_empty()
+        && let Some(first) = options.first()
+    {
+        allow_id = first.option_id.clone();
+    }
+
+    if deny_id.is_empty()
+        && let Some(last) = options.last()
+        && !last.option_id.is_empty()
+        && last.option_id != allow_id
+        && !is_allow_option(last)
+    {
+        deny_id = last.option_id.clone();
+    }
+
+    (allow_id, deny_id)
+}
+
+fn matches_allow_name(lowercase_name: &str) -> bool {
+    lowercase_name.contains("allow")
+        || lowercase_name.contains("approve")
+        || lowercase_name.contains("accept")
+        || lowercase_name.starts_with("yes")
+}
+
+fn matches_deny_name(lowercase_name: &str) -> bool {
+    lowercase_name.contains("reject")
+        || lowercase_name.contains("deny")
+        || lowercase_name.contains("cancel")
+        || lowercase_name.starts_with("no")
+}
+
+fn is_allow_option(opt: &AcpPermissionOption) -> bool {
+    let kind = opt.kind.trim().to_ascii_lowercase();
+    if kind == "allow_once" || kind == "allow_always" {
+        return true;
+    }
+    matches_allow_name(&opt.name.trim().to_ascii_lowercase())
+}
+
+#[derive(Debug, Deserialize)]
+struct RawContentBlock {
+    #[serde(default)]
+    text: String,
+}
+
+fn extract_content_text(content: Option<&Value>) -> Option<String> {
+    let value = content?;
+    if let Ok(single) = serde_json::from_value::<RawContentBlock>(value.clone()) {
+        let txt = single.text.trim();
+        if !txt.is_empty() {
+            return Some(txt.to_string());
+        }
+    }
+    if let Ok(blocks) = serde_json::from_value::<Vec<RawContentBlock>>(value.clone()) {
+        let parts: Vec<&str> = blocks
+            .iter()
+            .map(|b| b.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join(" "));
+        }
+    }
+    None
+}
+
+/// Parses an ACP `session/update` notification parameter object into a [`ParsedSessionUpdate`].
+pub fn parse_session_update(params: &Value) -> Option<ParsedSessionUpdate> {
+    let obj = params.as_object()?;
+    let session_id = obj
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+
+    let update = obj.get("update")?.as_object()?;
+    let session_update = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let title = update
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+
+    let content_text = extract_content_text(update.get("content"));
+    let has_content_text = content_text.is_some();
+    let text = content_text.or_else(|| (!title.is_empty()).then(|| title.to_string()))?;
+
+    let kind = if session_update == "agent_message_chunk" || session_update.contains("message") {
+        AcpUpdateKind::AgentMessageChunk
+    } else if session_update == "agent_thought_chunk"
+        || session_update.contains("thought")
+        || session_update.contains("thinking")
+    {
+        AcpUpdateKind::AgentThoughtChunk
+    } else if session_update == "tool_call"
+        || session_update == "tool_call_update"
+        || session_update.contains("tool")
+        || (session_update.is_empty() && !has_content_text && !title.is_empty())
+    {
+        AcpUpdateKind::ToolActivity
+    } else {
+        AcpUpdateKind::OtherSummary
+    };
+
+    Some(ParsedSessionUpdate {
+        session_id,
+        kind,
+        text,
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawToolCall {
+    #[serde(default)]
+    tool_call_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    raw_input: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawRequestPermissionParams {
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    tool_call: RawToolCall,
+    #[serde(default)]
+    options: Vec<AcpPermissionOption>,
+}
+
+fn extract_non_empty_arg(args: &Map<String, Value>, key: &str) -> Option<String> {
+    let val = args.get(key)?;
+    let raw = match val {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null | Value::Array(_) | Value::Object(_) => return None,
+    };
+    let cleaned = raw.trim().trim_matches('"').trim();
+    (!cleaned.is_empty()).then(|| cleaned.to_string())
+}
+
+fn path_base_name(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(path)
+}
+
+/// Parses an ACP `session/request_permission` parameter object into a [`ParsedPermissionRequest`].
+pub fn parse_permission_request(params: &Value) -> Result<ParsedPermissionRequest, String> {
+    let parsed: RawRequestPermissionParams = serde_json::from_value(params.clone())
+        .map_err(|e| format!("invalid session/request_permission params: {e}"))?;
+
+    let (allow_option_id, deny_option_id) = select_permission_options(&parsed.options);
+
+    let kind_trimmed = parsed.tool_call.kind.trim();
+    let title_trimmed = parsed.tool_call.title.trim();
+
+    let tool_name = if !kind_trimmed.is_empty() {
+        kind_trimmed.to_string()
+    } else if !title_trimmed.is_empty() {
+        title_trimmed.to_string()
+    } else {
+        "acp_tool".to_string()
+    };
+
+    let mut summary = if !title_trimmed.is_empty() {
+        title_trimmed.to_string()
+    } else {
+        tool_name.clone()
+    };
+
+    let raw_input_val = parsed.tool_call.raw_input.filter(|v| !v.is_null());
+    let args_json = match &raw_input_val {
+        Some(val) => serde_json::to_string(val).unwrap_or_else(|_| "{}".to_string()),
+        None => "{}".to_string(),
+    };
+
+    if (summary.is_empty() || summary.eq_ignore_ascii_case(&tool_name))
+        && let Some(raw_args) = raw_input_val.as_ref().and_then(Value::as_object)
+    {
+        if let Some(cmd) = extract_non_empty_arg(raw_args, "CommandLine")
+            .or_else(|| extract_non_empty_arg(raw_args, "command"))
+        {
+            summary = cmd;
+        } else if let Some(path) = extract_non_empty_arg(raw_args, "Path")
+            .or_else(|| extract_non_empty_arg(raw_args, "path"))
+        {
+            summary = format!("{tool_name} {}", path_base_name(&path));
+        }
+    }
+
+    if summary.is_empty() {
+        summary = tool_name.clone();
+    }
+
+    Ok(ParsedPermissionRequest {
+        session_id: parsed.session_id.trim().to_string(),
+        tool_call_id: parsed.tool_call.tool_call_id.trim().to_string(),
+        tool_name,
+        summary,
+        args_json,
+        allow_option_id,
+        deny_option_id,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    #[test]
+    fn parse_rpc_line_distinguishes_response_request_and_notification() {
+        let resp = parse_rpc_line(r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s-1"}}"#)
+            .expect("response line should parse");
+        assert_eq!(
+            resp,
+            RpcIncoming::Response {
+                id: json!(1),
+                result: Some(json!({"sessionId": "s-1"})),
+                error: None,
+            }
+        );
+
+        let err_resp = parse_rpc_line(
+            r#"{"jsonrpc":"2.0","id":"req-2","error":{"code":-32601,"message":"not found"}}"#,
+        )
+        .expect("error response line should parse");
+        assert_eq!(
+            err_resp,
+            RpcIncoming::Response {
+                id: json!("req-2"),
+                result: None,
+                error: Some(RpcError {
+                    code: -32601,
+                    message: "not found".to_string(),
+                }),
+            }
+        );
+
+        let req = parse_rpc_line(
+            r#"{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"s-1"}}"#,
+        )
+        .expect("request line should parse");
+        assert_eq!(
+            req,
+            RpcIncoming::Request {
+                id: json!(7),
+                method: "session/request_permission".to_string(),
+                params: json!({"sessionId": "s-1"}),
+            }
+        );
+
+        let notif = parse_rpc_line(
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1"}}"#,
+        )
+        .expect("notification line should parse");
+        assert_eq!(
+            notif,
+            RpcIncoming::Notification {
+                method: "session/update".to_string(),
+                params: json!({"sessionId": "s-1"}),
+            }
+        );
+
+        let null_id_notif = parse_rpc_line(
+            r#"{"jsonrpc":"2.0","id":null,"method":"session/update","params":{"sessionId":"s-1"}}"#,
+        )
+        .expect("notification with null id should parse as notification");
+        assert_eq!(
+            null_id_notif,
+            RpcIncoming::Notification {
+                method: "session/update".to_string(),
+                params: json!({"sessionId": "s-1"}),
+            }
+        );
+
+        assert!(parse_rpc_line("").is_err());
+        assert!(parse_rpc_line("not json").is_err());
+        assert!(parse_rpc_line(r#"{"jsonrpc":"2.0"}"#).is_err());
+    }
+
+    #[test]
+    fn select_permission_options_follows_go_priority_rules() {
+        // 1. allow_once > allow_always; reject_once > reject_always
+        let options = vec![
+            AcpPermissionOption {
+                option_id: "allow-always".to_string(),
+                name: "Allow always".to_string(),
+                kind: "allow_always".to_string(),
+            },
+            AcpPermissionOption {
+                option_id: "allow-once".to_string(),
+                name: "Allow once".to_string(),
+                kind: "allow_once".to_string(),
+            },
+            AcpPermissionOption {
+                option_id: "reject-always".to_string(),
+                name: "Reject always".to_string(),
+                kind: "reject_always".to_string(),
+            },
+            AcpPermissionOption {
+                option_id: "reject-once".to_string(),
+                name: "Reject once".to_string(),
+                kind: "reject_once".to_string(),
+            },
+        ];
+        assert_eq!(
+            select_permission_options(&options),
+            ("allow-once".to_string(), "reject-once".to_string())
+        );
+
+        // 2. allow_always & reject_always fallback when *_once absent
+        let always_only = vec![
+            AcpPermissionOption {
+                option_id: "a-always".to_string(),
+                name: "Something".to_string(),
+                kind: "allow_always".to_string(),
+            },
+            AcpPermissionOption {
+                option_id: "r-always".to_string(),
+                name: "Else".to_string(),
+                kind: "reject_always".to_string(),
+            },
+        ];
+        assert_eq!(
+            select_permission_options(&always_only),
+            ("a-always".to_string(), "r-always".to_string())
+        );
+
+        // 3. Name heuristics when kind is empty
+        let name_only = vec![
+            AcpPermissionOption {
+                option_id: "opt-1".to_string(),
+                name: "Approve once".to_string(),
+                kind: String::new(),
+            },
+            AcpPermissionOption {
+                option_id: "opt-2".to_string(),
+                name: "Deny now".to_string(),
+                kind: String::new(),
+            },
+        ];
+        assert_eq!(
+            select_permission_options(&name_only),
+            ("opt-1".to_string(), "opt-2".to_string())
+        );
+
+        // 4. First / last distinct non-allow fallback
+        let opaque = vec![
+            AcpPermissionOption {
+                option_id: "first-opt".to_string(),
+                name: "Proceed".to_string(),
+                kind: String::new(),
+            },
+            AcpPermissionOption {
+                option_id: "last-opt".to_string(),
+                name: "Abort".to_string(),
+                kind: String::new(),
+            },
+        ];
+        assert_eq!(
+            select_permission_options(&opaque),
+            ("first-opt".to_string(), "last-opt".to_string())
+        );
+
+        // 5. Allow-only options must leave deny_option_id empty
+        let allow_only = vec![
+            AcpPermissionOption {
+                option_id: "opt-once".to_string(),
+                name: "Allow once".to_string(),
+                kind: "allow_once".to_string(),
+            },
+            AcpPermissionOption {
+                option_id: "opt-always".to_string(),
+                name: "Allow always".to_string(),
+                kind: "allow_always".to_string(),
+            },
+        ];
+        assert_eq!(
+            select_permission_options(&allow_only),
+            ("opt-once".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn parse_session_update_classifies_message_thought_tool_and_array_content() {
+        let msg = parse_session_update(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Hello world" }
+            }
+        }))
+        .expect("message update should parse");
+        assert_eq!(
+            msg,
+            ParsedSessionUpdate {
+                session_id: "sess-1".to_string(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "Hello world".to_string(),
+            }
+        );
+
+        let thought = parse_session_update(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "Analyzing files..." }
+            }
+        }))
+        .expect("thought update should parse");
+        assert_eq!(
+            thought,
+            ParsedSessionUpdate {
+                session_id: "sess-1".to_string(),
+                kind: AcpUpdateKind::AgentThoughtChunk,
+                text: "Analyzing files...".to_string(),
+            }
+        );
+
+        let tool = parse_session_update(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "title": "Running cargo test"
+            }
+        }))
+        .expect("tool update should parse");
+        assert_eq!(
+            tool,
+            ParsedSessionUpdate {
+                session_id: "sess-1".to_string(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "Running cargo test".to_string(),
+            }
+        );
+
+        let title_only = parse_session_update(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "title": "Reading Cargo.toml"
+            }
+        }))
+        .expect("title-only update should parse as ToolActivity");
+        assert_eq!(
+            title_only,
+            ParsedSessionUpdate {
+                session_id: "sess-1".to_string(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "Reading Cargo.toml".to_string(),
+            }
+        );
+
+        let array_other = parse_session_update(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "status_summary",
+                "content": [
+                    { "type": "text", "text": "Step 1" },
+                    { "type": "text", "text": "  " },
+                    { "type": "text", "text": "Step 2" }
+                ]
+            }
+        }))
+        .expect("array content update should parse");
+        assert_eq!(
+            array_other,
+            ParsedSessionUpdate {
+                session_id: "sess-1".to_string(),
+                kind: AcpUpdateKind::OtherSummary,
+                text: "Step 1 Step 2".to_string(),
+            }
+        );
+
+        assert!(
+            parse_session_update(&json!({
+                "sessionId": "   ",
+                "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "ignored" } }
+            }))
+            .is_none()
+        );
+        assert!(
+            parse_session_update(&json!({
+                "sessionId": "sess-1",
+                "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "   " } }
+            }))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_permission_request_extracts_tool_summary_from_raw_input_fallbacks() {
+        let cmd_req = parse_permission_request(&json!({
+            "sessionId": "sess-1",
+            "toolCall": {
+                "toolCallId": "tc-1",
+                "kind": "run_command",
+                "title": "",
+                "rawInput": { "CommandLine": "cargo test -p agent-desk-core" }
+            },
+            "options": [
+                { "optionId": "allow-1", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "deny-1", "name": "Reject once", "kind": "reject_once" }
+            ]
+        }))
+        .expect("CommandLine fallback should parse");
+        assert_eq!(cmd_req.session_id, "sess-1");
+        assert_eq!(cmd_req.tool_call_id, "tc-1");
+        assert_eq!(cmd_req.tool_name, "run_command");
+        assert_eq!(cmd_req.summary, "cargo test -p agent-desk-core");
+        assert_eq!(cmd_req.allow_option_id, "allow-1");
+        assert_eq!(cmd_req.deny_option_id, "deny-1");
+        let parsed_args: Value =
+            serde_json::from_str(&cmd_req.args_json).expect("args_json should be valid JSON");
+        assert_eq!(
+            parsed_args,
+            json!({ "CommandLine": "cargo test -p agent-desk-core" })
+        );
+
+        let lowercase_cmd_req = parse_permission_request(&json!({
+            "sessionId": "sess-1b",
+            "toolCall": {
+                "toolCallId": "tc-1b",
+                "kind": "execute",
+                "title": "execute",
+                "rawInput": { "command": "go test ./..." }
+            },
+            "options": []
+        }))
+        .expect("lowercase command fallback should parse");
+        assert_eq!(lowercase_cmd_req.summary, "go test ./...");
+
+        let path_req = parse_permission_request(&json!({
+            "sessionId": "sess-2",
+            "toolCall": {
+                "toolCallId": "tc-2",
+                "kind": "write_file",
+                "title": "write_file",
+                "rawInput": { "Path": "/Users/dev/repo/crates/core/src/lib.rs" }
+            },
+            "options": [
+                { "optionId": "allow-2", "name": "Allow", "kind": "allow_once" }
+            ]
+        }))
+        .expect("Path fallback should parse");
+        assert_eq!(path_req.tool_name, "write_file");
+        assert_eq!(path_req.summary, "write_file lib.rs");
+        assert_eq!(path_req.allow_option_id, "allow-2");
+        assert_eq!(path_req.deny_option_id, "");
+
+        let empty_raw_req = parse_permission_request(&json!({
+            "sessionId": "sess-3",
+            "toolCall": {
+                "toolCallId": "tc-3",
+                "title": "Check status"
+            },
+            "options": []
+        }))
+        .expect("empty rawInput should parse");
+        assert_eq!(empty_raw_req.tool_name, "Check status");
+        assert_eq!(empty_raw_req.summary, "Check status");
+        assert_eq!(empty_raw_req.args_json, "{}");
+    }
+
+    #[test]
+    fn builders_and_outgoing_structs_emit_expected_acp_wire_payloads() {
+        assert_eq!(
+            build_initialize_params(),
+            json!({ "protocolVersion": 1, "clientCapabilities": {} })
+        );
+        assert_eq!(
+            build_session_new_params("/repo"),
+            json!({ "cwd": "/repo", "mcpServers": [] })
+        );
+        assert_eq!(
+            build_session_load_params("s-1", "/repo"),
+            json!({ "sessionId": "s-1", "cwd": "/repo", "mcpServers": [] })
+        );
+        assert_eq!(
+            build_session_prompt_params("s-1", "hi"),
+            json!({ "sessionId": "s-1", "prompt": [{ "type": "text", "text": "hi" }] })
+        );
+        assert_eq!(
+            build_session_cancel_params("s-1"),
+            json!({ "sessionId": "s-1" })
+        );
+        assert_eq!(
+            build_permission_selected_result("opt-1"),
+            json!({ "outcome": { "outcome": "selected", "optionId": "opt-1" } })
+        );
+        assert_eq!(
+            build_permission_cancelled_result(),
+            json!({ "outcome": { "outcome": "cancelled" } })
+        );
+
+        let req_val =
+            serde_json::to_value(RpcRequest::new(1, "initialize", build_initialize_params()))
+                .expect("RpcRequest should serialize");
+        assert_eq!(
+            req_val,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": 1, "clientCapabilities": {} }
+            })
+        );
+
+        let notif_val = serde_json::to_value(RpcNotification::new(
+            "session/cancel",
+            build_session_cancel_params("s-1"),
+        ))
+        .expect("RpcNotification should serialize");
+        assert_eq!(
+            notif_val,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": { "sessionId": "s-1" }
+            })
+        );
+
+        let ok_resp = serde_json::to_value(RpcOutgoingResponse::ok(
+            json!(7),
+            build_permission_selected_result("opt-1"),
+        ))
+        .expect("ok RpcOutgoingResponse should serialize");
+        assert!(ok_resp.get("error").is_none());
+        assert_eq!(
+            ok_resp,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "result": { "outcome": { "outcome": "selected", "optionId": "opt-1" } }
+            })
+        );
+
+        let err_resp = serde_json::to_value(RpcOutgoingResponse::err(
+            json!(9),
+            -32601,
+            "unsupported client method",
+        ))
+        .expect("err RpcOutgoingResponse should serialize");
+        assert!(err_resp.get("result").is_none());
+        assert_eq!(
+            err_resp,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "error": { "code": -32601, "message": "unsupported client method" }
+            })
+        );
+    }
+}
