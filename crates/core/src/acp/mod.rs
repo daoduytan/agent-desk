@@ -1,0 +1,10 @@
+pub mod wire;
+
+pub use wire::{
+    AcpPermissionOption, AcpUpdateKind, ParsedPermissionRequest, ParsedSessionUpdate,
+    PendingPermissionInfo, RpcError, RpcIncoming, RpcNotification, RpcOutgoingResponse, RpcRequest,
+    build_initialize_params, build_permission_cancelled_result, build_permission_selected_result,
+    build_session_cancel_params, build_session_load_params, build_session_new_params,
+    build_session_prompt_params, parse_permission_request, parse_rpc_line, parse_session_update,
+    select_permission_options,
+};
