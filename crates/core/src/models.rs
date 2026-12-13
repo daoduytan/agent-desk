@@ -5,11 +5,12 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::time_parse::{epoch_float_to_millis, epoch_int_to_millis, parse_flexible_timestamp_ms};
 
-/// Errors returned by read-only storage and transcript loaders in `agent-desk-core`.
+/// Errors returned by read-only storage, transcript loaders, and ACP transport in `agent-desk-core`.
 #[derive(Debug)]
 pub enum CoreError {
     Io(std::io::Error),
     Sqlite(String),
+    Acp(String),
 }
 
 impl fmt::Display for CoreError {
@@ -17,6 +18,7 @@ impl fmt::Display for CoreError {
         match self {
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::Sqlite(msg) => write!(f, "SQLite error: {msg}"),
+            Self::Acp(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -25,7 +27,7 @@ impl std::error::Error for CoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::Sqlite(_) => None,
+            Self::Sqlite(_) | Self::Acp(_) => None,
         }
     }
 }
@@ -594,5 +596,9 @@ mod tests {
         let sql_err = CoreError::Sqlite("database locked".to_string());
         assert!(sql_err.to_string().contains("database locked"));
         assert!(sql_err.source().is_none());
+
+        let acp_err = CoreError::Acp("acp handshake failed".to_string());
+        assert_eq!(acp_err.to_string(), "acp handshake failed");
+        assert!(acp_err.source().is_none());
     }
 }
