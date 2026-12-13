@@ -1,168 +1,1471 @@
+use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use agent_desk_core::AppInfo;
-use agent_desk_server::ServerConfig;
-use gpui::{Context, FontWeight, IntoElement, Render, Window, div, prelude::*, px, rgb};
+use agent_desk_core::models::{
+    ChatMessage, PromptAttachment, Session, SessionLabel, SessionLifecycleState, SessionStatus,
+};
+use agent_desk_core::workspace::{WorkspacePaths, load_session_messages, load_workspace_snapshot};
+use gpui::{
+    Context, Div, ElementId, FocusHandle, FontWeight, IntoElement, Render, Rgba, ScrollHandle,
+    SharedString, Stateful, Window, div, prelude::*, px, rgb, rgba,
+};
 
-/// Pure UI state for the Stage 0 desktop window (tested without requiring a GPU context).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentDeskState {
-    pub app_info: AppInfo,
-    pub server_config: ServerConfig,
-    pub click_count: u64,
-}
+use crate::state::{WorkspaceState, format_relative_time};
 
-impl AgentDeskState {
-    pub fn new(app_info: AppInfo, server_config: ServerConfig) -> Self {
-        Self {
-            app_info,
-            server_config,
-            click_count: 0,
-        }
-    }
+const TOOL_SUMMARY_MAX_CHARS: usize = 80;
+const THINKING_PREVIEW_MAX_CHARS: usize = 96;
+const MSG_LOAD_ERR_PREFIX: &str = "Không thể tải tin nhắn:";
 
-    pub fn increment(&mut self) {
-        self.click_count = self.click_count.saturating_add(1);
-    }
-
-    pub fn reset(&mut self) {
-        self.click_count = 0;
-    }
-
-    pub fn counter_label(&self) -> String {
-        format!("Clicks: {}", self.click_count)
+/// Maps a label color name (`ValidLabelColors`) to a 24-bit RGB hex color.
+pub fn label_color_rgb(color: &str) -> u32 {
+    match color.trim().to_ascii_lowercase().as_str() {
+        "blue" => 0x3b82f6,
+        "red" => 0xef4444,
+        "purple" => 0xa855f7,
+        "amber" => 0xf59e0b,
+        "green" => 0x22c55e,
+        "teal" => 0x14b8a6,
+        "pink" => 0xec4899,
+        "slate" => 0x64748b,
+        _ => 0x71717a,
     }
 }
 
-/// Minimal GPUI root view demonstrating `Entity`, `Render`, `cx.listener`, and `cx.notify`.
+/// Returns the Vietnamese status label and accent RGB color for a session status.
+pub fn status_badge_meta(status: &SessionStatus) -> (&'static str, u32) {
+    match status {
+        SessionStatus::Running => ("Đang chạy", 0x22c55e),
+        SessionStatus::WaitingPermission => ("Cần duyệt", 0xf59e0b),
+        SessionStatus::Idle => ("Sẵn sàng", 0x71717a),
+        SessionStatus::Error => ("Lỗi", 0xef4444),
+    }
+}
+
+/// Returns the Vietnamese display label for a session lifecycle state.
+pub fn lifecycle_label(state: SessionLifecycleState) -> &'static str {
+    match state {
+        SessionLifecycleState::Active => "Đang làm",
+        SessionLifecycleState::OnHold => "Tạm dừng",
+        SessionLifecycleState::Complete => "Hoàn tất",
+        SessionLifecycleState::Dropped => "Đã hủy",
+    }
+}
+
+/// Formats a compact one-line `[Tool] <tool_name>` summary with UTF-8 char-safe arg truncation.
+pub fn tool_summary_text(tool_name: &str, tool_args: &str) -> String {
+    let name = tool_name.trim();
+    let display_name = if name.is_empty() { "tool" } else { name };
+    let compact_args = truncate_chars(tool_args, TOOL_SUMMARY_MAX_CHARS);
+    if compact_args.is_empty() {
+        format!("[Tool] {display_name}")
+    } else {
+        format!("[Tool] {display_name} — {compact_args}")
+    }
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return String::new();
+    }
+    let mut chars = normalized.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn rgb_alpha(hex_rgb: u32, alpha: u8) -> Rgba {
+    rgba((hex_rgb << 8) | u32::from(alpha))
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn session_subtitle(session: &Session) -> String {
+    let mut parts = Vec::new();
+    let project = session.project_name.trim();
+    if !project.is_empty() {
+        parts.push(project);
+    }
+    parts.push(session.agent_type.display_name());
+    let model = session.model.trim();
+    if !model.is_empty() {
+        parts.push(model);
+    }
+    parts.join(" · ")
+}
+
+fn role_display_name(role: &str) -> &str {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "user" => "Bạn",
+        "assistant" => "Assistant",
+        "system" => "System",
+        other if !other.is_empty() => role.trim(),
+        _ => "Message",
+    }
+}
+
+fn attachment_display_name(att: &PromptAttachment) -> &str {
+    let name = att.name.trim();
+    if !name.is_empty() {
+        return name;
+    }
+    let rel_path = att.rel_path.trim();
+    if !rel_path.is_empty() {
+        return rel_path;
+    }
+    "attachment"
+}
+
+fn header_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+) -> Stateful<Div> {
+    let bg = if active { rgb(0x2563eb) } else { rgb(0x27272a) };
+    let hover_bg = if active { rgb(0x1d4ed8) } else { rgb(0x3f3f46) };
+    let text_color = if active { rgb(0xffffff) } else { rgb(0xe4e4e7) };
+
+    div()
+        .id(id)
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .bg(bg)
+        .hover(move |style| style.bg(hover_bg))
+        .cursor_pointer()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(text_color)
+        .flex_shrink_0()
+        .child(label.into())
+}
+
+fn sidebar_filter_row(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    count: usize,
+    active: bool,
+    dot_color: Option<u32>,
+) -> Stateful<Div> {
+    let bg = if active {
+        rgb_alpha(0x2563eb, 0x33)
+    } else {
+        rgb(0x18181b)
+    };
+    let border = if active {
+        rgb_alpha(0x3b82f6, 0x80)
+    } else {
+        rgb(0x18181b)
+    };
+    let hover_bg = if active {
+        rgb_alpha(0x2563eb, 0x44)
+    } else {
+        rgb(0x27272a)
+    };
+    let text_color = if active { rgb(0xffffff) } else { rgb(0xd4d4d8) };
+
+    let mut left = div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .flex_1()
+        .min_w(px(0.0));
+    if let Some(color_hex) = dot_color {
+        left = left.child(
+            div()
+                .w(px(8.0))
+                .h(px(8.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(rgb(color_hex)),
+        );
+    }
+    left = left.child(div().flex_1().min_w(px(0.0)).truncate().child(label.into()));
+
+    div()
+        .id(id)
+        .w_full()
+        .px(px(8.0))
+        .py(px(6.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .hover(move |style| style.bg(hover_bg))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .text_sm()
+        .text_color(text_color)
+        .child(left)
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(if active { rgb(0xbfdbfe) } else { rgb(0x71717a) })
+                .child(count.to_string()),
+        )
+}
+
+fn section_heading(title: &'static str) -> Div {
+    div()
+        .px(px(8.0))
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(0x71717a))
+        .child(title)
+}
+
+fn empty_state_card(message: &'static str) -> Div {
+    div()
+        .p(px(16.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(rgb(0x27272a))
+        .bg(rgb(0x111113))
+        .text_sm()
+        .text_color(rgb(0xa1a1aa))
+        .child(message)
+}
+
+/// Pure-GPUI 3-column desktop workspace view (`Sidebar | Session Inbox | Chat Stream`).
 pub struct AgentDeskView {
-    state: AgentDeskState,
+    paths: WorkspacePaths,
+    state: WorkspaceState,
+    focus_handle: FocusHandle,
+    sidebar_scroll: ScrollHandle,
+    inbox_scroll: ScrollHandle,
+    chat_scroll: ScrollHandle,
 }
 
 impl AgentDeskView {
-    pub fn new(state: AgentDeskState) -> Self {
-        Self { state }
+    /// Initializes the 3-column view, focuses the root handle, and loads initial workspace data.
+    pub fn new(paths: WorkspacePaths, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle);
+
+        let state = match load_workspace_snapshot(&paths, now_epoch_ms()) {
+            Ok(snapshot) => WorkspaceState::new(snapshot),
+            Err(err) => WorkspaceState::from_error(format!("Không thể tải workspace: {err}")),
+        };
+
+        let mut view = Self {
+            paths,
+            state,
+            focus_handle,
+            sidebar_scroll: ScrollHandle::new(),
+            inbox_scroll: ScrollHandle::new(),
+            chat_scroll: ScrollHandle::new(),
+        };
+        view.ensure_active_session_messages();
+        view
+    }
+
+    /// Reloads the workspace snapshot from disk, refreshes active session messages, and notifies UI.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        match load_workspace_snapshot(&self.paths, now_epoch_ms()) {
+            Ok(snapshot) => self.state.replace_snapshot(snapshot),
+            Err(err) => {
+                self.state.load_error = Some(format!("Không thể tải workspace: {err}"));
+            }
+        }
+        self.ensure_active_session_messages();
+        cx.notify();
+    }
+
+    /// Toggles sidebar visibility and schedules a UI re-render.
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.state.toggle_sidebar();
+        cx.notify();
+    }
+
+    /// Returns the root focus handle for keyboard dispatch.
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    fn ensure_active_session_messages(&mut self) {
+        // Clear any prior per-session message error before loading or switching to a cached session.
+        if self
+            .state
+            .load_error
+            .as_deref()
+            .is_some_and(|err| err.starts_with(MSG_LOAD_ERR_PREFIX))
+        {
+            self.state.load_error = None;
+        }
+
+        let Some(session) = self.state.active_session().cloned() else {
+            return;
+        };
+        if self.state.messages_by_session.contains_key(&session.id) {
+            return;
+        }
+        match load_session_messages(&self.paths, &session) {
+            Ok(messages) => {
+                self.state.set_messages(session.id, messages);
+            }
+            Err(err) => {
+                self.state.load_error = Some(format!("{MSG_LOAD_ERR_PREFIX} {err}"));
+            }
+        }
+    }
+
+    fn update_selection_and_notify(
+        &mut self,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut WorkspaceState),
+    ) {
+        update(&mut self.state);
+        self.ensure_active_session_messages();
+        cx.notify();
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let all_row = sidebar_filter_row(
+            "filter-all-sessions",
+            "Tất cả phiên",
+            self.state.snapshot.sessions.len(),
+            self.state.selected_project.is_none(),
+            None,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.update_selection_and_notify(cx, |state| state.select_project(None));
+        }));
+
+        let scroll_body = div()
+            .id("sidebar-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.sidebar_scroll)
+            .p(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(14.0))
+                    .child(all_row)
+                    .child(self.render_sidebar_projects(cx))
+                    .child(self.render_sidebar_lifecycles(cx))
+                    .child(self.render_sidebar_labels(cx)),
+            );
+
+        div()
+            .w(px(240.0))
+            .h_full()
+            .flex_shrink_0()
+            .bg(rgb(0x18181b))
+            .border_r_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .flex_col()
+            .child(self.render_sidebar_header(cx))
+            .child(scroll_body)
+    }
+
+    fn render_sidebar_header(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .h(px(52.0))
+            .px(px(12.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(AppInfo::default().name),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .child(
+                        header_button("sidebar-reload-btn", "Tải lại", false).on_click(
+                            cx.listener(|this, _event, _window, cx| {
+                                this.reload(cx);
+                            }),
+                        ),
+                    )
+                    .child(header_button("sidebar-collapse-btn", "«", false).on_click(
+                        cx.listener(|this, _event, _window, cx| {
+                            this.toggle_sidebar(cx);
+                        }),
+                    )),
+            )
+    }
+
+    fn render_sidebar_projects(&self, cx: &mut Context<Self>) -> Div {
+        let projects = self.state.project_entries();
+        let selected_project_key = self
+            .state
+            .selected_project
+            .as_deref()
+            .map(|name| name.trim().to_lowercase());
+
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(section_heading("Dự án"));
+
+        if projects.is_empty() {
+            return section.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .text_xs()
+                    .text_color(rgb(0x71717a))
+                    .child("Chưa có dự án"),
+            );
+        }
+
+        for (idx, entry) in projects.into_iter().enumerate() {
+            let is_selected = selected_project_key
+                .as_deref()
+                .is_some_and(|key| key == entry.name.trim().to_lowercase());
+            let project_name = entry.name.clone();
+            section = section.child(
+                sidebar_filter_row(
+                    ("sidebar-project", idx),
+                    entry.name,
+                    entry.session_count,
+                    is_selected,
+                    None,
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    let project = project_name.clone();
+                    this.update_selection_and_notify(cx, move |state| {
+                        state.select_project(Some(project));
+                    });
+                })),
+            );
+        }
+        section
+    }
+
+    fn render_sidebar_lifecycles(&self, cx: &mut Context<Self>) -> Div {
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(section_heading("Vòng đời"));
+
+        for (idx, (lc, count)) in self.state.lifecycle_counts().into_iter().enumerate() {
+            let is_selected = self.state.selected_lifecycle == Some(lc);
+            section = section.child(
+                sidebar_filter_row(
+                    ("sidebar-lifecycle", idx),
+                    lifecycle_label(lc),
+                    count,
+                    is_selected,
+                    None,
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.update_selection_and_notify(cx, move |state| {
+                        state.toggle_lifecycle(lc);
+                    });
+                })),
+            );
+        }
+        section
+    }
+
+    fn render_sidebar_labels(&self, cx: &mut Context<Self>) -> Div {
+        let labels = self.state.label_counts();
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(section_heading("Nhãn"));
+
+        if labels.is_empty() {
+            return section.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .text_xs()
+                    .text_color(rgb(0x71717a))
+                    .child("Chưa có nhãn"),
+            );
+        }
+
+        for (idx, (label, count)) in labels.into_iter().enumerate() {
+            let is_selected = self.state.selected_label_id.as_deref() == Some(label.id.as_str());
+            let label_id = label.id.clone();
+            let dot_color = label_color_rgb(&label.color);
+            section = section.child(
+                sidebar_filter_row(
+                    ("sidebar-label", idx),
+                    label.name.clone(),
+                    count,
+                    is_selected,
+                    Some(dot_color),
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    let target_id = label_id.clone();
+                    this.update_selection_and_notify(cx, move |state| {
+                        state.toggle_label(target_id);
+                    });
+                })),
+            );
+        }
+        section
+    }
+
+    fn render_inbox(&self, now_ms: i64, cx: &mut Context<Self>) -> Div {
+        let mut left_controls = div().flex().items_center().gap(px(6.0));
+        if self.state.sidebar_collapsed {
+            left_controls = left_controls.child(
+                header_button("inbox-expand-sidebar-btn", "»", false).on_click(cx.listener(
+                    |this, _event, _window, cx| {
+                        this.toggle_sidebar(cx);
+                    },
+                )),
+            );
+        }
+        left_controls = left_controls
+            .child(
+                header_button("filter-all-status", "Tất cả", !self.state.only_active).on_click(
+                    cx.listener(|this, _event, _window, cx| {
+                        if this.state.only_active {
+                            this.update_selection_and_notify(cx, |state| {
+                                state.toggle_only_active()
+                            });
+                        }
+                    }),
+                ),
+            )
+            .child(
+                header_button("filter-running-status", "Đang chạy", self.state.only_active)
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        if !this.state.only_active {
+                            this.update_selection_and_notify(cx, |state| {
+                                state.toggle_only_active()
+                            });
+                        }
+                    })),
+            );
+
+        let mut header = div()
+            .h(px(52.0))
+            .px(px(12.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .flex_shrink_0()
+            .child(left_controls);
+
+        if self.state.has_active_filters() {
+            header = header.child(
+                header_button("clear-filters-btn", "Xóa lọc", false).on_click(cx.listener(
+                    |this, _event, _window, cx| {
+                        this.update_selection_and_notify(cx, |state| state.clear_filters());
+                    },
+                )),
+            );
+        }
+
+        let partitioned = self.state.partitioned_sessions();
+        let labels_by_id: HashMap<&str, &SessionLabel> = self
+            .state
+            .snapshot
+            .labels
+            .iter()
+            .map(|label| (label.id.as_str(), label))
+            .collect();
+
+        let mut list_body = div().flex().flex_col().w_full().gap(px(14.0));
+        if partitioned.pinned.is_empty()
+            && partitioned.active.is_empty()
+            && partitioned.recent.is_empty()
+        {
+            let hint = if self.state.has_active_filters() {
+                "Không có phiên nào khớp bộ lọc hiện tại."
+            } else {
+                "Chưa có phiên nào được nạp từ workspace."
+            };
+            list_body = list_body.child(empty_state_card(hint));
+        } else {
+            let sections = [
+                ("Đã ghim", "pin", &partitioned.pinned),
+                ("Đang hoạt động", "act", &partitioned.active),
+                ("Gần đây", "rec", &partitioned.recent),
+            ];
+            for (title, prefix, sessions) in sections {
+                if !sessions.is_empty() {
+                    list_body = list_body.child(self.render_inbox_section(
+                        title,
+                        prefix,
+                        sessions,
+                        &labels_by_id,
+                        now_ms,
+                        cx,
+                    ));
+                }
+            }
+        }
+
+        let scroll_body = div()
+            .id("inbox-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.inbox_scroll)
+            .p(px(10.0))
+            .child(list_body);
+
+        div()
+            .w(px(320.0))
+            .h_full()
+            .flex_shrink_0()
+            .bg(rgb(0x111113))
+            .border_r_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(scroll_body)
+    }
+
+    fn render_inbox_section(
+        &self,
+        title: &'static str,
+        section_prefix: &'static str,
+        sessions: &[&Session],
+        labels_by_id: &HashMap<&str, &SessionLabel>,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut section = div().flex().flex_col().w_full().gap(px(6.0)).child(
+            div()
+                .px(px(4.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0x71717a))
+                .child(title)
+                .child(sessions.len().to_string()),
+        );
+
+        for (idx, sess) in sessions.iter().enumerate() {
+            section = section.child(self.render_session_card(
+                section_prefix,
+                idx,
+                sess,
+                labels_by_id,
+                now_ms,
+                cx,
+            ));
+        }
+        section
+    }
+
+    fn render_session_card(
+        &self,
+        section_prefix: &'static str,
+        idx: usize,
+        sess: &Session,
+        labels_by_id: &HashMap<&str, &SessionLabel>,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let is_selected = self.state.selected_session_id.as_deref() == Some(sess.id.as_str());
+        let bg = if is_selected {
+            rgb(0x1e293b)
+        } else {
+            rgb(0x18181b)
+        };
+        let border = if is_selected {
+            rgb(0x3b82f6)
+        } else {
+            rgb(0x27272a)
+        };
+        let hover_bg = if is_selected {
+            rgb(0x1e293b)
+        } else {
+            rgb(0x27272a)
+        };
+
+        let title = if sess.title.trim().is_empty() {
+            sess.id.clone()
+        } else {
+            sess.title.clone()
+        };
+        let rel_time = format_relative_time(sess.updated_at_ms, now_ms);
+        let (status_text, status_color) = status_badge_meta(&sess.status);
+        let session_id = sess.id.clone();
+
+        let top_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if is_selected {
+                        rgb(0xffffff)
+                    } else {
+                        rgb(0xf4f4f5)
+                    })
+                    .child(title),
+            )
+            .when(!rel_time.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgb(0x71717a))
+                        .child(rel_time),
+                )
+            });
+
+        let mut left_meta = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .flex_1()
+            .min_w(px(0.0));
+        let project = sess.project_name.trim();
+        if !project.is_empty() {
+            left_meta = left_meta.child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .child(project.to_string()),
+            );
+        }
+        left_meta = left_meta.child(
+            div()
+                .flex_shrink_0()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(rgb(0x27272a))
+                .text_xs()
+                .text_color(rgb(0xd4d4d8))
+                .child(sess.agent_type.display_name().to_string()),
+        );
+
+        let meta_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .w_full()
+            .child(left_meta)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(rgb_alpha(status_color, 0x55))
+                    .bg(rgb_alpha(status_color, 0x26))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(status_color))
+                    .child(status_text),
+            );
+
+        let mut seen_labels = HashSet::new();
+        let matched_labels: Vec<&SessionLabel> = sess
+            .label_ids
+            .iter()
+            .filter(|id| seen_labels.insert(id.as_str()))
+            .filter_map(|id| labels_by_id.get(id.as_str()).copied())
+            .collect();
+
+        let mut card = div()
+            .id(SharedString::from(format!(
+                "session-{section_prefix}-{idx}-{}",
+                sess.id
+            )))
+            .w_full()
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .hover(move |style| style.bg(hover_bg))
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                let target_id = session_id.clone();
+                this.update_selection_and_notify(cx, move |state| {
+                    state.select_session(target_id);
+                });
+            }))
+            .child(top_row)
+            .child(meta_row);
+
+        if !matched_labels.is_empty() {
+            let mut chips = div().flex().flex_wrap().gap(px(4.0));
+            for label in matched_labels {
+                let chip_color = label_color_rgb(&label.color);
+                chips = chips.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(999.0))
+                        .border_1()
+                        .border_color(rgb_alpha(chip_color, 0x50))
+                        .bg(rgb_alpha(chip_color, 0x20))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_xs()
+                        .text_color(rgb(0xe4e4e7))
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(rgb(chip_color)),
+                        )
+                        .child(label.name.clone()),
+                );
+            }
+            card = card.child(chips);
+        }
+
+        card
+    }
+
+    fn render_chat(&self, now_ms: i64, cx: &mut Context<Self>) -> Div {
+        let active_session = self.state.active_session();
+        let (visible_msgs, hidden_older) = self.state.visible_messages();
+        let mut stream_body = div().flex().flex_col().w_full().gap(px(12.0));
+
+        if active_session.is_none() {
+            let empty_text = if self.state.snapshot.sessions.is_empty() {
+                "Không có phiên nào khả dụng trong workspace."
+            } else {
+                "Chọn một phiên ở danh sách bên trái để xem nội dung hội thoại."
+            };
+            stream_body = stream_body.child(empty_state_card(empty_text));
+        } else if visible_msgs.is_empty() {
+            stream_body = stream_body.child(empty_state_card("Phiên này chưa có tin nhắn."));
+        } else {
+            if hidden_older > 0 {
+                stream_body = stream_body.child(
+                    div().w_full().flex().justify_center().child(
+                        div()
+                            .id("load-more-messages-btn")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(rgb(0x3f3f46))
+                            .bg(rgb(0x18181b))
+                            .hover(|style| style.bg(rgb(0x27272a)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xe4e4e7))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.state.load_more_messages();
+                                cx.notify();
+                            }))
+                            .child(format!("Tải thêm tin nhắn cũ ({hidden_older})")),
+                    ),
+                );
+            }
+
+            for (idx, msg) in visible_msgs.iter().enumerate() {
+                stream_body = stream_body.child(self.render_message_item(idx, msg, now_ms, cx));
+            }
+        }
+
+        let scroll_body = div()
+            .id("chat-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.chat_scroll)
+            .p(px(16.0))
+            .child(stream_body);
+
+        let mut col = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .bg(rgb(0x09090b))
+            .flex()
+            .flex_col()
+            .child(self.render_chat_header(active_session, cx));
+
+        if let Some(banner) = self.render_status_banners() {
+            col = col.child(banner);
+        }
+
+        col.child(scroll_body)
+    }
+
+    fn render_chat_header(&self, active_session: Option<&Session>, cx: &mut Context<Self>) -> Div {
+        let mut header_left = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(2.0));
+
+        if let Some(sess) = active_session {
+            let title = if sess.title.trim().is_empty() {
+                sess.id.clone()
+            } else {
+                sess.title.clone()
+            };
+            header_left = header_left
+                .child(
+                    div()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(0xa1a1aa))
+                        .child(session_subtitle(sess)),
+                );
+        } else {
+            header_left = header_left.child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xa1a1aa))
+                    .child("Chưa chọn phiên"),
+            );
+        }
+
+        let mut header_right = div().flex().items_center().gap(px(8.0)).flex_shrink_0();
+        if let Some(sess) = active_session {
+            header_right = header_right.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x18181b))
+                    .text_xs()
+                    .text_color(rgb(0xd4d4d8))
+                    .child(lifecycle_label(sess.lifecycle_state)),
+            );
+        }
+
+        let thinking_label = if self.state.show_all_thinking {
+            "Thinking: Hiện"
+        } else {
+            "Thinking: Ẩn"
+        };
+        header_right = header_right.child(
+            header_button(
+                "toggle-all-thinking-btn",
+                thinking_label,
+                self.state.show_all_thinking,
+            )
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.state.toggle_all_thinking();
+                cx.notify();
+            })),
+        );
+
+        div()
+            .h(px(52.0))
+            .px(px(16.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .flex_shrink_0()
+            .child(header_left)
+            .child(header_right)
+    }
+
+    fn render_status_banners(&self) -> Option<Div> {
+        let has_error = self.state.load_error.is_some();
+        let has_warnings = !self.state.snapshot.warnings.is_empty();
+        if !has_error && !has_warnings {
+            return None;
+        }
+
+        let mut strip = div().flex().flex_col().flex_shrink_0();
+        if let Some(err) = &self.state.load_error {
+            strip = strip.child(
+                div()
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(rgb(0x7f1d1d))
+                    .bg(rgb(0x2a1215))
+                    .text_xs()
+                    .text_color(rgb(0xfca5a5))
+                    .child(format!("Lỗi: {err}")),
+            );
+        }
+        if has_warnings {
+            let joined = self.state.snapshot.warnings.join(" • ");
+            strip = strip.child(
+                div()
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(rgb(0x78350f))
+                    .bg(rgb(0x271c0c))
+                    .text_xs()
+                    .text_color(rgb(0xfcd34d))
+                    .child(format!("Cảnh báo: {joined}")),
+            );
+        }
+        Some(strip)
+    }
+
+    fn render_message_item(
+        &self,
+        idx: usize,
+        msg: &ChatMessage,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let role_key = msg.role.trim().to_ascii_lowercase();
+        let is_user = role_key == "user";
+        let is_system = role_key == "system";
+
+        let (bubble_bg, bubble_border, role_color) = if is_user {
+            (rgb(0x172554), rgb(0x1e40af), rgb(0x93c5fd))
+        } else if is_system {
+            (rgb(0x111113), rgb(0x27272a), rgb(0x71717a))
+        } else {
+            (rgb(0x18181b), rgb(0x27272a), rgb(0xa1a1aa))
+        };
+
+        let rel_time = format_relative_time(msg.created_at_ms, now_ms);
+        let mut meta_left = div().flex().items_center().gap(px(8.0)).child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(role_color)
+                .child(role_display_name(&msg.role).to_string()),
+        );
+        if !msg.model.trim().is_empty() {
+            meta_left = meta_left.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x71717a))
+                    .child(msg.model.clone()),
+            );
+        }
+        if msg.is_branch_context {
+            meta_left = meta_left.child(
+                div()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x27272a))
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .child("Nhánh cha"),
+            );
+        }
+
+        let meta_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .w_full()
+            .child(meta_left)
+            .when(!rel_time.is_empty(), |el| {
+                el.child(div().text_xs().text_color(rgb(0x71717a)).child(rel_time))
+            });
+
+        let mut bubble = div()
+            .w_full()
+            .max_w(px(if is_user { 720.0 } else { 860.0 }))
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(bubble_border)
+            .bg(bubble_bg)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(meta_row);
+
+        if !msg.attachments.is_empty() {
+            let mut chips = div().flex().flex_wrap().gap(px(6.0));
+            for att in &msg.attachments {
+                chips = chips.child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(rgb(0x3f3f46))
+                        .bg(rgb(0x27272a))
+                        .text_xs()
+                        .text_color(rgb(0xd4d4d8))
+                        .child(format!("[file] {}", attachment_display_name(att))),
+                );
+            }
+            bubble = bubble.child(chips);
+        }
+
+        if !msg.thinking.trim().is_empty() {
+            bubble = bubble.child(self.render_message_thinking(idx, msg, cx));
+        }
+
+        if !msg.content.trim().is_empty() {
+            bubble = bubble.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_sm()
+                    .text_color(if is_system {
+                        rgb(0xa1a1aa)
+                    } else {
+                        rgb(0xf4f4f5)
+                    })
+                    .child(msg.content.clone()),
+            );
+        }
+
+        if !msg.tool_name.trim().is_empty() {
+            bubble = bubble.child(self.render_message_tool(idx, msg, cx));
+        }
+
+        div()
+            .w_full()
+            .flex()
+            .when(is_user, |el| el.justify_end())
+            .child(bubble)
+    }
+
+    fn render_message_thinking(
+        &self,
+        idx: usize,
+        msg: &ChatMessage,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let expanded = self.state.is_thinking_expanded(&msg.id);
+        let msg_id = msg.id.clone();
+        let header_text = if expanded {
+            "Thinking ▾".to_string()
+        } else {
+            format!(
+                "Thinking ▸ {}",
+                truncate_chars(&msg.thinking, THINKING_PREVIEW_MAX_CHARS)
+            )
+        };
+
+        let mut box_el = div()
+            .id(SharedString::from(format!("think-{idx}-{}", msg.id)))
+            .w_full()
+            .p(px(8.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x111113))
+            .hover(|style| style.bg(rgb(0x1f1f23)))
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.state.toggle_thinking(&msg_id);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .child(header_text),
+            );
+
+        if expanded {
+            box_el = box_el.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_xs()
+                    .text_color(rgb(0xd4d4d8))
+                    .child(msg.thinking.clone()),
+            );
+        }
+        box_el
+    }
+
+    fn render_message_tool(
+        &self,
+        idx: usize,
+        msg: &ChatMessage,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let expanded = self.state.is_tool_expanded(&msg.id);
+        let msg_id = msg.id.clone();
+        let summary = tool_summary_text(&msg.tool_name, &msg.tool_args);
+        let indicator = if expanded { "▾" } else { "▸" };
+
+        let mut tool_card = div()
+            .id(SharedString::from(format!("tool-{idx}-{}", msg.id)))
+            .w_full()
+            .p(px(8.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(rgb(0x3f3f46))
+            .bg(rgb(0x111113))
+            .hover(|style| style.bg(rgb(0x1f1f23)))
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.state.toggle_tool(&msg_id);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0x93c5fd))
+                            .child(summary),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgb(0x71717a))
+                            .child(indicator),
+                    ),
+            );
+
+        if expanded {
+            let args_text = if msg.tool_args.trim().is_empty() {
+                "(không có đối số)".to_string()
+            } else {
+                msg.tool_args.clone()
+            };
+            tool_card = tool_card.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .p(px(8.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x09090b))
+                    .border_1()
+                    .border_color(rgb(0x27272a))
+                    .text_xs()
+                    .text_color(rgb(0xd4d4d8))
+                    .child(args_text),
+            );
+        }
+        tool_card
     }
 }
 
 impl Render for AgentDeskView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = format!(
-            "{} v{}",
-            self.state.app_info.name, self.state.app_info.version
-        );
-        let server_subtitle = format!("Server planned at {}", self.state.server_config.local_url());
-        let counter_text = self.state.counter_label();
+        let now_ms = now_epoch_ms();
 
-        div()
+        let mut root = div()
             .flex()
-            .flex_col()
+            .flex_row()
             .size_full()
-            .items_center()
-            .justify_center()
-            .gap(px(20.0))
-            .p(px(32.0))
-            .bg(rgb(0x18181b))
+            .bg(rgb(0x09090b))
             .text_color(rgb(0xf4f4f5))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0xa1a1aa))
-                            .child(server_subtitle),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .p(px(16.0))
-                    .rounded(px(10.0))
-                    .bg(rgb(0x27272a))
-                    .child(
-                        div()
-                            .min_w(px(110.0))
-                            .text_base()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(counter_text),
-                    )
-                    .child(
-                        div()
-                            .id("increment-btn")
-                            .px(px(14.0))
-                            .py(px(8.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(0x2563eb))
-                            .hover(|style| style.bg(rgb(0x1d4ed8)))
-                            .cursor_pointer()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xffffff))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.state.increment();
-                                cx.notify();
-                            }))
-                            .child("+1 Click"),
-                    )
-                    .child(
-                        div()
-                            .id("reset-btn")
-                            .px(px(14.0))
-                            .py(px(8.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(0x3f3f46))
-                            .hover(|style| style.bg(rgb(0x52525b)))
-                            .cursor_pointer()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xf4f4f5))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.state.reset();
-                                cx.notify();
-                            }))
-                            .child("Reset"),
-                    ),
-            )
+            .track_focus(self.focus_handle());
+
+        if !self.state.sidebar_collapsed {
+            root = root.child(self.render_sidebar(cx));
+        }
+
+        root.child(self.render_inbox(now_ms, cx))
+            .child(self.render_chat(now_ms, cx))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_desk_core::AppInfo;
-    use agent_desk_server::ServerConfig;
+    use agent_desk_core::models::{SessionLifecycleState, SessionStatus};
+    use std::collections::HashSet;
 
     #[test]
-    fn counter_increments_and_resets() {
-        let mut state = AgentDeskState::new(AppInfo::default(), ServerConfig::default());
-        assert_eq!(state.click_count, 0);
-        assert_eq!(state.counter_label(), "Clicks: 0");
+    fn label_color_rgb_maps_all_eight_palette_colors_and_fallback() {
+        let palette = [
+            "blue", "red", "purple", "amber", "green", "teal", "pink", "slate",
+        ];
+        let mut seen = HashSet::new();
+        for name in palette {
+            let color = label_color_rgb(name);
+            assert!(color <= 0x00ff_ffff, "{name} exceeded 24-bit RGB");
+            assert!(seen.insert(color), "duplicate RGB for {name}");
+        }
+        assert_eq!(seen.len(), 8);
+        assert_eq!(label_color_rgb(" Blue "), label_color_rgb("blue"));
 
-        state.increment();
-        state.increment();
-        assert_eq!(state.click_count, 2);
-        assert_eq!(state.counter_label(), "Clicks: 2");
-
-        state.reset();
-        assert_eq!(state.click_count, 0);
-        assert_eq!(state.counter_label(), "Clicks: 0");
+        let fallback = label_color_rgb("unknown-color");
+        assert!(fallback <= 0x00ff_ffff);
+        assert_eq!(label_color_rgb(""), fallback);
+        assert!(!seen.contains(&fallback));
     }
 
     #[test]
-    fn counter_saturates_at_u64_max() {
-        let mut state = AgentDeskState::new(AppInfo::default(), ServerConfig::default());
-        state.click_count = u64::MAX;
-        state.increment();
-        assert_eq!(state.click_count, u64::MAX);
+    fn status_badge_meta_returns_vietnamese_labels_and_distinct_colors() {
+        let cases = [
+            (SessionStatus::Running, "Đang chạy"),
+            (SessionStatus::WaitingPermission, "Cần duyệt"),
+            (SessionStatus::Idle, "Sẵn sàng"),
+            (SessionStatus::Error, "Lỗi"),
+        ];
+        let mut colors = HashSet::new();
+        for (status, expected_label) in cases {
+            let (label, color) = status_badge_meta(&status);
+            assert_eq!(label, expected_label);
+            assert!(color <= 0x00ff_ffff);
+            assert!(colors.insert(color), "duplicate status color for {label}");
+        }
+        assert_eq!(colors.len(), 4);
+    }
+
+    #[test]
+    fn lifecycle_label_returns_all_four_vietnamese_labels() {
+        assert_eq!(lifecycle_label(SessionLifecycleState::Active), "Đang làm");
+        assert_eq!(lifecycle_label(SessionLifecycleState::OnHold), "Tạm dừng");
+        assert_eq!(lifecycle_label(SessionLifecycleState::Complete), "Hoàn tất");
+        assert_eq!(lifecycle_label(SessionLifecycleState::Dropped), "Đã hủy");
+    }
+
+    #[test]
+    fn tool_summary_text_formats_and_truncates_vietnamese_utf8_safely() {
+        assert_eq!(tool_summary_text("read_file", ""), "[Tool] read_file");
+        assert_eq!(
+            tool_summary_text("read_file", "  \n\t "),
+            "[Tool] read_file"
+        );
+        assert_eq!(
+            tool_summary_text("read_file", r#"{"Path":"/tmp/main.rs"}"#),
+            r#"[Tool] read_file — {"Path":"/tmp/main.rs"}"#
+        );
+        assert_eq!(
+            tool_summary_text("run_command", "{\n  \"cmd\":  \"cargo test\"\n}"),
+            r#"[Tool] run_command — { "cmd": "cargo test" }"#
+        );
+
+        // Multi-byte Vietnamese text crossing typical byte-slicing boundary (80 bytes vs 80 chars).
+        let vietnamese_long = format!(
+            r#"{{"query":"Kiểm tra tiếng Việt có dấu ă â đ ê ô ơ ư {}"}}"#,
+            "ệ".repeat(60)
+        );
+        let summary = tool_summary_text("search_docs", &vietnamese_long);
+        assert!(summary.starts_with("[Tool] search_docs — "));
+        assert!(summary.ends_with('…'));
+        assert!(summary.chars().count() < vietnamese_long.chars().count() + 25);
+
+        // Boundary check: multi-byte char sitting right at the truncation limit stays intact.
+        let boundary = format!("{}ệưxyz", "a".repeat(78));
+        let boundary_summary = tool_summary_text("grep", &boundary);
+        assert!(boundary_summary.ends_with("ệư…"));
+        assert!(!boundary_summary.contains("xyz"));
+    }
+
+    #[test]
+    fn subtitle_role_and_attachment_helpers_handle_empty_fields() {
+        let full = Session {
+            project_name: "agent-desk".into(),
+            agent_type: agent_desk_core::models::AgentType::Cursor,
+            model: "grok-4".into(),
+            ..Default::default()
+        };
+        assert_eq!(session_subtitle(&full), "agent-desk · Grok Build · grok-4");
+
+        let minimal = Session {
+            agent_type: agent_desk_core::models::AgentType::Antigravity,
+            ..Default::default()
+        };
+        assert_eq!(session_subtitle(&minimal), "Antigravity");
+
+        assert_eq!(role_display_name("USER"), "Bạn");
+        assert_eq!(role_display_name("assistant"), "Assistant");
+        assert_eq!(role_display_name("system"), "System");
+        assert_eq!(role_display_name(""), "Message");
+
+        assert_eq!(
+            attachment_display_name(&PromptAttachment {
+                name: "spec.md".into(),
+                rel_path: "docs/spec.md".into(),
+                ..Default::default()
+            }),
+            "spec.md"
+        );
+        assert_eq!(
+            attachment_display_name(&PromptAttachment {
+                rel_path: "docs/spec.md".into(),
+                ..Default::default()
+            }),
+            "docs/spec.md"
+        );
+        assert_eq!(
+            attachment_display_name(&PromptAttachment::default()),
+            "attachment"
+        );
     }
 }
