@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::AppInfo;
 use crate::antigravity::{ConversationSummary, load_conversation_summaries, parse_transcript};
-use crate::hub_reader::{HubData, load_hub_messages, read_hub_data};
+use crate::hub_reader::{HubData, load_hub_branch_snapshots, load_hub_messages, read_hub_data};
 use crate::models::{
     AgentType, ChatMessage, CoreError, Project, Session, SessionGroup, SessionLabel,
     SessionLifecycleState, WorkspaceSnapshot,
@@ -87,8 +87,8 @@ pub fn load_workspace_snapshot(
     })
 }
 
-/// Lazily loads chat history for a single session, preferring Antigravity `transcript.jsonl`
-/// when available and non-empty before falling back to `hub.db`.
+/// Lazily loads chat history for a single session, routing multi-agent sessions to `hub.db`
+/// and prepending `session_branch` snapshots when loading Antigravity `transcript.jsonl`.
 pub fn load_session_messages(
     paths: &WorkspacePaths,
     session: &Session,
@@ -96,6 +96,10 @@ pub fn load_session_messages(
     let sid = session.id.trim();
     if sid.is_empty() {
         return Ok(Vec::new());
+    }
+
+    if session.is_multi_agent {
+        return load_hub_messages(&paths.hub_db, sid);
     }
 
     if session.agent_type == AgentType::Antigravity && is_safe_brain_dir_component(sid) {
@@ -106,9 +110,11 @@ pub fn load_session_messages(
             .join("logs")
             .join("transcript.jsonl");
         if tx_path.exists() {
-            let msgs = parse_transcript(&tx_path, sid)?;
-            if !msgs.is_empty() {
-                return Ok(msgs);
+            let tx_msgs = parse_transcript(&tx_path, sid)?;
+            if !tx_msgs.is_empty() {
+                let mut combined = load_hub_branch_snapshots(&paths.hub_db, sid)?;
+                combined.extend(tx_msgs);
+                return Ok(combined);
             }
         }
     }
@@ -260,6 +266,26 @@ fn apply_session_overlays(sess: &mut Session, hub_data: &HubData) {
 
     if let Some(&completed_ms) = hub_data.session_completed_at.get(&sess.id) {
         sess.last_completed_at_ms = Some(completed_ms);
+    }
+
+    if let Some(meta) = hub_data.session_agent_meta.get(&sess.id) {
+        sess.is_multi_agent =
+            meta.is_multi_agent || hub_data.multi_agent_sessions.contains(&sess.id);
+        if let Some(active_agent) = &meta.active_agent {
+            sess.agent_type = active_agent.clone();
+        }
+        if let Some(agent_model) = meta
+            .model_by_agent
+            .get(sess.agent_type.as_str())
+            .map(|m| m.trim())
+            .filter(|m| !m.is_empty())
+        {
+            sess.model = agent_model.to_string();
+        } else if !meta.model.is_empty() {
+            sess.model = meta.model.clone();
+        }
+    } else if hub_data.multi_agent_sessions.contains(&sess.id) {
+        sess.is_multi_agent = true;
     }
 
     if sess.project_name.trim().is_empty() && !sess.workspace_path.trim().is_empty() {
@@ -1164,5 +1190,184 @@ mod tests {
         )
         .unwrap();
         assert!(traversal_msgs.is_empty());
+    }
+
+    #[test]
+    fn load_session_messages_prepends_branch_snapshots_to_antigravity_transcript() {
+        let home = TempHome::new("branched-agy-transcript");
+        let paths = WorkspacePaths::from_home(home.path());
+
+        {
+            let conn = create_hub_db(&paths.hub_db);
+            insert_kv(
+                &conn,
+                "session_branch",
+                "s-branched-agy",
+                r#"{"snapshotMessages":[{"id":"b2","sessionId":"s-branched-agy","stepIndex":0,"role":"assistant","content":"parent answer","isBranchContext":false,"createdAt":"2026-12-09T11:29:00Z"},{"id":"b1","sessionId":"s-branched-agy","stepIndex":-1,"role":"user","content":"parent prompt","isBranchContext":false,"createdAt":"2026-12-09T11:28:00Z"}]}"#,
+            );
+            insert_kv(
+                &conn,
+                "message",
+                "s-branched-agy:0",
+                r#"{"id":"m-stale","sessionId":"s-branched-agy","stepIndex":0,"role":"user","content":"stale hub live message"}"#,
+            );
+        }
+
+        let tx_dir = paths
+            .antigravity_brain_dir
+            .join("s-branched-agy")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&tx_dir).unwrap();
+        std::fs::write(
+            tx_dir.join("transcript.jsonl"),
+            concat!(
+                r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>child follow up</USER_REQUEST>"}"#,
+                "\n",
+                r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","content":"child reply"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let sess = Session {
+            id: "s-branched-agy".to_string(),
+            agent_type: AgentType::Antigravity,
+            ..Default::default()
+        };
+        let msgs = load_session_messages(&paths, &sess).unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0].content, "parent prompt");
+        assert!(msgs[0].is_branch_context);
+        assert_eq!(msgs[1].content, "parent answer");
+        assert!(msgs[1].is_branch_context);
+        assert_eq!(msgs[2].content, "child follow up");
+        assert!(!msgs[2].is_branch_context);
+        assert_eq!(msgs[3].content, "child reply");
+        assert!(!msgs[3].is_branch_context);
+
+        // Missing hub.db must be ignored gracefully when transcript.jsonl exists.
+        let no_hub_home = TempHome::new("branched-agy-no-hub");
+        let no_hub_paths = WorkspacePaths::from_home(no_hub_home.path());
+        let no_hub_tx_dir = no_hub_paths
+            .antigravity_brain_dir
+            .join("s-branched-agy")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&no_hub_tx_dir).unwrap();
+        std::fs::write(
+            no_hub_tx_dir.join("transcript.jsonl"),
+            r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>only transcript</USER_REQUEST>"}"#,
+        )
+        .unwrap();
+        let no_hub_msgs = load_session_messages(&no_hub_paths, &sess).unwrap();
+        assert_eq!(no_hub_msgs.len(), 1);
+        assert_eq!(no_hub_msgs[0].content, "only transcript");
+        assert!(!no_hub_msgs[0].is_branch_context);
+    }
+
+    #[test]
+    fn multi_agent_session_hydrates_meta_and_routes_messages_to_hub_db() {
+        let home = TempHome::new("multi-agent-meta-routing");
+        let paths = WorkspacePaths::from_home(home.path());
+        let now_ms: i64 = 1_796_816_200_000;
+
+        {
+            let conn = create_hub_db(&paths.hub_db);
+            insert_kv(
+                &conn,
+                "session",
+                "s-multi-lead",
+                r#"{"id":"s-multi-lead","agentType":"antigravity","workspacePath":"/ws/app","projectName":"app","title":"Multi Lead","status":"running","model":"old-model","updatedAt":1796815900}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_agent_meta",
+                "s-multi-lead",
+                r#"{"activeAgent":"opencode","model":"fallback-model","modelByAgent":{"antigravity":"gemini-2.5-pro","opencode":"claude-sonnet-4"},"peerSessions":{"opencode":"s-peer-oc"}}"#,
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-fallback-model",
+                r#"{"id":"s-fallback-model","agentType":"antigravity","workspacePath":"/ws/app","projectName":"app","title":"Fallback Model","status":"idle","updatedAt":1796815800}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_agent_meta",
+                "s-fallback-model",
+                r#"{"activeAgent":"codex","model":"gpt-5-codex","modelByAgent":{"antigravity":"gemini-pro"},"peerSessions":{"codex":"s-peer-cx"}}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_branch",
+                "s-multi-lead",
+                r#"{"snapshotMessages":[{"id":"b0","sessionId":"s-multi-lead","stepIndex":-1,"role":"user","content":"branch context","createdAt":"2026-12-09T11:28:00Z"}]}"#,
+            );
+            insert_kv(
+                &conn,
+                "message",
+                "s-multi-lead:0",
+                r#"{"id":"m0","sessionId":"s-multi-lead","stepIndex":0,"role":"user","content":"agy turn from hub","agentType":"antigravity"}"#,
+            );
+            insert_kv(
+                &conn,
+                "message",
+                "s-multi-lead:1",
+                r#"{"id":"m1","sessionId":"s-multi-lead","stepIndex":1,"role":"assistant","content":"opencode peer turn from hub","agentType":"opencode"}"#,
+            );
+        }
+
+        // Write a decoy transcript.jsonl on disk; multi-agent session must ignore it and use hub.db.
+        let decoy_tx_dir = paths
+            .antigravity_brain_dir
+            .join("s-multi-lead")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&decoy_tx_dir).unwrap();
+        std::fs::write(
+            decoy_tx_dir.join("transcript.jsonl"),
+            r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>decoy transcript</USER_REQUEST>"}"#,
+        )
+        .unwrap();
+
+        let snapshot = load_workspace_snapshot(&paths, now_ms).unwrap();
+        assert_eq!(snapshot.sessions.len(), 2);
+
+        let lead = snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "s-multi-lead")
+            .unwrap();
+        assert!(lead.is_multi_agent);
+        assert_eq!(lead.agent_type, AgentType::OpenCode);
+        assert_eq!(lead.model, "claude-sonnet-4");
+
+        let fallback = snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "s-fallback-model")
+            .unwrap();
+        assert!(fallback.is_multi_agent);
+        assert_eq!(fallback.agent_type, AgentType::Codex);
+        assert_eq!(fallback.model, "gpt-5-codex");
+
+        let msgs = load_session_messages(&paths, lead).unwrap();
+        let contents: Vec<&str> = msgs.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec![
+                "branch context",
+                "agy turn from hub",
+                "opencode peer turn from hub",
+            ]
+        );
+        assert!(msgs[0].is_branch_context);
+
+        // Even if a multi-agent session still has activeAgent == antigravity, is_multi_agent keeps it on hub.db.
+        let mut agy_multi = lead.clone();
+        agy_multi.agent_type = AgentType::Antigravity;
+        let agy_multi_msgs = load_session_messages(&paths, &agy_multi).unwrap();
+        assert_eq!(agy_multi_msgs.len(), 3);
     }
 }

@@ -75,6 +75,22 @@ impl AgentType {
             Self::Other(raw) => raw.as_str(),
         }
     }
+    /// Parses a trimmed non-empty agent identifier, returning `None` when blank.
+    pub fn from_non_empty_str(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(match trimmed.to_ascii_lowercase().as_str() {
+            "antigravity" => Self::Antigravity,
+            "opencode" => Self::OpenCode,
+            "codex" => Self::Codex,
+            "cline" => Self::Cline,
+            "cursor" => Self::Cursor,
+            "devin" => Self::Devin,
+            _ => Self::Other(trimmed.to_string()),
+        })
+    }
 }
 
 impl Serialize for AgentType {
@@ -88,19 +104,7 @@ impl<'de> Deserialize<'de> for AgentType {
         let Some(raw) = Option::<String>::deserialize(deserializer)? else {
             return Ok(Self::Antigravity);
         };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Ok(Self::Antigravity);
-        }
-        Ok(match trimmed.to_ascii_lowercase().as_str() {
-            "antigravity" => Self::Antigravity,
-            "opencode" => Self::OpenCode,
-            "codex" => Self::Codex,
-            "cline" => Self::Cline,
-            "cursor" => Self::Cursor,
-            "devin" => Self::Devin,
-            _ => Self::Other(trimmed.to_string()),
-        })
+        Ok(Self::from_non_empty_str(&raw).unwrap_or(Self::Antigravity))
     }
 }
 
@@ -277,6 +281,8 @@ pub struct Session {
     pub lifecycle_state: SessionLifecycleState,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub model: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub is_multi_agent: bool,
     #[serde(
         rename = "lastCompletedAt",
         alias = "lastCompletedAtMs",
@@ -525,6 +531,15 @@ mod tests {
         assert_eq!(sess.agent_type, AgentType::Cursor);
         assert_eq!(sess.status, SessionStatus::Idle);
         assert_eq!(sess.lifecycle_state, SessionLifecycleState::Active);
+        assert!(!sess.is_multi_agent);
+
+        let multi_sess: Session =
+            serde_json::from_str(r#"{"id":"s-m","isMultiAgent":true}"#).unwrap();
+        assert!(multi_sess.is_multi_agent);
+
+        let null_multi: Session =
+            serde_json::from_str(r#"{"id":"s-n","isMultiAgent":null}"#).unwrap();
+        assert!(!null_multi.is_multi_agent);
 
         let raw_msg = r#"{
             "id":"m1","sessionId":"s1","stepIndex":3,"role":"user","content":"hi",
