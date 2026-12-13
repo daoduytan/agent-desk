@@ -7,7 +7,8 @@ use serde::de::Deserializer;
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::models::{
-    ChatMessage, CoreError, Project, Session, SessionGroup, SessionLabel, SessionLifecycleState,
+    AgentType, ChatMessage, CoreError, Project, Session, SessionGroup, SessionLabel,
+    SessionLifecycleState,
 };
 use crate::time_parse::{epoch_float_to_millis, epoch_int_to_millis, parse_flexible_timestamp_ms};
 
@@ -38,6 +39,15 @@ pub struct SessionProjectOverride {
     pub project_name: String,
 }
 
+/// Hydrated active agent, model, and multi-agent status from `session_agent_meta`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionAgentMetaOverlay {
+    pub active_agent: Option<AgentType>,
+    pub model: String,
+    pub model_by_agent: HashMap<String, String>,
+    pub is_multi_agent: bool,
+}
+
 /// Raw collections and metadata loaded read-only from `hub.db`.
 #[derive(Debug, Clone, Default)]
 pub struct HubData {
@@ -57,6 +67,7 @@ pub struct HubData {
     pub deleted_sessions: HashSet<String>,
     pub multi_agent_sessions: HashSet<String>,
     pub peer_owner: HashMap<String, String>,
+    pub session_agent_meta: HashMap<String, SessionAgentMetaOverlay>,
     pub warnings: Vec<String>,
 }
 
@@ -100,6 +111,22 @@ pub fn read_hub_data(db_path: &Path) -> Result<HubData, CoreError> {
     }
 
     Ok(data)
+}
+
+/// Lazily loads and sorts `session_branch` snapshot messages for a single `session_id`.
+pub fn load_hub_branch_snapshots(
+    db_path: &Path,
+    session_id: &str,
+) -> Result<Vec<ChatMessage>, CoreError> {
+    let sid = session_id.trim();
+    if !db_path.exists() || sid.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let conn = open_sqlite_readonly(db_path)?;
+    let mut snapshots = load_branch_snapshot_messages(&conn, sid)?;
+    snapshots.sort_by(compare_messages);
+    Ok(snapshots)
 }
 
 /// Lazily loads branch snapshot and live chat messages for a single `session_id` from `hub.db`.
@@ -169,6 +196,13 @@ fn load_live_messages(
     let mut out = Vec::new();
     while let Some(row) = rows.next().map_err(sqlite_err)? {
         let row_id: String = row.get(0).map_err(sqlite_err)?;
+        // SQLite LIKE is ASCII case-insensitive by default, so enforce exact `session_id:` prefix.
+        if !row_id
+            .strip_prefix(session_id)
+            .is_some_and(|rest| rest.starts_with(':'))
+        {
+            continue;
+        }
         let payload: String = row.get(1).map_err(sqlite_err)?;
         let Ok(msg) = serde_json::from_str::<ChatMessage>(&payload) else {
             continue;
@@ -354,7 +388,8 @@ fn apply_hub_record(data: &mut HubData, bucket: &str, id: &str, payload: &str) {
             let Some(peers) = extract_peer_sessions(data, id, rec.peer_sessions) else {
                 return;
             };
-            if !peers.is_empty() {
+            let is_multi_agent = !peers.is_empty();
+            if is_multi_agent {
                 data.multi_agent_sessions.insert(trimmed_id.to_string());
                 for peer_id in peers {
                     if peer_id != trimmed_id {
@@ -362,6 +397,14 @@ fn apply_hub_record(data: &mut HubData, bucket: &str, id: &str, payload: &str) {
                     }
                 }
             }
+            let overlay = SessionAgentMetaOverlay {
+                active_agent: AgentType::from_non_empty_str(&rec.active_agent),
+                model: rec.model.trim().to_string(),
+                model_by_agent: normalize_model_by_agent(rec.model_by_agent),
+                is_multi_agent,
+            };
+            data.session_agent_meta
+                .insert(trimmed_id.to_string(), overlay);
         }
         _ => {}
     }
@@ -382,6 +425,24 @@ fn parse_payload<T: DeserializeOwned>(
             None
         }
     }
+}
+
+fn normalize_model_by_agent(raw: HashMap<String, Option<String>>) -> HashMap<String, String> {
+    let mut out = HashMap::with_capacity(raw.len());
+    for (agent_key, model_opt) in raw {
+        let Some(agent) = AgentType::from_non_empty_str(&agent_key) else {
+            continue;
+        };
+        let Some(model_raw) = model_opt else {
+            continue;
+        };
+        let model_trimmed = model_raw.trim();
+        if model_trimmed.is_empty() {
+            continue;
+        }
+        out.insert(agent.as_str().to_string(), model_trimmed.to_string());
+    }
+    out
 }
 
 fn extract_peer_sessions(
@@ -624,6 +685,12 @@ struct SessionCompletedAtPayload {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct SessionAgentMetaPayload {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    active_agent: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    model: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    model_by_agent: HashMap<String, Option<String>>,
     peer_sessions: Option<serde_json::Value>,
 }
 
@@ -722,6 +789,7 @@ mod tests {
         assert!(data.deleted_sessions.is_empty());
         assert!(data.multi_agent_sessions.is_empty());
         assert!(data.peer_owner.is_empty());
+        assert!(data.session_agent_meta.is_empty());
         assert_eq!(data.warnings.len(), 1);
     }
 
@@ -1075,5 +1143,149 @@ mod tests {
         let ro = open_sqlite_readonly(db.path()).unwrap();
         let write_res = ro.execute("DELETE FROM kv_records", []);
         assert!(write_res.is_err());
+    }
+
+    #[test]
+    fn load_hub_messages_filters_session_id_prefix_case_sensitively() {
+        let db = TempDb::new("case-prefix");
+        let conn = db.create_kv_db();
+
+        insert_kv(
+            &conn,
+            "message",
+            "ses_Ab1:0",
+            r#"{"id":"m_upper","sessionId":"ses_Ab1","stepIndex":0,"role":"user","content":"exact case match"}"#,
+        );
+        insert_kv(
+            &conn,
+            "message",
+            "ses_ab1:0",
+            r#"{"id":"m_lower","sessionId":"ses_ab1","stepIndex":0,"role":"user","content":"wrong case leak"}"#,
+        );
+        insert_kv(
+            &conn,
+            "message",
+            "ses_Ab1_extra:0",
+            r#"{"id":"m_prefix","sessionId":"ses_Ab1_extra","stepIndex":0,"role":"user","content":"prefix without colon"}"#,
+        );
+        drop(conn);
+
+        let msgs = load_hub_messages(db.path(), "ses_Ab1").unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].id, "m_upper");
+        assert_eq!(msgs[0].content, "exact case match");
+    }
+
+    #[test]
+    fn session_agent_meta_parses_active_agent_model_and_model_by_agent() {
+        let db = TempDb::new("agent-meta-fields");
+        let conn = db.create_kv_db();
+
+        insert_kv(
+            &conn,
+            "session_agent_meta",
+            "s_full",
+            r#"{
+                "activeAgent":" OpenCode ",
+                "model":" openai/gpt-5 ",
+                "modelByAgent":{"antigravity":" gemini-2.5-pro ","opencode":" claude-sonnet-4 ","codex":"   ","bad":null},
+                "peerSessions":{"opencode":"peer_1"}
+            }"#,
+        );
+        insert_kv(
+            &conn,
+            "session_agent_meta",
+            "s_single",
+            r#"{
+                "activeAgent":"   ",
+                "model":" gemini-2.5-flash ",
+                "modelByAgent":{"antigravity":" gemini-2.5-pro "}
+            }"#,
+        );
+        insert_kv(
+            &conn,
+            "session_agent_meta",
+            "s_cursor_custom",
+            r#"{
+                "activeAgent":"cursor",
+                "model":"",
+                "modelByAgent":{"cursor":"grok-4"}
+            }"#,
+        );
+        drop(conn);
+
+        let data = read_hub_data(db.path()).unwrap();
+        assert!(data.warnings.is_empty());
+
+        let full = data.session_agent_meta.get("s_full").unwrap();
+        assert_eq!(full.active_agent, Some(AgentType::OpenCode));
+        assert_eq!(full.model, "openai/gpt-5");
+        assert_eq!(
+            full.model_by_agent.get("antigravity").map(String::as_str),
+            Some("gemini-2.5-pro")
+        );
+        assert_eq!(
+            full.model_by_agent.get("opencode").map(String::as_str),
+            Some("claude-sonnet-4")
+        );
+        assert!(!full.model_by_agent.contains_key("codex"));
+        assert!(!full.model_by_agent.contains_key("bad"));
+        assert!(full.is_multi_agent);
+
+        let single = data.session_agent_meta.get("s_single").unwrap();
+        assert_eq!(single.active_agent, None);
+        assert_eq!(single.model, "gemini-2.5-flash");
+        assert_eq!(
+            single.model_by_agent.get("antigravity").map(String::as_str),
+            Some("gemini-2.5-pro")
+        );
+        assert!(!single.is_multi_agent);
+
+        let cursor_meta = data.session_agent_meta.get("s_cursor_custom").unwrap();
+        assert_eq!(cursor_meta.active_agent, Some(AgentType::Cursor));
+        assert!(cursor_meta.model.is_empty());
+        assert_eq!(
+            cursor_meta.model_by_agent.get("cursor").map(String::as_str),
+            Some("grok-4")
+        );
+        assert!(!cursor_meta.is_multi_agent);
+    }
+
+    #[test]
+    fn load_hub_branch_snapshots_returns_sorted_snapshots_only() {
+        let db = TempDb::new("branch-snapshots");
+        let conn = db.create_kv_db();
+        insert_kv(
+            &conn,
+            "session_branch",
+            "s1",
+            r#"{"snapshotMessages":[{"id":"b2","stepIndex":1,"content":"second"},{"id":"b1","stepIndex":0,"content":"first"}]}"#,
+        );
+        insert_kv(
+            &conn,
+            "message",
+            "s1:0",
+            r#"{"id":"m1","stepIndex":2,"content":"live message"}"#,
+        );
+        drop(conn);
+
+        let snaps = load_hub_branch_snapshots(db.path(), "s1").unwrap();
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(snaps[0].content, "first");
+        assert!(snaps[0].is_branch_context);
+        assert_eq!(snaps[1].content, "second");
+        assert!(snaps[1].is_branch_context);
+
+        let missing = TempDb::new("branch-missing");
+        assert!(
+            load_hub_branch_snapshots(missing.path(), "s1")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            load_hub_branch_snapshots(db.path(), "  ")
+                .unwrap()
+                .is_empty()
+        );
     }
 }

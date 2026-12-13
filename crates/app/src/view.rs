@@ -20,6 +20,7 @@ gpui::actions!(
 
 const TOOL_SUMMARY_MAX_CHARS: usize = 80;
 const THINKING_PREVIEW_MAX_CHARS: usize = 96;
+const MAX_DISPLAYED_WARNINGS: usize = 3;
 const MSG_LOAD_ERR_PREFIX: &str = "Không thể tải tin nhắn:";
 
 /// Maps a label color name (`ValidLabelColors`) to a 24-bit RGB hex color.
@@ -233,6 +234,66 @@ fn section_heading(title: &'static str) -> Div {
         .child(title)
 }
 
+fn chat_empty_state_text(load_error: Option<&str>) -> &'static str {
+    if load_error.is_some_and(|err| err.starts_with(MSG_LOAD_ERR_PREFIX)) {
+        "Không thể tải lịch sử tin nhắn."
+    } else {
+        "Phiên này chưa có tin nhắn."
+    }
+}
+
+fn format_warnings_summary(warnings: &[String]) -> Option<String> {
+    if warnings.is_empty() {
+        return None;
+    }
+    let shown = warnings.len().min(MAX_DISPLAYED_WARNINGS);
+    let joined = warnings[..shown].join(" • ");
+    let extra = warnings.len().saturating_sub(shown);
+    if extra > 0 {
+        Some(format!("{joined} (+{extra} cảnh báo khác)"))
+    } else {
+        Some(joined)
+    }
+}
+
+fn ensure_active_session_messages_in(paths: &WorkspacePaths, state: &mut WorkspaceState) {
+    // Clear any prior per-session message error before loading or switching to a cached session.
+    if state
+        .load_error
+        .as_deref()
+        .is_some_and(|err| err.starts_with(MSG_LOAD_ERR_PREFIX))
+    {
+        state.load_error = None;
+    }
+
+    let Some(session) = state.active_session().cloned() else {
+        return;
+    };
+    if state.messages_by_session.contains_key(&session.id) {
+        return;
+    }
+    match load_session_messages(paths, &session) {
+        Ok(messages) => {
+            state.set_messages(session.id, messages);
+        }
+        Err(err) => {
+            state.load_error = Some(format!("{MSG_LOAD_ERR_PREFIX} {err}"));
+        }
+    }
+}
+
+fn reload_workspace_state(paths: &WorkspacePaths, state: &mut WorkspaceState, now_ms: i64) {
+    match load_workspace_snapshot(paths, now_ms) {
+        Ok(snapshot) => {
+            state.replace_snapshot(snapshot);
+            ensure_active_session_messages_in(paths, state);
+        }
+        Err(err) => {
+            state.load_error = Some(format!("Không thể tải workspace: {err}"));
+        }
+    }
+}
+
 fn empty_state_card(message: &'static str) -> Div {
     div()
         .p(px(16.0))
@@ -280,13 +341,7 @@ impl AgentDeskView {
 
     /// Reloads the workspace snapshot from disk, refreshes active session messages, and notifies UI.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        match load_workspace_snapshot(&self.paths, now_epoch_ms()) {
-            Ok(snapshot) => self.state.replace_snapshot(snapshot),
-            Err(err) => {
-                self.state.load_error = Some(format!("Không thể tải workspace: {err}"));
-            }
-        }
-        self.ensure_active_session_messages();
+        reload_workspace_state(&self.paths, &mut self.state, now_epoch_ms());
         cx.notify();
     }
 
@@ -302,30 +357,7 @@ impl AgentDeskView {
     }
 
     fn ensure_active_session_messages(&mut self) {
-        // Clear any prior per-session message error before loading or switching to a cached session.
-        if self
-            .state
-            .load_error
-            .as_deref()
-            .is_some_and(|err| err.starts_with(MSG_LOAD_ERR_PREFIX))
-        {
-            self.state.load_error = None;
-        }
-
-        let Some(session) = self.state.active_session().cloned() else {
-            return;
-        };
-        if self.state.messages_by_session.contains_key(&session.id) {
-            return;
-        }
-        match load_session_messages(&self.paths, &session) {
-            Ok(messages) => {
-                self.state.set_messages(session.id, messages);
-            }
-            Err(err) => {
-                self.state.load_error = Some(format!("{MSG_LOAD_ERR_PREFIX} {err}"));
-            }
-        }
+        ensure_active_session_messages_in(&self.paths, &mut self.state);
     }
 
     fn update_selection_and_notify(
@@ -889,7 +921,9 @@ impl AgentDeskView {
             };
             stream_body = stream_body.child(empty_state_card(empty_text));
         } else if visible_msgs.is_empty() {
-            stream_body = stream_body.child(empty_state_card("Phiên này chưa có tin nhắn."));
+            stream_body = stream_body.child(empty_state_card(chat_empty_state_text(
+                self.state.load_error.as_deref(),
+            )));
         } else {
             if hidden_older > 0 {
                 stream_body = stream_body.child(
@@ -1035,16 +1069,23 @@ impl AgentDeskView {
     }
 
     fn render_status_banners(&self) -> Option<Div> {
-        let has_error = self.state.load_error.is_some();
-        let has_warnings = !self.state.snapshot.warnings.is_empty();
-        if !has_error && !has_warnings {
+        let error = self.state.load_error.as_deref();
+        let warnings_summary = format_warnings_summary(&self.state.snapshot.warnings);
+        if error.is_none() && warnings_summary.is_none() {
             return None;
         }
 
-        let mut strip = div().flex().flex_col().flex_shrink_0();
-        if let Some(err) = &self.state.load_error {
+        let mut strip = div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .flex_shrink_0();
+        if let Some(err) = error {
             strip = strip.child(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .px(px(16.0))
                     .py(px(8.0))
                     .border_b_1()
@@ -1055,10 +1096,11 @@ impl AgentDeskView {
                     .child(format!("Lỗi: {err}")),
             );
         }
-        if has_warnings {
-            let joined = self.state.snapshot.warnings.join(" • ");
+        if let Some(summary) = warnings_summary {
             strip = strip.child(
                 div()
+                    .w_full()
+                    .min_w(px(0.0))
                     .px(px(16.0))
                     .py(px(8.0))
                     .border_b_1()
@@ -1066,7 +1108,7 @@ impl AgentDeskView {
                     .bg(rgb(0x271c0c))
                     .text_xs()
                     .text_color(rgb(0xfcd34d))
-                    .child(format!("Cảnh báo: {joined}")),
+                    .child(format!("Cảnh báo: {summary}")),
             );
         }
         Some(strip)
@@ -1496,5 +1538,85 @@ mod tests {
                 "unexpected action namespace in {name}"
             );
         }
+    }
+
+    #[test]
+    fn chat_empty_state_text_distinguishes_message_load_errors() {
+        assert_eq!(chat_empty_state_text(None), "Phiên này chưa có tin nhắn.");
+        assert_eq!(
+            chat_empty_state_text(Some("Không thể tải workspace: SQLite error: corrupt")),
+            "Phiên này chưa có tin nhắn."
+        );
+        assert_eq!(
+            chat_empty_state_text(Some(
+                "Không thể tải tin nhắn: SQLite error: database is malformed"
+            )),
+            "Không thể tải lịch sử tin nhắn."
+        );
+    }
+
+    #[test]
+    fn format_warnings_summary_caps_at_three_warnings() {
+        assert_eq!(format_warnings_summary(&[]), None);
+        assert_eq!(
+            format_warnings_summary(&["w1".into()]),
+            Some("w1".to_string())
+        );
+        assert_eq!(
+            format_warnings_summary(&["w1".into(), "w2".into(), "w3".into()]),
+            Some("w1 • w2 • w3".to_string())
+        );
+        assert_eq!(
+            format_warnings_summary(&[
+                "w1".into(),
+                "w2".into(),
+                "w3".into(),
+                "w4".into(),
+                "w5".into(),
+            ]),
+            Some("w1 • w2 • w3 (+2 cảnh báo khác)".to_string())
+        );
+    }
+
+    #[test]
+    fn reload_workspace_state_preserves_workspace_error_when_hub_is_corrupt() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("agent-desk-view-reload-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let paths = WorkspacePaths::from_home(&dir.0);
+        std::fs::create_dir_all(paths.hub_db.parent().unwrap()).unwrap();
+
+        let mut state = WorkspaceState::new(agent_desk_core::models::WorkspaceSnapshot {
+            sessions: vec![Session {
+                id: "s1".into(),
+                agent_type: agent_desk_core::models::AgentType::Cursor,
+                title: "Session 1".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(state.selected_session_id.as_deref(), Some("s1"));
+        assert!(!state.messages_by_session.contains_key("s1"));
+
+        // Corrupt hub.db so both load_workspace_snapshot and load_hub_messages fail.
+        std::fs::write(&paths.hub_db, b"not a sqlite file").unwrap();
+
+        reload_workspace_state(&paths, &mut state, 1_796_816_200_000);
+        let err = state
+            .load_error
+            .as_deref()
+            .expect("expected workspace reload error");
+        assert!(
+            err.starts_with("Không thể tải workspace:"),
+            "expected workspace error to be preserved, got: {err}"
+        );
     }
 }
