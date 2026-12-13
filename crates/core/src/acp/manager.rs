@@ -1,0 +1,2576 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+use crate::acp::client::{
+    AcpProcess, AcpStarter, AcpTransport, DefaultAcpStarter, build_acp_args, resolve_agy_binary,
+};
+use crate::acp::wire::{
+    AcpUpdateKind, PendingPermissionInfo, build_initialize_params,
+    build_permission_cancelled_result, build_permission_selected_result,
+    build_session_cancel_params, build_session_load_params, build_session_new_params,
+    build_session_prompt_params, parse_permission_request, parse_session_update,
+};
+use crate::models::CoreError;
+
+const DEFAULT_APP_DATA_DIR: &str = "antigravity";
+const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const ACP_PROMPT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+const RPC_ERR_METHOD_NOT_FOUND: i64 = -32601;
+const RPC_ERR_INVALID_PARAMS: i64 = -32602;
+
+/// Configuration for [`AcpManager`].
+#[derive(Clone)]
+pub struct AcpConfig {
+    pub binary_path: Option<PathBuf>,
+    pub app_data_dir: String,
+    pub disable_sandbox: bool,
+    pub starter: Arc<dyn AcpStarter>,
+}
+
+impl fmt::Debug for AcpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcpConfig")
+            .field("binary_path", &self.binary_path)
+            .field("app_data_dir", &self.app_data_dir)
+            .field("disable_sandbox", &self.disable_sandbox)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AcpConfig {
+    /// Builds the default Antigravity ACP configuration, resolving `agy` from
+    /// `home_dir` (`~/.local/bin/agy`), `PATH`, and standard macOS install locations.
+    pub fn default_antigravity(home_dir: Option<&Path>) -> Self {
+        Self {
+            binary_path: resolve_agy_binary(home_dir, std::env::var_os("PATH").as_deref()),
+            app_data_dir: DEFAULT_APP_DATA_DIR.to_string(),
+            disable_sandbox: false,
+            starter: Arc::new(DefaultAcpStarter),
+        }
+    }
+}
+
+/// Asynchronous events emitted by [`AcpManager`] for UI and state synchronization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpEvent {
+    SessionCreated {
+        session_id: String,
+        workspace_path: String,
+        project_name: String,
+        prompt: String,
+    },
+    SessionCreateFailed {
+        workspace_path: String,
+        prompt: String,
+        error: String,
+    },
+    TurnStarted {
+        session_id: String,
+        prompt: String,
+    },
+    Update {
+        session_id: String,
+        kind: AcpUpdateKind,
+        text: String,
+    },
+    PermissionRequested(PendingPermissionInfo),
+    PermissionResolved {
+        perm_id: String,
+        session_id: String,
+    },
+    TurnCompleted {
+        session_id: String,
+        cancelled: bool,
+        error: Option<String>,
+    },
+    ProcessExited {
+        reason: String,
+    },
+}
+
+#[derive(Clone)]
+struct ManagedProcess {
+    seq: u64,
+    proc: Arc<AcpProcess>,
+}
+
+struct ActiveTurn {
+    turn_id: u64,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+struct PendingPermission {
+    proc_seq: u64,
+    proc: Arc<AcpProcess>,
+    req_id: Value,
+    session_id: String,
+    allow_option_id: String,
+    deny_option_id: String,
+}
+
+#[derive(Default)]
+struct ManagerState {
+    closed: bool,
+    proc: Option<ManagedProcess>,
+    initializing_proc: Option<ManagedProcess>,
+    loaded_sessions: HashSet<String>,
+    active_turns: HashMap<String, ActiveTurn>,
+    startup_cancels: HashMap<u64, Arc<AtomicBool>>,
+    pending_permissions: HashMap<String, PendingPermission>,
+    worker_handles: Vec<JoinHandle<()>>,
+}
+
+struct ManagerInner {
+    cfg: AcpConfig,
+    event_tx: mpsc::Sender<AcpEvent>,
+    // Serializes subprocess spawning and `initialize` so concurrent turns share one `agy acp` child.
+    // Lock ordering: always acquire `init_mu` before `state`; never lock `init_mu` while holding `state`.
+    init_mu: Mutex<()>,
+    shutting_down: AtomicBool,
+    next_seq: AtomicU64,
+    state: Mutex<ManagerState>,
+}
+
+/// Lifecycle, session dispatch, and permission coordinator for a lazy `agy acp` subprocess.
+pub struct AcpManager {
+    inner: Arc<ManagerInner>,
+}
+
+impl fmt::Debug for AcpManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcpManager")
+            .field(
+                "shutting_down",
+                &self.inner.shutting_down.load(Ordering::Acquire),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl AcpManager {
+    /// Creates a new [`AcpManager`] and its asynchronous [`AcpEvent`] receiver.
+    ///
+    /// The `agy acp` subprocess is spawned lazily on the first session or prompt dispatch.
+    pub fn new(cfg: AcpConfig) -> (Self, mpsc::Receiver<AcpEvent>) {
+        let (event_tx, event_rx) = mpsc::channel();
+        let inner = Arc::new(ManagerInner {
+            cfg,
+            event_tx,
+            init_mu: Mutex::new(()),
+            shutting_down: AtomicBool::new(false),
+            next_seq: AtomicU64::new(1),
+            state: Mutex::new(ManagerState::default()),
+        });
+        (Self { inner }, event_rx)
+    }
+
+    /// Validates `workspace_path` and `prompt` synchronously, then spawns a worker thread
+    /// to initialize `agy acp`, create a new session via `session/new`, and run `session/prompt`.
+    pub fn start_session(&self, workspace_path: String, prompt: String) -> Result<(), CoreError> {
+        let trimmed_ws = workspace_path.trim().to_string();
+        if trimmed_ws.is_empty() {
+            return Err(CoreError::Acp(
+                "workspace path must not be empty".to_string(),
+            ));
+        }
+        if prompt.trim().is_empty() {
+            return Err(CoreError::Acp("prompt must not be empty".to_string()));
+        }
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return Err(CoreError::Acp("acp manager closed".to_string()));
+        }
+
+        let startup_id = self.inner.next_seq.fetch_add(1, Ordering::Relaxed);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let worker_inner = Arc::clone(&self.inner);
+
+        let mut state = lock_unpoisoned(&self.inner.state);
+        if state.closed || self.inner.shutting_down.load(Ordering::Acquire) {
+            return Err(CoreError::Acp("acp manager closed".to_string()));
+        }
+        state
+            .startup_cancels
+            .insert(startup_id, Arc::clone(&cancel_flag));
+
+        let ws_for_worker = trimmed_ws;
+        let prompt_for_worker = prompt;
+        let cancel_for_worker = Arc::clone(&cancel_flag);
+        let spawn_res = spawn_worker_into_state(&mut state, "acp-start-session", move || {
+            run_start_session_worker(
+                worker_inner,
+                startup_id,
+                ws_for_worker,
+                prompt_for_worker,
+                cancel_for_worker,
+            );
+        });
+        if let Err(err) = spawn_res {
+            state.startup_cancels.remove(&startup_id);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Validates `session_id` and `prompt`, rejects concurrent active turns for the same
+    /// session, emits [`AcpEvent::TurnStarted`], and dispatches `session/load` (when needed)
+    /// followed by `session/prompt` on a background worker thread.
+    pub fn send_prompt(
+        &self,
+        session_id: String,
+        workspace_path: String,
+        prompt: String,
+    ) -> Result<(), CoreError> {
+        let sid = session_id.trim().to_string();
+        if sid.is_empty() {
+            return Err(CoreError::Acp("session_id must not be empty".to_string()));
+        }
+        if prompt.trim().is_empty() {
+            return Err(CoreError::Acp("prompt must not be empty".to_string()));
+        }
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return Err(CoreError::Acp("acp manager closed".to_string()));
+        }
+
+        let trimmed_ws = workspace_path.trim().to_string();
+        let turn_id = self.inner.next_seq.fetch_add(1, Ordering::Relaxed);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let worker_inner = Arc::clone(&self.inner);
+
+        let mut state = lock_unpoisoned(&self.inner.state);
+        if state.closed || self.inner.shutting_down.load(Ordering::Acquire) {
+            return Err(CoreError::Acp("acp manager closed".to_string()));
+        }
+        if state.active_turns.contains_key(&sid) {
+            return Err(CoreError::Acp(format!(
+                "session `{sid}` already has an active turn"
+            )));
+        }
+
+        state.active_turns.insert(
+            sid.clone(),
+            ActiveTurn {
+                turn_id,
+                cancel_flag: Arc::clone(&cancel_flag),
+            },
+        );
+        // Emit TurnStarted before spawning the worker so it always precedes TurnCompleted.
+        let _ = self.inner.event_tx.send(AcpEvent::TurnStarted {
+            session_id: sid.clone(),
+            prompt: prompt.clone(),
+        });
+
+        let sid_for_worker = sid.clone();
+        let cancel_for_worker = Arc::clone(&cancel_flag);
+        let spawn_res = spawn_worker_into_state(&mut state, "acp-send-prompt", move || {
+            run_send_prompt_worker(
+                worker_inner,
+                sid_for_worker,
+                trimmed_ws,
+                prompt,
+                turn_id,
+                cancel_for_worker,
+            );
+        });
+        if let Err(err) = spawn_res {
+            state.active_turns.remove(&sid);
+            drop(state);
+            let _ = self.inner.event_tx.send(AcpEvent::TurnCompleted {
+                session_id: sid,
+                cancelled: false,
+                error: Some(err.to_string()),
+            });
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Cancels an active turn for `session_id`, sends a `session/cancel` notification if the
+    /// subprocess is alive, and cancels all pending permission requests for that session.
+    pub fn cancel_session(&self, session_id: &str) -> Result<(), CoreError> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Err(CoreError::Acp("session_id must not be empty".to_string()));
+        }
+
+        let (proc, to_cancel) = {
+            let mut state = lock_unpoisoned(&self.inner.state);
+            if state.closed || self.inner.shutting_down.load(Ordering::Acquire) {
+                return Err(CoreError::Acp("acp manager closed".to_string()));
+            }
+            if let Some(turn) = state.active_turns.get(sid) {
+                turn.cancel_flag.store(true, Ordering::Release);
+            }
+            let proc = state.proc.as_ref().map(|mp| Arc::clone(&mp.proc));
+            let to_cancel = drain_session_permissions(&mut state, sid);
+            (proc, to_cancel)
+        };
+
+        cancel_and_emit_permissions(&self.inner, to_cancel);
+        if let Some(proc) = proc
+            && !proc.is_closed()
+        {
+            let _ = proc.notify("session/cancel", build_session_cancel_params(sid));
+        }
+        Ok(())
+    }
+
+    /// Responds to a pending `session/request_permission` prompt and emits [`AcpEvent::PermissionResolved`].
+    pub fn decide_permission(&self, perm_id: &str, allow: bool) -> Result<(), CoreError> {
+        let pid = perm_id.trim();
+        if pid.is_empty() {
+            return Err(CoreError::Acp(
+                "permission id must not be empty".to_string(),
+            ));
+        }
+
+        let perm = {
+            let mut state = lock_unpoisoned(&self.inner.state);
+            if state.closed || self.inner.shutting_down.load(Ordering::Acquire) {
+                return Err(CoreError::Acp("acp manager closed".to_string()));
+            }
+            state.pending_permissions.remove(pid).ok_or_else(|| {
+                CoreError::Acp(format!(
+                    "acp permission `{pid}` not found or already resolved"
+                ))
+            })?
+        };
+
+        let chosen_option = if allow {
+            perm.allow_option_id.trim()
+        } else {
+            perm.deny_option_id.trim()
+        };
+        let payload = if chosen_option.is_empty() {
+            build_permission_cancelled_result()
+        } else {
+            build_permission_selected_result(chosen_option)
+        };
+
+        let write_res = perm.proc.respond_result(perm.req_id, payload);
+        let _ = self.inner.event_tx.send(AcpEvent::PermissionResolved {
+            perm_id: pid.to_string(),
+            session_id: perm.session_id,
+        });
+        write_res
+    }
+
+    /// Idempotently cancels all active turns and pending permissions, terminates the `agy acp`
+    /// subprocess, and joins background worker threads cleanly.
+    pub fn shutdown(&self) {
+        if self.inner.shutting_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        let (proc, init_proc, pending_perms, workers) = {
+            let mut state = lock_unpoisoned(&self.inner.state);
+            state.closed = true;
+            for flag in state.startup_cancels.values() {
+                flag.store(true, Ordering::Release);
+            }
+            for turn in state.active_turns.values() {
+                turn.cancel_flag.store(true, Ordering::Release);
+            }
+            state.loaded_sessions.clear();
+            let proc = state.proc.take().map(|mp| mp.proc);
+            let init_proc = state.initializing_proc.take().map(|mp| mp.proc);
+            let pending_perms: Vec<(String, PendingPermission)> =
+                state.pending_permissions.drain().collect();
+            let workers = std::mem::take(&mut state.worker_handles);
+            (proc, init_proc, pending_perms, workers)
+        };
+
+        // Respond to pending permissions before closing `AcpProcess` so stdin is still open.
+        cancel_and_emit_permissions(&self.inner, pending_perms);
+
+        if let Some(p) = init_proc {
+            p.close();
+        }
+        if let Some(p) = proc {
+            p.close();
+        }
+
+        let current_tid = thread::current().id();
+        for handle in workers {
+            if handle.thread().id() != current_tid {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Drop for AcpManager {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn spawn_worker_into_state(
+    state: &mut ManagerState,
+    name: &str,
+    f: impl FnOnce() + Send + 'static,
+) -> Result<(), CoreError> {
+    state.worker_handles.retain(|h| !h.is_finished());
+    let handle = thread::Builder::new()
+        .name(name.to_string())
+        .spawn(f)
+        .map_err(|err| CoreError::Acp(format!("failed to spawn `{name}` worker: {err}")))?;
+    state.worker_handles.push(handle);
+    Ok(())
+}
+
+fn run_start_session_worker(
+    inner: Arc<ManagerInner>,
+    startup_id: u64,
+    workspace_path: String,
+    prompt: String,
+    cancel_flag: Arc<AtomicBool>,
+) {
+    let created = create_session_and_register(&inner, startup_id, &workspace_path, &cancel_flag);
+    let (managed, session_id, turn_id) = match created {
+        Ok(tuple) => tuple,
+        Err(err) => {
+            {
+                let mut state = lock_unpoisoned(&inner.state);
+                state.startup_cancels.remove(&startup_id);
+            }
+            if !inner.shutting_down.load(Ordering::Acquire) {
+                let _ = inner.event_tx.send(AcpEvent::SessionCreateFailed {
+                    workspace_path,
+                    prompt,
+                    error: err.to_string(),
+                });
+            }
+            return;
+        }
+    };
+
+    let project_name = project_name_from_workspace(&workspace_path);
+    let _ = inner.event_tx.send(AcpEvent::SessionCreated {
+        session_id: session_id.clone(),
+        workspace_path,
+        project_name,
+        prompt: prompt.clone(),
+    });
+
+    execute_prompt_turn(
+        &inner,
+        &managed.proc,
+        session_id,
+        prompt,
+        turn_id,
+        cancel_flag,
+    );
+}
+
+fn create_session_and_register(
+    inner: &Arc<ManagerInner>,
+    startup_id: u64,
+    workspace_path: &str,
+    cancel_flag: &Arc<AtomicBool>,
+) -> Result<(ManagedProcess, String, u64), CoreError> {
+    let managed = ensure_process(inner, cancel_flag)?;
+    let new_res = managed.proc.call_with_cancel(
+        "session/new",
+        build_session_new_params(workspace_path),
+        cancel_flag,
+        ACP_HANDSHAKE_TIMEOUT,
+    )?;
+
+    let session_id = new_res
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            CoreError::Acp(format!(
+                "acp session/new returned invalid sessionId: {new_res}"
+            ))
+        })?
+        .to_string();
+
+    let turn_id = inner.next_seq.fetch_add(1, Ordering::Relaxed);
+    let mut state = lock_unpoisoned(&inner.state);
+    state.startup_cancels.remove(&startup_id);
+
+    if state.closed || inner.shutting_down.load(Ordering::Acquire) {
+        return Err(CoreError::Acp("acp manager closed".to_string()));
+    }
+    if cancel_flag.load(Ordering::Acquire) {
+        return Err(CoreError::Acp("acp session creation cancelled".to_string()));
+    }
+    if managed.proc.is_closed() || state.proc.as_ref().is_none_or(|p| p.seq != managed.seq) {
+        return Err(CoreError::Acp(
+            "acp subprocess exited during session/new".to_string(),
+        ));
+    }
+    if state.active_turns.contains_key(&session_id) {
+        return Err(CoreError::Acp(format!(
+            "session `{session_id}` already has an active turn"
+        )));
+    }
+
+    // Register the active turn BEFORE emitting SessionCreated so an immediate
+    // cancel_session(&session_id) triggered by SessionCreated finds `cancel_flag`.
+    state.loaded_sessions.insert(session_id.clone());
+    state.active_turns.insert(
+        session_id.clone(),
+        ActiveTurn {
+            turn_id,
+            cancel_flag: Arc::clone(cancel_flag),
+        },
+    );
+    Ok((managed, session_id, turn_id))
+}
+
+fn run_send_prompt_worker(
+    inner: Arc<ManagerInner>,
+    session_id: String,
+    workspace_path: String,
+    prompt: String,
+    turn_id: u64,
+    cancel_flag: Arc<AtomicBool>,
+) {
+    let managed =
+        match prepare_session_for_prompt(&inner, &session_id, &workspace_path, &cancel_flag) {
+            Ok(mp) => mp,
+            Err(err) => {
+                let (cancelled, error) = if cancel_flag.load(Ordering::Acquire) {
+                    (true, None)
+                } else {
+                    (false, Some(err.to_string()))
+                };
+                finish_turn(&inner, &session_id, turn_id, cancelled, error);
+                return;
+            }
+        };
+
+    execute_prompt_turn(
+        &inner,
+        &managed.proc,
+        session_id,
+        prompt,
+        turn_id,
+        cancel_flag,
+    );
+}
+
+fn prepare_session_for_prompt(
+    inner: &Arc<ManagerInner>,
+    session_id: &str,
+    workspace_path: &str,
+    cancel_flag: &AtomicBool,
+) -> Result<ManagedProcess, CoreError> {
+    let managed = ensure_process(inner, cancel_flag)?;
+    let already_loaded = {
+        let state = lock_unpoisoned(&inner.state);
+        if state.closed || inner.shutting_down.load(Ordering::Acquire) {
+            return Err(CoreError::Acp("acp manager closed".to_string()));
+        }
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(CoreError::Acp("acp turn cancelled".to_string()));
+        }
+        state.loaded_sessions.contains(session_id)
+    };
+
+    if !already_loaded {
+        managed
+            .proc
+            .call_with_cancel(
+                "session/load",
+                build_session_load_params(session_id, workspace_path),
+                cancel_flag,
+                ACP_HANDSHAKE_TIMEOUT,
+            )
+            .map_err(|err| CoreError::Acp(format!("acp session/load: {err}")))?;
+
+        let mut state = lock_unpoisoned(&inner.state);
+        if state.closed || inner.shutting_down.load(Ordering::Acquire) {
+            return Err(CoreError::Acp("acp manager closed".to_string()));
+        }
+        if managed.proc.is_closed() || state.proc.as_ref().is_none_or(|p| p.seq != managed.seq) {
+            return Err(CoreError::Acp(
+                "acp subprocess exited during session/load".to_string(),
+            ));
+        }
+        state.loaded_sessions.insert(session_id.to_string());
+    }
+
+    Ok(managed)
+}
+
+fn execute_prompt_turn(
+    inner: &Arc<ManagerInner>,
+    proc: &Arc<AcpProcess>,
+    session_id: String,
+    prompt: String,
+    turn_id: u64,
+    cancel_flag: Arc<AtomicBool>,
+) {
+    let prompt_res = if cancel_flag.load(Ordering::Acquire) {
+        Err(CoreError::Acp("acp `session/prompt` cancelled".to_string()))
+    } else {
+        proc.call_with_cancel(
+            "session/prompt",
+            build_session_prompt_params(&session_id, &prompt),
+            &cancel_flag,
+            ACP_PROMPT_TIMEOUT,
+        )
+    };
+
+    let (cancelled, error) = if cancel_flag.load(Ordering::Acquire) {
+        (true, None)
+    } else {
+        match prompt_res {
+            Ok(_) => (false, None),
+            Err(err) => (false, Some(err.to_string())),
+        }
+    };
+
+    finish_turn(inner, &session_id, turn_id, cancelled, error);
+}
+
+fn finish_turn(
+    inner: &Arc<ManagerInner>,
+    session_id: &str,
+    turn_id: u64,
+    cancelled: bool,
+    error: Option<String>,
+) {
+    let remaining_perms = {
+        let mut state = lock_unpoisoned(&inner.state);
+        if state
+            .active_turns
+            .get(session_id)
+            .is_some_and(|t| t.turn_id == turn_id)
+        {
+            state.active_turns.remove(session_id);
+        }
+        drain_session_permissions(&mut state, session_id)
+    };
+
+    cancel_and_emit_permissions(inner, remaining_perms);
+    let _ = inner.event_tx.send(AcpEvent::TurnCompleted {
+        session_id: session_id.to_string(),
+        cancelled,
+        error,
+    });
+}
+
+fn ensure_process(
+    inner: &Arc<ManagerInner>,
+    cancel_flag: &AtomicBool,
+) -> Result<ManagedProcess, CoreError> {
+    if inner.shutting_down.load(Ordering::Acquire) {
+        return Err(CoreError::Acp("acp manager closed".to_string()));
+    }
+    if cancel_flag.load(Ordering::Acquire) {
+        return Err(CoreError::Acp("acp startup cancelled".to_string()));
+    }
+
+    {
+        let state = lock_unpoisoned(&inner.state);
+        if state.closed || inner.shutting_down.load(Ordering::Acquire) {
+            return Err(CoreError::Acp("acp manager closed".to_string()));
+        }
+        if let Some(mp) = &state.proc
+            && !mp.proc.is_closed()
+        {
+            return Ok(mp.clone());
+        }
+    }
+
+    let _init_guard = lock_unpoisoned(&inner.init_mu);
+
+    {
+        let state = lock_unpoisoned(&inner.state);
+        if state.closed || inner.shutting_down.load(Ordering::Acquire) {
+            return Err(CoreError::Acp("acp manager closed".to_string()));
+        }
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(CoreError::Acp("acp startup cancelled".to_string()));
+        }
+        if let Some(mp) = &state.proc
+            && !mp.proc.is_closed()
+        {
+            return Ok(mp.clone());
+        }
+    }
+
+    let binary = resolve_binary_str(inner.cfg.binary_path.as_deref())?;
+    let args = build_acp_args(&inner.cfg.app_data_dir, inner.cfg.disable_sandbox);
+    let transport = inner.cfg.starter.start(&binary, &args)?;
+    let proc_seq = inner.next_seq.fetch_add(1, Ordering::Relaxed);
+
+    let proc = spawn_managed_process(inner, proc_seq, transport);
+
+    {
+        let mut state = lock_unpoisoned(&inner.state);
+        if state.closed || inner.shutting_down.load(Ordering::Acquire) {
+            drop(state);
+            proc.close();
+            return Err(CoreError::Acp("acp manager closed".to_string()));
+        }
+        state.initializing_proc = Some(ManagedProcess {
+            seq: proc_seq,
+            proc: Arc::clone(&proc),
+        });
+    }
+
+    let init_res = proc.call_with_cancel(
+        "initialize",
+        build_initialize_params(),
+        cancel_flag,
+        ACP_HANDSHAKE_TIMEOUT,
+    );
+
+    let mut close_after_unlock = false;
+    let outcome = {
+        let mut state = lock_unpoisoned(&inner.state);
+        if state
+            .initializing_proc
+            .as_ref()
+            .is_some_and(|p| p.seq == proc_seq)
+        {
+            state.initializing_proc = None;
+        }
+
+        if let Err(err) = init_res {
+            close_after_unlock = true;
+            Err(CoreError::Acp(format!("acp initialize: {err}")))
+        } else if state.closed || inner.shutting_down.load(Ordering::Acquire) {
+            close_after_unlock = true;
+            Err(CoreError::Acp("acp manager closed".to_string()))
+        } else if proc.is_closed() {
+            close_after_unlock = true;
+            Err(CoreError::Acp(
+                "acp subprocess exited during initialize".to_string(),
+            ))
+        } else {
+            // Fresh process knows nothing about prior session/load calls.
+            state.loaded_sessions.clear();
+            let managed = ManagedProcess {
+                seq: proc_seq,
+                proc: Arc::clone(&proc),
+            };
+            state.proc = Some(managed.clone());
+            if cancel_flag.load(Ordering::Acquire) {
+                Err(CoreError::Acp("acp startup cancelled".to_string()))
+            } else {
+                Ok(managed)
+            }
+        }
+    };
+
+    if close_after_unlock {
+        proc.close();
+    }
+    outcome
+}
+
+fn spawn_managed_process(
+    inner: &Arc<ManagerInner>,
+    proc_seq: u64,
+    transport: AcpTransport,
+) -> Arc<AcpProcess> {
+    // Store Weak<AcpProcess> in the callback slot so the reader thread cannot create an Arc cycle.
+    let proc_slot: Arc<(Mutex<Option<Weak<AcpProcess>>>, Condvar)> =
+        Arc::new((Mutex::new(None), Condvar::new()));
+
+    let inner_req = Arc::downgrade(inner);
+    let slot_req = Arc::clone(&proc_slot);
+    let on_request: Arc<dyn Fn(Value, String, Value) + Send + Sync> =
+        Arc::new(move |id, method, params| {
+            let Some(mgr) = inner_req.upgrade() else {
+                return;
+            };
+            let Some(proc) = resolve_weak_proc(&slot_req) else {
+                return;
+            };
+            handle_server_request(&mgr, proc_seq, &proc, id, method, params);
+        });
+
+    let inner_notif = Arc::downgrade(inner);
+    let on_notification: Arc<dyn Fn(String, Value) + Send + Sync> =
+        Arc::new(move |method, params| {
+            let Some(mgr) = inner_notif.upgrade() else {
+                return;
+            };
+            handle_server_notification(&mgr, &method, &params);
+        });
+
+    let inner_exit = Arc::downgrade(inner);
+    let on_exit: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |reason| {
+        let Some(mgr) = inner_exit.upgrade() else {
+            return;
+        };
+        handle_process_exit(&mgr, proc_seq, reason);
+    });
+
+    let proc = Arc::new(AcpProcess::spawn(
+        transport,
+        on_request,
+        on_notification,
+        on_exit,
+    ));
+
+    let (lock, cvar) = &*proc_slot;
+    {
+        let mut guard = lock_unpoisoned(lock);
+        *guard = Some(Arc::downgrade(&proc));
+    }
+    cvar.notify_all();
+    proc
+}
+
+fn resolve_weak_proc(slot: &(Mutex<Option<Weak<AcpProcess>>>, Condvar)) -> Option<Arc<AcpProcess>> {
+    let (lock, cvar) = slot;
+    let mut guard = lock_unpoisoned(lock);
+    while guard.is_none() {
+        guard = cvar.wait(guard).unwrap_or_else(|p| p.into_inner());
+    }
+    guard.as_ref().and_then(Weak::upgrade)
+}
+
+fn handle_server_request(
+    inner: &Arc<ManagerInner>,
+    proc_seq: u64,
+    proc: &Arc<AcpProcess>,
+    id: Value,
+    method: String,
+    params: Value,
+) {
+    if method != "session/request_permission" {
+        let _ = proc.respond_error(
+            id,
+            RPC_ERR_METHOD_NOT_FOUND,
+            format!("unsupported client method `{method}`"),
+        );
+        return;
+    }
+
+    let parsed = match parse_permission_request(&params) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = proc.respond_error(id, RPC_ERR_INVALID_PARAMS, err);
+            return;
+        }
+    };
+
+    let perm_seq = inner.next_seq.fetch_add(1, Ordering::Relaxed);
+    let perm_id = if parsed.session_id.is_empty() {
+        format!("perm-acp-{perm_seq}")
+    } else {
+        format!("perm-{}-acp-{perm_seq}", parsed.session_id)
+    };
+    let created_at_ms = current_epoch_ms();
+
+    let auto_cancelled = {
+        let mut state = lock_unpoisoned(&inner.state);
+        let turn_cancelled = state
+            .active_turns
+            .get(&parsed.session_id)
+            .is_some_and(|t| t.cancel_flag.load(Ordering::Acquire));
+        if state.closed || inner.shutting_down.load(Ordering::Acquire) || turn_cancelled {
+            true
+        } else {
+            state.pending_permissions.insert(
+                perm_id.clone(),
+                PendingPermission {
+                    proc_seq,
+                    proc: Arc::clone(proc),
+                    req_id: id.clone(),
+                    session_id: parsed.session_id.clone(),
+                    allow_option_id: parsed.allow_option_id,
+                    deny_option_id: parsed.deny_option_id,
+                },
+            );
+            // Emit while still holding `state` so PermissionRequested always precedes
+            // any subsequent PermissionResolved / TurnCompleted for this request.
+            let _ = inner
+                .event_tx
+                .send(AcpEvent::PermissionRequested(PendingPermissionInfo {
+                    id: perm_id,
+                    session_id: parsed.session_id,
+                    tool_name: parsed.tool_name,
+                    summary: parsed.summary,
+                    args_json: parsed.args_json,
+                    created_at_ms,
+                }));
+            false
+        }
+    };
+
+    if auto_cancelled && !proc.is_closed() {
+        let _ = proc.respond_result(id, build_permission_cancelled_result());
+    }
+}
+
+fn handle_server_notification(inner: &Arc<ManagerInner>, method: &str, params: &Value) {
+    if method != "session/update" || inner.shutting_down.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(parsed) = parse_session_update(params) {
+        let _ = inner.event_tx.send(AcpEvent::Update {
+            session_id: parsed.session_id,
+            kind: parsed.kind,
+            text: parsed.text,
+        });
+    }
+}
+
+fn handle_process_exit(inner: &Arc<ManagerInner>, proc_seq: u64, reason: String) {
+    let orphaned_perms = {
+        let mut state = lock_unpoisoned(&inner.state);
+        if state.proc.as_ref().is_some_and(|p| p.seq == proc_seq) {
+            state.proc = None;
+            state.loaded_sessions.clear();
+        }
+        if state
+            .initializing_proc
+            .as_ref()
+            .is_some_and(|p| p.seq == proc_seq)
+        {
+            state.initializing_proc = None;
+        }
+        drain_matching_permissions(&mut state, |p| p.proc_seq == proc_seq)
+    };
+
+    for (perm_id, perm) in orphaned_perms {
+        let _ = inner.event_tx.send(AcpEvent::PermissionResolved {
+            perm_id,
+            session_id: perm.session_id,
+        });
+    }
+    let _ = inner.event_tx.send(AcpEvent::ProcessExited { reason });
+}
+
+fn drain_session_permissions(
+    state: &mut ManagerState,
+    session_id: &str,
+) -> Vec<(String, PendingPermission)> {
+    drain_matching_permissions(state, |p| p.session_id == session_id)
+}
+
+fn drain_matching_permissions<F>(
+    state: &mut ManagerState,
+    mut pred: F,
+) -> Vec<(String, PendingPermission)>
+where
+    F: FnMut(&PendingPermission) -> bool,
+{
+    let matching_ids: Vec<String> = state
+        .pending_permissions
+        .iter()
+        .filter(|&(_, perm)| pred(perm))
+        .map(|(pid, _)| pid.clone())
+        .collect();
+    let mut drained = Vec::with_capacity(matching_ids.len());
+    for pid in matching_ids {
+        if let Some(perm) = state.pending_permissions.remove(&pid) {
+            drained.push((pid, perm));
+        }
+    }
+    drained
+}
+
+fn cancel_and_emit_permissions(inner: &Arc<ManagerInner>, perms: Vec<(String, PendingPermission)>) {
+    for (perm_id, perm) in perms {
+        if !perm.proc.is_closed() {
+            let _ = perm
+                .proc
+                .respond_result(perm.req_id, build_permission_cancelled_result());
+        }
+        let _ = inner.event_tx.send(AcpEvent::PermissionResolved {
+            perm_id,
+            session_id: perm.session_id,
+        });
+    }
+}
+
+fn resolve_binary_str(binary_path: Option<&Path>) -> Result<String, CoreError> {
+    let Some(path) = binary_path else {
+        return Err(CoreError::Acp(
+            "`agy` binary not found in ~/.local/bin, PATH, /opt/homebrew/bin, or /usr/local/bin"
+                .to_string(),
+        ));
+    };
+    let text = path.to_string_lossy();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Acp(
+            "`agy` binary path must not be empty".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn project_name_from_workspace(workspace_path: &str) -> String {
+    let trimmed = workspace_path.trim();
+    if trimmed.is_empty() {
+        return "workspace".to_string();
+    }
+    let stripped = trimmed.trim_end_matches('/');
+    if stripped.is_empty() {
+        return "/".to_string();
+    }
+    Path::new(stripped)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(stripped)
+        .to_string()
+}
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::io::{self, BufRead, BufReader, Read, Write};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::acp::client::{AcpStarter, AcpTransport};
+    use crate::acp::wire::AcpUpdateKind;
+    use crate::models::CoreError;
+
+    struct MemPipeState {
+        buf: VecDeque<u8>,
+        closed: bool,
+    }
+
+    #[derive(Clone)]
+    struct MemPipeControl {
+        shared: Arc<(Mutex<MemPipeState>, Condvar)>,
+    }
+
+    impl MemPipeControl {
+        fn force_close(&self) {
+            let (lock, cvar) = &*self.shared;
+            let mut state = lock.lock().expect("mempipe lock");
+            state.closed = true;
+            cvar.notify_all();
+        }
+    }
+
+    struct MemPipeReader {
+        shared: Arc<(Mutex<MemPipeState>, Condvar)>,
+    }
+
+    impl Read for MemPipeReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if out.is_empty() {
+                return Ok(0);
+            }
+            let (lock, cvar) = &*self.shared;
+            let mut state = lock.lock().expect("mempipe lock");
+            while state.buf.is_empty() && !state.closed {
+                state = cvar.wait(state).expect("mempipe wait");
+            }
+            if state.buf.is_empty() {
+                return Ok(0);
+            }
+            let count = out.len().min(state.buf.len());
+            for byte in out.iter_mut().take(count) {
+                *byte = state.buf.pop_front().expect("checked non-empty");
+            }
+            Ok(count)
+        }
+    }
+
+    struct MemPipeWriter {
+        shared: Arc<(Mutex<MemPipeState>, Condvar)>,
+    }
+
+    impl Write for MemPipeWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let (lock, cvar) = &*self.shared;
+            let mut state = lock.lock().expect("mempipe lock");
+            if state.closed {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"));
+            }
+            state.buf.extend(data);
+            cvar.notify_all();
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for MemPipeWriter {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.shared;
+            let mut state = lock.lock().expect("mempipe lock");
+            state.closed = true;
+            cvar.notify_all();
+        }
+    }
+
+    fn mem_pipe() -> (MemPipeReader, MemPipeWriter, MemPipeControl) {
+        let shared = Arc::new((
+            Mutex::new(MemPipeState {
+                buf: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        (
+            MemPipeReader {
+                shared: Arc::clone(&shared),
+            },
+            MemPipeWriter {
+                shared: Arc::clone(&shared),
+            },
+            MemPipeControl { shared },
+        )
+    }
+
+    fn write_json_line(writer: &mut impl Write, val: &Value) {
+        let mut raw = serde_json::to_vec(val).expect("serialize test json");
+        raw.push(b'\n');
+        let _ = writer.write_all(&raw);
+        let _ = writer.flush();
+    }
+
+    fn read_json_line(reader: &mut BufReader<MemPipeReader>) -> Option<Value> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => return None,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    return serde_json::from_str(trimmed).ok();
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    type ServerHandler = Box<dyn Fn(usize, BufReader<MemPipeReader>, MemPipeWriter) + Send + Sync>;
+
+    struct ScriptedAcpStarter {
+        starts: AtomicUsize,
+        shutdowns: Arc<AtomicUsize>,
+        recorded_invocations: Mutex<Vec<(String, Vec<String>)>>,
+        server_threads: Mutex<Vec<thread::JoinHandle<()>>>,
+        handler: Arc<dyn Fn(usize) -> Result<ServerHandler, CoreError> + Send + Sync>,
+    }
+
+    impl ScriptedAcpStarter {
+        fn new(
+            handler: impl Fn(usize) -> Result<ServerHandler, CoreError> + Send + Sync + 'static,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                starts: AtomicUsize::new(0),
+                shutdowns: Arc::new(AtomicUsize::new(0)),
+                recorded_invocations: Mutex::new(Vec::new()),
+                server_threads: Mutex::new(Vec::new()),
+                handler: Arc::new(handler),
+            })
+        }
+
+        fn start_count(&self) -> usize {
+            self.starts.load(Ordering::Acquire)
+        }
+
+        fn shutdown_count(&self) -> usize {
+            self.shutdowns.load(Ordering::Acquire)
+        }
+
+        fn invocations(&self) -> Vec<(String, Vec<String>)> {
+            self.recorded_invocations
+                .lock()
+                .expect("invocations lock")
+                .clone()
+        }
+
+        fn join_servers(&self) {
+            let handles = std::mem::take(&mut *self.server_threads.lock().expect("threads lock"));
+            for h in handles {
+                let _ = h.join();
+            }
+        }
+    }
+
+    impl AcpStarter for ScriptedAcpStarter {
+        fn start(&self, binary: &str, args: &[String]) -> Result<AcpTransport, CoreError> {
+            let idx = self.starts.fetch_add(1, Ordering::AcqRel);
+            self.recorded_invocations
+                .lock()
+                .expect("invocations lock")
+                .push((binary.to_string(), args.to_vec()));
+
+            let server_fn = (self.handler)(idx)?;
+
+            let (stdin_r, stdin_w, stdin_ctrl) = mem_pipe();
+            let (stdout_r, stdout_w, stdout_ctrl) = mem_pipe();
+
+            let handle = thread::spawn(move || {
+                server_fn(idx, BufReader::new(stdin_r), stdout_w);
+            });
+            self.server_threads
+                .lock()
+                .expect("threads lock")
+                .push(handle);
+
+            let shutdowns = Arc::clone(&self.shutdowns);
+            Ok(AcpTransport {
+                stdin: Box::new(stdin_w),
+                stdout: Box::new(stdout_r),
+                stderr: None,
+                shutdown: Box::new(move || {
+                    shutdowns.fetch_add(1, Ordering::AcqRel);
+                    stdin_ctrl.force_close();
+                    stdout_ctrl.force_close();
+                }),
+            })
+        }
+    }
+
+    fn recv_until<F>(rx: &mpsc::Receiver<AcpEvent>, timeout: Duration, mut pred: F) -> Vec<AcpEvent>
+    where
+        F: FnMut(&AcpEvent) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        let mut collected = Vec::new();
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or(Duration::ZERO);
+            if remaining.is_zero() {
+                panic!("timed out waiting for expected AcpEvent; collected: {collected:?}");
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(ev) => {
+                    let done = pred(&ev);
+                    collected.push(ev);
+                    if done {
+                        return collected;
+                    }
+                }
+                Err(err) => {
+                    panic!(
+                        "channel error waiting for AcpEvent ({err:?}); collected: {collected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock after epoch")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "agent_desk_core_acp_mgr_{label}_{}_{unique}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn default_antigravity_config_uses_expected_defaults() {
+        let temp = TempDir::new("default-cfg");
+        let bin_dir = temp.path().join(".local/bin");
+        fs::create_dir_all(&bin_dir).expect("create bin dir");
+        let agy_bin = bin_dir.join("agy");
+        fs::write(&agy_bin, b"#!/bin/sh\nexit 0\n").expect("write fake agy");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&agy_bin, fs::Permissions::from_mode(0o755))
+                .expect("set executable permission");
+        }
+
+        let cfg = AcpConfig::default_antigravity(Some(temp.path()));
+        assert_eq!(cfg.binary_path, Some(agy_bin));
+        assert_eq!(cfg.app_data_dir, "antigravity");
+        assert!(!cfg.disable_sandbox);
+    }
+
+    #[test]
+    fn start_session_initializes_creates_session_streams_updates_and_completes() {
+        let starter = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                // 1. initialize
+                let init_req = read_json_line(&mut reader).expect("initialize req");
+                assert_eq!(init_req["method"], "initialize");
+                assert_eq!(init_req["params"]["protocolVersion"], 1);
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+
+                // 2. session/new
+                let new_req = read_json_line(&mut reader).expect("session/new req");
+                assert_eq!(new_req["method"], "session/new");
+                assert_eq!(new_req["params"]["cwd"], "/ws/agent-desk/");
+                assert_eq!(new_req["params"]["mcpServers"], json!([]));
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "result": { "sessionId": "sess-1" }
+                    }),
+                );
+
+                // 3. session/prompt
+                let prompt_req = read_json_line(&mut reader).expect("session/prompt req");
+                assert_eq!(prompt_req["method"], "session/prompt");
+                assert_eq!(prompt_req["params"]["sessionId"], "sess-1");
+                assert_eq!(
+                    prompt_req["params"]["prompt"],
+                    json!([{ "type": "text", "text": "  hello world\n" }])
+                );
+
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "sess-1",
+                            "update": {
+                                "sessionUpdate": "agent_thought_chunk",
+                                "content": { "type": "text", "text": "Thinking..." }
+                            }
+                        }
+                    }),
+                );
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "sess-1",
+                            "update": {
+                                "sessionUpdate": "tool_call_update",
+                                "title": "Reading lib.rs"
+                            }
+                        }
+                    }),
+                );
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "sess-1",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "Done!" }
+                            }
+                        }
+                    }),
+                );
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt_req["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        // Synchronous validation rejects empty workspace or prompt.
+        assert!(matches!(
+            manager.start_session("   ".to_string(), "hello".to_string()),
+            Err(CoreError::Acp(_))
+        ));
+        assert!(matches!(
+            manager.start_session("/ws/agent-desk".to_string(), " \n ".to_string()),
+            Err(CoreError::Acp(_))
+        ));
+
+        manager
+            .start_session("/ws/agent-desk/".to_string(), "  hello world\n".to_string())
+            .expect("start_session should succeed");
+
+        let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+
+        assert_eq!(starter.start_count(), 1);
+        let invocations = starter.invocations();
+        assert_eq!(invocations[0].0, "/fake/agy");
+        assert_eq!(
+            invocations[0].1,
+            vec![
+                "acp",
+                "--app-data-dir",
+                "antigravity",
+                "--process-per-session",
+                "--sandbox",
+                "--stdio",
+            ]
+        );
+
+        assert_eq!(
+            events,
+            vec![
+                AcpEvent::SessionCreated {
+                    session_id: "sess-1".to_string(),
+                    workspace_path: "/ws/agent-desk/".to_string(),
+                    project_name: "agent-desk".to_string(),
+                    prompt: "  hello world\n".to_string(),
+                },
+                AcpEvent::Update {
+                    session_id: "sess-1".to_string(),
+                    kind: AcpUpdateKind::AgentThoughtChunk,
+                    text: "Thinking...".to_string(),
+                },
+                AcpEvent::Update {
+                    session_id: "sess-1".to_string(),
+                    kind: AcpUpdateKind::ToolActivity,
+                    text: "Reading lib.rs".to_string(),
+                },
+                AcpEvent::Update {
+                    session_id: "sess-1".to_string(),
+                    kind: AcpUpdateKind::AgentMessageChunk,
+                    text: "Done!".to_string(),
+                },
+                AcpEvent::TurnCompleted {
+                    session_id: "sess-1".to_string(),
+                    cancelled: false,
+                    error: None,
+                },
+            ]
+        );
+
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn start_session_emits_session_create_failed_preserving_prompt_on_error() {
+        // 1. Missing binary_path
+        let unused_starter = ScriptedAcpStarter::new(|_| unreachable!("must not start"));
+        let (mgr_missing, rx_missing) = AcpManager::new(AcpConfig {
+            binary_path: None,
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: unused_starter.clone(),
+        });
+        mgr_missing
+            .start_session("/ws/repo".to_string(), "  Keep my prompt! ".to_string())
+            .expect("valid args spawn async worker");
+        let events = recv_until(&rx_missing, Duration::from_secs(2), |ev| {
+            matches!(ev, AcpEvent::SessionCreateFailed { .. })
+        });
+        assert_eq!(unused_starter.start_count(), 0);
+        match &events[0] {
+            AcpEvent::SessionCreateFailed {
+                workspace_path,
+                prompt,
+                error,
+            } => {
+                assert_eq!(workspace_path, "/ws/repo");
+                assert_eq!(prompt, "  Keep my prompt! ");
+                assert!(!error.is_empty());
+            }
+            other => panic!("expected SessionCreateFailed, got {other:?}"),
+        }
+        mgr_missing.shutdown();
+
+        // 2. Starter returns error
+        let fail_starter = ScriptedAcpStarter::new(|_| {
+            Err(CoreError::Acp(
+                "spawn failed: permission denied".to_string(),
+            ))
+        });
+        let (mgr_spawn_err, rx_spawn_err) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: true,
+            starter: fail_starter,
+        });
+        mgr_spawn_err
+            .start_session("/ws/repo".to_string(), "prompt on starter err".to_string())
+            .expect("spawn error runs asynchronously");
+        let events = recv_until(&rx_spawn_err, Duration::from_secs(2), |ev| {
+            matches!(ev, AcpEvent::SessionCreateFailed { .. })
+        });
+        match &events[0] {
+            AcpEvent::SessionCreateFailed { prompt, error, .. } => {
+                assert_eq!(prompt, "prompt on starter err");
+                assert!(error.contains("spawn failed"));
+            }
+            other => panic!("expected SessionCreateFailed, got {other:?}"),
+        }
+        mgr_spawn_err.shutdown();
+
+        // 3. session/new RPC error
+        let rpc_err_starter = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("init");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+                let new_req = read_json_line(&mut reader).expect("session/new");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "error": { "code": -32000, "message": "workspace unavailable" }
+                    }),
+                );
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+        let (mgr_rpc_err, rx_rpc_err) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: rpc_err_starter.clone(),
+        });
+        mgr_rpc_err
+            .start_session("/ws/repo".to_string(), "prompt on rpc err".to_string())
+            .expect("session/new rpc error runs asynchronously");
+        let events = recv_until(&rx_rpc_err, Duration::from_secs(2), |ev| {
+            matches!(ev, AcpEvent::SessionCreateFailed { .. })
+        });
+        let failed = events
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::SessionCreateFailed {
+                    workspace_path,
+                    prompt,
+                    error,
+                } => Some((workspace_path, prompt, error)),
+                _ => None,
+            })
+            .expect("must emit SessionCreateFailed");
+        assert_eq!(failed.0, "/ws/repo");
+        assert_eq!(failed.1, "prompt on rpc err");
+        assert!(failed.2.contains("workspace unavailable"));
+        mgr_rpc_err.shutdown();
+        rpc_err_starter.join_servers();
+    }
+
+    #[test]
+    fn send_prompt_loads_once_rejects_concurrent_turn_and_handles_permission_approval() {
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let load_calls_srv = Arc::clone(&load_calls);
+
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let load_calls_srv = Arc::clone(&load_calls_srv);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+
+                // First turn: session/load
+                let load_req = read_json_line(&mut reader).expect("session/load");
+                assert_eq!(load_req["method"], "session/load");
+                assert_eq!(load_req["params"]["sessionId"], "sess-42");
+                assert_eq!(load_req["params"]["cwd"], "/ws/repo");
+                load_calls_srv.fetch_add(1, Ordering::AcqRel);
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": load_req["id"],
+                        "result": {}
+                    }),
+                );
+
+                // First turn: session/prompt -> send unknown method + permission request
+                let p1 = read_json_line(&mut reader).expect("prompt 1");
+                assert_eq!(p1["method"], "session/prompt");
+
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 700,
+                        "method": "unknown/callback",
+                        "params": {}
+                    }),
+                );
+                let unk_resp = read_json_line(&mut reader).expect("unknown error resp");
+                assert_eq!(unk_resp["id"], 700);
+                assert_eq!(unk_resp["error"]["code"], -32601);
+
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 701,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sess-42",
+                            "toolCall": {
+                                "toolCallId": "tc-1",
+                                "kind": "run_command",
+                                "title": "",
+                                "rawInput": { "CommandLine": "cargo test" }
+                            },
+                            "options": [
+                                { "optionId": "allow-once-id", "name": "Allow once", "kind": "allow_once" },
+                                { "optionId": "reject-once-id", "name": "Reject once", "kind": "reject_once" }
+                            ]
+                        }
+                    }),
+                );
+
+                let perm_resp = read_json_line(&mut reader).expect("permission resp");
+                assert_eq!(perm_resp["id"], 701);
+                assert_eq!(
+                    perm_resp["result"],
+                    json!({
+                        "outcome": { "outcome": "selected", "optionId": "allow-once-id" }
+                    })
+                );
+
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": p1["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+
+                // Second turn: must go straight to session/prompt (NO second session/load)
+                let p2 = read_json_line(&mut reader).expect("prompt 2");
+                assert_eq!(p2["method"], "session/prompt");
+                assert_eq!(p2["params"]["sessionId"], "sess-42");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": p2["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        assert!(matches!(
+            manager.send_prompt("  ".to_string(), "/ws/repo".to_string(), "hi".to_string()),
+            Err(CoreError::Acp(_))
+        ));
+        assert!(matches!(
+            manager.send_prompt(
+                "sess-42".to_string(),
+                "/ws/repo".to_string(),
+                "  ".to_string()
+            ),
+            Err(CoreError::Acp(_))
+        ));
+
+        manager
+            .send_prompt(
+                "sess-42".to_string(),
+                "/ws/repo".to_string(),
+                "first prompt".to_string(),
+            )
+            .expect("first prompt starts");
+
+        // Concurrent turn on same session must be rejected immediately.
+        let dup_err = manager
+            .send_prompt(
+                "sess-42".to_string(),
+                "/ws/repo".to_string(),
+                "concurrent prompt".to_string(),
+            )
+            .expect_err("concurrent turn must fail");
+        assert!(matches!(dup_err, CoreError::Acp(_)));
+
+        let events_until_perm = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::PermissionRequested(_))
+        });
+        assert!(matches!(
+            &events_until_perm[0],
+            AcpEvent::TurnStarted { session_id, prompt }
+            if session_id == "sess-42" && prompt == "first prompt"
+        ));
+        let perm_info = events_until_perm
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::PermissionRequested(info) => Some(info.clone()),
+                _ => None,
+            })
+            .expect("PermissionRequested present");
+        assert_eq!(perm_info.session_id, "sess-42");
+        assert_eq!(perm_info.tool_name, "run_command");
+        assert_eq!(perm_info.summary, "cargo test");
+
+        manager
+            .decide_permission(&perm_info.id, true)
+            .expect("decide_permission should succeed");
+
+        let events_turn_1 = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(events_turn_1.contains(&AcpEvent::PermissionResolved {
+            perm_id: perm_info.id.clone(),
+            session_id: "sess-42".to_string(),
+        }));
+        assert!(events_turn_1.contains(&AcpEvent::TurnCompleted {
+            session_id: "sess-42".to_string(),
+            cancelled: false,
+            error: None,
+        }));
+
+        // Second turn reuses loaded session without session/load.
+        manager
+            .send_prompt(
+                "sess-42".to_string(),
+                "/ws/repo".to_string(),
+                "second prompt".to_string(),
+            )
+            .expect("second prompt starts");
+
+        let events_turn_2 = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert_eq!(
+            events_turn_2,
+            vec![
+                AcpEvent::TurnStarted {
+                    session_id: "sess-42".to_string(),
+                    prompt: "second prompt".to_string(),
+                },
+                AcpEvent::TurnCompleted {
+                    session_id: "sess-42".to_string(),
+                    cancelled: false,
+                    error: None,
+                },
+            ]
+        );
+        assert_eq!(starter.start_count(), 1);
+        assert_eq!(load_calls.load(Ordering::Acquire), 1);
+
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn cancel_session_cancels_pending_permission_and_completes_cancelled() {
+        let saw_perm_cancelled = Arc::new(AtomicBool::new(false));
+        let saw_session_cancel = Arc::new(AtomicBool::new(false));
+        let saw_perm_c = Arc::clone(&saw_perm_cancelled);
+        let saw_sess_c = Arc::clone(&saw_session_cancel);
+
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let saw_perm_c = Arc::clone(&saw_perm_c);
+            let saw_sess_c = Arc::clone(&saw_sess_c);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+
+                let load_req = read_json_line(&mut reader).expect("session/load");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": load_req["id"],
+                        "result": {}
+                    }),
+                );
+
+                let _prompt_req = read_json_line(&mut reader).expect("session/prompt");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 55,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sess-cancel",
+                            "toolCall": {
+                                "toolCallId": "tc-c",
+                                "kind": "run_command",
+                                "title": "rm -rf /tmp/x"
+                            },
+                            "options": [
+                                { "optionId": "allow-1", "name": "Allow", "kind": "allow_once" }
+                            ]
+                        }
+                    }),
+                );
+
+                // Expect permission cancelled response and session/cancel notification.
+                while let Some(msg) = read_json_line(&mut reader) {
+                    if msg.get("id") == Some(&json!(55))
+                        && msg["result"]["outcome"]["outcome"] == "cancelled"
+                    {
+                        saw_perm_c.store(true, Ordering::Release);
+                    }
+                    if msg.get("method") == Some(&json!("session/cancel"))
+                        && msg["params"]["sessionId"] == "sess-cancel"
+                    {
+                        saw_sess_c.store(true, Ordering::Release);
+                    }
+                    if saw_perm_c.load(Ordering::Acquire) && saw_sess_c.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        manager
+            .send_prompt(
+                "sess-cancel".to_string(),
+                "/ws/repo".to_string(),
+                "run command".to_string(),
+            )
+            .expect("send_prompt succeeds");
+
+        let pre_cancel = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::PermissionRequested(_))
+        });
+        let perm_id = pre_cancel
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::PermissionRequested(info) => Some(info.id.clone()),
+                _ => None,
+            })
+            .expect("permission requested");
+
+        manager
+            .cancel_session("sess-cancel")
+            .expect("cancel_session succeeds");
+
+        let post_cancel = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(post_cancel.contains(&AcpEvent::PermissionResolved {
+            perm_id: perm_id.clone(),
+            session_id: "sess-cancel".to_string(),
+        }));
+        assert!(post_cancel.contains(&AcpEvent::TurnCompleted {
+            session_id: "sess-cancel".to_string(),
+            cancelled: true,
+            error: None,
+        }));
+
+        // Resolving an already-cancelled permission must error.
+        assert!(matches!(
+            manager.decide_permission(&perm_id, true),
+            Err(CoreError::Acp(_))
+        ));
+
+        starter.join_servers();
+        assert!(saw_perm_cancelled.load(Ordering::Acquire));
+        assert!(saw_session_cancel.load(Ordering::Acquire));
+        manager.shutdown();
+    }
+
+    #[test]
+    fn shutdown_cleans_up_process_and_cancels_pending_permissions() {
+        let saw_perm_cancelled = Arc::new(AtomicBool::new(false));
+        let saw_perm_c = Arc::clone(&saw_perm_cancelled);
+
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let saw_perm_c = Arc::clone(&saw_perm_c);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+                let load_req = read_json_line(&mut reader).expect("session/load");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": load_req["id"],
+                        "result": {}
+                    }),
+                );
+                let _prompt_req = read_json_line(&mut reader).expect("session/prompt");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 88,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sess-shut",
+                            "toolCall": { "toolCallId": "tc-s", "title": "Write file" },
+                            "options": [
+                                { "optionId": "allow-1", "name": "Allow", "kind": "allow_once" }
+                            ]
+                        }
+                    }),
+                );
+
+                while let Some(msg) = read_json_line(&mut reader) {
+                    if msg.get("id") == Some(&json!(88))
+                        && msg["result"]["outcome"]["outcome"] == "cancelled"
+                    {
+                        saw_perm_c.store(true, Ordering::Release);
+                    }
+                }
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        manager
+            .send_prompt(
+                "sess-shut".to_string(),
+                "/ws/repo".to_string(),
+                "hang on perm".to_string(),
+            )
+            .expect("send_prompt succeeds");
+
+        let pre_shut = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::PermissionRequested(_))
+        });
+        let perm_id = pre_shut
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::PermissionRequested(info) => Some(info.id.clone()),
+                _ => None,
+            })
+            .expect("permission requested");
+
+        // Idempotent shutdown
+        manager.shutdown();
+        manager.shutdown();
+
+        let post_shut = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(post_shut.contains(&AcpEvent::PermissionResolved {
+            perm_id,
+            session_id: "sess-shut".to_string(),
+        }));
+        assert!(saw_perm_cancelled.load(Ordering::Acquire));
+        assert_eq!(starter.shutdown_count(), 1);
+
+        // Post-shutdown dispatch must fail cleanly.
+        assert!(matches!(
+            manager.start_session("/ws/repo".to_string(), "after".to_string()),
+            Err(CoreError::Acp(_))
+        ));
+        assert!(matches!(
+            manager.send_prompt("s".to_string(), "/ws/repo".to_string(), "after".to_string()),
+            Err(CoreError::Acp(_))
+        ));
+
+        starter.join_servers();
+    }
+
+    #[test]
+    fn process_restart_after_eof_clears_loaded_sessions_and_pending_permissions() {
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let load_calls_srv = Arc::clone(&load_calls);
+
+        let starter = ScriptedAcpStarter::new(move |idx| {
+            let load_calls_srv = Arc::clone(&load_calls_srv);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+
+                let load_req = read_json_line(&mut reader).expect("session/load");
+                assert_eq!(load_req["method"], "session/load");
+                load_calls_srv.fetch_add(1, Ordering::AcqRel);
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": load_req["id"],
+                        "result": {}
+                    }),
+                );
+
+                let p = read_json_line(&mut reader).expect("session/prompt");
+                if idx == 0 {
+                    // First process sends a permission request and crashes (EOF) without replying.
+                    write_json_line(
+                        &mut writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": 901,
+                            "method": "session/request_permission",
+                            "params": {
+                                "sessionId": "sess-eof",
+                                "toolCall": { "toolCallId": "tc-e", "title": "Need perm" },
+                                "options": [{ "optionId": "a", "name": "Allow", "kind": "allow_once" }]
+                            }
+                        }),
+                    );
+                    // Wait until client receives PermissionRequested? Actually dropping writer after
+                    // a tiny pause or letting test wait for PermissionRequested first?
+                    // Better: read nothing or wait until test drops / closes? Wait: if we wait for
+                    // another prompt? No, test triggers crash? Let's wait for a brief moment ONLY
+                    // after PermissionRequested is received? No, send permission AND immediately exit
+                    // OR wait for session/cancel?
+                    // To test EOF clearing pending permissions cleanly without timing flakiness,
+                    // wait on a second dummy line or send permission and exit on EOF? If we wait
+                    // for client to NOT answer, we can wait for a second message? No, if we exit
+                    // right after writing PermissionRequested, stdout_loop reads PermissionRequested
+                    // first (emitting PermissionRequested) and then reads EOF (emitting PermissionResolved
+                    // + ProcessExited)! Both events are in order in stdout!
+                    drop(writer);
+                    return;
+                }
+
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": p["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        manager
+            .send_prompt(
+                "sess-eof".to_string(),
+                "/ws/repo".to_string(),
+                "turn 1".to_string(),
+            )
+            .expect("turn 1 starts");
+
+        // Wait until both TurnCompleted and ProcessExited arrive for crashed proc 0.
+        let mut turn1_events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !(turn1_events
+            .iter()
+            .any(|e| matches!(e, AcpEvent::TurnCompleted { .. }))
+            && turn1_events
+                .iter()
+                .any(|e| matches!(e, AcpEvent::ProcessExited { .. })))
+        {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or(Duration::ZERO);
+            assert!(!rem.is_zero(), "timed out; got {turn1_events:?}");
+            turn1_events.push(rx.recv_timeout(rem).expect("event before timeout"));
+        }
+
+        let perm_id = turn1_events
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::PermissionRequested(info) => Some(info.id.clone()),
+                _ => None,
+            })
+            .expect("PermissionRequested emitted before EOF");
+        assert!(turn1_events.contains(&AcpEvent::PermissionResolved {
+            perm_id,
+            session_id: "sess-eof".to_string(),
+        }));
+        assert!(turn1_events.iter().any(|ev| matches!(
+            ev,
+            AcpEvent::TurnCompleted {
+                session_id,
+                cancelled: false,
+                error: Some(_),
+            } if session_id == "sess-eof"
+        )));
+
+        // Second turn must spawn a fresh process and re-run session/load.
+        manager
+            .send_prompt(
+                "sess-eof".to_string(),
+                "/ws/repo".to_string(),
+                "turn 2".to_string(),
+            )
+            .expect("turn 2 starts on fresh process");
+
+        let turn2_events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(turn2_events.contains(&AcpEvent::TurnCompleted {
+            session_id: "sess-eof".to_string(),
+            cancelled: false,
+            error: None,
+        }));
+        assert_eq!(starter.start_count(), 2);
+        assert_eq!(load_calls.load(Ordering::Acquire), 2);
+
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn concurrent_turns_share_single_initialized_process() {
+        let starter = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize");
+                // Slight delay on initialize to ensure both threads contend on `init_mu`.
+                thread::sleep(Duration::from_millis(30));
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+
+                while let Some(msg) = read_json_line(&mut reader) {
+                    match msg["method"].as_str() {
+                        Some("session/load") => {
+                            write_json_line(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": msg["id"],
+                                    "result": {}
+                                }),
+                            );
+                        }
+                        Some("session/prompt") => {
+                            write_json_line(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": msg["id"],
+                                    "result": { "stopReason": "end_turn" }
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        manager
+            .send_prompt("s-a".to_string(), "/ws/a".to_string(), "hi a".to_string())
+            .expect("s-a starts");
+        manager
+            .send_prompt("s-b".to_string(), "/ws/b".to_string(), "hi b".to_string())
+            .expect("s-b starts");
+
+        let mut completed = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while completed.len() < 2 {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or(Duration::ZERO);
+            assert!(!rem.is_zero(), "timed out; completed: {completed:?}");
+            if let AcpEvent::TurnCompleted {
+                session_id,
+                cancelled,
+                error,
+            } = rx.recv_timeout(rem).expect("event")
+            {
+                assert!(!cancelled);
+                assert_eq!(error, None);
+                completed.push(session_id);
+            }
+        }
+
+        assert_eq!(starter.start_count(), 1);
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn start_session_to_cancel_session_race_completes_cancelled() {
+        let starter = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+                let new_req = read_json_line(&mut reader).expect("session/new");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "result": { "sessionId": "sess-race" }
+                    }),
+                );
+                // Swallow session/prompt without replying (cancelled by client).
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        manager
+            .start_session("/ws/race".to_string(), "go".to_string())
+            .expect("start_session succeeds");
+
+        let created = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::SessionCreated { .. })
+        });
+        let session_id = created
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::SessionCreated { session_id, .. } => Some(session_id.clone()),
+                _ => None,
+            })
+            .expect("SessionCreated received");
+
+        manager
+            .cancel_session(&session_id)
+            .expect("immediate cancel_session succeeds");
+
+        let done = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert_eq!(
+            done,
+            vec![AcpEvent::TurnCompleted {
+                session_id,
+                cancelled: true,
+                error: None,
+            }]
+        );
+
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn drop_cleans_up_process_and_pending_permissions() {
+        let starter = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+                let load_req = read_json_line(&mut reader).expect("session/load");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": load_req["id"],
+                        "result": {}
+                    }),
+                );
+                let _prompt_req = read_json_line(&mut reader).expect("session/prompt");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 44,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sess-drop",
+                            "toolCall": { "toolCallId": "tc-d", "title": "Drop test" },
+                            "options": [{ "optionId": "a", "name": "Allow", "kind": "allow_once" }]
+                        }
+                    }),
+                );
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        manager
+            .send_prompt(
+                "sess-drop".to_string(),
+                "/ws/repo".to_string(),
+                "drop".to_string(),
+            )
+            .expect("send_prompt succeeds");
+
+        recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::PermissionRequested(_))
+        });
+
+        drop(manager);
+        assert_eq!(starter.shutdown_count(), 1);
+        starter.join_servers();
+    }
+
+    #[test]
+    fn decide_permission_deny_selects_reject_option_or_falls_back_to_cancelled() {
+        let starter = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+                let load_req = read_json_line(&mut reader).expect("session/load");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": load_req["id"],
+                        "result": {}
+                    }),
+                );
+                let prompt_req = read_json_line(&mut reader).expect("session/prompt");
+
+                // 1. Permission with explicit reject_once option
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 201,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sess-deny",
+                            "toolCall": { "toolCallId": "tc-1", "title": "Delete file" },
+                            "options": [
+                                { "optionId": "allow-1", "name": "Allow", "kind": "allow_once" },
+                                { "optionId": "deny-1", "name": "Reject", "kind": "reject_once" }
+                            ]
+                        }
+                    }),
+                );
+                let resp1 = read_json_line(&mut reader).expect("deny resp 1");
+                assert_eq!(resp1["id"], 201);
+                assert_eq!(
+                    resp1["result"],
+                    json!({ "outcome": { "outcome": "selected", "optionId": "deny-1" } })
+                );
+
+                // 2. Allow-only permission -> denying must fall back to outcome: cancelled
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 202,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sess-deny",
+                            "toolCall": { "toolCallId": "tc-2", "title": "Allow-only tool" },
+                            "options": [
+                                { "optionId": "allow-only", "name": "Allow once", "kind": "allow_once" }
+                            ]
+                        }
+                    }),
+                );
+                let resp2 = read_json_line(&mut reader).expect("deny resp 2");
+                assert_eq!(resp2["id"], 202);
+                assert_eq!(
+                    resp2["result"],
+                    json!({ "outcome": { "outcome": "cancelled" } })
+                );
+
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt_req["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        manager
+            .send_prompt(
+                "sess-deny".to_string(),
+                "/ws/repo".to_string(),
+                "test deny".to_string(),
+            )
+            .expect("send_prompt succeeds");
+
+        let ev1 = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::PermissionRequested(_))
+        });
+        let perm1 = ev1
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::PermissionRequested(info) => Some(info.id.clone()),
+                _ => None,
+            })
+            .expect("perm1");
+        manager
+            .decide_permission(&perm1, false)
+            .expect("deny perm1 succeeds");
+
+        let ev2 = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::PermissionRequested(_))
+        });
+        let perm2 = ev2
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::PermissionRequested(info) => Some(info.id.clone()),
+                _ => None,
+            })
+            .expect("perm2");
+        manager
+            .decide_permission(&perm2, false)
+            .expect("deny perm2 falls back to cancelled");
+
+        let done = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(done.contains(&AcpEvent::PermissionResolved {
+            perm_id: perm2,
+            session_id: "sess-deny".to_string(),
+        }));
+        assert!(done.contains(&AcpEvent::TurnCompleted {
+            session_id: "sess-deny".to_string(),
+            cancelled: false,
+            error: None,
+        }));
+
+        manager.shutdown();
+        starter.join_servers();
+    }
+}
