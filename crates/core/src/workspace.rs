@@ -1,0 +1,1168 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crate::AppInfo;
+use crate::antigravity::{ConversationSummary, load_conversation_summaries, parse_transcript};
+use crate::hub_reader::{HubData, load_hub_messages, read_hub_data};
+use crate::models::{
+    AgentType, ChatMessage, CoreError, Project, Session, SessionGroup, SessionLabel,
+    SessionLifecycleState, WorkspaceSnapshot,
+};
+
+/// Maximum number of top-level Antigravity conversation summaries loaded per refresh.
+pub const DEFAULT_SUMMARY_LIMIT: usize = 300;
+
+/// Filesystem locations for the read-only desktop workspace databases and transcripts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspacePaths {
+    pub hub_db: PathBuf,
+    pub antigravity_summaries_db: PathBuf,
+    pub antigravity_brain_dir: PathBuf,
+}
+
+impl WorkspacePaths {
+    /// Resolves default workspace paths beneath `home_dir`.
+    pub fn from_home(home_dir: &Path) -> Self {
+        let antigravity_root = home_dir.join(".gemini").join("antigravity");
+        Self {
+            hub_db: AppInfo::default().default_data_dir(home_dir).join("hub.db"),
+            antigravity_summaries_db: antigravity_root.join("conversation_summaries.db"),
+            antigravity_brain_dir: antigravity_root.join("brain"),
+        }
+    }
+}
+
+/// Loads and merges read-only `hub.db` overlays with Antigravity conversation summaries.
+pub fn load_workspace_snapshot(
+    paths: &WorkspacePaths,
+    now_ms: i64,
+) -> Result<WorkspaceSnapshot, CoreError> {
+    let mut hub_data = read_hub_data(&paths.hub_db)?;
+    let mut warnings = std::mem::take(&mut hub_data.warnings);
+
+    let (summaries, summaries_available) =
+        load_summaries_with_fallback(&paths.antigravity_summaries_db, now_ms, &mut warnings);
+
+    let mut merged = merge_sessions(&hub_data, summaries, summaries_available);
+    for sess in merged.values_mut() {
+        apply_session_overlays(sess, &hub_data);
+    }
+
+    let visible: Vec<Session> = merged
+        .into_values()
+        .filter(|sess| {
+            !is_project_hidden(
+                &hub_data.hidden_projects,
+                &sess.project_name,
+                &sess.workspace_path,
+            )
+        })
+        .collect();
+
+    let mut sessions = dedupe_agy_placeholders(visible);
+    sessions.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let projects = collect_projects(
+        std::mem::take(&mut hub_data.projects),
+        &hub_data.hidden_projects,
+        &sessions,
+    );
+
+    let mut labels: Vec<SessionLabel> = hub_data.labels.into_values().collect();
+    labels.sort_by(|a, b| compare_name_then_id(&a.name, &a.id, &b.name, &b.id));
+
+    let mut groups: Vec<SessionGroup> = hub_data.groups.into_values().collect();
+    groups.sort_by(|a, b| compare_name_then_id(&a.name, &a.id, &b.name, &b.id));
+
+    Ok(WorkspaceSnapshot {
+        projects,
+        labels,
+        groups,
+        sessions,
+        warnings,
+    })
+}
+
+/// Lazily loads chat history for a single session, preferring Antigravity `transcript.jsonl`
+/// when available and non-empty before falling back to `hub.db`.
+pub fn load_session_messages(
+    paths: &WorkspacePaths,
+    session: &Session,
+) -> Result<Vec<ChatMessage>, CoreError> {
+    let sid = session.id.trim();
+    if sid.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if session.agent_type == AgentType::Antigravity && is_safe_brain_dir_component(sid) {
+        let tx_path = paths
+            .antigravity_brain_dir
+            .join(sid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        if tx_path.exists() {
+            let msgs = parse_transcript(&tx_path, sid)?;
+            if !msgs.is_empty() {
+                return Ok(msgs);
+            }
+        }
+    }
+
+    load_hub_messages(&paths.hub_db, sid)
+}
+
+fn is_safe_brain_dir_component(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id != "."
+        && session_id != ".."
+        && !session_id.contains('/')
+        && !session_id.contains('\\')
+}
+
+fn load_summaries_with_fallback(
+    db_path: &Path,
+    now_ms: i64,
+    warnings: &mut Vec<String>,
+) -> (Vec<ConversationSummary>, bool) {
+    if !db_path.exists() {
+        warnings.push(format!(
+            "antigravity conversation_summaries.db not found at {}",
+            db_path.display()
+        ));
+        return (Vec::new(), false);
+    }
+
+    match load_conversation_summaries(db_path, DEFAULT_SUMMARY_LIMIT, now_ms) {
+        Ok(items) => (items, true),
+        Err(err) => {
+            warnings.push(format!(
+                "failed to read antigravity conversation_summaries.db at {}: {err}",
+                db_path.display()
+            ));
+            (Vec::new(), false)
+        }
+    }
+}
+
+fn merge_sessions(
+    hub_data: &HubData,
+    summaries: Vec<ConversationSummary>,
+    summaries_available: bool,
+) -> HashMap<String, Session> {
+    let mut merged = HashMap::new();
+
+    for (id, sess) in &hub_data.sessions {
+        if is_excluded_session_id(hub_data, id) {
+            continue;
+        }
+        if sess.agent_type == AgentType::Antigravity
+            && !hub_data.multi_agent_sessions.contains(id)
+            && summaries_available
+        {
+            continue;
+        }
+        merged.insert(id.clone(), sess.clone());
+    }
+
+    for summary in summaries {
+        if is_excluded_session_id(hub_data, &summary.conversation_id) {
+            continue;
+        }
+        if let Some(existing) = merged.get_mut(&summary.conversation_id) {
+            backfill_session_from_summary(existing, &summary);
+        } else {
+            let id = summary.conversation_id.clone();
+            merged.insert(
+                id,
+                Session {
+                    id: summary.conversation_id,
+                    agent_type: AgentType::Antigravity,
+                    workspace_path: summary.primary_workspace_path,
+                    project_name: summary.primary_project_name,
+                    title: summary.title,
+                    status: summary.status,
+                    lifecycle_state: SessionLifecycleState::Active,
+                    updated_at_ms: summary.updated_at_ms,
+                    ..Session::default()
+                },
+            );
+        }
+    }
+
+    merged
+}
+
+fn is_excluded_session_id(hub_data: &HubData, session_id: &str) -> bool {
+    hub_data.deleted_sessions.contains(session_id) || hub_data.peer_owner.contains_key(session_id)
+}
+
+fn backfill_session_from_summary(sess: &mut Session, summary: &ConversationSummary) {
+    if sess.title.trim().is_empty() && !summary.title.trim().is_empty() {
+        sess.title = summary.title.clone();
+    }
+    if sess.workspace_path.trim().is_empty() && !summary.primary_workspace_path.trim().is_empty() {
+        sess.workspace_path = summary.primary_workspace_path.clone();
+    }
+    if sess.project_name.trim().is_empty() && !summary.primary_project_name.trim().is_empty() {
+        sess.project_name = summary.primary_project_name.clone();
+    }
+    if sess.updated_at_ms == 0 && summary.updated_at_ms > 0 {
+        sess.updated_at_ms = summary.updated_at_ms;
+    }
+}
+
+fn apply_session_overlays(sess: &mut Session, hub_data: &HubData) {
+    if let Some(title) = hub_data.session_titles.get(&sess.id) {
+        let trimmed = title.trim();
+        if !trimmed.is_empty() {
+            sess.title = trimmed.to_string();
+        }
+    }
+
+    if let Some(proj_override) = hub_data.session_projects.get(&sess.id) {
+        sess.workspace_path = proj_override.workspace_path.clone();
+        sess.project_name = proj_override.project_name.clone();
+    }
+
+    if let Some(&pin_ms) = hub_data.session_pins.get(&sess.id) {
+        sess.pinned_at_ms = Some(pin_ms);
+    }
+
+    if let Some(label_ids) = hub_data.session_labels.get(&sess.id) {
+        sess.label_ids = label_ids.clone();
+    }
+
+    if let Some(group_id) = hub_data.session_groups.get(&sess.id) {
+        sess.group_id = group_id.clone();
+    }
+
+    if let Some(&lifecycle) = hub_data.session_lifecycles.get(&sess.id) {
+        sess.lifecycle_state = lifecycle;
+    }
+
+    if let Some(parent_id) = hub_data.session_parents.get(&sess.id)
+        && !hub_data.deleted_sessions.contains(parent_id)
+        && parent_id != &sess.id
+    {
+        sess.parent_session_id = parent_id.clone();
+    }
+    if !sess.parent_session_id.is_empty()
+        && (hub_data.deleted_sessions.contains(&sess.parent_session_id)
+            || sess.parent_session_id == sess.id)
+    {
+        sess.parent_session_id.clear();
+    }
+
+    if let Some(&completed_ms) = hub_data.session_completed_at.get(&sess.id) {
+        sess.last_completed_at_ms = Some(completed_ms);
+    }
+
+    if sess.project_name.trim().is_empty() && !sess.workspace_path.trim().is_empty() {
+        sess.project_name = workspace_basename(&sess.workspace_path);
+    }
+
+    if sess.title.trim().is_empty() {
+        let short_id: String = sess.id.chars().take(8).collect();
+        sess.title = format!("Session #{short_id}");
+    }
+}
+
+fn is_project_hidden(
+    hidden_projects: &HashSet<String>,
+    project_name: &str,
+    workspace_path: &str,
+) -> bool {
+    if hidden_projects.is_empty() {
+        return false;
+    }
+
+    let name_key = project_name.trim().to_lowercase();
+    if !name_key.is_empty() && hidden_projects.contains(&name_key) {
+        return true;
+    }
+
+    let ws_trimmed = workspace_path.trim();
+    if ws_trimmed.is_empty() {
+        return false;
+    }
+
+    if hidden_projects.contains(&ws_trimmed.to_lowercase()) {
+        return true;
+    }
+
+    let ws_stripped = ws_trimmed.trim_end_matches('/');
+    if !ws_stripped.is_empty() && hidden_projects.contains(&ws_stripped.to_lowercase()) {
+        return true;
+    }
+
+    let base_key = workspace_basename(ws_trimmed).to_lowercase();
+    !base_key.is_empty() && hidden_projects.contains(&base_key)
+}
+
+fn dedupe_agy_placeholders(sessions: Vec<Session>) -> Vec<Session> {
+    let real_keys: HashSet<(String, String)> = sessions
+        .iter()
+        .filter(|sess| !sess.id.starts_with("agy-"))
+        .map(session_dedupe_key)
+        .collect();
+
+    if real_keys.is_empty() {
+        return sessions;
+    }
+
+    sessions
+        .into_iter()
+        .filter(|sess| {
+            !sess.id.starts_with("agy-") || !real_keys.contains(&session_dedupe_key(sess))
+        })
+        .collect()
+}
+
+fn session_dedupe_key(sess: &Session) -> (String, String) {
+    (
+        sess.project_name.trim().to_lowercase(),
+        sess.title.trim().to_lowercase(),
+    )
+}
+
+fn collect_projects(
+    hub_projects: HashMap<String, Project>,
+    hidden_projects: &HashSet<String>,
+    sessions: &[Session],
+) -> Vec<Project> {
+    let mut projects = Vec::new();
+    let mut name_to_index: HashMap<String, usize> = HashMap::new();
+
+    for proj in hub_projects.into_values() {
+        if is_project_hidden(hidden_projects, &proj.name, &proj.path) {
+            continue;
+        }
+        let name_key = proj.name.trim().to_lowercase();
+        let idx = projects.len();
+        projects.push(proj);
+        if !name_key.is_empty() {
+            name_to_index.entry(name_key).or_insert(idx);
+        }
+    }
+
+    for sess in sessions {
+        let pname = sess.project_name.trim();
+        if pname.is_empty() || is_project_hidden(hidden_projects, pname, &sess.workspace_path) {
+            continue;
+        }
+        let name_key = pname.to_lowercase();
+        if let Some(&idx) = name_to_index.get(&name_key) {
+            if projects[idx].path.trim().is_empty() && !sess.workspace_path.trim().is_empty() {
+                projects[idx].path = sess.workspace_path.clone();
+            }
+            continue;
+        }
+
+        let idx = projects.len();
+        name_to_index.insert(name_key.clone(), idx);
+        projects.push(Project {
+            id: format!("inferred:{name_key}"),
+            name: pname.to_string(),
+            path: sess.workspace_path.clone(),
+            source: "inferred".to_string(),
+            ..Project::default()
+        });
+    }
+
+    projects.sort_by(|a, b| compare_name_then_id(&a.name, &a.id, &b.name, &b.id));
+    projects
+}
+
+fn workspace_basename(raw_path: &str) -> String {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let stripped = trimmed.trim_end_matches('/');
+    if stripped.is_empty() {
+        return "/".to_string();
+    }
+    Path::new(stripped)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(stripped)
+        .to_string()
+}
+
+fn compare_name_then_id(a_name: &str, a_id: &str, b_name: &str, b_id: &str) -> std::cmp::Ordering {
+    a_name
+        .to_lowercase()
+        .cmp(&b_name.to_lowercase())
+        .then_with(|| a_id.cmp(b_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AgentType, Session, SessionLifecycleState, SessionStatus};
+    use rusqlite::Connection;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempHome {
+        path: PathBuf,
+    }
+
+    impl TempHome {
+        fn new(label: &str) -> Self {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "agent-desk-workspace-{}-{}-{}",
+                std::process::id(),
+                seq,
+                label
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self { path: dir }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn create_hub_db(path: &std::path::Path) -> Connection {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE kv_records (
+                bucket TEXT NOT NULL,
+                id TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (bucket, id)
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn insert_kv(conn: &Connection, bucket: &str, id: &str, payload: &str) {
+        conn.execute(
+            "INSERT INTO kv_records (bucket, id, payload, updated_at) VALUES (?1, ?2, ?3, '2026-12-09T11:30:00Z')",
+            (bucket, id, payload),
+        )
+        .unwrap();
+    }
+
+    fn create_summaries_db(path: &std::path::Path) -> Connection {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                workspace_uris TEXT,
+                status TEXT,
+                project_id TEXT,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER,
+                not_fully_idle INTEGER,
+                killed INTEGER,
+                last_modified_time
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn merges_hub_and_summaries_with_precedence_overlays_and_filters() {
+        let home = TempHome::new("merge");
+        let paths = WorkspacePaths::from_home(home.path());
+        let now_ms: i64 = 1_796_816_200_000;
+
+        {
+            let conn = create_hub_db(&paths.hub_db);
+            insert_kv(
+                &conn,
+                "project",
+                "p-alpha",
+                r#"{"id":"p-alpha","name":"Alpha","path":"/ws/alpha","nodeId":"n1","source":"local"}"#,
+            );
+            insert_kv(
+                &conn,
+                "project",
+                "p-secret",
+                r#"{"id":"p-secret","name":"Secret-Proj","path":"/ws/secret-proj","nodeId":"n1","source":"local"}"#,
+            );
+            insert_kv(&conn, "hidden_project", "secret-proj", "true");
+            insert_kv(
+                &conn,
+                "session_label_def",
+                "lbl-1",
+                r#"{"id":"lbl-1","name":"Bug","color":"red"}"#,
+            );
+
+            // Stale running non-multi-agent Antigravity session (must be superseded by summary).
+            insert_kv(
+                &conn,
+                "session",
+                "s-agy",
+                r#"{"id":"s-agy","agentType":"antigravity","workspacePath":"/ws/alpha","projectName":"Alpha","title":"Stale Hub Title","status":"running","updatedAt":1796815000}"#,
+            );
+            // Multi-agent Antigravity session (must stay anchored to hub.db).
+            insert_kv(
+                &conn,
+                "session",
+                "s-multi",
+                r#"{"id":"s-multi","agentType":"antigravity","workspacePath":"/ws/alpha","projectName":"Alpha","title":"Multi Agent Lead","status":"running","updatedAt":1796815850}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_agent_meta",
+                "s-multi",
+                r#"{"peerSessions":["s-peer"]}"#,
+            );
+            // Peer session (must be excluded via peer_owner).
+            insert_kv(
+                &conn,
+                "session",
+                "s-peer",
+                r#"{"id":"s-peer","agentType":"opencode","workspacePath":"/ws/alpha","projectName":"Alpha","title":"Peer Worker","status":"idle","updatedAt":1796815860}"#,
+            );
+            // Cursor / Grok Build session (must survive with inferred project).
+            insert_kv(
+                &conn,
+                "session",
+                "s-grok",
+                r#"{"id":"s-grok","agentType":"cursor","workspacePath":"/ws/grok-repo","projectName":"grok-repo","title":"Grok Build Task","status":"waiting_permission","updatedAt":1796815840}"#,
+            );
+            // Deleted session (must be excluded).
+            insert_kv(
+                &conn,
+                "session",
+                "s-del",
+                r#"{"id":"s-del","agentType":"opencode","workspacePath":"/ws/alpha","projectName":"Alpha","title":"Deleted Task","status":"idle","updatedAt":1796815900}"#,
+            );
+            insert_kv(
+                &conn,
+                "deleted_session",
+                "s-del",
+                r#"{"deletedAt":"2026-12-09T11:30:00Z"}"#,
+            );
+            // Hidden project session (must be excluded).
+            insert_kv(
+                &conn,
+                "session",
+                "s-hidden",
+                r#"{"id":"s-hidden","agentType":"opencode","workspacePath":"/ws/secret-proj","projectName":"Secret-Proj","title":"Secret Task","status":"idle","updatedAt":1796815950}"#,
+            );
+            // Duplicate agy-* placeholder matching s-agy's (project, title).
+            insert_kv(
+                &conn,
+                "session",
+                "agy-dup",
+                r#"{"id":"agy-dup","agentType":"antigravity","workspacePath":"/ws/alpha","projectName":"Alpha","title":"Custom Agy Title","status":"running","updatedAt":1796815700}"#,
+            );
+
+            // Overlays targeting s-agy.
+            insert_kv(
+                &conn,
+                "session_title",
+                "s-agy",
+                r#"{"title":"Custom Agy Title"}"#,
+            );
+            insert_kv(&conn, "session_pin", "s-agy", r#"{"pinnedAt":1796815990}"#);
+            insert_kv(
+                &conn,
+                "session_labels",
+                "s-agy",
+                r#"{"labelIds":["lbl-1"]}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_lifecycle",
+                "s-agy",
+                r#"{"state":"on_hold"}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_completed_at",
+                "s-agy",
+                r#"{"completedAt":"2026-12-09T11:32:00Z"}"#,
+            );
+        }
+
+        {
+            let conn = create_summaries_db(&paths.antigravity_summaries_db);
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                (
+                    "s-agy",
+                    "Summary Title",
+                    r#"["file:///ws/alpha"]"#,
+                    "CASCADE_RUN_STATUS_IDLE",
+                    "p1",
+                    "",
+                    0_i64,
+                    0_i64,
+                    0_i64,
+                    1_796_815_900_000_i64,
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                (
+                    "s-new",
+                    "Summary Only Session",
+                    r#"["file:///ws/zeta-repo/"]"#,
+                    "CASCADE_RUN_STATUS_RUNNING",
+                    "p2",
+                    "",
+                    0_i64,
+                    0_i64,
+                    0_i64,
+                    1_796_816_000_000_i64,
+                ),
+            )
+            .unwrap();
+            // Even if summaries also has an entry for s-multi, hub.db remains authoritative.
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                (
+                    "s-multi",
+                    "Ignored Summary Title",
+                    r#"["file:///ws/ignored"]"#,
+                    "CASCADE_RUN_STATUS_IDLE",
+                    "p1",
+                    "",
+                    0_i64,
+                    0_i64,
+                    0_i64,
+                    1_796_815_999_000_i64,
+                ),
+            )
+            .unwrap();
+        }
+
+        let snapshot = load_workspace_snapshot(&paths, now_ms).unwrap();
+        assert!(snapshot.warnings.is_empty());
+
+        let ids: Vec<&str> = snapshot.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["s-new", "s-agy", "s-multi", "s-grok"]);
+
+        let s_agy = &snapshot.sessions[1];
+        assert_eq!(s_agy.status, SessionStatus::Idle);
+        assert_eq!(s_agy.title, "Custom Agy Title");
+        assert_eq!(s_agy.pinned_at_ms, Some(1_796_815_990_000));
+        assert_eq!(s_agy.label_ids, vec!["lbl-1"]);
+        assert_eq!(s_agy.lifecycle_state, SessionLifecycleState::OnHold);
+        assert_eq!(s_agy.last_completed_at_ms, Some(1_796_815_920_000));
+        assert_eq!(s_agy.updated_at_ms, 1_796_815_900_000);
+
+        let s_multi = &snapshot.sessions[2];
+        assert_eq!(s_multi.status, SessionStatus::Running);
+        assert_eq!(s_multi.title, "Multi Agent Lead");
+        assert_eq!(s_multi.workspace_path, "/ws/alpha");
+        assert_eq!(s_multi.updated_at_ms, 1_796_815_850_000);
+
+        let s_grok = &snapshot.sessions[3];
+        assert_eq!(s_grok.agent_type, AgentType::Cursor);
+        assert_eq!(s_grok.status, SessionStatus::WaitingPermission);
+
+        let proj_names: Vec<&str> = snapshot.projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(proj_names, vec!["Alpha", "grok-repo", "zeta-repo"]);
+        assert_eq!(snapshot.projects[0].source, "local");
+        assert_eq!(snapshot.projects[1].id, "inferred:grok-repo");
+        assert_eq!(snapshot.projects[1].source, "inferred");
+        assert_eq!(snapshot.projects[2].id, "inferred:zeta-repo");
+        assert_eq!(snapshot.projects[2].path, "/ws/zeta-repo");
+        assert_eq!(snapshot.labels.len(), 1);
+        assert_eq!(snapshot.labels[0].name, "Bug");
+    }
+
+    #[test]
+    fn load_session_messages_prefers_transcript_for_antigravity_and_falls_back_to_hub() {
+        let home = TempHome::new("messages");
+        let paths = WorkspacePaths::from_home(home.path());
+
+        {
+            let conn = create_hub_db(&paths.hub_db);
+            insert_kv(
+                &conn,
+                "message",
+                "s-agy-tx:0",
+                r#"{"id":"m-hub-stale","sessionId":"s-agy-tx","stepIndex":0,"role":"user","content":"hub stale message"}"#,
+            );
+            insert_kv(
+                &conn,
+                "message",
+                "s-agy-fallback:0",
+                r#"{"id":"m-agy-fb","sessionId":"s-agy-fallback","stepIndex":0,"role":"user","content":"hub fallback message"}"#,
+            );
+            insert_kv(
+                &conn,
+                "message",
+                "s-agy-empty-tx:0",
+                r#"{"id":"m-agy-empty","sessionId":"s-agy-empty-tx","stepIndex":0,"role":"assistant","content":"hub fallback on empty transcript"}"#,
+            );
+            insert_kv(
+                &conn,
+                "message",
+                "s-cursor:0",
+                r#"{"id":"m-cur","sessionId":"s-cursor","stepIndex":0,"role":"user","content":"cursor message from hub"}"#,
+            );
+            insert_kv(
+                &conn,
+                "message",
+                "s-opencode:0",
+                r#"{"id":"m-oc","sessionId":"s-opencode","stepIndex":0,"role":"assistant","content":"opencode message from hub"}"#,
+            );
+        }
+
+        let tx_dir = paths
+            .antigravity_brain_dir
+            .join("s-agy-tx")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&tx_dir).unwrap();
+        std::fs::write(
+            tx_dir.join("transcript.jsonl"),
+            concat!(
+                r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>hello from transcript</USER_REQUEST>"}"#,
+                "\n",
+                r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","content":"transcript reply"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let empty_tx_dir = paths
+            .antigravity_brain_dir
+            .join("s-agy-empty-tx")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&empty_tx_dir).unwrap();
+        std::fs::write(
+            empty_tx_dir.join("transcript.jsonl"),
+            r#"{"step_index":1,"type":"GENERIC","content":"ignored"}"#,
+        )
+        .unwrap();
+
+        let s_agy_tx = Session {
+            id: "s-agy-tx".to_string(),
+            agent_type: AgentType::Antigravity,
+            ..Default::default()
+        };
+        let tx_msgs = load_session_messages(&paths, &s_agy_tx).unwrap();
+        assert_eq!(tx_msgs.len(), 2);
+        assert_eq!(tx_msgs[0].content, "hello from transcript");
+        assert_eq!(tx_msgs[1].content, "transcript reply");
+
+        let s_agy_fb = Session {
+            id: "s-agy-fallback".to_string(),
+            agent_type: AgentType::Antigravity,
+            ..Default::default()
+        };
+        let fb_msgs = load_session_messages(&paths, &s_agy_fb).unwrap();
+        assert_eq!(fb_msgs.len(), 1);
+        assert_eq!(fb_msgs[0].content, "hub fallback message");
+
+        let s_agy_empty = Session {
+            id: "s-agy-empty-tx".to_string(),
+            agent_type: AgentType::Antigravity,
+            ..Default::default()
+        };
+        let empty_fb_msgs = load_session_messages(&paths, &s_agy_empty).unwrap();
+        assert_eq!(empty_fb_msgs.len(), 1);
+        assert_eq!(empty_fb_msgs[0].content, "hub fallback on empty transcript");
+
+        let s_cursor = Session {
+            id: "s-cursor".to_string(),
+            agent_type: AgentType::Cursor,
+            ..Default::default()
+        };
+        let cursor_msgs = load_session_messages(&paths, &s_cursor).unwrap();
+        assert_eq!(cursor_msgs.len(), 1);
+        assert_eq!(cursor_msgs[0].content, "cursor message from hub");
+
+        let s_opencode = Session {
+            id: "s-opencode".to_string(),
+            agent_type: AgentType::OpenCode,
+            ..Default::default()
+        };
+        let oc_msgs = load_session_messages(&paths, &s_opencode).unwrap();
+        assert_eq!(oc_msgs.len(), 1);
+        assert_eq!(oc_msgs[0].content, "opencode message from hub");
+    }
+
+    #[test]
+    fn load_workspace_snapshot_handles_missing_both_databases_gracefully() {
+        let home = TempHome::new("empty-home");
+        let paths = WorkspacePaths::from_home(home.path());
+
+        assert_eq!(
+            paths.hub_db,
+            home.path().join(".agent-manager").join("hub.db")
+        );
+        assert_eq!(
+            paths.antigravity_summaries_db,
+            home.path()
+                .join(".gemini")
+                .join("antigravity")
+                .join("conversation_summaries.db")
+        );
+        assert_eq!(
+            paths.antigravity_brain_dir,
+            home.path()
+                .join(".gemini")
+                .join("antigravity")
+                .join("brain")
+        );
+
+        let snapshot = load_workspace_snapshot(&paths, 1_796_816_000_000).unwrap();
+        assert!(snapshot.sessions.is_empty());
+        assert!(snapshot.projects.is_empty());
+        assert!(snapshot.labels.is_empty());
+        assert!(snapshot.groups.is_empty());
+        assert_eq!(snapshot.warnings.len(), 2);
+    }
+
+    #[test]
+    fn applies_remaining_overlays_fallbacks_dedupes_agy_and_sorts_deterministically() {
+        let home = TempHome::new("overlays-and-dedupe");
+        let paths = WorkspacePaths::from_home(home.path());
+        let now_ms: i64 = 1_796_816_200_000;
+
+        {
+            let conn = create_hub_db(&paths.hub_db);
+            insert_kv(&conn, "hidden_project", "/ws/hidden-by-path", "true");
+            insert_kv(&conn, "hidden_project", "hidden-base", "true");
+
+            insert_kv(
+                &conn,
+                "session_label_def",
+                "lbl-b",
+                r#"{"id":"lbl-b","name":"Zeta","color":"blue"}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_label_def",
+                "lbl-a",
+                r#"{"id":"lbl-a","name":"alpha","color":"green"}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_group_def",
+                "grp-2",
+                r#"{"id":"grp-2","projectId":"p1","name":"Zeta Group"}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_group_def",
+                "grp-1",
+                r#"{"id":"grp-1","projectId":"p1","name":"alpha group"}"#,
+            );
+
+            // Real Antigravity fallback session with empty projectName (derived from workspacePath).
+            insert_kv(
+                &conn,
+                "session",
+                "s-real",
+                r#"{"id":"s-real","agentType":"antigravity","workspacePath":"/ws/my-repo/","projectName":"","title":"Deploy Fix","status":"idle","updatedAt":1796815800}"#,
+            );
+            // agy-* placeholder matching s-real's (project_name, title) case-insensitively -> must be removed.
+            insert_kv(
+                &conn,
+                "session",
+                "agy-dup",
+                r#"{"id":"agy-dup","agentType":"antigravity","workspacePath":"/ws/my-repo","projectName":"MY-REPO","title":"  deploy fix  ","status":"running","updatedAt":1796815800}"#,
+            );
+            // agy-* placeholder with distinct title -> must survive.
+            insert_kv(
+                &conn,
+                "session",
+                "agy-keep",
+                r#"{"id":"agy-keep","agentType":"antigravity","workspacePath":"/ws/my-repo","projectName":"my-repo","title":"Separate Draft","status":"running","updatedAt":1796815800}"#,
+            );
+            // UTF-8 ID with empty title -> safe 8-char fallback, plus tie-break sorting and group/parent overlays.
+            insert_kv(
+                &conn,
+                "session",
+                "phở-1234567890",
+                r#"{"id":"phở-1234567890","agentType":"opencode","workspacePath":"/ws/old","projectName":"Old","title":"   ","status":"idle","updatedAt":1796815800}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_project",
+                "phở-1234567890",
+                r#"{"workspacePath":"/ws/Relocated/","projectName":""}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_group",
+                "phở-1234567890",
+                r#"{"groupId":"grp-1"}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_parent",
+                "phở-1234567890",
+                r#"{"parentSessionId":"s-real"}"#,
+            );
+
+            // Deleted parent and self-parent must not be applied.
+            insert_kv(
+                &conn,
+                "session",
+                "s-self-parent",
+                r#"{"id":"s-self-parent","agentType":"codex","workspacePath":"/ws/my-repo","projectName":"my-repo","title":"Self","parentSessionId":"s-self-parent","updatedAt":1796815700}"#,
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-del-parent",
+                r#"{"id":"s-del-parent","agentType":"codex","workspacePath":"/ws/my-repo","projectName":"my-repo","title":"DelParent","updatedAt":1796815600}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_parent",
+                "s-del-parent",
+                r#"{"parentSessionId":"s-gone"}"#,
+            );
+            insert_kv(
+                &conn,
+                "deleted_session",
+                "s-gone",
+                r#"{"deletedAt":1796815500}"#,
+            );
+
+            // Hidden by full path and by workspace basename.
+            insert_kv(
+                &conn,
+                "session",
+                "s-hide-path",
+                r#"{"id":"s-hide-path","agentType":"opencode","workspacePath":"/ws/Hidden-By-Path","projectName":"Friendly","updatedAt":1796815900}"#,
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-hide-base",
+                r#"{"id":"s-hide-base","agentType":"opencode","workspacePath":"/tmp/hidden-base/","projectName":"Friendly","updatedAt":1796815900}"#,
+            );
+        }
+
+        let snapshot = load_workspace_snapshot(&paths, now_ms).unwrap();
+        // Missing conversation_summaries.db yields 1 non-fatal warning while keeping hub.db fallback.
+        assert_eq!(snapshot.warnings.len(), 1);
+
+        let ids: Vec<&str> = snapshot.sessions.iter().map(|s| s.id.as_str()).collect();
+        // Equal updated_at_ms (1_796_815_800_000) tie-breaks ascending by id: "agy-keep" < "phở-1234567890" < "s-real".
+        assert_eq!(
+            ids,
+            vec![
+                "agy-keep",
+                "phở-1234567890",
+                "s-real",
+                "s-self-parent",
+                "s-del-parent",
+            ]
+        );
+
+        let utf8_sess = &snapshot.sessions[1];
+        assert_eq!(utf8_sess.title, "Session #phở-1234");
+        assert_eq!(utf8_sess.workspace_path, "/ws/Relocated");
+        assert_eq!(utf8_sess.project_name, "Relocated");
+        assert_eq!(utf8_sess.group_id, "grp-1");
+        assert_eq!(utf8_sess.parent_session_id, "s-real");
+
+        assert_eq!(snapshot.sessions[2].project_name, "my-repo");
+        assert!(snapshot.sessions[3].parent_session_id.is_empty());
+        assert!(snapshot.sessions[4].parent_session_id.is_empty());
+
+        let label_names: Vec<&str> = snapshot.labels.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(label_names, vec!["alpha", "Zeta"]);
+
+        let group_names: Vec<&str> = snapshot.groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(group_names, vec!["alpha group", "Zeta Group"]);
+
+        let proj_names: Vec<&str> = snapshot.projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(proj_names, vec!["my-repo", "Relocated"]);
+    }
+
+    #[test]
+    fn handles_corrupt_summaries_backfills_multi_agent_and_skips_excluded_summary_rows() {
+        let now_ms: i64 = 1_796_816_200_000;
+
+        // Corrupt conversation_summaries.db must warn and fall back to hub.db without aborting.
+        let corrupt_home = TempHome::new("corrupt-summaries");
+        let corrupt_paths = WorkspacePaths::from_home(corrupt_home.path());
+        {
+            let conn = create_hub_db(&corrupt_paths.hub_db);
+            insert_kv(
+                &conn,
+                "session",
+                "s-agy-fb",
+                r#"{"id":"s-agy-fb","agentType":"antigravity","workspacePath":"/ws/app","projectName":"app","title":"Fallback Agy","status":"idle","updatedAt":1796815800}"#,
+            );
+        }
+        std::fs::create_dir_all(corrupt_paths.antigravity_summaries_db.parent().unwrap()).unwrap();
+        std::fs::write(&corrupt_paths.antigravity_summaries_db, b"not a sqlite db").unwrap();
+
+        let corrupt_snap = load_workspace_snapshot(&corrupt_paths, now_ms).unwrap();
+        assert_eq!(corrupt_snap.warnings.len(), 1);
+        assert_eq!(corrupt_snap.sessions.len(), 1);
+        assert_eq!(corrupt_snap.sessions[0].id, "s-agy-fb");
+
+        // Valid summaries with deleted/peer exclusions and multi-agent backfill.
+        let merge_home = TempHome::new("summary-exclusions-and-backfill");
+        let merge_paths = WorkspacePaths::from_home(merge_home.path());
+        {
+            let conn = create_hub_db(&merge_paths.hub_db);
+            insert_kv(
+                &conn,
+                "session",
+                "s-multi-sparse",
+                r#"{"id":"s-multi-sparse","agentType":"antigravity","status":"running","updatedAt":0}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_agent_meta",
+                "s-multi-sparse",
+                r#"{"peerSessions":["s-peer-sum"]}"#,
+            );
+            insert_kv(
+                &conn,
+                "deleted_session",
+                "s-del-sum",
+                r#"{"deletedAt":1796815000}"#,
+            );
+            insert_kv(
+                &conn,
+                "message",
+                "s-cursor:0",
+                r#"{"id":"m1","sessionId":"s-cursor","stepIndex":0,"role":"user","content":"from hub only"}"#,
+            );
+        }
+        {
+            let conn = create_summaries_db(&merge_paths.antigravity_summaries_db);
+            for (id, title, uri, status, ts) in [
+                (
+                    "s-multi-sparse",
+                    "Backfilled Multi Title",
+                    r#"["file:///ws/backfilled"]"#,
+                    "CASCADE_RUN_STATUS_IDLE",
+                    1_796_815_900_000_i64,
+                ),
+                (
+                    "s-del-sum",
+                    "Deleted In Summary",
+                    r#"["file:///ws/backfilled"]"#,
+                    "CASCADE_RUN_STATUS_IDLE",
+                    1_796_815_950_000_i64,
+                ),
+                (
+                    "s-peer-sum",
+                    "Peer In Summary",
+                    r#"["file:///ws/backfilled"]"#,
+                    "CASCADE_RUN_STATUS_IDLE",
+                    1_796_815_960_000_i64,
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, 'p1', '', 0, 0, 0, ?5)",
+                    (id, title, uri, status, ts),
+                )
+                .unwrap();
+            }
+        }
+
+        let snap = load_workspace_snapshot(&merge_paths, now_ms).unwrap();
+        assert!(snap.warnings.is_empty());
+        assert_eq!(snap.sessions.len(), 1);
+        let multi = &snap.sessions[0];
+        assert_eq!(multi.id, "s-multi-sparse");
+        assert_eq!(multi.status, SessionStatus::Running);
+        assert_eq!(multi.title, "Backfilled Multi Title");
+        assert_eq!(multi.workspace_path, "/ws/backfilled");
+        assert_eq!(multi.project_name, "backfilled");
+        assert_eq!(multi.updated_at_ms, 1_796_815_900_000);
+
+        // Decoy transcript for a Cursor session must be ignored in favor of hub.db.
+        let decoy_dir = merge_paths
+            .antigravity_brain_dir
+            .join("s-cursor")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&decoy_dir).unwrap();
+        std::fs::write(
+            decoy_dir.join("transcript.jsonl"),
+            r#"{"step_index":1,"type":"USER_INPUT","content":"decoy transcript"}"#,
+        )
+        .unwrap();
+
+        let cursor_msgs = load_session_messages(
+            &merge_paths,
+            &Session {
+                id: "s-cursor".to_string(),
+                agent_type: AgentType::Cursor,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cursor_msgs.len(), 1);
+        assert_eq!(cursor_msgs[0].content, "from hub only");
+
+        let blank_msgs = load_session_messages(
+            &merge_paths,
+            &Session {
+                id: "   ".to_string(),
+                agent_type: AgentType::Antigravity,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(blank_msgs.is_empty());
+
+        // Path-traversal session ID must not probe transcript files outside antigravity_brain_dir.
+        let escaped_logs = merge_paths
+            .antigravity_brain_dir
+            .parent()
+            .unwrap()
+            .join("escaped")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&escaped_logs).unwrap();
+        std::fs::write(
+            escaped_logs.join("transcript.jsonl"),
+            r#"{"step_index":1,"type":"USER_INPUT","content":"escaped secret"}"#,
+        )
+        .unwrap();
+        let traversal_msgs = load_session_messages(
+            &merge_paths,
+            &Session {
+                id: "../escaped".to_string(),
+                agent_type: AgentType::Antigravity,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(traversal_msgs.is_empty());
+    }
+}

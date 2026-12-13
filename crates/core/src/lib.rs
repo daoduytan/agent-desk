@@ -2,6 +2,7 @@ pub mod antigravity;
 pub mod hub_reader;
 pub mod models;
 pub mod time_parse;
+pub mod workspace;
 
 use std::path::{Path, PathBuf};
 
