@@ -1,9 +1,14 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpEvent, AcpManager, PendingPermissionInfo};
+use agent_desk_core::gitdiff::{
+    DiffFileStatus, DiffLineType, DiffSource, collect_session_diff_scope,
+    compute_workspace_diff_summary, compute_workspace_file_diff,
+};
 use agent_desk_core::models::{
     ChatMessage, PromptAttachment, Session, SessionLabel, SessionLifecycleState, SessionStatus,
 };
@@ -16,8 +21,8 @@ use gpui::{
 
 use crate::composer::ComposerView;
 use crate::state::{
-    ChatRow, ComposerEligibility, InboxRow, NewSessionDraft, StreamingTurn, WorkspaceState,
-    chat_load_more_splice, format_relative_time,
+    ChatRow, ChatViewMode, ComposerEligibility, DiffFilter, DiffRow, InboxRow, NewSessionDraft,
+    StreamingTurn, WorkspaceState, chat_load_more_splice, format_relative_time,
 };
 
 gpui::actions!(
@@ -52,6 +57,28 @@ pub fn status_badge_meta(status: &SessionStatus) -> (&'static str, u32) {
         SessionStatus::WaitingPermission => ("Cần duyệt", 0xf59e0b),
         SessionStatus::Idle => ("Sẵn sàng", 0x71717a),
         SessionStatus::Error => ("Lỗi", 0xef4444),
+    }
+}
+
+/// Returns the short status badge code and accent RGB color for a Git diff file status.
+pub fn diff_status_badge_meta(status: &DiffFileStatus) -> (&'static str, u32) {
+    match status {
+        DiffFileStatus::Modified => ("M", 0xf59e0b),
+        DiffFileStatus::Added => ("A", 0x22c55e),
+        DiffFileStatus::Deleted => ("D", 0xef4444),
+        DiffFileStatus::Renamed => ("R", 0x3b82f6),
+        DiffFileStatus::Untracked => ("?", 0x94a3b8),
+    }
+}
+
+/// Splits a repository-relative path into `(directory_prefix_with_slash, filename)`.
+pub fn split_diff_path(path: &str) -> (&str, &str) {
+    match path.rfind('/') {
+        Some(idx) => {
+            let split_at = idx + 1;
+            (&path[..split_at], &path[split_at..])
+        }
+        None => ("", path),
     }
 }
 
@@ -400,8 +427,10 @@ pub struct AgentDeskView {
     sidebar_scroll: ScrollHandle,
     inbox_list: ListState,
     chat_list: ListState,
+    diff_list: ListState,
     inbox_rows: Vec<InboxRow>,
     chat_rows: Vec<ChatRow>,
+    diff_rows: Vec<DiffRow>,
     labels_by_id: HashMap<String, SessionLabel>,
 }
 
@@ -467,8 +496,10 @@ impl AgentDeskView {
             sidebar_scroll: ScrollHandle::new(),
             inbox_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             chat_list: ListState::new(0, ListAlignment::Bottom, px(320.0)),
+            diff_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             inbox_rows: Vec::new(),
             chat_rows: Vec::new(),
+            diff_rows: Vec::new(),
             labels_by_id: HashMap::new(),
         };
         view.ensure_active_session_messages();
@@ -480,13 +511,22 @@ impl AgentDeskView {
     }
 
     /// Reloads the workspace snapshot from disk, clears per-session turn errors,
-    /// refreshes active session messages, and notifies UI.
+    /// invalidates cached Git diffs, refreshes active session messages, and notifies UI.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.state.session_errors.clear();
+        self.state.invalidate_all_diffs();
         reload_workspace_state(&self.paths, &mut self.state, now_epoch_ms());
         self.rebuild_label_index();
         self.sync_inbox_list(true);
         self.sync_chat_list_reset();
+        if self.state.chat_view_mode == ChatViewMode::Diff {
+            self.sync_diff_list_reset();
+            if self.state.new_session_draft.is_none()
+                && let Some(active_id) = self.state.selected_session_id.clone()
+            {
+                self.request_diff_summary_load(active_id, true, cx);
+            }
+        }
         self.sync_composer_state(cx);
         cx.notify();
     }
@@ -532,6 +572,233 @@ impl AgentDeskView {
         self.chat_list.reset(count);
     }
 
+    fn sync_diff_list_reset(&mut self) {
+        let next_rows = self.state.build_diff_rows();
+        let count = next_rows.len();
+        self.diff_rows = next_rows;
+        self.diff_list.reset(count);
+    }
+
+    fn request_diff_summary_load(
+        &mut self,
+        session_id: String,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !force
+            && let Some(diff) = self.state.diff_by_session.get(&session_id)
+            && (diff.summary.is_some() || diff.loading)
+        {
+            self.sync_diff_list_reset();
+            return;
+        }
+
+        let session = self
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|sess| sess.id == session_id)
+            .cloned();
+
+        let Some(session) = session.filter(|sess| !sess.workspace_path.trim().is_empty()) else {
+            let generation = self.state.begin_diff_summary_load(&session_id);
+            self.state.apply_diff_summary_result(
+                &session_id,
+                generation,
+                Err("Phiên này chưa có đường dẫn workspace hợp lệ.".to_string()),
+            );
+            self.sync_diff_list_reset();
+            cx.notify();
+            return;
+        };
+
+        let generation = self.state.begin_diff_summary_load(&session_id);
+        if self.state.selected_session_id.as_deref() == Some(session_id.as_str()) {
+            self.sync_diff_list_reset();
+            cx.notify();
+        }
+
+        let paths = self.paths.clone();
+        let cached_messages = self.state.messages_by_session.get(&session_id).cloned();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let scope =
+                        collect_session_diff_scope(&paths, &session, cached_messages.as_deref());
+                    compute_workspace_diff_summary(
+                        &session.id,
+                        Path::new(&session.workspace_path),
+                        None,
+                        &scope,
+                    )
+                    .map_err(|err| err.to_string())
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if view
+                    .state
+                    .apply_diff_summary_result(&session_id, generation, result)
+                {
+                    let paths_to_reload: Vec<String> = view
+                        .state
+                        .diff_by_session
+                        .get(&session_id)
+                        .and_then(|diff| {
+                            let summary = diff.summary.as_ref()?;
+                            let paths = summary
+                                .files
+                                .iter()
+                                .filter(|file| {
+                                    diff.expanded_files.contains(&file.path)
+                                        && !file.is_binary
+                                        && !diff.file_patches.contains_key(&file.path)
+                                        && !diff.file_loading.contains(&file.path)
+                                })
+                                .map(|file| file.path.clone())
+                                .collect();
+                            Some(paths)
+                        })
+                        .unwrap_or_default();
+
+                    for path in paths_to_reload {
+                        view.request_diff_file_load(session_id.clone(), path, cx);
+                    }
+                    if view.state.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                        view.sync_diff_list_reset();
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn request_diff_file_load(&mut self, session_id: String, path: String, cx: &mut Context<Self>) {
+        let Some(workspace_path) = self
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|sess| sess.id == session_id)
+            .map(|sess| sess.workspace_path.clone())
+            .filter(|ws| !ws.trim().is_empty())
+        else {
+            return;
+        };
+
+        let (old_path, committed_range) = {
+            let Some(summary) = self
+                .state
+                .diff_by_session
+                .get(&session_id)
+                .and_then(|diff| diff.summary.as_ref())
+            else {
+                return;
+            };
+            let old_path = summary
+                .files
+                .iter()
+                .find(|file| file.path == path)
+                .map(|file| file.old_path.clone())
+                .filter(|old| !old.is_empty());
+            (old_path, summary.committed_range.clone())
+        };
+
+        let generation = self.state.begin_diff_file_load(&session_id, &path);
+        if self.state.selected_session_id.as_deref() == Some(session_id.as_str()) {
+            self.sync_diff_list_reset();
+            cx.notify();
+        }
+
+        let path_for_bg = path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    compute_workspace_file_diff(
+                        Path::new(&workspace_path),
+                        None,
+                        &path_for_bg,
+                        old_path.as_deref(),
+                        committed_range.as_ref(),
+                    )
+                    .map_err(|err| err.to_string())
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if view
+                    .state
+                    .apply_diff_file_result(&session_id, &path, generation, result)
+                    && view.state.selected_session_id.as_deref() == Some(session_id.as_str())
+                {
+                    view.sync_diff_list_reset();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn handle_set_chat_view_mode(&mut self, mode: ChatViewMode, cx: &mut Context<Self>) {
+        if self.state.chat_view_mode == mode {
+            return;
+        }
+        self.state.set_chat_view_mode(mode);
+        match mode {
+            ChatViewMode::Chat => {
+                self.sync_chat_list_reset();
+                cx.notify();
+            }
+            ChatViewMode::Diff => {
+                self.sync_diff_list_reset();
+                if self.state.new_session_draft.is_none()
+                    && let Some(active_id) = self.state.selected_session_id.clone()
+                {
+                    self.request_diff_summary_load(active_id, false, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_set_diff_filter(&mut self, filter: DiffFilter, cx: &mut Context<Self>) {
+        if self.state.set_diff_filter(filter) {
+            self.sync_diff_list_reset();
+            cx.notify();
+        }
+    }
+
+    fn handle_toggle_diff_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.state.new_session_draft.is_some() {
+            return;
+        }
+        let Some(session_id) = self.state.selected_session_id.clone() else {
+            return;
+        };
+        let needs_load = self.state.toggle_diff_file(&session_id, &path);
+        if needs_load {
+            self.request_diff_file_load(session_id, path, cx);
+        } else {
+            self.sync_diff_list_reset();
+            cx.notify();
+        }
+    }
+
+    fn handle_retry_diff_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.state.new_session_draft.is_some() {
+            return;
+        }
+        let Some(session_id) = self.state.selected_session_id.clone() else {
+            return;
+        };
+        self.request_diff_file_load(session_id, path, cx);
+    }
+
     fn sync_composer_state(&self, cx: &mut Context<Self>) {
         let eligibility = self.state.composer_eligibility();
         let disabled = eligibility != ComposerEligibility::Enabled;
@@ -543,6 +810,7 @@ impl AgentDeskView {
     }
 
     fn handle_acp_event(&mut self, event: AcpEvent, cx: &mut Context<Self>) {
+        let is_turn_completed = matches!(&event, AcpEvent::TurnCompleted { .. });
         match &event {
             AcpEvent::PermissionResolved { perm_id, .. } => {
                 self.expanded_perm_args.remove(perm_id);
@@ -665,6 +933,19 @@ impl AgentDeskView {
             self.sync_inbox_list(false);
         }
 
+        if self.state.chat_view_mode == ChatViewMode::Diff
+            && (is_turn_completed
+                || effect.reload_workspace
+                || prev_selected_id != self.state.selected_session_id)
+        {
+            self.sync_diff_list_reset();
+            if self.state.new_session_draft.is_none()
+                && let Some(active_id) = self.state.selected_session_id.clone()
+            {
+                self.request_diff_summary_load(active_id, false, cx);
+            }
+        }
+
         self.expanded_perm_args
             .retain(|id| self.state.pending_permissions.contains_key(id));
 
@@ -760,6 +1041,12 @@ impl AgentDeskView {
             return;
         };
 
+        if self.state.chat_view_mode == ChatViewMode::Diff {
+            self.state.set_chat_view_mode(ChatViewMode::Chat);
+            self.sync_chat_list_reset();
+            cx.notify();
+        }
+
         if let Err(err) = self
             .acp
             .send_prompt(sess.id.clone(), sess.workspace_path, prompt.clone())
@@ -852,6 +1139,14 @@ impl AgentDeskView {
             || self.state.build_chat_rows().len() != self.chat_rows.len()
         {
             self.sync_chat_list_reset();
+        }
+        if self.state.chat_view_mode == ChatViewMode::Diff {
+            self.sync_diff_list_reset();
+            if self.state.new_session_draft.is_none()
+                && let Some(active_id) = self.state.selected_session_id.clone()
+            {
+                self.request_diff_summary_load(active_id, false, cx);
+            }
         }
         self.sync_composer_state(cx);
         cx.notify();
@@ -1414,6 +1709,8 @@ impl AgentDeskView {
                 .p(px(16.0))
                 .child(empty_state_card(empty_text))
                 .into_any_element()
+        } else if self.state.chat_view_mode == ChatViewMode::Diff {
+            self.render_diff_body(cx)
         } else if self.chat_rows.is_empty() {
             div()
                 .flex_1()
@@ -1688,23 +1985,160 @@ impl AgentDeskView {
                             .text_color(rgb(0xd4d4d8))
                             .child(lifecycle_label(sess.lifecycle_state)),
                     );
-            }
 
-            let thinking_label = if self.state.show_all_thinking {
-                "Thinking: Hiện"
+                if self.state.chat_view_mode == ChatViewMode::Chat {
+                    let thinking_label = if self.state.show_all_thinking {
+                        "Thinking: Hiện"
+                    } else {
+                        "Thinking: Ẩn"
+                    };
+                    header_right = header_right.child(
+                        header_button(
+                            "toggle-all-thinking-btn",
+                            thinking_label,
+                            self.state.show_all_thinking,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.handle_toggle_all_thinking(cx);
+                            },
+                        )),
+                    );
+                }
+
+                let is_chat_mode = self.state.chat_view_mode == ChatViewMode::Chat;
+                let is_diff_mode = self.state.chat_view_mode == ChatViewMode::Diff;
+                let diff_count = self.state.active_diff_file_count().filter(|&n| n > 0);
+
+                let chat_tab = div()
+                    .id("mode-toggle-chat-btn")
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .bg(if is_chat_mode {
+                        rgb(0x2563eb)
+                    } else {
+                        rgb(0x18181b)
+                    })
+                    .hover(move |style| {
+                        style.bg(if is_chat_mode {
+                            rgb(0x1d4ed8)
+                        } else {
+                            rgb(0x27272a)
+                        })
+                    })
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if is_chat_mode {
+                        rgb(0xffffff)
+                    } else {
+                        rgb(0xd4d4d8)
+                    })
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
+                    }))
+                    .child("Chat");
+
+                let mut diff_tab = div()
+                    .id("mode-toggle-diff-btn")
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .bg(if is_diff_mode {
+                        rgb(0x2563eb)
+                    } else {
+                        rgb(0x18181b)
+                    })
+                    .hover(move |style| {
+                        style.bg(if is_diff_mode {
+                            rgb(0x1d4ed8)
+                        } else {
+                            rgb(0x27272a)
+                        })
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if is_diff_mode {
+                        rgb(0xffffff)
+                    } else {
+                        rgb(0xd4d4d8)
+                    })
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_set_chat_view_mode(ChatViewMode::Diff, cx);
+                    }))
+                    .child("Diff");
+
+                if let Some(count) = diff_count {
+                    diff_tab = diff_tab.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(999.0))
+                            .bg(if is_diff_mode {
+                                rgb_alpha(0xffffff, 0x2a)
+                            } else {
+                                rgb(0x27272a)
+                            })
+                            .text_xs()
+                            .text_color(if is_diff_mode {
+                                rgb(0xffffff)
+                            } else {
+                                rgb(0xe4e4e7)
+                            })
+                            .child(count.to_string()),
+                    );
+                }
+
+                let mode_segment = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .p(px(2.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x18181b))
+                    .child(chat_tab)
+                    .child(diff_tab);
+
+                header_right = header_right.child(mode_segment);
+
+                if is_diff_mode {
+                    let refresh_session_id = sess.id.clone();
+                    header_right = header_right.child(
+                        header_button("diff-refresh-btn", "Làm mới", false).on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.request_diff_summary_load(
+                                    refresh_session_id.clone(),
+                                    true,
+                                    cx,
+                                );
+                            },
+                        )),
+                    );
+                }
             } else {
-                "Thinking: Ẩn"
-            };
-            header_right = header_right.child(
-                header_button(
-                    "toggle-all-thinking-btn",
-                    thinking_label,
-                    self.state.show_all_thinking,
-                )
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.handle_toggle_all_thinking(cx);
-                })),
-            );
+                let thinking_label = if self.state.show_all_thinking {
+                    "Thinking: Hiện"
+                } else {
+                    "Thinking: Ẩn"
+                };
+                header_right = header_right.child(
+                    header_button(
+                        "toggle-all-thinking-btn",
+                        thinking_label,
+                        self.state.show_all_thinking,
+                    )
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_toggle_all_thinking(cx);
+                    })),
+                );
+            }
         }
 
         div()
@@ -1719,6 +2153,732 @@ impl AgentDeskView {
             .flex_shrink_0()
             .child(header_left)
             .child(header_right)
+    }
+
+    fn render_diff_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.diff_rows.is_empty() {
+            return div()
+                .flex_1()
+                .min_h(px(0.0))
+                .p(px(16.0))
+                .child(empty_state_card("Đang chuẩn bị dữ liệu Git diff..."))
+                .into_any_element();
+        }
+
+        let view_entity = cx.entity().clone();
+        list(self.diff_list.clone(), move |ix, _window, cx| {
+            let view = view_entity.read(cx);
+            let Some(row) = view.diff_rows.get(ix) else {
+                return div().into_any_element();
+            };
+            match row {
+                DiffRow::SummaryBar => view.render_diff_summary_bar().into_any_element(),
+                DiffRow::InlineError(err) => view
+                    .render_diff_inline_error(ix, err, view_entity.clone())
+                    .into_any_element(),
+                DiffRow::TruncatedSummary { shown, total } => view
+                    .render_diff_truncated_summary(*shown, *total)
+                    .into_any_element(),
+                DiffRow::FilterBar {
+                    task_count,
+                    all_count,
+                    active_filter,
+                } => view
+                    .render_diff_filter_bar(
+                        *task_count,
+                        *all_count,
+                        *active_filter,
+                        view_entity.clone(),
+                    )
+                    .into_any_element(),
+                DiffRow::EmptyState(msg) => view.render_diff_empty_state(msg).into_any_element(),
+                DiffRow::FileHeader { path } => view
+                    .render_diff_file_header(ix, path, view_entity.clone())
+                    .into_any_element(),
+                DiffRow::FileStatus {
+                    path,
+                    message,
+                    is_error,
+                } => {
+                    let is_last = view.is_last_row_for_diff_file(ix, path);
+                    view.render_diff_file_status(
+                        ix,
+                        path,
+                        message,
+                        *is_error,
+                        is_last,
+                        view_entity.clone(),
+                    )
+                    .into_any_element()
+                }
+                DiffRow::HunkHeader { path, header } => {
+                    let is_last = view.is_last_row_for_diff_file(ix, path);
+                    view.render_diff_hunk_header(header, is_last)
+                        .into_any_element()
+                }
+                DiffRow::DiffLine {
+                    path,
+                    hunk_idx,
+                    line_idx,
+                } => {
+                    let is_last = view.is_last_row_for_diff_file(ix, path);
+                    view.render_diff_line(path, *hunk_idx, *line_idx, is_last)
+                        .into_any_element()
+                }
+                DiffRow::FileTruncated { path } => {
+                    let is_last = view.is_last_row_for_diff_file(ix, path);
+                    view.render_diff_file_truncated(is_last).into_any_element()
+                }
+            }
+        })
+        .flex_1()
+        .min_h(px(0.0))
+        .size_full()
+        .px(px(16.0))
+        .py(px(12.0))
+        .into_any_element()
+    }
+
+    fn is_last_row_for_diff_file(&self, ix: usize, path: &str) -> bool {
+        match self.diff_rows.get(ix.saturating_add(1)) {
+            Some(
+                DiffRow::FileStatus { path: next, .. }
+                | DiffRow::HunkHeader { path: next, .. }
+                | DiffRow::DiffLine { path: next, .. }
+                | DiffRow::FileTruncated { path: next },
+            ) => next != path,
+            _ => true,
+        }
+    }
+
+    fn render_diff_summary_bar(&self) -> Div {
+        let Some(diff) = self.state.active_diff_state() else {
+            return div();
+        };
+        let Some(summary) = &diff.summary else {
+            return div();
+        };
+
+        let branch_name = if summary.branch.trim().is_empty() {
+            "HEAD"
+        } else {
+            summary.branch.as_str()
+        };
+
+        let mut left = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.0))
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x18181b))
+                    .font_family("Menlo")
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xe4e4e7))
+                    .child(branch_name.to_string()),
+            );
+
+        if summary.source == DiffSource::Committed {
+            left = left.child(
+                div()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x3b82f6, 0x66))
+                    .bg(rgb_alpha(0x3b82f6, 0x22))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0x93c5fd))
+                    .child("Committed"),
+            );
+        }
+
+        left = left
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .child(format!("{} tệp", summary.total_files)),
+            )
+            .child(
+                div()
+                    .font_family("Menlo")
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0x4ade80))
+                    .child(format!("+{}", summary.total_additions)),
+            )
+            .child(
+                div()
+                    .font_family("Menlo")
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xf87171))
+                    .child(format!("-{}", summary.total_deletions)),
+            );
+
+        let mut bar = div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x111113))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(left);
+
+        if diff.loading {
+            bar = bar.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(rgb(0x93c5fd))
+                    .child("Đang làm mới..."),
+            );
+        }
+
+        div().w_full().pb(px(8.0)).child(bar)
+    }
+
+    fn render_diff_inline_error(&self, ix: usize, err: &str, view_entity: Entity<Self>) -> Div {
+        let active_id = self.state.selected_session_id.clone();
+        let retry_btn = div()
+            .id(SharedString::from(format!("diff-inline-retry-{ix}")))
+            .flex_shrink_0()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(rgb(0x991b1b))
+            .bg(rgb(0x450a0a))
+            .hover(|style| style.bg(rgb(0x7f1d1d)))
+            .cursor_pointer()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(0xfecaca))
+            .on_click(move |_event, _window, cx| {
+                if let Some(session_id) = active_id.clone() {
+                    view_entity.update(cx, |this, cx| {
+                        this.request_diff_summary_load(session_id, true, cx);
+                    });
+                }
+            })
+            .child("Thử lại");
+
+        div().w_full().pb(px(8.0)).child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgb(0x7f1d1d))
+                .bg(rgb(0x2a1215))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_xs()
+                        .text_color(rgb(0xfca5a5))
+                        .child(err.to_string()),
+                )
+                .child(retry_btn),
+        )
+    }
+
+    fn render_diff_truncated_summary(&self, shown: usize, total: usize) -> Div {
+        div().w_full().pb(px(8.0)).child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .px(px(12.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgb(0x78350f))
+                .bg(rgb(0x271c0c))
+                .text_xs()
+                .text_color(rgb(0xfcd34d))
+                .child(format!(
+                    "Hiển thị {shown} / {total} tệp thay đổi (đã giới hạn để giữ mượt)."
+                )),
+        )
+    }
+
+    fn render_diff_filter_bar(
+        &self,
+        task_count: usize,
+        all_count: usize,
+        active_filter: DiffFilter,
+        view_entity: Entity<Self>,
+    ) -> Div {
+        let task_active = active_filter == DiffFilter::Task;
+        let all_active = active_filter == DiffFilter::All;
+
+        let entity_task = view_entity.clone();
+        let task_chip = div()
+            .id("diff-filter-task-btn")
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded(px(999.0))
+            .border_1()
+            .border_color(if task_active {
+                rgb(0x3b82f6)
+            } else {
+                rgb(0x3f3f46)
+            })
+            .bg(if task_active {
+                rgb_alpha(0x2563eb, 0x33)
+            } else {
+                rgb(0x18181b)
+            })
+            .hover(move |style| {
+                style.bg(if task_active {
+                    rgb_alpha(0x2563eb, 0x44)
+                } else {
+                    rgb(0x27272a)
+                })
+            })
+            .cursor_pointer()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if task_active {
+                rgb(0xbfdbfe)
+            } else {
+                rgb(0xd4d4d8)
+            })
+            .on_click(move |_event, _window, cx| {
+                entity_task.update(cx, |this, cx| {
+                    this.handle_set_diff_filter(DiffFilter::Task, cx);
+                });
+            })
+            .child(format!("Phiên này ({task_count})"));
+
+        let all_chip = div()
+            .id("diff-filter-all-btn")
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded(px(999.0))
+            .border_1()
+            .border_color(if all_active {
+                rgb(0x3b82f6)
+            } else {
+                rgb(0x3f3f46)
+            })
+            .bg(if all_active {
+                rgb_alpha(0x2563eb, 0x33)
+            } else {
+                rgb(0x18181b)
+            })
+            .hover(move |style| {
+                style.bg(if all_active {
+                    rgb_alpha(0x2563eb, 0x44)
+                } else {
+                    rgb(0x27272a)
+                })
+            })
+            .cursor_pointer()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if all_active {
+                rgb(0xbfdbfe)
+            } else {
+                rgb(0xd4d4d8)
+            })
+            .on_click(move |_event, _window, cx| {
+                view_entity.update(cx, |this, cx| {
+                    this.handle_set_diff_filter(DiffFilter::All, cx);
+                });
+            })
+            .child(format!("Toàn repo ({all_count})"));
+
+        div()
+            .w_full()
+            .pb(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(task_chip)
+            .child(all_chip)
+    }
+
+    fn render_diff_empty_state(&self, msg: &'static str) -> Div {
+        div()
+            .w_full()
+            .py(px(28.0))
+            .px(px(16.0))
+            .flex()
+            .justify_center()
+            .items_center()
+            .child(div().text_sm().text_color(rgb(0xa1a1aa)).child(msg))
+    }
+
+    fn render_diff_file_header(&self, ix: usize, path: &str, view_entity: Entity<Self>) -> Div {
+        let Some(diff) = self.state.active_diff_state() else {
+            return div();
+        };
+        let Some(summary) = &diff.summary else {
+            return div();
+        };
+        let Some(file) = summary.files.iter().find(|item| item.path == path) else {
+            return div();
+        };
+
+        let expanded = diff.expanded_files.contains(path);
+        let (status_code, status_color) = diff_status_badge_meta(&file.status);
+        let (dir_prefix, file_name) = split_diff_path(&file.path);
+        let show_task_chip = summary.has_task_filter
+            && WorkspaceState::effective_diff_filter(summary, diff.filter) == DiffFilter::All
+            && file.touched_by_task;
+
+        let mut path_row = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_x_hidden()
+            .flex()
+            .items_center()
+            .gap(px(0.0))
+            .font_family("Menlo")
+            .text_xs();
+
+        if file.status == DiffFileStatus::Renamed && !file.old_path.is_empty() {
+            path_row = path_row.child(
+                div()
+                    .text_color(rgb(0x71717a))
+                    .child(format!("{} -> ", file.old_path)),
+            );
+        }
+        if !dir_prefix.is_empty() {
+            path_row = path_row.child(
+                div()
+                    .text_color(rgb(0xa1a1aa))
+                    .child(dir_prefix.to_string()),
+            );
+        }
+        path_row = path_row.child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xf4f4f5))
+                .child(file_name.to_string()),
+        );
+
+        let mut left = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(20.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgb_alpha(status_color, 0x66))
+                    .bg(rgb_alpha(status_color, 0x22))
+                    .flex()
+                    .justify_center()
+                    .font_family("Menlo")
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(status_color))
+                    .child(status_code),
+            )
+            .child(path_row);
+
+        if show_task_chip {
+            left = left.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x3b82f6, 0x55))
+                    .bg(rgb_alpha(0x3b82f6, 0x22))
+                    .text_xs()
+                    .text_color(rgb(0x93c5fd))
+                    .child("Phiên này"),
+            );
+        }
+
+        let mut right = div().flex().items_center().gap(px(8.0)).flex_shrink_0();
+        if file.is_binary {
+            right = right.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x27272a))
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .child("Binary"),
+            );
+        } else {
+            right = right
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_xs()
+                        .text_color(rgb(0x4ade80))
+                        .child(format!("+{}", file.additions)),
+                )
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_xs()
+                        .text_color(rgb(0xf87171))
+                        .child(format!("-{}", file.deletions)),
+                );
+        }
+        right = right.child(
+            div()
+                .w(px(14.0))
+                .flex()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(0xa1a1aa))
+                .child(if expanded { "▾" } else { "▸" }),
+        );
+
+        let toggle_path = path.to_string();
+        let header_card = div()
+            .id(SharedString::from(format!("diff-file-hdr-{ix}-{path}")))
+            .w_full()
+            .min_w(px(0.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .border_1()
+            .border_color(if expanded {
+                rgb(0x3f3f46)
+            } else {
+                rgb(0x27272a)
+            })
+            .bg(rgb(0x18181b))
+            .hover(|style| style.bg(rgb(0x222226)))
+            .cursor_pointer()
+            .when(expanded, |el| el.rounded_t(px(6.0)))
+            .when(!expanded, |el| el.rounded(px(6.0)))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .on_click(move |_event, _window, cx| {
+                let target = toggle_path.clone();
+                view_entity.update(cx, |this, cx| {
+                    this.handle_toggle_diff_file(target, cx);
+                });
+            })
+            .child(left)
+            .child(right);
+
+        div().w_full().pt(px(8.0)).child(header_card)
+    }
+
+    fn render_diff_file_status(
+        &self,
+        ix: usize,
+        path: &str,
+        message: &str,
+        is_error: bool,
+        is_last: bool,
+        view_entity: Entity<Self>,
+    ) -> Div {
+        let mut row = div()
+            .w_full()
+            .min_w(px(0.0))
+            .px(px(14.0))
+            .py(px(8.0))
+            .border_x_1()
+            .border_color(rgb(0x27272a))
+            .bg(if is_error {
+                rgb(0x2a1215)
+            } else {
+                rgb(0x111113)
+            })
+            .when(is_last, |el| el.border_b_1().rounded_b(px(6.0)))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_xs()
+                    .text_color(if is_error {
+                        rgb(0xfca5a5)
+                    } else {
+                        rgb(0xa1a1aa)
+                    })
+                    .child(message.to_string()),
+            );
+
+        if is_error {
+            let retry_path = path.to_string();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("diff-file-retry-{ix}-{path}")))
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(rgb(0x991b1b))
+                    .bg(rgb(0x450a0a))
+                    .hover(|style| style.bg(rgb(0x7f1d1d)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xfecaca))
+                    .on_click(move |_event, _window, cx| {
+                        let target = retry_path.clone();
+                        view_entity.update(cx, |this, cx| {
+                            this.handle_retry_diff_file(target, cx);
+                        });
+                    })
+                    .child("Thử lại"),
+            );
+        }
+
+        row
+    }
+
+    fn render_diff_hunk_header(&self, header: &str, is_last: bool) -> Div {
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .overflow_x_hidden()
+            .px(px(10.0))
+            .py(px(4.0))
+            .border_x_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgba(0x1d4ed826))
+            .when(is_last, |el| el.border_b_1().rounded_b(px(6.0)))
+            .font_family("Menlo")
+            .text_xs()
+            .text_color(rgb(0x93c5fd))
+            .child(header.to_string())
+    }
+
+    fn render_diff_line(&self, path: &str, hunk_idx: usize, line_idx: usize, is_last: bool) -> Div {
+        let Some(line) = self
+            .state
+            .active_diff_state()
+            .and_then(|diff| diff.file_patches.get(path))
+            .and_then(|patch| patch.hunks.get(hunk_idx))
+            .and_then(|hunk| hunk.lines.get(line_idx))
+        else {
+            return div();
+        };
+
+        let (row_bg, sign, sign_color, content_color) = match line.line_type {
+            DiffLineType::Add => (rgba(0x16a34a26), "+", rgb(0x4ade80), rgb(0xdcfce7)),
+            DiffLineType::Del => (rgba(0xdc262626), "-", rgb(0xf87171), rgb(0xfee2e2)),
+            DiffLineType::Context => (rgba(0x111113ff), " ", rgb(0x71717a), rgb(0xd4d4d8)),
+        };
+
+        let old_num = if line.old_line > 0 {
+            line.old_line.to_string()
+        } else {
+            String::new()
+        };
+        let new_num = if line.new_line > 0 {
+            line.new_line.to_string()
+        } else {
+            String::new()
+        };
+        let content_text = if line.content.is_empty() {
+            " ".to_string()
+        } else {
+            line.content.clone()
+        };
+
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .min_h(px(18.0))
+            .px(px(6.0))
+            .py(px(1.0))
+            .border_x_1()
+            .border_color(rgb(0x27272a))
+            .bg(row_bg)
+            .when(is_last, |el| el.border_b_1().rounded_b(px(6.0)))
+            .flex()
+            .items_start()
+            .font_family("Menlo")
+            .text_xs()
+            .child(
+                div()
+                    .w(px(40.0))
+                    .flex_shrink_0()
+                    .pr(px(6.0))
+                    .flex()
+                    .justify_end()
+                    .text_color(rgb(0x71717a))
+                    .child(old_num),
+            )
+            .child(
+                div()
+                    .w(px(40.0))
+                    .flex_shrink_0()
+                    .pr(px(6.0))
+                    .flex()
+                    .justify_end()
+                    .text_color(rgb(0x71717a))
+                    .child(new_num),
+            )
+            .child(
+                div()
+                    .w(px(16.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .text_color(sign_color)
+                    .child(sign),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_x_hidden()
+                    .text_color(content_color)
+                    .child(content_text),
+            )
+    }
+
+    fn render_diff_file_truncated(&self, is_last: bool) -> Div {
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .px(px(12.0))
+            .py(px(6.0))
+            .border_x_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x271c0c))
+            .when(is_last, |el| el.border_b_1().rounded_b(px(6.0)))
+            .text_xs()
+            .text_color(rgb(0xfcd34d))
+            .child("Nội dung diff đã được rút gọn do kích thước tệp lớn.")
     }
 
     fn render_status_banners(&self) -> Option<Div> {
@@ -2966,5 +4126,42 @@ mod tests {
             &state_idle,
             state_idle.active_session()
         ));
+    }
+
+    #[test]
+    fn diff_status_badge_meta_returns_expected_codes_and_colors() {
+        use agent_desk_core::gitdiff::DiffFileStatus;
+
+        assert_eq!(
+            diff_status_badge_meta(&DiffFileStatus::Modified),
+            ("M", 0xf59e0b)
+        );
+        assert_eq!(
+            diff_status_badge_meta(&DiffFileStatus::Added),
+            ("A", 0x22c55e)
+        );
+        assert_eq!(
+            diff_status_badge_meta(&DiffFileStatus::Deleted),
+            ("D", 0xef4444)
+        );
+        assert_eq!(
+            diff_status_badge_meta(&DiffFileStatus::Renamed),
+            ("R", 0x3b82f6)
+        );
+        assert_eq!(
+            diff_status_badge_meta(&DiffFileStatus::Untracked),
+            ("?", 0x94a3b8)
+        );
+    }
+
+    #[test]
+    fn split_diff_path_splits_directory_prefix_and_filename() {
+        assert_eq!(
+            split_diff_path("crates/app/src/view.rs"),
+            ("crates/app/src/", "view.rs")
+        );
+        assert_eq!(split_diff_path("Cargo.toml"), ("", "Cargo.toml"));
+        assert_eq!(split_diff_path("a/b"), ("a/", "b"));
+        assert_eq!(split_diff_path(""), ("", ""));
     }
 }
