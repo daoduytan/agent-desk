@@ -3601,7 +3601,8 @@ mod tests {
         use std::time::{Duration, Instant};
 
         use agent_desk_core::acp::{
-            AcpConfig, AcpEvent, AcpManager, AcpStarter, AcpTransport, RpcIncoming, parse_rpc_line,
+            AcpConfig, AcpEvent, AcpManager, AcpStarter, AcpTransport, AgentModelInfo, RpcIncoming,
+            parse_rpc_line,
         };
         use agent_desk_core::models::{
             AgentType, CoreError, Project, SessionStatus, WorkspaceSnapshot,
@@ -4234,6 +4235,456 @@ mod tests {
 
             mgr_rpc_err.shutdown();
             rpc_err_starter.join_servers();
+        }
+
+        #[test]
+        fn e2e_acp_model_discovery_set_model_and_queue_auto_dispatch_then_pause_on_cancel() {
+            let rpc_trace: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let rpc_trace_srv = Arc::clone(&rpc_trace);
+            let (finish_turn1_tx, finish_turn1_rx) = mpsc::channel::<()>();
+            let finish_turn1_rx = Arc::new(Mutex::new(finish_turn1_rx));
+
+            let starter = ScriptedE2eStarter::new(move || {
+                let rpc_trace_srv = Arc::clone(&rpc_trace_srv);
+                let turn1_rx = Arc::clone(&finish_turn1_rx);
+                Ok(Box::new(move |mut reader, mut writer| {
+                    // 1. initialize
+                    let Some(RpcIncoming::Request { id, method, .. }) = read_rpc_line(&mut reader)
+                    else {
+                        panic!("expected initialize request");
+                    };
+                    assert_eq!(method, "initialize");
+                    rpc_trace_srv
+                        .lock()
+                        .expect("rpc_trace lock")
+                        .push("initialize".to_string());
+                    write_raw_line(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1}}}}"#
+                        ),
+                    );
+
+                    // 2. session/new advertising 2 models with currentModelId = "model-a"
+                    let Some(RpcIncoming::Request { id, method, params }) =
+                        read_rpc_line(&mut reader)
+                    else {
+                        panic!("expected session/new request");
+                    };
+                    assert_eq!(method, "session/new");
+                    assert!(
+                        params.to_string().contains("/tmp/alpha"),
+                        "unexpected session/new params: {params}"
+                    );
+                    rpc_trace_srv
+                        .lock()
+                        .expect("rpc_trace lock")
+                        .push("session/new".to_string());
+                    write_raw_line(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"sess-e2e-queue-1","models":{{"currentModelId":"model-a","availableModels":[{{"modelId":"model-a","name":"Model A"}},{{"modelId":"model-b","name":"Model B"}}]}}}}}}"#
+                        ),
+                    );
+
+                    // 3. session/set_model("model-b") MUST arrive BEFORE turn 1's session/prompt
+                    let Some(RpcIncoming::Request { id, method, params }) =
+                        read_rpc_line(&mut reader)
+                    else {
+                        panic!("expected session/set_model request before turn 1");
+                    };
+                    assert_eq!(method, "session/set_model");
+                    let set1_params = params.to_string();
+                    assert!(
+                        set1_params.contains("sess-e2e-queue-1") && set1_params.contains("model-b"),
+                        "unexpected turn 1 set_model params: {set1_params}"
+                    );
+                    rpc_trace_srv
+                        .lock()
+                        .expect("rpc_trace lock")
+                        .push("session/set_model:model-b".to_string());
+                    write_raw_line(
+                        &mut writer,
+                        &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#),
+                    );
+
+                    // 4. Turn 1 session/prompt
+                    let Some(RpcIncoming::Request {
+                        id: prompt1_id,
+                        method,
+                        params,
+                    }) = read_rpc_line(&mut reader)
+                    else {
+                        panic!("expected turn 1 session/prompt request");
+                    };
+                    assert_eq!(method, "session/prompt");
+                    let prompt1_params = params.to_string();
+                    assert!(
+                        prompt1_params.contains("sess-e2e-queue-1")
+                            && prompt1_params.contains("Lượt 1 khởi tạo"),
+                        "unexpected turn 1 prompt params: {prompt1_params}"
+                    );
+                    rpc_trace_srv
+                        .lock()
+                        .expect("rpc_trace lock")
+                        .push("session/prompt:turn1".to_string());
+
+                    write_raw_line(
+                        &mut writer,
+                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-e2e-queue-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Đang chạy lượt 1..."}}}}"#,
+                    );
+
+                    turn1_rx
+                        .lock()
+                        .expect("turn1_rx lock")
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("test should signal turn 1 completion");
+                    write_raw_line(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{prompt1_id},"result":{{"stopReason":"end_turn"}}}}"#
+                        ),
+                    );
+
+                    // 5. session/set_model("model-a") MUST arrive BEFORE turn 2's session/prompt
+                    let Some(RpcIncoming::Request { id, method, params }) =
+                        read_rpc_line(&mut reader)
+                    else {
+                        panic!("expected session/set_model request before turn 2");
+                    };
+                    assert_eq!(method, "session/set_model");
+                    let set2_params = params.to_string();
+                    assert!(
+                        set2_params.contains("sess-e2e-queue-1") && set2_params.contains("model-a"),
+                        "unexpected turn 2 set_model params: {set2_params}"
+                    );
+                    rpc_trace_srv
+                        .lock()
+                        .expect("rpc_trace lock")
+                        .push("session/set_model:model-a".to_string());
+                    write_raw_line(
+                        &mut writer,
+                        &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#),
+                    );
+
+                    // 6. Turn 2 session/prompt -> streams chunk, then expects session/cancel
+                    let Some(RpcIncoming::Request {
+                        id: prompt2_id,
+                        method,
+                        params,
+                    }) = read_rpc_line(&mut reader)
+                    else {
+                        panic!("expected turn 2 session/prompt request");
+                    };
+                    assert_eq!(method, "session/prompt");
+                    let prompt2_params = params.to_string();
+                    assert!(
+                        prompt2_params.contains("sess-e2e-queue-1")
+                            && prompt2_params.contains("Lượt 2 đổi model"),
+                        "unexpected turn 2 prompt params: {prompt2_params}"
+                    );
+                    rpc_trace_srv
+                        .lock()
+                        .expect("rpc_trace lock")
+                        .push("session/prompt:turn2".to_string());
+
+                    write_raw_line(
+                        &mut writer,
+                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-e2e-queue-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Đang chạy lượt 2..."}}}}"#,
+                    );
+
+                    let Some(RpcIncoming::Notification { method, params }) =
+                        read_rpc_line(&mut reader)
+                    else {
+                        panic!("expected session/cancel notification for turn 2");
+                    };
+                    assert_eq!(method, "session/cancel");
+                    assert!(
+                        params.to_string().contains("sess-e2e-queue-1"),
+                        "unexpected session/cancel params: {params}"
+                    );
+                    rpc_trace_srv
+                        .lock()
+                        .expect("rpc_trace lock")
+                        .push("session/cancel".to_string());
+                    write_raw_line(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{prompt2_id},"result":{{"stopReason":"cancelled"}}}}"#
+                        ),
+                    );
+
+                    // Turn 3 must NEVER be dispatched after turn 2 cancellation.
+                    if let Some(extra) = read_rpc_line(&mut reader) {
+                        panic!("unexpected extra RPC after turn 2 cancel: {extra:?}");
+                    }
+                }))
+            });
+
+            let mut state = WorkspaceState::new(WorkspaceSnapshot {
+                projects: vec![Project {
+                    id: "p-alpha".into(),
+                    name: "Alpha".into(),
+                    path: "/tmp/alpha".into(),
+                    ..Project::default()
+                }],
+                ..WorkspaceSnapshot::default()
+            });
+
+            // Phase 1: Start new session draft with draft_selected_model = Some("model-b").
+            state.begin_new_session_draft().expect("draft should open");
+            state.set_model_for_active(Some("model-b".to_string()));
+            assert_eq!(state.draft_selected_model.as_deref(), Some("model-b"));
+            assert_eq!(
+                state.effective_model_for_active().as_deref(),
+                Some("model-b")
+            );
+            state.mark_draft_submitting();
+
+            let (manager, rx) = AcpManager::new(AcpConfig {
+                binary_path: Some(PathBuf::from("/fake/agy")),
+                app_data_dir: "antigravity".to_string(),
+                disable_sandbox: false,
+                starter: starter.clone(),
+            });
+
+            let prompt1 = "Lượt 1 khởi tạo".to_string();
+            manager
+                .start_session_with_model(
+                    "/tmp/alpha".to_string(),
+                    prompt1,
+                    state.draft_selected_model.clone(),
+                )
+                .expect("start_session_with_model dispatches cleanly");
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut now_ms = 2_000_i64;
+
+            // SessionCreated transfers draft_selected_model -> selected_model_by_session.
+            let ev_created = recv_event(&rx, deadline);
+            let sid = match &ev_created {
+                AcpEvent::SessionCreated { session_id, .. } => {
+                    assert_eq!(session_id, "sess-e2e-queue-1");
+                    session_id.clone()
+                }
+                other => panic!("expected SessionCreated first, got {other:?}"),
+            };
+            let eff_created = state.apply_acp_event(ev_created, now_ms);
+            assert!(eff_created.inbox_changed);
+            assert!(eff_created.chat_reset);
+            assert!(state.new_session_draft.is_none());
+            assert!(state.draft_selected_model.is_none());
+            assert_eq!(state.selected_session_id.as_deref(), Some(sid.as_str()));
+            assert_eq!(
+                state
+                    .selected_model_by_session
+                    .get(&sid)
+                    .map(String::as_str),
+                Some("model-b")
+            );
+            assert_eq!(
+                state.composer_eligibility(),
+                ComposerEligibility::QueueWhileBusy
+            );
+
+            // ModelsDiscovered populates available_models WITHOUT clobbering "model-b".
+            now_ms += 50;
+            let ev_models = recv_event(&rx, deadline);
+            assert!(
+                matches!(
+                    &ev_models,
+                    AcpEvent::ModelsDiscovered {
+                        session_id: Some(ev_sid),
+                        current_model_id: Some(cur),
+                        ..
+                    } if ev_sid == &sid && cur == "model-a"
+                ),
+                "expected ModelsDiscovered after SessionCreated, got {ev_models:?}"
+            );
+            let _ = state.apply_acp_event(ev_models, now_ms);
+            assert_eq!(
+                state.available_models,
+                vec![
+                    AgentModelInfo {
+                        id: "model-a".to_string(),
+                        name: "Model A".to_string(),
+                        is_default: true,
+                    },
+                    AgentModelInfo {
+                        id: "model-b".to_string(),
+                        name: "Model B".to_string(),
+                        is_default: false,
+                    },
+                ]
+            );
+            assert_eq!(state.default_model_id.as_deref(), Some("model-a"));
+            assert_eq!(
+                state
+                    .selected_model_by_session
+                    .get(&sid)
+                    .map(String::as_str),
+                Some("model-b")
+            );
+            assert_eq!(
+                state.effective_model_for_active().as_deref(),
+                Some("model-b")
+            );
+            assert_eq!(
+                state.model_display_label(state.effective_model_for_active().as_deref()),
+                "Model B"
+            );
+
+            // Wait for turn 1's streaming update, confirming set_model("model-b") preceded turn 1 prompt.
+            now_ms += 50;
+            let ev_u1 = recv_event(&rx, deadline);
+            assert!(
+                matches!(
+                    &ev_u1,
+                    AcpEvent::Update { session_id, text, .. }
+                        if session_id == &sid && text == "Đang chạy lượt 1..."
+                ),
+                "expected turn 1 streaming update, got {ev_u1:?}"
+            );
+            let eff_u1 = state.apply_acp_event(ev_u1, now_ms);
+            assert!(eff_u1.chat_tail_updated);
+            assert_eq!(
+                rpc_trace.lock().expect("rpc_trace lock").as_slice(),
+                [
+                    "initialize",
+                    "session/new",
+                    "session/set_model:model-b",
+                    "session/prompt:turn1",
+                ]
+            );
+
+            // Phase 2: While turn 1 is busy, enqueue turn 2 (model-a) and turn 3 (None).
+            assert_eq!(
+                state.composer_eligibility(),
+                ComposerEligibility::QueueWhileBusy
+            );
+            let turn2 = state.enqueue_prompt(
+                &sid,
+                "Lượt 2 đổi model".to_string(),
+                Some("model-a".to_string()),
+            );
+            let turn3 = state.enqueue_prompt(&sid, "Lượt 3 chờ gửi thủ công".to_string(), None);
+            assert_eq!(state.queued_prompts_for_active(), vec![&turn2, &turn3]);
+
+            // Phase 3: Complete turn 1 cleanly -> auto-dispatch turn 2 -> set_model("model-a") before prompt.
+            finish_turn1_tx.send(()).expect("signal turn 1 completion");
+
+            now_ms += 50;
+            let ev_done1 = recv_event(&rx, deadline);
+            assert!(
+                matches!(
+                    &ev_done1,
+                    AcpEvent::TurnCompleted {
+                        session_id,
+                        cancelled: false,
+                        error: None,
+                    } if session_id == &sid
+                ),
+                "expected clean TurnCompleted for turn 1, got {ev_done1:?}"
+            );
+            let eff_done1 = state.apply_acp_event(ev_done1, now_ms);
+            assert_eq!(
+                eff_done1.dispatch_next_queued,
+                Some((sid.clone(), turn2.clone()))
+            );
+            assert_eq!(state.queued_prompts_for_active(), vec![&turn3]);
+
+            let (dispatch_sid, next_item) = eff_done1
+                .dispatch_next_queued
+                .expect("turn 2 should be popped for dispatch");
+            manager
+                .send_prompt_with_model(
+                    dispatch_sid.clone(),
+                    "/tmp/alpha".to_string(),
+                    next_item.prompt.clone(),
+                    next_item.model.clone(),
+                )
+                .expect("send_prompt_with_model dispatches turn 2");
+
+            now_ms += 50;
+            let ev_start2 = recv_event(&rx, deadline);
+            assert!(
+                matches!(
+                    &ev_start2,
+                    AcpEvent::TurnStarted { session_id, prompt }
+                        if session_id == &sid && prompt == "Lượt 2 đổi model"
+                ),
+                "expected TurnStarted for turn 2, got {ev_start2:?}"
+            );
+            let eff_start2 = state.apply_acp_event(ev_start2, now_ms);
+            assert!(eff_start2.inbox_changed);
+            assert!(eff_start2.chat_reset);
+            assert_eq!(
+                state.composer_eligibility(),
+                ComposerEligibility::QueueWhileBusy
+            );
+
+            now_ms += 50;
+            let ev_u2 = recv_event(&rx, deadline);
+            assert!(
+                matches!(
+                    &ev_u2,
+                    AcpEvent::Update { session_id, text, .. }
+                        if session_id == &sid && text == "Đang chạy lượt 2..."
+                ),
+                "expected turn 2 streaming update, got {ev_u2:?}"
+            );
+            let eff_u2 = state.apply_acp_event(ev_u2, now_ms);
+            assert!(eff_u2.chat_tail_updated);
+            assert_eq!(
+                rpc_trace.lock().expect("rpc_trace lock").as_slice(),
+                [
+                    "initialize",
+                    "session/new",
+                    "session/set_model:model-b",
+                    "session/prompt:turn1",
+                    "session/set_model:model-a",
+                    "session/prompt:turn2",
+                ]
+            );
+
+            // Phase 4: Cancel turn 2 -> queue pauses and turn 3 stays safely queued.
+            manager
+                .cancel_session(&sid)
+                .expect("cancel_session succeeds for turn 2");
+
+            now_ms += 50;
+            let ev_cancel2 = recv_event(&rx, deadline);
+            assert!(
+                matches!(
+                    &ev_cancel2,
+                    AcpEvent::TurnCompleted {
+                        session_id,
+                        cancelled: true,
+                        error: None,
+                    } if session_id == &sid
+                ),
+                "expected cancelled TurnCompleted for turn 2, got {ev_cancel2:?}"
+            );
+            let eff_cancel2 = state.apply_acp_event(ev_cancel2, now_ms);
+            assert!(eff_cancel2.dispatch_next_queued.is_none());
+            assert!(state.active_streaming_turn().is_none());
+            assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+            assert_eq!(state.queued_prompts_for_active(), vec![&turn3]);
+
+            manager.shutdown();
+            starter.join_servers();
+            assert_eq!(
+                rpc_trace.lock().expect("rpc_trace lock").as_slice(),
+                [
+                    "initialize",
+                    "session/new",
+                    "session/set_model:model-b",
+                    "session/prompt:turn1",
+                    "session/set_model:model-a",
+                    "session/prompt:turn2",
+                    "session/cancel",
+                ]
+            );
         }
     }
 
