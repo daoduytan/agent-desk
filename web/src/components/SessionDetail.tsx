@@ -4,10 +4,18 @@ import {
   getSessionMessages,
   getSkills,
   sendSessionPrompt,
+  setAutoApprove,
   stopSession,
 } from "../api";
+import {
+  extractQuestionsFromPermission,
+  type QuestionWizardDraft,
+} from "../lib/questions";
 import type {
   AgentModelInfo,
+  AskQuestionAnswer,
+  AutoApproveConfig,
+  AutoApproveScope,
   ChatMessage,
   PendingPermissionInfo,
   ServerStreamingTurn,
@@ -15,6 +23,7 @@ import type {
   SkillInfo,
 } from "../types";
 import { DiffPanel } from "./DiffPanel";
+import { QuestionWizardCard } from "./QuestionWizardCard";
 
 type DetailTab = "chat" | "diff";
 
@@ -26,6 +35,8 @@ interface SessionDetailProps {
   defaultModelId: string | null;
   sessionError: string | null;
   refreshSignal: number;
+  autoApprove: AutoApproveConfig;
+  onAutoApproveUpdated: (config: AutoApproveConfig) => void;
   onBack: () => void;
   onClearSessionError: () => void;
 }
@@ -142,6 +153,8 @@ export function SessionDetail({
   defaultModelId,
   sessionError,
   refreshSignal,
+  autoApprove,
+  onAutoApproveUpdated,
   onBack,
   onClearSessionError,
 }: SessionDetailProps) {
@@ -158,6 +171,10 @@ export function SessionDetail({
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [decidingPermIds, setDecidingPermIds] = useState<Record<string, boolean>>({});
+  const [questionDrafts, setQuestionDrafts] = useState<
+    Record<string, QuestionWizardDraft>
+  >({});
+  const [togglingAutoApprove, setTogglingAutoApprove] = useState(false);
 
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
   const [skillSheetOpen, setSkillSheetOpen] = useState(false);
@@ -229,6 +246,23 @@ export function SessionDetail({
   ]);
 
   useEffect(() => {
+    const activeIds = new Set(pendingPermissions.map((p) => p.id));
+    setQuestionDrafts((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((id) => activeIds.has(id))) {
+        return prev;
+      }
+      const next: Record<string, QuestionWizardDraft> = {};
+      for (const id of keys) {
+        if (activeIds.has(id)) {
+          next[id] = prev[id];
+        }
+      }
+      return next;
+    });
+  }, [pendingPermissions]);
+
+  useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
@@ -293,11 +327,15 @@ export function SessionDetail({
     }
   };
 
-  const handleDecidePermission = async (permId: string, allow: boolean) => {
+  const handleDecidePermission = async (
+    permId: string,
+    allow: boolean,
+    opts?: { reason?: string; answers?: AskQuestionAnswer[] }
+  ) => {
     setDecidingPermIds((prev) => ({ ...prev, [permId]: true }));
     setLocalError(null);
     try {
-      await decidePermission(permId, allow);
+      await decidePermission(permId, allow, opts);
     } catch (err) {
       setLocalError(
         err instanceof Error ? err.message : "Không thể gửi quyết định quyền."
@@ -308,6 +346,42 @@ export function SessionDetail({
         delete next[permId];
         return next;
       });
+    }
+  };
+
+  const directSession = Boolean(autoApprove.sessions[session.id]);
+  const projectKey = session.projectName.trim().toLowerCase();
+  const inheritedSource: AutoApproveScope | null = directSession
+    ? "session"
+    : projectKey && autoApprove.projects[projectKey]
+      ? "project"
+      : autoApprove.global
+        ? "global"
+        : null;
+
+  const autoApproveLabel = togglingAutoApprove
+    ? "Đang đổi..."
+    : directSession
+      ? "Tự duyệt: Bật"
+      : inheritedSource === "project"
+        ? "Tự duyệt · Dự án"
+        : inheritedSource === "global"
+          ? "Tự duyệt · Toàn cục"
+          : "Tự duyệt: Tắt";
+
+  const handleToggleSessionAutoApprove = async () => {
+    if (togglingAutoApprove) return;
+    setTogglingAutoApprove(true);
+    setLocalError(null);
+    try {
+      const res = await setAutoApprove("session", !directSession, session.id);
+      onAutoApproveUpdated(res.autoApprove);
+    } catch (err) {
+      setLocalError(
+        err instanceof Error ? err.message : "Không thể cập nhật Tự duyệt."
+      );
+    } finally {
+      setTogglingAutoApprove(false);
     }
   };
 
@@ -384,51 +458,77 @@ export function SessionDetail({
   return (
     <>
       <header className="detail-header">
-        <button
-          type="button"
-          className="icon-btn"
-          aria-label="Quay lại danh sách"
-          onClick={onBack}
-        >
-          ←
-        </button>
+        <div className="detail-header-top">
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Quay lại danh sách"
+            onClick={onBack}
+          >
+            ←
+          </button>
 
-        <div className="detail-title-group">
-          <span className="detail-title">{headerTitle}</span>
-          <span className="detail-subtitle">
-            {session.projectName && <span>{session.projectName}</span>}
-            {session.projectName && <span>·</span>}
-            <span>
-              {pendingPermissions.length > 0
-                ? "Cần duyệt"
-                : isRunning
-                  ? "Đang chạy"
-                  : session.status === "error"
-                    ? "Lỗi"
-                    : "Sẵn sàng"}
+          <div className="detail-title-group">
+            <span className="detail-title">{headerTitle}</span>
+            <span className="detail-subtitle">
+              {session.projectName && <span>{session.projectName}</span>}
+              {session.projectName && <span>·</span>}
+              <span>
+                {pendingPermissions.length > 0
+                  ? "Cần duyệt"
+                  : isRunning
+                    ? "Đang chạy"
+                    : session.status === "error"
+                      ? "Lỗi"
+                      : "Sẵn sàng"}
+              </span>
             </span>
-          </span>
+          </div>
+
+          <div className="segmented" role="tablist" aria-label="Chế độ xem phiên">
+            <button
+              type="button"
+              className={`segmented-btn ${
+                tab === "chat" ? "segmented-btn--active" : ""
+              }`}
+              onClick={() => setTab("chat")}
+            >
+              Chat
+            </button>
+            <button
+              type="button"
+              className={`segmented-btn ${
+                tab === "diff" ? "segmented-btn--active" : ""
+              }`}
+              onClick={() => setTab("diff")}
+            >
+              Diff
+            </button>
+          </div>
         </div>
 
-        <div className="segmented" role="tablist" aria-label="Chế độ xem phiên">
+        <div className="detail-header-bar">
           <button
             type="button"
-            className={`segmented-btn ${
-              tab === "chat" ? "segmented-btn--active" : ""
+            className={`auto-approve-pill ${
+              directSession
+                ? "auto-approve-pill--direct"
+                : inheritedSource
+                  ? "auto-approve-pill--inherited"
+                  : ""
             }`}
-            onClick={() => setTab("chat")}
+            aria-pressed={directSession}
+            disabled={togglingAutoApprove}
+            onClick={() => void handleToggleSessionAutoApprove()}
           >
-            Chat
+            <span className="auto-approve-dot" aria-hidden="true" />
+            <span>{autoApproveLabel}</span>
           </button>
-          <button
-            type="button"
-            className={`segmented-btn ${
-              tab === "diff" ? "segmented-btn--active" : ""
-            }`}
-            onClick={() => setTab("diff")}
-          >
-            Diff
-          </button>
+          {!directSession && inheritedSource && (
+            <span className="detail-header-hint">
+              Đang kế thừa · chạm để bật riêng cho phiên
+            </span>
+          )}
         </div>
       </header>
 
@@ -571,14 +671,52 @@ export function SessionDetail({
               </>
             )}
 
-            {pendingPermissions.map((perm) => (
-              <PermissionCard
-                key={perm.id}
-                perm={perm}
-                busy={Boolean(decidingPermIds[perm.id])}
-                onDecide={(permId, allow) => void handleDecidePermission(permId, allow)}
-              />
-            ))}
+            {pendingPermissions.map((perm) => {
+              const questions = extractQuestionsFromPermission(perm);
+              const busy = Boolean(decidingPermIds[perm.id]);
+              if (questions.length > 0) {
+                return (
+                  <QuestionWizardCard
+                    key={perm.id}
+                    perm={perm}
+                    questions={questions}
+                    draft={questionDrafts[perm.id]}
+                    busy={busy}
+                    onDraftChange={(updater) => {
+                      setQuestionDrafts((prev) => {
+                        const current = prev[perm.id] ?? {
+                          stepIndex: 0,
+                          answers: {},
+                        };
+                        return {
+                          ...prev,
+                          [perm.id]: updater(current),
+                        };
+                      });
+                    }}
+                    onSubmit={(permId, answers, reason) =>
+                      void handleDecidePermission(permId, true, {
+                        reason: reason.trim().length > 0 ? reason : undefined,
+                        answers,
+                      })
+                    }
+                    onSkip={(permId) =>
+                      void handleDecidePermission(permId, false)
+                    }
+                  />
+                );
+              }
+              return (
+                <PermissionCard
+                  key={perm.id}
+                  perm={perm}
+                  busy={busy}
+                  onDecide={(permId, allow) =>
+                    void handleDecidePermission(permId, allow)
+                  }
+                />
+              );
+            })}
 
             <div ref={chatEndRef} />
           </div>
