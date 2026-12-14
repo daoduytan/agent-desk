@@ -1,11 +1,12 @@
-#[allow(dead_code)]
 mod composer;
 mod state;
 mod view;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use agent_desk_core::AppInfo;
+use agent_desk_core::acp::{AcpConfig, AcpManager};
 use agent_desk_core::workspace::WorkspacePaths;
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
@@ -53,6 +54,19 @@ fn main() {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         let paths = WorkspacePaths::from_home(&home_dir);
+        let (acp_manager, acp_rx) =
+            AcpManager::new(AcpConfig::default_antigravity(Some(&home_dir)));
+        let acp_manager = Arc::new(acp_manager);
+
+        cx.on_app_quit({
+            let acp = Arc::clone(&acp_manager);
+            move |_| {
+                acp.shutdown();
+                async {}
+            }
+        })
+        .detach();
+
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
 
         cx.open_window(
@@ -64,7 +78,9 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| AgentDeskView::new(paths, window, cx)),
+            |window, cx| {
+                cx.new(|cx| AgentDeskView::new(paths, Arc::clone(&acp_manager), acp_rx, window, cx))
+            },
         )
         .expect("failed to open Agent Desk window");
 

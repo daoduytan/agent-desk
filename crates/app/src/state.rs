@@ -11,7 +11,6 @@ use agent_desk_core::models::{
 
 /// Default number of most recent messages displayed per session before pagination.
 pub const DEFAULT_VISIBLE_MESSAGES: usize = 30;
-#[allow(dead_code)] // Wired into AgentDeskView in Stage 2A Task 6.
 const SYNTHETIC_TITLE_MAX_CHARS: usize = 80;
 
 /// Sidebar project row with its total matching session count.
@@ -52,7 +51,6 @@ pub enum ChatRow {
 }
 
 /// Live local ACP turn being streamed before the disk transcript refreshes.
-#[allow(dead_code)] // Fields read by AgentDeskView in Stage 2A Task 6.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamingTurn {
     pub user_prompt: String,
@@ -63,7 +61,6 @@ pub struct StreamingTurn {
 }
 
 /// Draft state for starting a brand-new Antigravity session in Column 3.
-#[allow(dead_code)] // Fields read by AgentDeskView in Stage 2A Task 6.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewSessionDraft {
     pub project_name: String,
@@ -72,7 +69,6 @@ pub struct NewSessionDraft {
 }
 
 /// Composer input eligibility derived from draft mode, active session metadata, and local turns.
-#[allow(dead_code)] // Wired into AgentDeskView in Stage 2A Task 6.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerEligibility {
     Enabled,
@@ -84,7 +80,6 @@ pub enum ComposerEligibility {
 }
 
 /// UI invalidation and follow-up effects produced by applying an [`AcpEvent`].
-#[allow(dead_code)] // Wired into AgentDeskView in Stage 2A Task 6.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AcpUiEffect {
     pub inbox_changed: bool,
@@ -580,7 +575,6 @@ impl WorkspaceState {
     }
 }
 
-#[allow(dead_code)] // Wired into AgentDeskView in Stage 2A Task 6.
 impl WorkspaceState {
     /// Opens a new-session draft while preserving `selected_session_id` so cancelling returns cleanly.
     pub fn begin_new_session_draft(&mut self) -> Result<(), String> {
@@ -991,7 +985,6 @@ fn is_status_active(status: SessionStatus) -> bool {
     )
 }
 
-#[allow(dead_code)] // Wired into AgentDeskView in Stage 2A Task 6.
 fn title_from_prompt(prompt: &str) -> String {
     let first_line = prompt
         .lines()
@@ -1009,7 +1002,6 @@ fn title_from_prompt(prompt: &str) -> String {
     out
 }
 
-#[allow(dead_code)] // Wired into AgentDeskView in Stage 2A Task 6.
 fn project_name_from_path(path: &str) -> String {
     Path::new(path.trim())
         .file_name()

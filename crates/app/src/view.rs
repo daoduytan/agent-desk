@@ -1,19 +1,23 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::AppInfo;
+use agent_desk_core::acp::{AcpEvent, AcpManager, PendingPermissionInfo};
 use agent_desk_core::models::{
     ChatMessage, PromptAttachment, Session, SessionLabel, SessionLifecycleState, SessionStatus,
 };
 use agent_desk_core::workspace::{WorkspacePaths, load_session_messages, load_workspace_snapshot};
 use gpui::{
     AnyElement, Context, Div, ElementId, Entity, FocusHandle, FontWeight, IntoElement,
-    ListAlignment, ListState, Render, Rgba, ScrollHandle, SharedString, Stateful, Window, div,
-    list, prelude::*, px, rgb, rgba,
+    ListAlignment, ListState, Render, Rgba, ScrollHandle, SharedString, Stateful, Task, Window,
+    div, list, prelude::*, px, rgb, rgba,
 };
 
+use crate::composer::ComposerView;
 use crate::state::{
-    ChatRow, InboxRow, WorkspaceState, chat_load_more_splice, format_relative_time,
+    ChatRow, ComposerEligibility, InboxRow, NewSessionDraft, StreamingTurn, WorkspaceState,
+    chat_load_more_splice, format_relative_time,
 };
 
 gpui::actions!(
@@ -70,6 +74,50 @@ pub fn tool_summary_text(tool_name: &str, tool_args: &str) -> String {
         format!("[Tool] {display_name}")
     } else {
         format!("[Tool] {display_name} — {compact_args}")
+    }
+}
+
+/// Returns a Vietnamese disabled reason hint for the Composer, or `None` when input is enabled.
+pub fn composer_disabled_hint(eligibility: &ComposerEligibility) -> Option<&'static str> {
+    match eligibility {
+        ComposerEligibility::Enabled => None,
+        ComposerEligibility::DisabledNonAntigravity => {
+            Some("Chỉ hỗ trợ gửi tin nhắn trực tiếp cho phiên Antigravity.")
+        }
+        ComposerEligibility::DisabledMultiAgent => {
+            Some("Chưa hỗ trợ gửi tin nhắn trực tiếp cho phiên Multi-Agent.")
+        }
+        ComposerEligibility::DisabledBusyLocalTurn => {
+            Some("Antigravity đang xử lý yêu cầu — nhấn Dừng để hủy.")
+        }
+        ComposerEligibility::DisabledNoWorkspacePath => {
+            Some("Không có đường dẫn workspace hợp lệ để gửi tin nhắn.")
+        }
+        ComposerEligibility::DisabledCreatingSession => {
+            Some("Đang khởi tạo phiên Antigravity mới...")
+        }
+    }
+}
+
+/// Formats the Column 3 header subtitle for a new Antigravity session draft.
+pub fn new_session_header_subtitle(draft: &NewSessionDraft) -> String {
+    let project = draft.project_name.trim();
+    let path = draft.workspace_path.trim();
+    match (project.is_empty(), path.is_empty()) {
+        (false, false) => format!("{project} · {path}"),
+        (false, true) => project.to_string(),
+        (true, false) => path.to_string(),
+        (true, true) => "Antigravity".to_string(),
+    }
+}
+
+fn composer_placeholder(draft_mode: bool, eligibility: &ComposerEligibility) -> &'static str {
+    if let Some(hint) = composer_disabled_hint(eligibility) {
+        hint
+    } else if draft_mode {
+        "Nhập prompt để tạo phiên Antigravity mới... (Enter gửi, Shift+Enter xuống dòng)"
+    } else {
+        "Nhập tin nhắn cho Antigravity... (Enter gửi, Shift+Enter xuống dòng)"
     }
 }
 
@@ -335,6 +383,10 @@ fn empty_state_card(message: &'static str) -> Div {
 pub struct AgentDeskView {
     paths: WorkspacePaths,
     state: WorkspaceState,
+    acp: Arc<AcpManager>,
+    composer: Entity<ComposerView>,
+    expanded_perm_args: HashSet<String>,
+    _acp_pump_task: Task<()>,
     focus_handle: FocusHandle,
     sidebar_scroll: ScrollHandle,
     inbox_list: ListState,
@@ -345,8 +397,15 @@ pub struct AgentDeskView {
 }
 
 impl AgentDeskView {
-    /// Initializes the 3-column view, focuses the root handle, and loads initial workspace data.
-    pub fn new(paths: WorkspacePaths, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Initializes the 3-column view, focuses the root handle, loads initial workspace data,
+    /// wires the interactive Composer, and starts the zero-polling ACP event pump.
+    pub fn new(
+        paths: WorkspacePaths,
+        acp: Arc<AcpManager>,
+        acp_rx: mpsc::Receiver<AcpEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
 
@@ -355,9 +414,46 @@ impl AgentDeskView {
             Err(err) => WorkspaceState::from_error(format!("Không thể tải workspace: {err}")),
         };
 
+        let view_weak = cx.entity().downgrade();
+        let composer = cx.new(|cx| {
+            ComposerView::new(
+                composer_placeholder(false, &ComposerEligibility::Enabled),
+                move |prompt, window, cx| {
+                    let _ = view_weak.update(cx, |this, cx| {
+                        this.submit_prompt(prompt, window, cx);
+                    });
+                },
+                cx,
+            )
+        });
+
+        let mut rx = acp_rx;
+        let acp_pump_task = cx.spawn(async move |this, cx| {
+            loop {
+                let (ev, rx_back) = cx
+                    .background_executor()
+                    .spawn(async move { (rx.recv().ok(), rx) })
+                    .await;
+                rx = rx_back;
+                let Some(ev) = ev else {
+                    break;
+                };
+                if this
+                    .update(cx, |view, cx| view.handle_acp_event(ev, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
         let mut view = Self {
             paths,
             state,
+            acp,
+            composer,
+            expanded_perm_args: HashSet::new(),
+            _acp_pump_task: acp_pump_task,
             focus_handle,
             sidebar_scroll: ScrollHandle::new(),
             inbox_list: ListState::new(0, ListAlignment::Top, px(240.0)),
@@ -370,15 +466,19 @@ impl AgentDeskView {
         view.rebuild_label_index();
         view.sync_inbox_list(true);
         view.sync_chat_list_reset();
+        view.sync_composer_state(cx);
         view
     }
 
-    /// Reloads the workspace snapshot from disk, refreshes active session messages, and notifies UI.
+    /// Reloads the workspace snapshot from disk, clears per-session turn errors,
+    /// refreshes active session messages, and notifies UI.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.state.session_errors.clear();
         reload_workspace_state(&self.paths, &mut self.state, now_epoch_ms());
         self.rebuild_label_index();
         self.sync_inbox_list(true);
         self.sync_chat_list_reset();
+        self.sync_composer_state(cx);
         cx.notify();
     }
 
@@ -421,6 +521,247 @@ impl AgentDeskView {
         let count = next_rows.len();
         self.chat_rows = next_rows;
         self.chat_list.reset(count);
+    }
+
+    fn sync_composer_state(&self, cx: &mut Context<Self>) {
+        let eligibility = self.state.composer_eligibility();
+        let disabled = eligibility != ComposerEligibility::Enabled;
+        let placeholder =
+            composer_placeholder(self.state.new_session_draft.is_some(), &eligibility);
+        self.composer.update(cx, |composer, cx| {
+            composer.set_disabled(disabled, placeholder, cx);
+        });
+    }
+
+    fn handle_acp_event(&mut self, event: AcpEvent, cx: &mut Context<Self>) {
+        match &event {
+            AcpEvent::PermissionResolved { perm_id, .. } => {
+                self.expanded_perm_args.remove(perm_id);
+            }
+            AcpEvent::ProcessExited { .. } => {
+                self.expanded_perm_args.clear();
+            }
+            _ => {}
+        }
+
+        let now_ms = now_epoch_ms();
+        let prev_load_error = self.state.load_error.clone();
+        let effect = self.state.apply_acp_event(event, now_ms);
+        let new_acp_load_error = if self.state.load_error != prev_load_error {
+            self.state.load_error.clone()
+        } else {
+            None
+        };
+
+        if let Some(prompt) = effect.restore_prompt {
+            self.composer.update(cx, |composer, cx| {
+                composer.restore_text(prompt, cx);
+            });
+        }
+
+        let mut chat_was_reset = false;
+
+        if effect.reload_workspace {
+            let prev_reload_msgs = effect
+                .reload_session_id
+                .as_deref()
+                .and_then(|sid| self.state.messages_by_session.get(sid).cloned());
+
+            match load_workspace_snapshot(&self.paths, now_ms) {
+                Ok(snapshot) => {
+                    self.state.replace_snapshot(snapshot);
+                    if let Some(err) = new_acp_load_error {
+                        self.state.load_error = Some(err);
+                    }
+                    if let (Some(sid), Some(prev_msgs)) =
+                        (effect.reload_session_id.as_deref(), prev_reload_msgs)
+                    {
+                        self.state
+                            .messages_by_session
+                            .insert(sid.to_string(), prev_msgs);
+                    }
+                    self.rebuild_label_index();
+                    self.ensure_active_session_messages();
+                    self.sync_inbox_list(false);
+                }
+                Err(err) => {
+                    self.state.load_error = Some(format!("Không thể tải workspace: {err}"));
+                }
+            }
+        }
+
+        if let Some(session_id) = effect.reload_session_id {
+            if let Some(session) = self
+                .state
+                .snapshot
+                .sessions
+                .iter()
+                .find(|sess| sess.id == session_id)
+                .cloned()
+            {
+                let had_cached = self
+                    .state
+                    .messages_by_session
+                    .get(&session_id)
+                    .is_some_and(|msgs| !msgs.is_empty());
+                match load_session_messages(&self.paths, &session) {
+                    Ok(msgs) => {
+                        if !msgs.is_empty() || !had_cached {
+                            self.state.set_messages(session_id.clone(), msgs);
+                        }
+                    }
+                    Err(_) => {
+                        // Preserve any previously cached messages when disk transcript is not yet flushed.
+                    }
+                }
+            }
+            if self.state.new_session_draft.is_none()
+                && self.state.selected_session_id.as_deref() == Some(session_id.as_str())
+            {
+                self.sync_chat_list_reset();
+                chat_was_reset = true;
+            }
+        }
+
+        if effect.chat_reset && !chat_was_reset {
+            self.sync_chat_list_reset();
+            chat_was_reset = true;
+        }
+
+        if effect.chat_tail_updated && !chat_was_reset {
+            if matches!(self.chat_rows.last(), Some(ChatRow::StreamingTurn)) {
+                let last = self.chat_rows.len().saturating_sub(1);
+                self.chat_list.splice(last..last + 1, 1);
+            } else {
+                self.sync_chat_list_reset();
+            }
+        }
+
+        if effect.inbox_changed {
+            self.sync_inbox_list(false);
+        }
+
+        self.expanded_perm_args
+            .retain(|id| self.state.pending_permissions.contains_key(id));
+
+        self.sync_composer_state(cx);
+        cx.notify();
+    }
+
+    fn handle_begin_new_session_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.state.begin_new_session_draft() {
+            Ok(()) => {
+                self.state.load_error = None;
+                self.sync_composer_state(cx);
+                let focus_handle = self.composer.read(cx).focus_handle().clone();
+                window.focus(&focus_handle);
+            }
+            Err(msg) => {
+                self.state.load_error = Some(msg);
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_cancel_new_session_draft(&mut self, cx: &mut Context<Self>) {
+        self.state.cancel_new_session_draft();
+        self.ensure_active_session_messages();
+        self.sync_chat_list_reset();
+        self.sync_composer_state(cx);
+        cx.notify();
+    }
+
+    fn handle_submit_from_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.composer_eligibility() != ComposerEligibility::Enabled {
+            return;
+        }
+        let prompt = self
+            .composer
+            .update(cx, |composer, cx| composer.take_trimmed_prompt(cx));
+        if let Some(prompt) = prompt {
+            self.submit_prompt(prompt, window, cx);
+        }
+    }
+
+    fn submit_prompt(&mut self, prompt: String, _window: &mut Window, cx: &mut Context<Self>) {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let prompt = trimmed.to_string();
+
+        if let Some(draft) = self.state.new_session_draft.clone() {
+            if draft.submitting {
+                return;
+            }
+            self.state.mark_draft_submitting();
+            self.sync_composer_state(cx);
+            if let Err(err) = self.acp.start_session(draft.workspace_path, prompt.clone()) {
+                if let Some(active_draft) = &mut self.state.new_session_draft {
+                    active_draft.submitting = false;
+                }
+                self.state.load_error = Some(err.to_string());
+                self.composer.update(cx, |composer, cx| {
+                    composer.restore_text(prompt, cx);
+                });
+                self.sync_composer_state(cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        if self.state.composer_eligibility() != ComposerEligibility::Enabled {
+            self.composer.update(cx, |composer, cx| {
+                composer.restore_text(prompt, cx);
+            });
+            cx.notify();
+            return;
+        }
+
+        let Some(sess) = self.state.active_session().cloned() else {
+            self.composer.update(cx, |composer, cx| {
+                composer.restore_text(prompt, cx);
+            });
+            cx.notify();
+            return;
+        };
+
+        if let Err(err) = self
+            .acp
+            .send_prompt(sess.id.clone(), sess.workspace_path, prompt.clone())
+        {
+            self.state.session_errors.insert(sess.id, err.to_string());
+            self.composer.update(cx, |composer, cx| {
+                composer.restore_text(prompt, cx);
+            });
+            self.sync_inbox_list(false);
+            self.sync_composer_state(cx);
+            cx.notify();
+        }
+    }
+
+    fn handle_cancel_active_turn(&mut self, cx: &mut Context<Self>) {
+        let Some(session_id) = self.state.selected_session_id.clone() else {
+            return;
+        };
+        if let Err(err) = self.acp.cancel_session(&session_id) {
+            self.state.load_error = Some(err.to_string());
+            cx.notify();
+        }
+    }
+
+    fn handle_permission_decision(&mut self, perm_id: &str, allow: bool, cx: &mut Context<Self>) {
+        if let Err(err) = self.acp.decide_permission(perm_id, allow) {
+            self.state.load_error = Some(err.to_string());
+            cx.notify();
+        }
+    }
+
+    fn handle_toggle_permission_args(&mut self, perm_id: &str, cx: &mut Context<Self>) {
+        if !self.expanded_perm_args.remove(perm_id) {
+            self.expanded_perm_args.insert(perm_id.to_string());
+        }
+        cx.notify();
     }
 
     fn handle_load_more_messages(&mut self, cx: &mut Context<Self>) {
@@ -468,14 +809,17 @@ impl AgentDeskView {
         update: impl FnOnce(&mut WorkspaceState),
     ) {
         let prev_session_id = self.state.selected_session_id.clone();
+        let was_draft = self.state.new_session_draft.is_some();
         update(&mut self.state);
         self.ensure_active_session_messages();
         self.sync_inbox_list(false);
         if self.state.selected_session_id != prev_session_id
+            || was_draft != self.state.new_session_draft.is_some()
             || self.state.build_chat_rows().len() != self.chat_rows.len()
         {
             self.sync_chat_list_reset();
         }
+        self.sync_composer_state(cx);
         cx.notify();
     }
 
@@ -717,7 +1061,28 @@ impl AgentDeskView {
                     })),
             );
 
-        let mut header = div()
+        let mut right_controls = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+        if self.state.has_active_filters() {
+            right_controls = right_controls.child(
+                header_button("clear-filters-btn", "Xóa lọc", false).on_click(cx.listener(
+                    |this, _event, _window, cx| {
+                        this.update_selection_and_notify(cx, |state| state.clear_filters());
+                    },
+                )),
+            );
+        }
+        right_controls = right_controls.child(
+            header_button(
+                "new-session-btn",
+                "+ Mới",
+                self.state.new_session_draft.is_some(),
+            )
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.handle_begin_new_session_draft(window, cx);
+            })),
+        );
+
+        let header = div()
             .h(px(52.0))
             .px(px(12.0))
             .border_b_1()
@@ -727,17 +1092,8 @@ impl AgentDeskView {
             .justify_between()
             .gap(px(6.0))
             .flex_shrink_0()
-            .child(left_controls);
-
-        if self.state.has_active_filters() {
-            header = header.child(
-                header_button("clear-filters-btn", "Xóa lọc", false).on_click(cx.listener(
-                    |this, _event, _window, cx| {
-                        this.update_selection_and_notify(cx, |state| state.clear_filters());
-                    },
-                )),
-            );
-        }
+            .child(left_controls)
+            .child(right_controls);
 
         let body: AnyElement = if self.inbox_rows.is_empty() {
             let hint = if self.state.has_active_filters() {
@@ -827,7 +1183,8 @@ impl AgentDeskView {
         now_ms: i64,
         view_entity: Entity<Self>,
     ) -> Stateful<Div> {
-        let is_selected = self.state.selected_session_id.as_deref() == Some(sess.id.as_str());
+        let is_selected = self.state.new_session_draft.is_none()
+            && self.state.selected_session_id.as_deref() == Some(sess.id.as_str());
         let bg = if is_selected {
             rgb(0x1e293b)
         } else {
@@ -850,7 +1207,8 @@ impl AgentDeskView {
             sess.title.clone()
         };
         let rel_time = format_relative_time(sess.updated_at_ms, now_ms);
-        let (status_text, status_color) = status_badge_meta(&sess.status);
+        let effective_status = self.state.effective_session_status(sess);
+        let (status_text, status_color) = status_badge_meta(&effective_status);
         let session_id = sess.id.clone();
 
         let top_row = div()
@@ -1001,8 +1359,16 @@ impl AgentDeskView {
     }
 
     fn render_chat(&self, now_ms: i64, cx: &mut Context<Self>) -> Div {
-        let active_session = self.state.active_session();
-        let body: AnyElement = if active_session.is_none() {
+        let draft = self.state.new_session_draft.as_ref();
+        let active_session = if draft.is_some() {
+            None
+        } else {
+            self.state.active_session()
+        };
+
+        let body: AnyElement = if let Some(draft) = draft {
+            self.render_draft_empty_state(draft).into_any_element()
+        } else if active_session.is_none() {
             let empty_text = if self.state.snapshot.sessions.is_empty() {
                 "Không có phiên nào khả dụng trong workspace."
             } else {
@@ -1079,7 +1445,16 @@ impl AgentDeskView {
                             .child(view.render_message_item(ix, msg, now_ms, view_entity.clone()))
                             .into_any_element()
                     }
-                    ChatRow::StreamingTurn => div().into_any_element(),
+                    ChatRow::StreamingTurn => {
+                        let Some(turn) = view.state.active_streaming_turn() else {
+                            return div().into_any_element();
+                        };
+                        div()
+                            .w_full()
+                            .pb(px(12.0))
+                            .child(view.render_streaming_turn(turn, now_ms))
+                            .into_any_element()
+                    }
                 }
             })
             .flex_1()
@@ -1097,16 +1472,75 @@ impl AgentDeskView {
             .bg(rgb(0x09090b))
             .flex()
             .flex_col()
-            .child(self.render_chat_header(active_session, cx));
+            .child(self.render_chat_header(draft, active_session, cx));
 
         if let Some(banner) = self.render_status_banners() {
             col = col.child(banner);
         }
 
-        col.child(body)
+        col = col.child(body);
+
+        if let Some(perms_panel) = self.render_pending_permissions(now_ms, cx) {
+            col = col.child(perms_panel);
+        }
+
+        if let Some(notice) = self.render_external_running_notice(active_session) {
+            col = col.child(notice);
+        }
+
+        col.child(self.render_composer_bar(cx))
     }
 
-    fn render_chat_header(&self, active_session: Option<&Session>, cx: &mut Context<Self>) -> Div {
+    fn render_draft_empty_state(&self, draft: &NewSessionDraft) -> Div {
+        let subtitle = new_session_header_subtitle(draft);
+        let status_note = if draft.submitting {
+            "Đang khởi tạo phiên Antigravity qua agy acp..."
+        } else {
+            "Nhập prompt bên dưới và nhấn Enter (hoặc Gửi) để bắt đầu phiên Antigravity mới."
+        };
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .p(px(20.0))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .items_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(560.0))
+                    .p(px(20.0))
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(rgb(0x27272a))
+                    .bg(rgb(0x111113))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xf4f4f5))
+                            .child("Phiên Antigravity mới"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x93c5fd))
+                            .child(format!("Workspace: {subtitle}")),
+                    )
+                    .child(div().text_sm().text_color(rgb(0xa1a1aa)).child(status_note)),
+            )
+    }
+
+    fn render_chat_header(
+        &self,
+        draft: Option<&NewSessionDraft>,
+        active_session: Option<&Session>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut header_left = div()
             .flex_1()
             .min_w(px(0.0))
@@ -1115,11 +1549,36 @@ impl AgentDeskView {
             .justify_center()
             .gap(px(2.0));
 
-        if let Some(sess) = active_session {
+        if let Some(draft) = draft {
+            header_left = header_left
+                .child(
+                    div()
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Phiên Antigravity mới"),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(0xa1a1aa))
+                        .child(new_session_header_subtitle(draft)),
+                );
+        } else if let Some(sess) = active_session {
             let title = if sess.title.trim().is_empty() {
                 sess.id.clone()
             } else {
                 sess.title.clone()
+            };
+            let subtitle = {
+                let base = session_subtitle(sess);
+                let ws = sess.workspace_path.trim();
+                if ws.is_empty() {
+                    base
+                } else {
+                    format!("{base} · {ws}")
+                }
             };
             header_left = header_left
                 .child(
@@ -1134,7 +1593,7 @@ impl AgentDeskView {
                         .truncate()
                         .text_xs()
                         .text_color(rgb(0xa1a1aa))
-                        .child(session_subtitle(sess)),
+                        .child(subtitle),
                 );
         } else {
             header_left = header_left.child(
@@ -1147,36 +1606,72 @@ impl AgentDeskView {
         }
 
         let mut header_right = div().flex().items_center().gap(px(8.0)).flex_shrink_0();
-        if let Some(sess) = active_session {
+        if draft.is_some() {
             header_right = header_right.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(999.0))
-                    .border_1()
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x18181b))
-                    .text_xs()
-                    .text_color(rgb(0xd4d4d8))
-                    .child(lifecycle_label(sess.lifecycle_state)),
+                header_button("cancel-new-session-btn", "Hủy", false).on_click(cx.listener(
+                    |this, _event, _window, cx| {
+                        this.handle_cancel_new_session_draft(cx);
+                    },
+                )),
+            );
+        } else {
+            if let Some(sess) = active_session {
+                let effective_status = self.state.effective_session_status(sess);
+                let (status_text, status_color) = status_badge_meta(&effective_status);
+                header_right = header_right
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x27272a))
+                            .text_xs()
+                            .text_color(rgb(0xd4d4d8))
+                            .child(sess.agent_type.display_name().to_string()),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(999.0))
+                            .border_1()
+                            .border_color(rgb_alpha(status_color, 0x55))
+                            .bg(rgb_alpha(status_color, 0x26))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(status_color))
+                            .child(status_text),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(999.0))
+                            .border_1()
+                            .border_color(rgb(0x3f3f46))
+                            .bg(rgb(0x18181b))
+                            .text_xs()
+                            .text_color(rgb(0xd4d4d8))
+                            .child(lifecycle_label(sess.lifecycle_state)),
+                    );
+            }
+
+            let thinking_label = if self.state.show_all_thinking {
+                "Thinking: Hiện"
+            } else {
+                "Thinking: Ẩn"
+            };
+            header_right = header_right.child(
+                header_button(
+                    "toggle-all-thinking-btn",
+                    thinking_label,
+                    self.state.show_all_thinking,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.handle_toggle_all_thinking(cx);
+                })),
             );
         }
-
-        let thinking_label = if self.state.show_all_thinking {
-            "Thinking: Hiện"
-        } else {
-            "Thinking: Ẩn"
-        };
-        header_right = header_right.child(
-            header_button(
-                "toggle-all-thinking-btn",
-                thinking_label,
-                self.state.show_all_thinking,
-            )
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.handle_toggle_all_thinking(cx);
-            })),
-        );
 
         div()
             .h(px(52.0))
@@ -1194,8 +1689,12 @@ impl AgentDeskView {
 
     fn render_status_banners(&self) -> Option<Div> {
         let error = self.state.load_error.as_deref();
+        let session_error = self
+            .state
+            .active_session_error()
+            .filter(|sess_err| Some(*sess_err) != error);
         let warnings_summary = format_warnings_summary(&self.state.snapshot.warnings);
-        if error.is_none() && warnings_summary.is_none() {
+        if error.is_none() && session_error.is_none() && warnings_summary.is_none() {
             return None;
         }
 
@@ -1220,6 +1719,21 @@ impl AgentDeskView {
                     .child(format!("Lỗi: {err}")),
             );
         }
+        if let Some(err) = session_error {
+            strip = strip.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(rgb(0x7f1d1d))
+                    .bg(rgb(0x2a1215))
+                    .text_xs()
+                    .text_color(rgb(0xfca5a5))
+                    .child(format!("Lỗi phiên: {err}")),
+            );
+        }
         if let Some(summary) = warnings_summary {
             strip = strip.child(
                 div()
@@ -1236,6 +1750,481 @@ impl AgentDeskView {
             );
         }
         Some(strip)
+    }
+
+    fn render_streaming_turn(&self, turn: &StreamingTurn, now_ms: i64) -> Div {
+        let rel_time = format_relative_time(turn.started_at_ms, now_ms);
+
+        let user_bubble = div().w_full().flex().justify_end().child(
+            div()
+                .w_full()
+                .max_w(px(720.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(rgb(0x1e40af))
+                .bg(rgb(0x172554))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .w_full()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0x93c5fd))
+                                .child("Bạn"),
+                        )
+                        .when(!rel_time.is_empty(), |el| {
+                            el.child(div().text_xs().text_color(rgb(0x71717a)).child(rel_time))
+                        }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .text_sm()
+                        .text_color(rgb(0xf4f4f5))
+                        .child(turn.user_prompt.clone()),
+                ),
+        );
+
+        let mut assistant_meta = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xa1a1aa))
+                            .child("Antigravity"),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(999.0))
+                            .border_1()
+                            .border_color(rgb_alpha(0x22c55e, 0x55))
+                            .bg(rgb_alpha(0x22c55e, 0x22))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0x22c55e))
+                            .child("Đang chạy"),
+                    ),
+            );
+
+        if !turn.activity.trim().is_empty() {
+            assistant_meta = assistant_meta.child(
+                div()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x27272a))
+                    .text_xs()
+                    .text_color(rgb(0x93c5fd))
+                    .child(truncate_chars(&turn.activity, TOOL_SUMMARY_MAX_CHARS)),
+            );
+        }
+
+        let mut assistant_bubble = div()
+            .w_full()
+            .max_w(px(860.0))
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(rgb_alpha(0x22c55e, 0x55))
+            .bg(rgb(0x18181b))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(assistant_meta);
+
+        if !turn.thinking_text.trim().is_empty() {
+            assistant_bubble = assistant_bubble.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(0x27272a))
+                    .bg(rgb(0x111113))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xa1a1aa))
+                            .child("Thinking"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .text_xs()
+                            .text_color(rgb(0xd4d4d8))
+                            .child(turn.thinking_text.clone()),
+                    ),
+            );
+        }
+
+        if !turn.assistant_text.is_empty() {
+            assistant_bubble = assistant_bubble.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_sm()
+                    .text_color(rgb(0xf4f4f5))
+                    .child(turn.assistant_text.clone()),
+            );
+        } else if turn.thinking_text.trim().is_empty() {
+            assistant_bubble = assistant_bubble.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_sm()
+                    .text_color(rgb(0xa1a1aa))
+                    .child("Đang suy nghĩ..."),
+            );
+        }
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(user_bubble)
+            .child(div().w_full().flex().child(assistant_bubble))
+    }
+
+    fn render_pending_permissions(&self, now_ms: i64, cx: &mut Context<Self>) -> Option<Div> {
+        let perms = self.state.pending_permissions_for_active();
+        if perms.is_empty() {
+            return None;
+        }
+
+        let mut panel = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(16.0))
+            .pt(px(10.0))
+            .pb(px(6.0))
+            .border_t_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x0b0b0e))
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
+
+        for perm in perms {
+            panel = panel.child(self.render_permission_card(perm, now_ms, cx));
+        }
+        Some(panel)
+    }
+
+    fn render_permission_card(
+        &self,
+        perm: &PendingPermissionInfo,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let perm_id = perm.id.clone();
+        let expanded = self.expanded_perm_args.contains(&perm_id);
+        let rel_time = format_relative_time(perm.created_at_ms, now_ms);
+        let tool_name = if perm.tool_name.trim().is_empty() {
+            "tool".to_string()
+        } else {
+            perm.tool_name.clone()
+        };
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(999.0))
+                            .border_1()
+                            .border_color(rgb_alpha(0xf59e0b, 0x66))
+                            .bg(rgb_alpha(0xf59e0b, 0x26))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xf59e0b))
+                            .child("Cần duyệt"),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xfef3c7))
+                            .child(tool_name),
+                    ),
+            )
+            .when(!rel_time.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgb(0xa1a1aa))
+                        .child(rel_time),
+                )
+            });
+
+        let mut card = div()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(rgb_alpha(0xf59e0b, 0x88))
+            .bg(rgb(0x1c160b))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(header);
+
+        if !perm.summary.trim().is_empty() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_xs()
+                    .text_color(rgb(0xfde68a))
+                    .child(perm.summary.clone()),
+            );
+        }
+
+        if !perm.args_json.trim().is_empty() {
+            let toggle_id = perm_id.clone();
+            let toggle_label = if expanded {
+                "Ẩn đối số ▾"
+            } else {
+                "Xem đối số ▸"
+            };
+            card = card.child(
+                div().flex().child(
+                    div()
+                        .id(SharedString::from(format!("perm-args-toggle-{perm_id}")))
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .bg(rgb(0x272013))
+                        .hover(|style| style.bg(rgb(0x3a2e1a)))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgb(0xfcd34d))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.handle_toggle_permission_args(&toggle_id, cx);
+                        }))
+                        .child(toggle_label),
+                ),
+            );
+
+            if expanded {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .p(px(8.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(rgb(0x3f3f46))
+                        .bg(rgb(0x09090b))
+                        .text_xs()
+                        .text_color(rgb(0xd4d4d8))
+                        .child(perm.args_json.clone()),
+                );
+            }
+        }
+
+        let allow_id = perm_id.clone();
+        let deny_id = perm_id.clone();
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .id(SharedString::from(format!("perm-allow-{perm_id}")))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x16a34a))
+                    .hover(|style| style.bg(rgb(0x15803d)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xffffff))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_permission_decision(&allow_id, true, cx);
+                    }))
+                    .child("Cho phép"),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("perm-deny-{perm_id}")))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0xdc2626))
+                    .hover(|style| style.bg(rgb(0xb91c1c)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xffffff))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_permission_decision(&deny_id, false, cx);
+                    }))
+                    .child("Từ chối"),
+            );
+
+        card.child(actions)
+    }
+
+    fn render_external_running_notice(&self, active_session: Option<&Session>) -> Option<Div> {
+        let sess = active_session?;
+        if !self.state.has_external_running_status(sess) {
+            return None;
+        }
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(16.0))
+                .py(px(6.0))
+                .border_t_1()
+                .border_color(rgb(0x27272a))
+                .bg(rgb(0x14181f))
+                .text_xs()
+                .text_color(rgb(0x93c5fd))
+                .child(
+                    "Phiên này đang có trạng thái hoạt động từ ứng dụng khác — bạn vẫn có thể gửi nếu phiên đã xong.",
+                ),
+        )
+    }
+
+    fn render_composer_bar(&self, cx: &mut Context<Self>) -> Div {
+        let eligibility = self.state.composer_eligibility();
+        let active_local_turn = self.state.new_session_draft.is_none()
+            && self
+                .state
+                .selected_session_id
+                .as_deref()
+                .is_some_and(|id| self.state.is_local_turn_active(id));
+
+        let action_btn: AnyElement = if active_local_turn {
+            div()
+                .id("composer-stop-btn")
+                .h(px(40.0))
+                .px(px(14.0))
+                .rounded(px(8.0))
+                .bg(rgb(0xdc2626))
+                .hover(|style| style.bg(rgb(0xb91c1c)))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xffffff))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.handle_cancel_active_turn(cx);
+                }))
+                .child("Dừng")
+                .into_any_element()
+        } else if eligibility == ComposerEligibility::Enabled {
+            div()
+                .id("composer-send-btn")
+                .h(px(40.0))
+                .px(px(14.0))
+                .rounded(px(8.0))
+                .bg(rgb(0x2563eb))
+                .hover(|style| style.bg(rgb(0x1d4ed8)))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xffffff))
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.handle_submit_from_button(window, cx);
+                }))
+                .child("Gửi")
+                .into_any_element()
+        } else {
+            div()
+                .id("composer-send-btn-disabled")
+                .h(px(40.0))
+                .px(px(14.0))
+                .rounded(px(8.0))
+                .bg(rgb(0x27272a))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0x71717a))
+                .child("Gửi")
+                .into_any_element()
+        };
+
+        let mut bar = div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(16.0))
+            .py(px(12.0))
+            .border_t_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x0d0d10))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_end()
+                    .gap(px(8.0))
+                    .child(div().flex_1().min_w(px(0.0)).child(self.composer.clone()))
+                    .child(action_btn),
+            );
+
+        if let Some(hint) = composer_disabled_hint(&eligibility) {
+            bar = bar.child(div().text_xs().text_color(rgb(0x71717a)).child(hint));
+        }
+
+        bar
     }
 
     fn render_message_item(
@@ -1746,5 +2735,67 @@ mod tests {
             err.starts_with("Không thể tải workspace:"),
             "expected workspace error to be preserved, got: {err}"
         );
+    }
+
+    #[test]
+    fn composer_disabled_hint_returns_none_when_enabled_and_distinct_hints_for_disabled_reasons() {
+        use crate::state::ComposerEligibility;
+
+        assert_eq!(composer_disabled_hint(&ComposerEligibility::Enabled), None);
+
+        let disabled_cases = [
+            ComposerEligibility::DisabledNonAntigravity,
+            ComposerEligibility::DisabledMultiAgent,
+            ComposerEligibility::DisabledBusyLocalTurn,
+            ComposerEligibility::DisabledNoWorkspacePath,
+            ComposerEligibility::DisabledCreatingSession,
+        ];
+        let mut seen = HashSet::new();
+        for reason in disabled_cases {
+            let hint = composer_disabled_hint(&reason)
+                .unwrap_or_else(|| panic!("expected hint for {reason:?}"));
+            assert!(!hint.trim().is_empty(), "empty hint for {reason:?}");
+            assert!(seen.insert(hint), "duplicate hint for {reason:?}: {hint}");
+        }
+        assert_eq!(seen.len(), 5);
+    }
+
+    #[test]
+    fn new_session_header_subtitle_formats_project_and_workspace_path() {
+        use crate::state::NewSessionDraft;
+
+        let full = NewSessionDraft {
+            project_name: "agent-desk".into(),
+            workspace_path: "/Users/dev/agent-desk".into(),
+            submitting: false,
+        };
+        assert_eq!(
+            new_session_header_subtitle(&full),
+            "agent-desk · /Users/dev/agent-desk"
+        );
+
+        let path_only = NewSessionDraft {
+            project_name: "   ".into(),
+            workspace_path: "/Users/dev/agent-desk".into(),
+            submitting: false,
+        };
+        assert_eq!(
+            new_session_header_subtitle(&path_only),
+            "/Users/dev/agent-desk"
+        );
+
+        let project_only = NewSessionDraft {
+            project_name: "agent-desk".into(),
+            workspace_path: " ".into(),
+            submitting: false,
+        };
+        assert_eq!(new_session_header_subtitle(&project_only), "agent-desk");
+
+        let empty = NewSessionDraft {
+            project_name: String::new(),
+            workspace_path: String::new(),
+            submitting: true,
+        };
+        assert_eq!(new_session_header_subtitle(&empty), "Antigravity");
     }
 }
