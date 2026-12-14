@@ -285,6 +285,52 @@ impl ComposerState {
         self.replace_text_in_range_utf16(None, text);
     }
 
+    pub fn insert_skill_command(&mut self, skill_name: &str) {
+        let clean = skill_name.trim().trim_start_matches('/').trim();
+        if clean.is_empty() {
+            return;
+        }
+        let token = format!("/{clean}");
+        let prefix = format!("{token} ");
+        self.marked_range = None;
+
+        if self.content.trim().is_empty() {
+            self.content = prefix;
+            let end = self.content.len();
+            self.selected_range = end..end;
+            return;
+        }
+
+        let leading_ws_len = self
+            .content
+            .len()
+            .saturating_sub(self.content.trim_start().len());
+        let rest = &self.content[leading_ws_len..];
+        let first_token_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let first_token = &rest[..first_token_len];
+        if first_token.eq_ignore_ascii_case(&token)
+            || first_token.to_lowercase() == token.to_lowercase()
+        {
+            let after_token = leading_ws_len.saturating_add(first_token_len);
+            let cursor = if self.content[after_token..].starts_with(' ') {
+                after_token.saturating_add(1)
+            } else {
+                after_token
+            };
+            let clamped = clamp_char_boundary(&self.content, cursor);
+            self.selected_range = clamped..clamped;
+            return;
+        }
+
+        let prev_start = clamp_char_boundary(&self.content, self.selected_range.start);
+        let prev_end = clamp_char_boundary(&self.content, self.selected_range.end.max(prev_start));
+        self.content.insert_str(0, &prefix);
+        let next_start =
+            clamp_char_boundary(&self.content, prev_start.saturating_add(prefix.len()));
+        let next_end = clamp_char_boundary(&self.content, prev_end.saturating_add(prefix.len()));
+        self.selected_range = next_start..next_end;
+    }
+
     fn set_cursor_offset(&mut self, offset: usize) {
         let clamped = clamp_char_boundary(&self.content, offset);
         self.selected_range = clamped..clamped;
@@ -382,6 +428,17 @@ impl ComposerView {
 
     pub fn restore_text(&mut self, text: String, cx: &mut Context<Self>) {
         self.state.set_text(text);
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn content(&self) -> &str {
+        self.state.content()
+    }
+
+    #[allow(dead_code)]
+    pub fn insert_skill_command(&mut self, skill_name: &str, cx: &mut Context<Self>) {
+        self.state.insert_skill_command(skill_name);
         cx.notify();
     }
 
@@ -1238,5 +1295,60 @@ mod tests {
                 "expected {key} to stay local"
             );
         }
+    }
+
+    #[test]
+    fn insert_skill_command_formats_avoids_duplicate_and_clears_ime_mark() {
+        let mut state = ComposerState::new();
+
+        // Empty or slash-only skill names are a no-op.
+        state.insert_skill_command("   ");
+        state.insert_skill_command("///");
+        assert!(state.is_empty());
+        assert_eq!(state.selected_range(), 0..0);
+
+        // Empty composer inserts "/<skill> " and moves cursor to end.
+        state.insert_skill_command("brainstorming");
+        assert_eq!(state.content(), "/brainstorming ");
+        assert_eq!(
+            state.selected_range(),
+            "/brainstorming ".len().."/brainstorming ".len()
+        );
+        assert_eq!(state.marked_range(), None);
+
+        // Re-inserting the same skill (even with leading slash & different casing) avoids duplication
+        // and places cursor right after the leading token + space while clearing IME mark.
+        state.set_text("/Brainstorming sửa lỗi");
+        state.replace_and_mark_text_in_range_utf16(None, "a", Some(1..1));
+        assert!(state.is_composing_ime());
+        state.insert_skill_command(" /brainstorming ");
+        assert_eq!(state.content(), "/Brainstorming sửa lỗia");
+        assert_eq!(state.marked_range(), None);
+        let expected_after = "/Brainstorming ".len();
+        assert_eq!(state.selected_range(), expected_after..expected_after);
+
+        // Leading token without trailing space moves cursor to end of token without duplicating.
+        state.set_text("  /plan");
+        state.insert_skill_command("plan");
+        assert_eq!(state.content(), "  /plan");
+        assert_eq!(state.selected_range(), "  /plan".len().."  /plan".len());
+
+        // Non-empty composer prepends "/<skill> ", clears IME mark, and shifts cursor to keep position.
+        state.set_text("kiểm tra lỗi");
+        state.move_left();
+        state.move_left();
+        state.move_left();
+        let before_cursor = state.selected_range().start;
+        state.replace_and_mark_text_in_range_utf16(None, "â", Some(1..1));
+        let marked_cursor = state.selected_range().start;
+        assert!(state.is_composing_ime());
+        assert!(marked_cursor > before_cursor);
+
+        state.insert_skill_command("/systematic-debugging");
+        let prefix = "/systematic-debugging ";
+        assert!(state.content().starts_with(prefix));
+        assert_eq!(state.marked_range(), None);
+        let shifted = marked_cursor + prefix.len();
+        assert_eq!(state.selected_range(), shifted..shifted);
     }
 }

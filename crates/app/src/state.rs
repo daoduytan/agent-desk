@@ -1,14 +1,15 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::Path;
 
-use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, PendingPermissionInfo};
+use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
 use agent_desk_core::gitdiff::{DiffFileSummary, SessionDiffSummary, SessionFileDiff};
 use agent_desk_core::models::{
     AgentType, ChatMessage, Session, SessionLabel, SessionLifecycleState, SessionStatus,
     WorkspaceSnapshot,
 };
+use agent_desk_core::skills::{SkillInfo, skills_for_workspace};
 
 /// Default number of most recent messages displayed per session before pagination.
 pub const DEFAULT_VISIBLE_MESSAGES: usize = 30;
@@ -137,15 +138,31 @@ pub struct NewSessionDraft {
     pub submitting: bool,
 }
 
+/// Queued follow-up prompt waiting for the active local ACP turn to finish cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedPrompt {
+    pub id: u64,
+    pub prompt: String,
+    pub model: Option<String>,
+}
+
 /// Composer input eligibility derived from draft mode, active session metadata, and local turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerEligibility {
     Enabled,
     DisabledNonAntigravity,
     DisabledMultiAgent,
-    DisabledBusyLocalTurn,
+    QueueWhileBusy,
     DisabledNoWorkspacePath,
     DisabledCreatingSession,
+}
+
+impl ComposerEligibility {
+    /// Returns `true` when the user can type and submit (either immediately or into the queue).
+    #[allow(dead_code)]
+    pub fn is_editable(&self) -> bool {
+        matches!(self, Self::Enabled | Self::QueueWhileBusy)
+    }
 }
 
 /// UI invalidation and follow-up effects produced by applying an [`AcpEvent`].
@@ -157,6 +174,7 @@ pub struct AcpUiEffect {
     pub reload_workspace: bool,
     pub reload_session_id: Option<String>,
     pub restore_prompt: Option<String>,
+    pub dispatch_next_queued: Option<(String, QueuedPrompt)>,
 }
 
 /// Pure, GPU-free UI state for the 3-column desktop workspace.
@@ -182,6 +200,17 @@ pub struct WorkspaceState {
     pub new_session_draft: Option<NewSessionDraft>,
     pub chat_view_mode: ChatViewMode,
     pub diff_by_session: HashMap<String, SessionDiffState>,
+    pub queued_prompts: HashMap<String, VecDeque<QueuedPrompt>>,
+    #[allow(dead_code)]
+    next_queue_id: u64,
+    pub available_models: Vec<AgentModelInfo>,
+    pub default_model_id: Option<String>,
+    pub selected_model_by_session: HashMap<String, String>,
+    pub draft_selected_model: Option<String>,
+    #[allow(dead_code)]
+    pub installed_skills: Vec<SkillInfo>,
+    pub model_picker_open: bool,
+    pub skill_picker_open: bool,
 }
 
 impl WorkspaceState {
@@ -219,6 +248,15 @@ impl WorkspaceState {
             new_session_draft: None,
             chat_view_mode: ChatViewMode::Chat,
             diff_by_session: HashMap::new(),
+            queued_prompts: HashMap::new(),
+            next_queue_id: 1,
+            available_models: Vec::new(),
+            default_model_id: None,
+            selected_model_by_session: HashMap::new(),
+            draft_selected_model: None,
+            installed_skills: Vec::new(),
+            model_picker_open: false,
+            skill_picker_open: false,
         }
     }
 
@@ -427,9 +465,10 @@ impl WorkspaceState {
         }
     }
 
-    /// Selects a session by ID, exits any active draft, and resets pagination when changing selection.
+    /// Selects a session by ID, exits any active draft, closes composer pickers, and resets pagination when changing selection.
     pub fn select_session(&mut self, session_id: String) {
         self.new_session_draft = None;
+        self.close_composer_pickers();
         if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
             return;
         }
@@ -675,13 +714,15 @@ impl WorkspaceState {
             submitting: false,
         });
         self.chat_view_mode = ChatViewMode::Chat;
+        self.close_composer_pickers();
         Ok(())
     }
 
-    /// Cancels the active new-session draft, clears any draft error, and returns Column 3 to the previously selected session.
+    /// Cancels the active new-session draft, closes composer pickers, clears any draft error, and returns Column 3 to the previously selected session.
     pub fn cancel_new_session_draft(&mut self) {
         self.new_session_draft = None;
         self.load_error = None;
+        self.close_composer_pickers();
     }
 
     /// Marks the active new-session draft as currently submitting to `AcpManager` and clears any prior error.
@@ -717,10 +758,10 @@ impl WorkspaceState {
                 ComposerEligibility::DisabledNonAntigravity
             } else if session.is_multi_agent {
                 ComposerEligibility::DisabledMultiAgent
-            } else if self.is_local_turn_active(&session.id) {
-                ComposerEligibility::DisabledBusyLocalTurn
             } else if session.workspace_path.trim().is_empty() {
                 ComposerEligibility::DisabledNoWorkspacePath
+            } else if self.is_local_turn_active(&session.id) {
+                ComposerEligibility::QueueWhileBusy
             } else {
                 ComposerEligibility::Enabled
             }
@@ -770,6 +811,15 @@ impl WorkspaceState {
                 project_name,
                 prompt,
             } => {
+                let was_draft = self.new_session_draft.is_some();
+                let transferred_model = if was_draft {
+                    self.draft_selected_model
+                        .take()
+                        .map(|m| m.trim().to_string())
+                        .filter(|m| !m.is_empty())
+                } else {
+                    None
+                };
                 let resolved_project = {
                     let trimmed = project_name.trim();
                     if trimmed.is_empty() {
@@ -784,11 +834,17 @@ impl WorkspaceState {
                     workspace_path,
                     project_name: resolved_project,
                     title: title_from_prompt(&prompt),
+                    model: transferred_model.clone().unwrap_or_default(),
                     status: SessionStatus::Running,
                     lifecycle_state: SessionLifecycleState::Active,
                     updated_at_ms: now_ms,
                     ..Session::default()
                 };
+
+                if let Some(model_id) = transferred_model {
+                    self.selected_model_by_session
+                        .insert(session_id.clone(), model_id);
+                }
 
                 self.synthetic_sessions
                     .insert(session_id.clone(), synthetic.clone());
@@ -814,9 +870,10 @@ impl WorkspaceState {
                     },
                 );
 
-                if self.new_session_draft.is_some() {
+                if was_draft {
                     self.new_session_draft = None;
                     self.load_error = None;
+                    self.close_composer_pickers();
                     self.selected_session_id = Some(session_id);
                     self.visible_message_limit = DEFAULT_VISIBLE_MESSAGES;
                     effect.chat_reset = true;
@@ -888,7 +945,7 @@ impl WorkspaceState {
             }
             AcpEvent::TurnCompleted {
                 session_id,
-                cancelled: _,
+                cancelled,
                 error,
             } => {
                 self.streaming_turns.remove(&session_id);
@@ -896,7 +953,8 @@ impl WorkspaceState {
                     .retain(|_, perm| perm.session_id != session_id);
                 self.invalidate_session_diff(&session_id);
 
-                let final_synth_status = if error.is_some() {
+                let has_error = error.is_some();
+                let final_synth_status = if has_error {
                     SessionStatus::Error
                 } else {
                     SessionStatus::Idle
@@ -907,6 +965,13 @@ impl WorkspaceState {
                     self.session_errors.insert(session_id.clone(), err);
                 }
 
+                if !cancelled
+                    && !has_error
+                    && let Some(next_item) = self.pop_next_queued_prompt(&session_id)
+                {
+                    effect.dispatch_next_queued = Some((session_id.clone(), next_item));
+                }
+
                 effect.inbox_changed = true;
                 effect.reload_workspace = true;
                 effect.reload_session_id = Some(session_id.clone());
@@ -914,7 +979,33 @@ impl WorkspaceState {
                     effect.chat_reset = true;
                 }
             }
-            AcpEvent::ModelsDiscovered { .. } => {}
+            AcpEvent::ModelsDiscovered {
+                session_id,
+                models,
+                current_model_id,
+            } => {
+                if !models.is_empty() {
+                    self.available_models = models;
+                }
+                let normalized_current = current_model_id
+                    .map(|id| id.trim().to_string())
+                    .filter(|id| !id.is_empty());
+                if let Some(cur) = normalized_current.clone() {
+                    self.default_model_id = Some(cur);
+                } else if let Some(default_id) = self
+                    .available_models
+                    .iter()
+                    .find(|model| model.is_default)
+                    .map(|model| model.id.clone())
+                {
+                    self.default_model_id = Some(default_id);
+                }
+                if let Some(sid) = session_id
+                    && let Some(cur) = normalized_current
+                {
+                    self.selected_model_by_session.entry(sid).or_insert(cur);
+                }
+            }
             AcpEvent::ProcessExited { reason } => {
                 if !self.streaming_turns.is_empty() || !self.pending_permissions.is_empty() {
                     let interrupted_ids: Vec<String> =
@@ -1036,6 +1127,7 @@ impl WorkspaceState {
     /// Switches Column 3 between Chat stream and Git diff viewer modes.
     pub fn set_chat_view_mode(&mut self, mode: ChatViewMode) {
         self.chat_view_mode = mode;
+        self.close_composer_pickers();
     }
 
     /// Returns the cached Git diff state for the active session, or `None` when in draft mode or unselected.
@@ -1355,6 +1447,212 @@ impl WorkspaceState {
         }
 
         rows
+    }
+}
+
+impl WorkspaceState {
+    /// Enqueues a follow-up prompt at the back of `session_id`'s queue with a monotonically increasing ID.
+    #[allow(dead_code)]
+    pub fn enqueue_prompt(
+        &mut self,
+        session_id: &str,
+        prompt: String,
+        model: Option<String>,
+    ) -> QueuedPrompt {
+        let id = self.next_queue_id;
+        self.next_queue_id = self.next_queue_id.saturating_add(1);
+        let normalized_model = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        let item = QueuedPrompt {
+            id,
+            prompt,
+            model: normalized_model,
+        };
+        self.queued_prompts
+            .entry(session_id.to_string())
+            .or_default()
+            .push_back(item.clone());
+        item
+    }
+
+    /// Re-inserts a previously popped prompt at the front of `session_id`'s queue (e.g. on dispatch failure).
+    #[allow(dead_code)]
+    pub fn requeue_prompt_front(&mut self, session_id: &str, item: QueuedPrompt) {
+        self.queued_prompts
+            .entry(session_id.to_string())
+            .or_default()
+            .push_front(item);
+    }
+
+    /// Removes the queued prompt matching `queue_id` from `session_id`, returning `true` if found.
+    #[allow(dead_code)]
+    pub fn remove_queued_prompt(&mut self, session_id: &str, queue_id: u64) -> bool {
+        self.take_queued_prompt_by_id(session_id, queue_id)
+            .is_some()
+    }
+
+    /// Extracts and removes the queued prompt matching `queue_id` from `session_id`.
+    #[allow(dead_code)]
+    pub fn take_queued_prompt_by_id(
+        &mut self,
+        session_id: &str,
+        queue_id: u64,
+    ) -> Option<QueuedPrompt> {
+        let queue = self.queued_prompts.get_mut(session_id)?;
+        let idx = queue.iter().position(|item| item.id == queue_id)?;
+        let removed = queue.remove(idx);
+        if queue.is_empty() {
+            self.queued_prompts.remove(session_id);
+        }
+        removed
+    }
+
+    /// Clears all queued prompts for `session_id`.
+    #[allow(dead_code)]
+    pub fn clear_queued_prompts(&mut self, session_id: &str) {
+        self.queued_prompts.remove(session_id);
+    }
+
+    /// Returns queued prompts for the active session in FIFO order (empty in draft mode or when none selected).
+    #[allow(dead_code)]
+    pub fn queued_prompts_for_active(&self) -> Vec<&QueuedPrompt> {
+        if self.new_session_draft.is_some() {
+            return Vec::new();
+        }
+        let Some(session_id) = self.selected_session_id.as_deref() else {
+            return Vec::new();
+        };
+        self.queued_prompts
+            .get(session_id)
+            .map(|queue| queue.iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// Merges a queued prompt into existing Composer draft text without losing unsent input.
+    #[allow(dead_code)]
+    pub fn merge_queued_prompt_into_draft(existing: &str, queued_prompt: &str) -> String {
+        if existing.trim().is_empty() {
+            queued_prompt.to_string()
+        } else if queued_prompt.trim().is_empty() {
+            existing.to_string()
+        } else {
+            format!("{}\n{}", existing.trim_end(), queued_prompt)
+        }
+    }
+
+    fn pop_next_queued_prompt(&mut self, session_id: &str) -> Option<QueuedPrompt> {
+        let queue = self.queued_prompts.get_mut(session_id)?;
+        let next = queue.pop_front();
+        if queue.is_empty() {
+            self.queued_prompts.remove(session_id);
+        }
+        next
+    }
+
+    /// Resolves the effective model ID for the active draft or session.
+    #[allow(dead_code)]
+    pub fn effective_model_for_active(&self) -> Option<String> {
+        if self.new_session_draft.is_some() {
+            return self
+                .draft_selected_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| self.default_model_id.clone());
+        }
+        let session = self.active_session()?;
+        if let Some(selected) = self
+            .selected_model_by_session
+            .get(&session.id)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(selected.to_string());
+        }
+        let session_model = session.model.trim();
+        if !session_model.is_empty() {
+            return Some(session_model.to_string());
+        }
+        self.default_model_id.clone()
+    }
+
+    /// Sets or clears the selected model for the active draft or session and closes the model picker.
+    #[allow(dead_code)]
+    pub fn set_model_for_active(&mut self, model_id: Option<String>) {
+        let normalized = model_id
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        if self.new_session_draft.is_some() {
+            self.draft_selected_model = normalized;
+        } else if let Some(session_id) = self.selected_session_id.clone() {
+            if let Some(id) = normalized {
+                self.selected_model_by_session.insert(session_id, id);
+            } else {
+                self.selected_model_by_session.remove(&session_id);
+            }
+        }
+        self.model_picker_open = false;
+    }
+
+    /// Resolves a user-facing display label for `model_id` from discovered ACP models, falling back cleanly.
+    #[allow(dead_code)]
+    pub fn model_display_label(&self, model_id: Option<&str>) -> String {
+        let Some(id) = model_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return "Mặc định (ACP)".to_string();
+        };
+        self.available_models
+            .iter()
+            .find(|model| model.id == id)
+            .map(|model| model.name.trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(id)
+            .to_string()
+    }
+
+    /// Replaces the cached list of installed skills discovered in the background.
+    #[allow(dead_code)]
+    pub fn set_installed_skills(&mut self, skills: Vec<SkillInfo>) {
+        self.installed_skills = skills;
+    }
+
+    /// Returns global and workspace-scoped skills relevant to the active draft or session.
+    #[allow(dead_code)]
+    pub fn active_skills(&self) -> Vec<&SkillInfo> {
+        let workspace_path = if let Some(draft) = &self.new_session_draft {
+            draft.workspace_path.as_str()
+        } else if let Some(session) = self.active_session() {
+            session.workspace_path.as_str()
+        } else {
+            ""
+        };
+        skills_for_workspace(&self.installed_skills, workspace_path)
+    }
+
+    /// Toggles the model picker popover, closing the skill picker when opening.
+    #[allow(dead_code)]
+    pub fn toggle_model_picker(&mut self) {
+        self.model_picker_open = !self.model_picker_open;
+        if self.model_picker_open {
+            self.skill_picker_open = false;
+        }
+    }
+
+    /// Toggles the skill picker popover, closing the model picker when opening.
+    #[allow(dead_code)]
+    pub fn toggle_skill_picker(&mut self) {
+        self.skill_picker_open = !self.skill_picker_open;
+        if self.skill_picker_open {
+            self.model_picker_open = false;
+        }
+    }
+
+    /// Closes both composer popovers.
+    pub fn close_composer_pickers(&mut self) {
+        self.model_picker_open = false;
+        self.skill_picker_open = false;
     }
 }
 
@@ -2067,7 +2365,7 @@ mod tests {
         );
         assert_eq!(
             state.composer_eligibility(),
-            ComposerEligibility::DisabledBusyLocalTurn
+            ComposerEligibility::QueueWhileBusy
         );
 
         // Live local turn promotes Idle session into Đang hoạt động & only_active filter.
@@ -2191,6 +2489,7 @@ mod tests {
                 reload_workspace: false,
                 reload_session_id: None,
                 restore_prompt: None,
+                dispatch_next_queued: None,
             }
         );
         assert!(state.new_session_draft.is_none());
@@ -2340,6 +2639,7 @@ mod tests {
                 reload_workspace: true,
                 reload_session_id: Some("s-live".into()),
                 restore_prompt: None,
+                dispatch_next_queued: None,
             }
         );
         assert!(state.active_streaming_turn().is_none());
@@ -3666,6 +3966,7 @@ mod tests {
                     reload_workspace: false,
                     reload_session_id: None,
                     restore_prompt: None,
+                    dispatch_next_queued: None,
                 }
             );
             assert!(state.new_session_draft.is_none());
@@ -3681,7 +3982,7 @@ mod tests {
             );
             assert_eq!(
                 state.composer_eligibility(),
-                ComposerEligibility::DisabledBusyLocalTurn
+                ComposerEligibility::QueueWhileBusy
             );
             assert_eq!(state.build_chat_rows(), vec![ChatRow::StreamingTurn]);
 
@@ -3792,6 +4093,7 @@ mod tests {
                     reload_workspace: true,
                     reload_session_id: Some("sess-e2e-1".to_string()),
                     restore_prompt: None,
+                    dispatch_next_queued: None,
                 }
             );
             assert!(state.active_streaming_turn().is_none());
@@ -4393,5 +4695,433 @@ mod tests {
                 rendered_lines.contains(&(DiffLineType::Add, "    println!(\"v2 committed\");"))
             );
         }
+    }
+
+    #[test]
+    fn composer_eligibility_returns_queue_while_busy_after_workspace_check() {
+        let mut s_valid = make_session("s-valid");
+        s_valid.agent_type = AgentType::Antigravity;
+        s_valid.workspace_path = "/tmp/valid-ws".into();
+
+        let mut s_no_ws = make_session("s-no-ws");
+        s_no_ws.agent_type = AgentType::Antigravity;
+        s_no_ws.workspace_path = "   ".into();
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s_valid, s_no_ws],
+            ..WorkspaceSnapshot::default()
+        });
+
+        assert!(ComposerEligibility::Enabled.is_editable());
+        assert!(ComposerEligibility::QueueWhileBusy.is_editable());
+        assert!(!ComposerEligibility::DisabledNonAntigravity.is_editable());
+        assert!(!ComposerEligibility::DisabledMultiAgent.is_editable());
+        assert!(!ComposerEligibility::DisabledNoWorkspacePath.is_editable());
+        assert!(!ComposerEligibility::DisabledCreatingSession.is_editable());
+
+        // Active local turn with valid workspace -> QueueWhileBusy (editable).
+        state.select_session("s-valid".into());
+        state.streaming_turns.insert(
+            "s-valid".into(),
+            StreamingTurn {
+                user_prompt: "working".into(),
+                assistant_text: String::new(),
+                thinking_text: String::new(),
+                activity: String::new(),
+                started_at_ms: 1000,
+            },
+        );
+        assert_eq!(
+            state.composer_eligibility(),
+            ComposerEligibility::QueueWhileBusy
+        );
+        assert!(state.composer_eligibility().is_editable());
+
+        // Active local turn WITHOUT workspace path -> DisabledNoWorkspacePath takes precedence.
+        state.select_session("s-no-ws".into());
+        state.streaming_turns.insert(
+            "s-no-ws".into(),
+            StreamingTurn {
+                user_prompt: "working without ws".into(),
+                assistant_text: String::new(),
+                thinking_text: String::new(),
+                activity: String::new(),
+                started_at_ms: 1000,
+            },
+        );
+        assert_eq!(
+            state.composer_eligibility(),
+            ComposerEligibility::DisabledNoWorkspacePath
+        );
+        assert!(!state.composer_eligibility().is_editable());
+    }
+
+    #[test]
+    fn message_queue_auto_dispatches_on_clean_completion_and_pauses_on_cancel_or_error() {
+        let mut s1 = make_session("s1");
+        s1.agent_type = AgentType::Antigravity;
+        s1.workspace_path = "/tmp/ws1".into();
+
+        let mut s2 = make_session("s2");
+        s2.agent_type = AgentType::Antigravity;
+        s2.workspace_path = "/tmp/ws2".into();
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s1, s2],
+            ..WorkspaceSnapshot::default()
+        });
+        state.select_session("s1".into());
+
+        // Merge helper covers empty existing, empty queued, and appending with newline.
+        assert_eq!(
+            WorkspaceState::merge_queued_prompt_into_draft("   ", "queued msg"),
+            "queued msg"
+        );
+        assert_eq!(
+            WorkspaceState::merge_queued_prompt_into_draft("existing draft", "  "),
+            "existing draft"
+        );
+        assert_eq!(
+            WorkspaceState::merge_queued_prompt_into_draft("existing draft  \n", "queued msg"),
+            "existing draft\nqueued msg"
+        );
+
+        let q1 = state.enqueue_prompt("s1", "first".into(), Some(" model-a ".into()));
+        let q2 = state.enqueue_prompt("s1", "second".into(), Some("   ".into()));
+        let q3 = state.enqueue_prompt("s1", "third".into(), Some("model-b".into()));
+        let q_other = state.enqueue_prompt("s2", "other session".into(), None);
+
+        assert_eq!(q1.id, 1);
+        assert_eq!(q1.model.as_deref(), Some("model-a"));
+        assert_eq!(q2.id, 2);
+        assert_eq!(q2.model, None);
+        assert_eq!(q3.id, 3);
+        assert_eq!(q_other.id, 4);
+
+        assert_eq!(state.queued_prompts_for_active(), vec![&q1, &q2, &q3]);
+
+        // Removing middle item & taking by ID.
+        assert!(state.remove_queued_prompt("s1", q2.id));
+        assert!(!state.remove_queued_prompt("s1", 999));
+        assert_eq!(state.queued_prompts_for_active(), vec![&q1, &q3]);
+
+        let taken = state.take_queued_prompt_by_id("s1", q3.id);
+        assert_eq!(taken, Some(q3.clone()));
+        assert_eq!(state.queued_prompts_for_active(), vec![&q1]);
+
+        // Requeue failed item to front.
+        state.requeue_prompt_front("s1", q3.clone());
+        assert_eq!(state.queued_prompts_for_active(), vec![&q3, &q1]);
+
+        // Draft mode hides active session's queue.
+        assert!(state.begin_new_session_draft().is_ok());
+        assert!(state.queued_prompts_for_active().is_empty());
+        state.cancel_new_session_draft();
+        assert_eq!(state.queued_prompts_for_active(), vec![&q3, &q1]);
+
+        // Clean TurnCompleted pops front item into effect.dispatch_next_queued.
+        state.streaming_turns.insert(
+            "s1".into(),
+            StreamingTurn {
+                user_prompt: "turn 0".into(),
+                assistant_text: String::new(),
+                thinking_text: String::new(),
+                activity: String::new(),
+                started_at_ms: 100,
+            },
+        );
+        let eff_clean = state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s1".into(),
+                cancelled: false,
+                error: None,
+            },
+            200,
+        );
+        assert_eq!(eff_clean.dispatch_next_queued, Some(("s1".into(), q3)));
+        assert_eq!(state.queued_prompts_for_active(), vec![&q1]);
+
+        // Cancelled TurnCompleted pauses and keeps remaining queue intact.
+        let eff_cancel = state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s1".into(),
+                cancelled: true,
+                error: None,
+            },
+            300,
+        );
+        assert_eq!(eff_cancel.dispatch_next_queued, None);
+        assert_eq!(state.queued_prompts_for_active(), vec![&q1]);
+
+        // Error TurnCompleted pauses and keeps remaining queue intact.
+        let eff_err = state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s1".into(),
+                cancelled: false,
+                error: Some("rpc timeout".into()),
+            },
+            400,
+        );
+        assert_eq!(eff_err.dispatch_next_queued, None);
+        assert_eq!(state.queued_prompts_for_active(), vec![&q1]);
+
+        // Snapshot reload preserves queues.
+        let snap_copy = state.snapshot.clone();
+        state.replace_snapshot(snap_copy);
+        assert_eq!(state.queued_prompts_for_active(), vec![&q1]);
+
+        // Clean completion drains last item and cleans up empty map entry.
+        let eff_last = state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s1".into(),
+                cancelled: false,
+                error: None,
+            },
+            500,
+        );
+        assert_eq!(eff_last.dispatch_next_queued, Some(("s1".into(), q1)));
+        assert!(!state.queued_prompts.contains_key("s1"));
+
+        // Clear only clears target session.
+        state.enqueue_prompt("s1", "again".into(), None);
+        state.clear_queued_prompts("s1");
+        assert!(!state.queued_prompts.contains_key("s1"));
+        assert_eq!(state.queued_prompts.get("s2").map(VecDeque::len), Some(1));
+    }
+
+    #[test]
+    fn model_and_skill_picker_state_preserves_draft_model_and_closes_mutually_exclusively() {
+        use agent_desk_core::acp::AgentModelInfo;
+        use agent_desk_core::skills::SkillInfo;
+
+        let mut s1 = make_session("s1");
+        s1.agent_type = AgentType::Antigravity;
+        s1.workspace_path = "/tmp/ws-alpha".into();
+        s1.project_name = "Alpha".into();
+        s1.model = "legacy-disk-model".into();
+
+        let mut s2 = make_session("s2");
+        s2.agent_type = AgentType::Antigravity;
+        s2.workspace_path = "/tmp/ws-beta".into();
+        s2.project_name = "Beta".into();
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s1, s2],
+            ..WorkspaceSnapshot::default()
+        });
+        state.select_session("s1".into());
+
+        // Before discovery: falls back to session.model, display label falls back to raw ID or default.
+        assert_eq!(
+            state.effective_model_for_active().as_deref(),
+            Some("legacy-disk-model")
+        );
+        assert_eq!(
+            state.model_display_label(Some("legacy-disk-model")),
+            "legacy-disk-model"
+        );
+        assert_eq!(state.model_display_label(None), "Mặc định (ACP)");
+        assert_eq!(state.model_display_label(Some("   ")), "Mặc định (ACP)");
+
+        // ModelsDiscovered updates catalog, default_model_id, and session's model when unset.
+        let models = vec![
+            AgentModelInfo {
+                id: "model-a".into(),
+                name: "Model A".into(),
+                is_default: true,
+            },
+            AgentModelInfo {
+                id: "model-b".into(),
+                name: "Model B".into(),
+                is_default: false,
+            },
+        ];
+        let _ = state.apply_acp_event(
+            AcpEvent::ModelsDiscovered {
+                session_id: Some("s2".into()),
+                models: models.clone(),
+                current_model_id: Some("model-a".into()),
+            },
+            100,
+        );
+        assert_eq!(state.available_models, models);
+        assert_eq!(state.default_model_id.as_deref(), Some("model-a"));
+        assert_eq!(
+            state
+                .selected_model_by_session
+                .get("s2")
+                .map(String::as_str),
+            Some("model-a")
+        );
+        assert_eq!(state.model_display_label(Some("model-b")), "Model B");
+
+        // Picker toggles are mutually exclusive.
+        state.toggle_model_picker();
+        assert!(state.model_picker_open);
+        assert!(!state.skill_picker_open);
+
+        state.toggle_skill_picker();
+        assert!(!state.model_picker_open);
+        assert!(state.skill_picker_open);
+
+        state.toggle_model_picker();
+        assert!(state.model_picker_open);
+        assert!(!state.skill_picker_open);
+
+        // Selecting a model closes model_picker_open and updates active session selection.
+        state.set_model_for_active(Some("model-b".into()));
+        assert!(!state.model_picker_open);
+        assert_eq!(
+            state.effective_model_for_active().as_deref(),
+            Some("model-b")
+        );
+
+        // ModelsDiscovered must NOT overwrite an existing explicit manual selection.
+        let _ = state.apply_acp_event(
+            AcpEvent::ModelsDiscovered {
+                session_id: Some("s1".into()),
+                models: Vec::new(),
+                current_model_id: Some("model-a".into()),
+            },
+            200,
+        );
+        assert_eq!(state.available_models.len(), 2);
+        assert_eq!(
+            state
+                .selected_model_by_session
+                .get("s1")
+                .map(String::as_str),
+            Some("model-b")
+        );
+
+        // Clearing active session model falls back to session.model then default_model_id.
+        state.set_model_for_active(None);
+        assert_eq!(
+            state.effective_model_for_active().as_deref(),
+            Some("legacy-disk-model")
+        );
+
+        // Opening draft closes pickers; draft model transfers to new session on SessionCreated.
+        state.toggle_skill_picker();
+        assert!(state.skill_picker_open);
+        assert!(state.begin_new_session_draft().is_ok());
+        assert!(!state.skill_picker_open);
+        assert!(!state.model_picker_open);
+        assert_eq!(
+            state.effective_model_for_active().as_deref(),
+            Some("model-a")
+        );
+
+        state.toggle_model_picker();
+        state.set_model_for_active(Some("model-b".into()));
+        assert!(!state.model_picker_open);
+        assert_eq!(state.draft_selected_model.as_deref(), Some("model-b"));
+        assert_eq!(
+            state.effective_model_for_active().as_deref(),
+            Some("model-b")
+        );
+
+        let _ = state.apply_acp_event(
+            AcpEvent::SessionCreated {
+                session_id: "sess-new".into(),
+                workspace_path: "/tmp/ws-alpha".into(),
+                project_name: "Alpha".into(),
+                prompt: "hello".into(),
+            },
+            300,
+        );
+        assert_eq!(state.draft_selected_model, None);
+        assert_eq!(
+            state
+                .selected_model_by_session
+                .get("sess-new")
+                .map(String::as_str),
+            Some("model-b")
+        );
+        assert_eq!(
+            state.active_session().map(|s| s.model.as_str()),
+            Some("model-b")
+        );
+
+        // Subsequent ModelsDiscovered for sess-new preserves transferred draft model.
+        let _ = state.apply_acp_event(
+            AcpEvent::ModelsDiscovered {
+                session_id: Some("sess-new".into()),
+                models: models.clone(),
+                current_model_id: Some("model-a".into()),
+            },
+            350,
+        );
+        assert_eq!(
+            state.effective_model_for_active().as_deref(),
+            Some("model-b")
+        );
+
+        // Switching sessions and cancelling draft close pickers.
+        state.toggle_skill_picker();
+        assert!(state.skill_picker_open);
+        state.select_session("s2".into());
+        assert!(!state.skill_picker_open);
+
+        assert!(state.begin_new_session_draft().is_ok());
+        state.toggle_model_picker();
+        assert!(state.model_picker_open);
+        state.cancel_new_session_draft();
+        assert!(!state.model_picker_open);
+
+        // Installed skills scope to active session/draft workspace and workspace overrides global.
+        state.set_installed_skills(vec![
+            SkillInfo {
+                name: "plan".into(),
+                description: "global plan".into(),
+                source: "slash".into(),
+                path: String::new(),
+                workspace_path: String::new(),
+            },
+            SkillInfo {
+                name: "plan".into(),
+                description: "alpha plan".into(),
+                source: "ws-alpha".into(),
+                path: "/tmp/ws-alpha/.agents/skills/plan/SKILL.md".into(),
+                workspace_path: "/tmp/ws-alpha".into(),
+            },
+            SkillInfo {
+                name: "beta-only".into(),
+                description: "beta skill".into(),
+                source: "ws-beta".into(),
+                path: "/tmp/ws-beta/.agents/skills/beta-only/SKILL.md".into(),
+                workspace_path: "/tmp/ws-beta".into(),
+            },
+        ]);
+
+        state.select_session("s1".into());
+        let alpha_skills = state.active_skills();
+        assert_eq!(alpha_skills.len(), 1);
+        assert_eq!(alpha_skills[0].name, "plan");
+        assert_eq!(alpha_skills[0].description, "alpha plan");
+
+        state.select_session("s2".into());
+        let beta_names: Vec<&str> = state
+            .active_skills()
+            .into_iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(beta_names, vec!["beta-only", "plan"]);
+
+        // Snapshot reload preserves models, selections, skills, and picker flags.
+        state.toggle_skill_picker();
+        let snap_copy = state.snapshot.clone();
+        state.replace_snapshot(snap_copy);
+        assert_eq!(state.available_models.len(), 2);
+        assert_eq!(state.default_model_id.as_deref(), Some("model-a"));
+        assert_eq!(
+            state
+                .selected_model_by_session
+                .get("sess-new")
+                .map(String::as_str),
+            Some("model-b")
+        );
+        assert_eq!(state.installed_skills.len(), 3);
+        assert!(state.skill_picker_open);
     }
 }

@@ -114,7 +114,7 @@ pub fn composer_disabled_hint(eligibility: &ComposerEligibility) -> Option<&'sta
         ComposerEligibility::DisabledMultiAgent => {
             Some("Chưa hỗ trợ gửi tin nhắn trực tiếp cho phiên Multi-Agent.")
         }
-        ComposerEligibility::DisabledBusyLocalTurn => {
+        ComposerEligibility::QueueWhileBusy => {
             Some("Antigravity đang xử lý yêu cầu — nhấn Dừng để hủy.")
         }
         ComposerEligibility::DisabledNoWorkspacePath => {
@@ -3989,7 +3989,7 @@ mod tests {
         let disabled_cases = [
             ComposerEligibility::DisabledNonAntigravity,
             ComposerEligibility::DisabledMultiAgent,
-            ComposerEligibility::DisabledBusyLocalTurn,
+            ComposerEligibility::QueueWhileBusy,
             ComposerEligibility::DisabledNoWorkspacePath,
             ComposerEligibility::DisabledCreatingSession,
         ];
