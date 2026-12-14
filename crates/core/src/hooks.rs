@@ -88,7 +88,7 @@ pub fn should_intercept_pre_tool_use(payload: &HookEventPayload) -> bool {
     let Some(tool_call) = payload.tool_call.as_ref() else {
         return false;
     };
-    tool_call.name == "ask_question"
+    crate::questions::is_ask_tool(&tool_call.name)
         || (tool_call.name == "run_command"
             && is_truthy_json_flag(tool_call.args.get("BypassSandbox")))
 }
@@ -707,6 +707,24 @@ mod tests {
             ..Default::default()
         };
         assert!(should_intercept_pre_tool_use(&ask));
+
+        let user_question = HookEventPayload {
+            tool_call: Some(HookToolCall {
+                name: "user_question".to_string(),
+                args: serde_json::json!({}),
+            }),
+            ..Default::default()
+        };
+        assert!(should_intercept_pre_tool_use(&user_question));
+
+        let ask_upper = HookEventPayload {
+            tool_call: Some(HookToolCall {
+                name: " USER_QUESTION ".to_string(),
+                args: serde_json::json!({}),
+            }),
+            ..Default::default()
+        };
+        assert!(should_intercept_pre_tool_use(&ask_upper));
 
         let run_bypass_bool = HookEventPayload {
             tool_call: Some(HookToolCall {

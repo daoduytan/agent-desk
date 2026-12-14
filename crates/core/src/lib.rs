@@ -1,11 +1,13 @@
 pub mod acp;
 pub mod antigravity;
+pub mod auto_approve;
 pub mod gitdiff;
 pub mod hooks;
 pub mod hub_reader;
 pub mod keepawake;
 pub mod models;
 pub mod network;
+pub mod questions;
 pub mod settings_store;
 pub mod skills;
 pub mod time_parse;

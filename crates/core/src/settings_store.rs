@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::auto_approve::AutoApproveConfig;
 use crate::models::CoreError;
 
 /// Default directory under `$HOME` where `agent-desk` persists its own writable state.
@@ -15,6 +16,8 @@ pub const DEFAULT_STATE_DB_NAME: &str = "state.db";
 const SETTING_BUCKET: &str = "setting";
 const KEEP_AWAKE_KEY: &str = "keep_awake";
 const REMOTE_INTERCEPT_KEY: &str = "remote_intercept";
+const AUTO_APPROVE_BUCKET: &str = "auto_approve_config";
+const AUTO_APPROVE_ID: &str = "default";
 
 const INIT_SCHEMA_SQL: &str = "
     PRAGMA journal_mode = WAL;
@@ -148,6 +151,26 @@ impl SettingsStore {
     pub fn set_remote_intercept(&self, enabled: bool) -> Result<(), CoreError> {
         let payload = if enabled { "true" } else { "false" };
         self.set_kv(SETTING_BUCKET, REMOTE_INTERCEPT_KEY, payload)
+    }
+
+    /// Reads the persisted 3-tier Auto-Approve config (defaults to empty disabled config).
+    pub fn get_auto_approve_config(&self) -> Result<AutoApproveConfig, CoreError> {
+        let Some(raw) = self.get_kv(AUTO_APPROVE_BUCKET, AUTO_APPROVE_ID)? else {
+            return Ok(AutoApproveConfig::default());
+        };
+        let parsed = serde_json::from_str::<AutoApproveConfig>(raw.trim()).map_err(|err| {
+            CoreError::Sqlite(format!("invalid auto_approve_config payload: {err}"))
+        })?;
+        Ok(parsed.sanitized())
+    }
+
+    /// Persists the 3-tier Auto-Approve config into `auto_approve_config/default`.
+    pub fn set_auto_approve_config(&self, cfg: &AutoApproveConfig) -> Result<(), CoreError> {
+        let clean = cfg.sanitized();
+        let payload = serde_json::to_string(&clean).map_err(|err| {
+            CoreError::Parse(format!("failed to serialize auto_approve_config: {err}"))
+        })?;
+        self.set_kv(AUTO_APPROVE_BUCKET, AUTO_APPROVE_ID, &payload)
     }
 
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
@@ -340,6 +363,74 @@ mod tests {
                 .set_kv("setting", "remote_intercept", "not-a-bool")
                 .unwrap();
             assert!(store.get_remote_intercept().is_err());
+        }
+    }
+
+    #[test]
+    fn auto_approve_config_defaults_sanitizes_and_persists_across_reopen() {
+        let dir = TempDir::new("auto-approve-persist");
+        let db_path = dir.path().join("state.db");
+
+        {
+            let store = SettingsStore::open(db_path.clone()).unwrap();
+            assert_eq!(
+                store.get_auto_approve_config().unwrap(),
+                AutoApproveConfig::default()
+            );
+
+            let cfg = AutoApproveConfig {
+                global: true,
+                projects: std::collections::BTreeMap::from([
+                    ("  Agent-Desk  ".to_string(), true),
+                    ("ignored".to_string(), false),
+                ]),
+                sessions: std::collections::BTreeMap::from([
+                    (" sess-1 ".to_string(), true),
+                    ("off".to_string(), false),
+                ]),
+            };
+            store.set_auto_approve_config(&cfg).unwrap();
+        }
+
+        {
+            let store = SettingsStore::open(db_path.clone()).unwrap();
+            let loaded = store.get_auto_approve_config().unwrap();
+            assert!(loaded.global);
+            assert_eq!(
+                loaded.projects,
+                std::collections::BTreeMap::from([("agent-desk".to_string(), true)])
+            );
+            assert_eq!(
+                loaded.sessions,
+                std::collections::BTreeMap::from([("sess-1".to_string(), true)])
+            );
+        }
+
+        // Dirty manual KV payload is sanitized on load; invalid JSON returns error.
+        {
+            let store = SettingsStore::open(db_path).unwrap();
+            store
+                .set_kv(
+                    AUTO_APPROVE_BUCKET,
+                    AUTO_APPROVE_ID,
+                    r#"{"global":false,"projects":{"MyProj":true,"off":false,"":true},"sessions":{" s2 ":true,"":true}}"#,
+                )
+                .unwrap();
+            let sanitized = store.get_auto_approve_config().unwrap();
+            assert!(!sanitized.global);
+            assert_eq!(
+                sanitized.projects,
+                std::collections::BTreeMap::from([("myproj".to_string(), true)])
+            );
+            assert_eq!(
+                sanitized.sessions,
+                std::collections::BTreeMap::from([("s2".to_string(), true)])
+            );
+
+            store
+                .set_kv(AUTO_APPROVE_BUCKET, AUTO_APPROVE_ID, "{bad-json")
+                .unwrap();
+            assert!(store.get_auto_approve_config().is_err());
         }
     }
 }
