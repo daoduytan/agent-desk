@@ -2,11 +2,16 @@ mod composer;
 mod state;
 mod view;
 
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpConfig, AcpManager};
+use agent_desk_core::hooks::{
+    default_antigravity_hooks_path, hook_timeout_for_event, install_antigravity_hooks,
+    resolve_hook_node_url, run_hook_cli, uninstall_antigravity_hooks,
+};
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::settings_store::{SettingsStore, default_state_db_path};
 use agent_desk_core::workspace::WorkspacePaths;
@@ -39,7 +44,187 @@ fn app_menus() -> Vec<Menu> {
     }]
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliCommand {
+    Gui,
+    Hook { event: String },
+    InstallHooks { port: Option<u16> },
+    UninstallHooks,
+    Help,
+}
+
+fn parse_port_value(raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim();
+    let parsed = trimmed
+        .parse::<u16>()
+        .map_err(|_| format!("Invalid port value: '{raw}' (expected 1..=65535)"))?;
+    if parsed == 0 {
+        return Err("Port must be greater than 0".to_string());
+    }
+    Ok(parsed)
+}
+
+fn parse_cli_command(args: &[String]) -> Result<CliCommand, String> {
+    let filtered: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|arg| !arg.starts_with("-psn_"))
+        .collect();
+
+    let Some((&cmd, rest)) = filtered.split_first() else {
+        return Ok(CliCommand::Gui);
+    };
+
+    match cmd {
+        "--help" | "-h" | "help" => {
+            if !rest.is_empty() {
+                return Err(format!("Unexpected argument for help: '{}'", rest[0]));
+            }
+            Ok(CliCommand::Help)
+        }
+        "hook" => match rest {
+            [] => Ok(CliCommand::Hook {
+                event: "PreToolUse".to_string(),
+            }),
+            [event] => {
+                let trimmed = event.trim();
+                if trimmed.is_empty() {
+                    return Err("Hook event name must not be empty".to_string());
+                }
+                Ok(CliCommand::Hook {
+                    event: trimmed.to_string(),
+                })
+            }
+            _ => Err("Usage: agent-desk hook [Event]".to_string()),
+        },
+        "install-hooks" => {
+            let mut port: Option<u16> = None;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                let arg = rest[idx];
+                if arg == "--port" {
+                    if port.is_some() {
+                        return Err("Duplicate --port option".to_string());
+                    }
+                    let Some(&raw_port) = rest.get(idx.saturating_add(1)) else {
+                        return Err("Missing value for --port".to_string());
+                    };
+                    port = Some(parse_port_value(raw_port)?);
+                    idx = idx.saturating_add(2);
+                } else if let Some(raw_port) = arg.strip_prefix("--port=") {
+                    if port.is_some() {
+                        return Err("Duplicate --port option".to_string());
+                    }
+                    port = Some(parse_port_value(raw_port)?);
+                    idx = idx.saturating_add(1);
+                } else {
+                    return Err(format!("Unknown argument for install-hooks: '{arg}'"));
+                }
+            }
+            Ok(CliCommand::InstallHooks { port })
+        }
+        "uninstall-hooks" => {
+            if !rest.is_empty() {
+                return Err(format!(
+                    "Unexpected argument for uninstall-hooks: '{}'",
+                    rest[0]
+                ));
+            }
+            Ok(CliCommand::UninstallHooks)
+        }
+        other => Err(format!("Unknown command: '{other}'")),
+    }
+}
+
+fn cli_usage() -> &'static str {
+    "Usage:
+  agent-desk                          Launch desktop GPUI app + embedded mobile server
+  agent-desk hook [Event]             Forward Antigravity hook stdin to local server (default: PreToolUse)
+  agent-desk install-hooks [--port N] Install opt-in \"agent-desk\" entry into ~/.gemini/config/hooks.json
+  agent-desk uninstall-hooks          Remove \"agent-desk\" entry from ~/.gemini/config/hooks.json
+  agent-desk --help                   Show this help message"
+}
+
+fn resolve_home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let command = match parse_cli_command(&raw_args) {
+        Ok(cmd) => cmd,
+        Err(msg) => {
+            eprintln!("error: {msg}\n\n{}", cli_usage());
+            std::process::exit(2);
+        }
+    };
+
+    match command {
+        CliCommand::Help => {
+            println!("{}", cli_usage());
+        }
+        CliCommand::Hook { event } => {
+            let mut stdin_buf = Vec::new();
+            let _ = std::io::stdin().read_to_end(&mut stdin_buf);
+            let node_url = resolve_hook_node_url();
+            let timeout = hook_timeout_for_event(&event);
+            let response = run_hook_cli(&event, &stdin_buf, &node_url, timeout);
+            println!("{response}");
+        }
+        CliCommand::InstallHooks { port } => {
+            let home_dir = resolve_home_dir();
+            let hooks_path = default_antigravity_hooks_path(&home_dir);
+            let exe_path = match std::env::current_exe() {
+                Ok(path) => path,
+                Err(err) => {
+                    eprintln!("error: failed to resolve current executable path: {err}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(err) = install_antigravity_hooks(&hooks_path, &exe_path, port) {
+                eprintln!(
+                    "error: failed to install hooks into {}: {err}",
+                    hooks_path.display()
+                );
+                std::process::exit(1);
+            }
+            println!(
+                "Installed Antigravity hooks (key \"agent-desk\") into {}",
+                hooks_path.display()
+            );
+        }
+        CliCommand::UninstallHooks => {
+            let home_dir = resolve_home_dir();
+            let hooks_path = default_antigravity_hooks_path(&home_dir);
+            match uninstall_antigravity_hooks(&hooks_path) {
+                Ok(true) => {
+                    println!(
+                        "Removed Antigravity hooks (key \"agent-desk\") from {}",
+                        hooks_path.display()
+                    );
+                }
+                Ok(false) => {
+                    println!(
+                        "No \"agent-desk\" hooks entry found in {}",
+                        hooks_path.display()
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "error: failed to uninstall hooks from {}: {err}",
+                        hooks_path.display()
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        CliCommand::Gui => run_gui_app(),
+    }
+}
+
+fn run_gui_app() {
     Application::new().run(|cx: &mut App| {
         cx.bind_keys(app_keybindings());
         cx.set_menus(app_menus());
@@ -53,9 +238,7 @@ fn main() {
         .detach();
 
         let app_info = AppInfo::default();
-        let home_dir = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let home_dir = resolve_home_dir();
         let paths = WorkspacePaths::from_home(&home_dir);
         let (acp_manager, acp_rx) =
             AcpManager::new(AcpConfig::default_antigravity(Some(&home_dir)));
@@ -203,5 +386,77 @@ mod tests {
                 _ => panic!("menu item did not match expected spec {spec:?}"),
             }
         }
+    }
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_cli_command_handles_gui_and_macos_psn_flags() {
+        assert_eq!(parse_cli_command(&s(&[])), Ok(CliCommand::Gui));
+        assert_eq!(
+            parse_cli_command(&s(&["-psn_0_12345"])),
+            Ok(CliCommand::Gui)
+        );
+        assert_eq!(
+            parse_cli_command(&s(&["-psn_0_999", "hook", "Stop"])),
+            Ok(CliCommand::Hook {
+                event: "Stop".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn parse_cli_command_handles_hook_subcommand() {
+        assert_eq!(
+            parse_cli_command(&s(&["hook"])),
+            Ok(CliCommand::Hook {
+                event: "PreToolUse".to_string()
+            })
+        );
+        assert_eq!(
+            parse_cli_command(&s(&["hook", "Stop"])),
+            Ok(CliCommand::Hook {
+                event: "Stop".to_string()
+            })
+        );
+        assert!(parse_cli_command(&s(&["hook", "Stop", "extra"])).is_err());
+        assert!(parse_cli_command(&s(&["hook", "   "])).is_err());
+    }
+
+    #[test]
+    fn parse_cli_command_handles_install_and_uninstall_hooks() {
+        assert_eq!(
+            parse_cli_command(&s(&["install-hooks"])),
+            Ok(CliCommand::InstallHooks { port: None })
+        );
+        assert_eq!(
+            parse_cli_command(&s(&["install-hooks", "--port", "7421"])),
+            Ok(CliCommand::InstallHooks { port: Some(7421) })
+        );
+        assert_eq!(
+            parse_cli_command(&s(&["install-hooks", "--port=7421"])),
+            Ok(CliCommand::InstallHooks { port: Some(7421) })
+        );
+        assert!(parse_cli_command(&s(&["install-hooks", "--port", "0"])).is_err());
+        assert!(parse_cli_command(&s(&["install-hooks", "--port=0"])).is_err());
+        assert!(parse_cli_command(&s(&["install-hooks", "--port", "abc"])).is_err());
+        assert!(parse_cli_command(&s(&["install-hooks", "--port"])).is_err());
+        assert!(parse_cli_command(&s(&["install-hooks", "--unknown"])).is_err());
+
+        assert_eq!(
+            parse_cli_command(&s(&["uninstall-hooks"])),
+            Ok(CliCommand::UninstallHooks)
+        );
+        assert!(parse_cli_command(&s(&["uninstall-hooks", "extra"])).is_err());
+    }
+
+    #[test]
+    fn parse_cli_command_handles_help_and_unknown_subcommands() {
+        assert_eq!(parse_cli_command(&s(&["--help"])), Ok(CliCommand::Help));
+        assert_eq!(parse_cli_command(&s(&["-h"])), Ok(CliCommand::Help));
+        assert_eq!(parse_cli_command(&s(&["help"])), Ok(CliCommand::Help));
+        assert!(parse_cli_command(&s(&["unknown-cmd"])).is_err());
     }
 }

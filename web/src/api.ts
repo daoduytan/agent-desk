@@ -4,10 +4,14 @@ import type {
   KeepAwakeResponse,
   MessagesResponse,
   OkResponse,
+  PushSubscriptionPayload,
+  PushTestResponse,
+  RemoteInterceptResponse,
   SessionDiffSummary,
   SessionFileDiff,
   SkillsResponse,
   StateResponse,
+  VapidPublicKeyResponse,
   WsConnectionStatus,
   WsServerMessage,
 } from "./types";
@@ -67,8 +71,20 @@ export function logoutAuth(): Promise<OkResponse> {
   });
 }
 
-export function getState(): Promise<StateResponse> {
-  return requestJson<StateResponse>("/api/state");
+export function getState(presence?: {
+  visible: boolean;
+  endpoint?: string | null;
+}): Promise<StateResponse> {
+  const headers: Record<string, string> = {};
+  const trimmedEndpoint = presence?.endpoint?.trim() ?? "";
+  if (presence?.visible && trimmedEndpoint.length > 0) {
+    headers["X-App-Visible"] = "1";
+    headers["X-Push-Endpoint"] = trimmedEndpoint;
+  }
+  return requestJson<StateResponse>(
+    "/api/state",
+    Object.keys(headers).length > 0 ? { headers } : undefined
+  );
 }
 
 export function getSkills(workspacePath?: string): Promise<SkillsResponse> {
@@ -167,6 +183,55 @@ export function setKeepAwake(enabled: boolean): Promise<KeepAwakeResponse> {
   return requestJson<KeepAwakeResponse>("/api/settings/keep-awake", {
     method: "POST",
     body: JSON.stringify({ enabled }),
+  });
+}
+
+export function setRemoteIntercept(
+  enabled: boolean
+): Promise<RemoteInterceptResponse> {
+  return requestJson<RemoteInterceptResponse>(
+    "/api/settings/remote-intercept",
+    {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }
+  );
+}
+
+export function getVapidPublicKey(): Promise<VapidPublicKeyResponse> {
+  return requestJson<VapidPublicKeyResponse>("/api/push/vapid-public-key");
+}
+
+export function subscribePush(
+  sub: PushSubscriptionPayload
+): Promise<OkResponse> {
+  return requestJson<OkResponse>("/api/push/subscribe", {
+    method: "POST",
+    body: JSON.stringify(sub),
+  });
+}
+
+export function unsubscribePush(endpoint: string): Promise<OkResponse> {
+  return requestJson<OkResponse>("/api/push/unsubscribe", {
+    method: "POST",
+    body: JSON.stringify({ endpoint }),
+  });
+}
+
+export function sendTestPush(): Promise<PushTestResponse> {
+  return requestJson<PushTestResponse>("/api/push/test", {
+    method: "POST",
+  });
+}
+
+export function reportPushPresence(
+  endpoint: string,
+  visible: boolean
+): Promise<OkResponse> {
+  return requestJson<OkResponse>("/api/push/presence", {
+    method: "POST",
+    body: JSON.stringify({ endpoint, visible }),
+    keepalive: !visible,
   });
 }
 

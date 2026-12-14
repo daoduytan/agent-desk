@@ -1373,6 +1373,50 @@ button:disabled {
   gap: 14px;
 }
 
+.setting-card--stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.setting-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.setting-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.setting-hint {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  padding: 9px 11px;
+}
+
+.setting-hint--warn {
+  background: var(--accent-amber-surface);
+  border-color: var(--accent-amber-border);
+  color: var(--accent-amber-ink);
+}
+
+.setting-feedback {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
 .toggle-switch {
   width: 52px;
   height: 30px;

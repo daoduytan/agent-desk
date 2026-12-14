@@ -4,7 +4,13 @@ import {
   connectWebSocket,
   getHealth,
   getState,
+  getVapidPublicKey,
   logoutAuth,
+  reportPushPresence,
+  sendTestPush,
+  setRemoteIntercept as setRemoteInterceptApi,
+  subscribePush,
+  unsubscribePush,
   verifyAuth,
 } from "./api";
 import { NewSessionSheet } from "./components/NewSessionSheet";
@@ -64,6 +70,26 @@ function titleFromPrompt(prompt: string): string {
   return `${line.slice(0, 57)}...`;
 }
 
+function browserSupportsPush(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    "serviceWorker" in navigator &&
+    "PushManager" in window &&
+    "Notification" in window
+  );
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = "=".repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, "+").replace(/_/g, "/");
+  const rawData = window.atob(base64);
+  const output = new Uint8Array(new ArrayBuffer(rawData.length));
+  for (let i = 0; i < rawData.length; i += 1) {
+    output[i] = rawData.charCodeAt(i);
+  }
+  return output;
+}
+
 export function App() {
   const [booting, setBooting] = useState(true);
   const [authRequired, setAuthRequired] = useState(false);
@@ -86,6 +112,12 @@ export function App() {
     {}
   );
   const [keepAwake, setKeepAwake] = useState(false);
+  const [remoteIntercept, setRemoteIntercept] = useState(false);
+  const [pushSupported, setPushSupported] = useState(false);
+  const [pushEndpoint, setPushEndpoint] = useState<string | null>(null);
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushMessage, setPushMessage] = useState<string | null>(null);
   const [accessUrls, setAccessUrls] = useState<AccessEndpoint[]>([]);
 
   const [loadingState, setLoadingState] = useState(false);
@@ -105,11 +137,18 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const awaitingNewSessionRef = useRef(false);
+  const pushEndpointRef = useRef<string | null>(null);
+  const sessionsRef = useRef<Session[]>([]);
+  pushEndpointRef.current = pushEndpoint;
+  sessionsRef.current = sessions;
 
   const loadState = useCallback(async () => {
     setLoadingState(true);
     try {
-      const state = await getState();
+      const state = await getState({
+        visible: !document.hidden,
+        endpoint: pushEndpointRef.current,
+      });
       setAppInfo(state.app);
       setSessions(state.sessions);
       setProjects(state.projects);
@@ -119,6 +158,8 @@ export function App() {
       setDefaultModelId(state.defaultModelId);
       setSessionErrors(state.sessionErrors);
       setKeepAwake(Boolean(state.keepAwake));
+      setRemoteIntercept(Boolean(state.remoteIntercept));
+      setPushSupported(Boolean(state.pushSupported));
       setAccessUrls(state.accessUrls ?? []);
       setAuthenticated(true);
       setAuthError(null);
@@ -368,6 +409,9 @@ export function App() {
 
         case "permissionRequested": {
           const perm = event.data;
+          const sessionKnown = sessionsRef.current.some(
+            (s) => s.id === perm.sessionId
+          );
           setPendingPermissions((prev) => {
             const filtered = prev.filter((p) => p.id !== perm.id);
             return [...filtered, perm];
@@ -379,6 +423,9 @@ export function App() {
                 : s
             )
           );
+          if (!sessionKnown) {
+            void loadState();
+          }
           break;
         }
 
@@ -430,7 +477,9 @@ export function App() {
 
         case "processExited": {
           setStreamingTurns({});
-          setPendingPermissions([]);
+          setPendingPermissions((prev) =>
+            prev.filter((p) => p.id.startsWith("hook-perm-"))
+          );
           if (event.data.reason) {
             setGlobalError(`Tiến trình ACP đã thoát: ${event.data.reason}`);
           }
@@ -463,12 +512,18 @@ export function App() {
             if (typeof msg.keepAwake === "boolean") {
               setKeepAwake(msg.keepAwake);
             }
+            if (typeof msg.remoteIntercept === "boolean") {
+              setRemoteIntercept(msg.remoteIntercept);
+            }
             break;
           case "acpEvent":
             applyAcpEvent(msg.event);
             break;
           case "keepAwakeChanged":
             setKeepAwake(msg.keepAwake);
+            break;
+          case "remoteInterceptChanged":
+            setRemoteIntercept(msg.remoteIntercept);
             break;
           case "resync":
             void loadState();
@@ -481,6 +536,74 @@ export function App() {
       conn.close();
     };
   }, [authenticated, applyAcpEvent, loadState]);
+
+  // Check existing browser PushManager subscription on mount/auth
+  useEffect(() => {
+    if (!authenticated) return;
+    if (!browserSupportsPush()) {
+      setPushEndpoint(null);
+      setPushSubscribed(false);
+      return;
+    }
+
+    let cancelled = false;
+    const syncSubscription = async () => {
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        const existing = await reg.pushManager?.getSubscription();
+        if (cancelled) return;
+        if (existing?.endpoint) {
+          setPushEndpoint(existing.endpoint);
+          setPushSubscribed(true);
+        } else {
+          setPushEndpoint(null);
+          setPushSubscribed(false);
+        }
+      } catch {
+        if (!cancelled) {
+          setPushEndpoint(null);
+          setPushSubscribed(false);
+        }
+      }
+    };
+
+    void syncSubscription();
+    return () => {
+      cancelled = true;
+    };
+  }, [authenticated]);
+
+  // Report presence while authenticated and subscribed to Web Push
+  useEffect(() => {
+    if (!authenticated || !pushEndpoint) return;
+    const endpoint = pushEndpoint;
+    const sendPresence = (visible: boolean) => {
+      void reportPushPresence(endpoint, visible).catch(() => {});
+    };
+
+    sendPresence(!document.hidden);
+
+    const onVisibilityChange = () => {
+      sendPresence(!document.hidden);
+    };
+    const onPageHide = () => {
+      sendPresence(false);
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pagehide", onPageHide);
+    const heartbeatId = window.setInterval(() => {
+      if (!document.hidden) {
+        sendPresence(true);
+      }
+    }, 6000);
+
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pagehide", onPageHide);
+      window.clearInterval(heartbeatId);
+    };
+  }, [authenticated, pushEndpoint]);
 
   const activeSession = useMemo(() => {
     if (!activeSessionId) return null;
@@ -500,6 +623,128 @@ export function App() {
   const handleBackToInbox = () => {
     navigateToHash("#/");
     setActiveSessionId(null);
+  };
+
+  const handleToggleRemoteIntercept = async () => {
+    const res = await setRemoteInterceptApi(!remoteIntercept);
+    setRemoteIntercept(res.remoteIntercept);
+  };
+
+  const handleTogglePush = async () => {
+    if (pushBusy) return;
+
+    if (pushSubscribed) {
+      setPushBusy(true);
+      setPushMessage(null);
+      try {
+        let endpoint = pushEndpoint;
+        if (browserSupportsPush()) {
+          const reg = await navigator.serviceWorker.ready;
+          const existing = await reg.pushManager.getSubscription();
+          if (existing) {
+            endpoint = existing.endpoint || endpoint;
+            await existing.unsubscribe();
+          }
+        }
+        if (endpoint) {
+          await unsubscribePush(endpoint);
+        }
+        setPushEndpoint(null);
+        setPushSubscribed(false);
+        setPushMessage("Đã tắt thông báo đẩy trên thiết bị này.");
+      } catch (err) {
+        setPushMessage(
+          err instanceof Error
+            ? err.message
+            : "Không thể tắt thông báo đẩy."
+        );
+      } finally {
+        setPushBusy(false);
+      }
+      return;
+    }
+
+    if (!browserSupportsPush()) {
+      setPushMessage("Trình duyệt hiện tại chưa hỗ trợ Web Push.");
+      return;
+    }
+
+    setPushBusy(true);
+    setPushMessage(null);
+    try {
+      // Request permission immediately within the user click gesture for iOS Safari.
+      const permission =
+        Notification.permission === "granted"
+          ? "granted"
+          : await Notification.requestPermission();
+      if (permission !== "granted") {
+        setPushMessage("Quyền thông báo đã bị từ chối trong trình duyệt.");
+        return;
+      }
+
+      const [{ publicKey }, reg] = await Promise.all([
+        getVapidPublicKey(),
+        navigator.serviceWorker.ready,
+      ]);
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) {
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(publicKey),
+        });
+      }
+
+      const json = sub.toJSON();
+      const p256dh = json.keys?.p256dh?.trim() ?? "";
+      const auth = json.keys?.auth?.trim() ?? "";
+      if (!sub.endpoint || !p256dh || !auth) {
+        throw new Error(
+          "Trình duyệt không cung cấp đủ khóa Web Push (p256dh/auth)."
+        );
+      }
+
+      await subscribePush({
+        endpoint: sub.endpoint,
+        keys: { p256dh, auth },
+        userAgent: navigator.userAgent,
+      });
+
+      setPushEndpoint(sub.endpoint);
+      setPushSubscribed(true);
+      setPushMessage("Đã bật thông báo đẩy trên thiết bị này.");
+    } catch (err) {
+      setPushMessage(
+        err instanceof Error ? err.message : "Không thể bật thông báo đẩy."
+      );
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleSendTestPush = async () => {
+    if (pushBusy) return;
+    setPushBusy(true);
+    setPushMessage(null);
+    try {
+      const res = await sendTestPush();
+      if (res.sent > 0) {
+        setPushMessage(
+          res.error
+            ? `Đã gửi thử tới ${res.sent} thiết bị (lỗi: ${res.error})`
+            : `Đã gửi thử tới ${res.sent} thiết bị`
+        );
+      } else if (res.error) {
+        setPushMessage(`Không thể gửi thử: ${res.error}`);
+      } else {
+        setPushMessage("Chưa có thiết bị nào đăng ký nhận thông báo.");
+      }
+    } catch (err) {
+      setPushMessage(
+        err instanceof Error ? err.message : "Không thể gửi thông báo thử."
+      );
+    } finally {
+      setPushBusy(false);
+    }
   };
 
   const handleLogout = async () => {
@@ -548,6 +793,7 @@ export function App() {
     <div className="app-shell">
       {activeSession ? (
         <SessionDetail
+          key={activeSession.id}
           session={activeSession}
           pendingPermissions={activeSessionPermissions}
           streamingTurn={streamingTurns[activeSession.id] ?? null}
@@ -605,9 +851,17 @@ export function App() {
         appInfo={appInfo}
         wsStatus={wsStatus}
         keepAwake={keepAwake}
+        remoteIntercept={remoteIntercept}
+        pushSupported={pushSupported}
+        pushSubscribed={pushSubscribed}
+        pushBusy={pushBusy}
+        pushMessage={pushMessage}
         accessUrls={accessUrls}
         authRequired={authRequired}
         onKeepAwakeUpdated={setKeepAwake}
+        onToggleRemoteIntercept={handleToggleRemoteIntercept}
+        onTogglePush={handleTogglePush}
+        onSendTestPush={handleSendTestPush}
         onLogout={handleLogout}
         onClose={() => setSettingsOpen(false)}
       />
