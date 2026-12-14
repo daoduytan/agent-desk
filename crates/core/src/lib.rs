@@ -3,6 +3,7 @@ pub mod antigravity;
 pub mod gitdiff;
 pub mod hub_reader;
 pub mod models;
+pub mod skills;
 pub mod time_parse;
 pub mod workspace;
 
