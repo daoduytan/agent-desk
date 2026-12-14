@@ -743,7 +743,7 @@ button:disabled {
 }
 
 .auto-approve-pill {
-  min-height: 36px;
+  min-height: 40px;
   padding: 0 12px;
   border-radius: 999px;
   border: 1px solid var(--border-hairline);
@@ -755,6 +755,12 @@ button:disabled {
   align-items: center;
   gap: 7px;
   transition: background 140ms var(--ease-out), border-color 140ms var(--ease-out);
+}
+
+@media (pointer: coarse) {
+  .auto-approve-pill {
+    min-height: 44px;
+  }
 }
 
 .auto-approve-pill:active {

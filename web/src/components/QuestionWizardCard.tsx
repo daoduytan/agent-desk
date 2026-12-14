@@ -1,4 +1,4 @@
-import { useRef, type FormEvent } from "react";
+import { useEffect, useRef, type KeyboardEvent } from "react";
 import {
   buildQuestionAnswers,
   formatAnswerSummary,
@@ -41,13 +41,19 @@ export function QuestionWizardCard({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const composingRef = useRef(false);
 
-  if (questions.length === 0) {
+  const total = questions.length;
+  const rawStep = draft?.stepIndex ?? 0;
+  const stepIndex =
+    total > 0 ? Math.min(Math.max(0, rawStep), total - 1) : 0;
+
+  useEffect(() => {
+    composingRef.current = false;
+  }, [perm.id, stepIndex]);
+
+  if (total === 0) {
     return null;
   }
 
-  const total = questions.length;
-  const rawStep = draft?.stepIndex ?? 0;
-  const stepIndex = Math.min(Math.max(0, rawStep), total - 1);
   const current = questions[stepIndex];
   const stepAns: QuestionStepDraft = draft?.answers?.[stepIndex] ?? {
     selectedOptions: [],
@@ -139,9 +145,18 @@ export function QuestionWizardCard({
     onSkip(perm.id);
   };
 
-  const handleFormSubmit = (e: FormEvent<HTMLFormElement>) => {
+  const handleInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== "Enter") return;
+    if (
+      e.nativeEvent.isComposing ||
+      e.keyCode === 229 ||
+      composingRef.current
+    ) {
+      return;
+    }
     e.preventDefault();
-    if (composingRef.current || busy || !canProceed) return;
+    if (busy || !canProceed) return;
+    inputRef.current?.blur();
     if (isLast) {
       handleSubmit();
     } else {
@@ -217,7 +232,10 @@ export function QuestionWizardCard({
         </div>
       )}
 
-      <form className="wizard-custom-form" onSubmit={handleFormSubmit}>
+      <form
+        className="wizard-custom-form"
+        onSubmit={(e) => e.preventDefault()}
+      >
         <input
           ref={inputRef}
           type="text"
@@ -230,6 +248,10 @@ export function QuestionWizardCard({
           onCompositionEnd={() => {
             composingRef.current = false;
           }}
+          onBlur={() => {
+            composingRef.current = false;
+          }}
+          onKeyDown={handleInputKeyDown}
           onChange={(e) => handleCustomTextChange(e.target.value)}
           placeholder="Nhập câu trả lời khác (tùy chọn)..."
           autoComplete="off"

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { setAutoApprove, setKeepAwake } from "../api";
 import type {
   AccessEndpoint,
@@ -153,6 +153,12 @@ export function SettingsSheet({
         a.toLowerCase().localeCompare(b.toLowerCase()) || a.localeCompare(b)
     );
   }, [projects, sessions]);
+
+  useEffect(() => {
+    if (open) {
+      setError(null);
+    }
+  }, [open]);
 
   if (!open) return null;
 
