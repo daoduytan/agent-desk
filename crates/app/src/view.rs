@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,6 +12,7 @@ use agent_desk_core::gitdiff::{
 use agent_desk_core::models::{
     ChatMessage, PromptAttachment, Session, SessionLabel, SessionLifecycleState, SessionStatus,
 };
+use agent_desk_core::skills::discover_installed_skills;
 use agent_desk_core::workspace::{WorkspacePaths, load_session_messages, load_workspace_snapshot};
 use gpui::{
     AnyElement, Context, Div, ElementId, Entity, FocusHandle, FontWeight, IntoElement,
@@ -104,18 +105,15 @@ pub fn tool_summary_text(tool_name: &str, tool_args: &str) -> String {
     }
 }
 
-/// Returns a Vietnamese disabled reason hint for the Composer, or `None` when input is enabled.
+/// Returns a Vietnamese disabled reason hint for the Composer, or `None` when input is editable.
 pub fn composer_disabled_hint(eligibility: &ComposerEligibility) -> Option<&'static str> {
     match eligibility {
-        ComposerEligibility::Enabled => None,
+        ComposerEligibility::Enabled | ComposerEligibility::QueueWhileBusy => None,
         ComposerEligibility::DisabledNonAntigravity => {
             Some("Chỉ hỗ trợ gửi tin nhắn trực tiếp cho phiên Antigravity.")
         }
         ComposerEligibility::DisabledMultiAgent => {
             Some("Chưa hỗ trợ gửi tin nhắn trực tiếp cho phiên Multi-Agent.")
-        }
-        ComposerEligibility::QueueWhileBusy => {
-            Some("Antigravity đang xử lý yêu cầu — nhấn Dừng để hủy.")
         }
         ComposerEligibility::DisabledNoWorkspacePath => {
             Some("Không có đường dẫn workspace hợp lệ để gửi tin nhắn.")
@@ -123,6 +121,19 @@ pub fn composer_disabled_hint(eligibility: &ComposerEligibility) -> Option<&'sta
         ComposerEligibility::DisabledCreatingSession => {
             Some("Đang khởi tạo phiên Antigravity mới...")
         }
+    }
+}
+
+/// Returns the Vietnamese placeholder text for the Composer input based on its eligibility.
+pub fn composer_placeholder_for_eligibility(eligibility: &ComposerEligibility) -> &'static str {
+    match eligibility {
+        ComposerEligibility::Enabled => {
+            "Nhập tin nhắn cho Antigravity... (Enter gửi, Shift+Enter xuống dòng)"
+        }
+        ComposerEligibility::QueueWhileBusy => {
+            "Phiên đang chạy — nhập tin nhắn để xếp hàng chờ gửi tiếp..."
+        }
+        other => composer_disabled_hint(other).unwrap_or(""),
     }
 }
 
@@ -139,13 +150,51 @@ pub fn new_session_header_subtitle(draft: &NewSessionDraft) -> String {
 }
 
 fn composer_placeholder(draft_mode: bool, eligibility: &ComposerEligibility) -> &'static str {
-    if let Some(hint) = composer_disabled_hint(eligibility) {
-        hint
-    } else if draft_mode {
+    if draft_mode && *eligibility == ComposerEligibility::Enabled {
         "Nhập prompt để tạo phiên Antigravity mới... (Enter gửi, Shift+Enter xuống dòng)"
     } else {
-        "Nhập tin nhắn cho Antigravity... (Enter gửi, Shift+Enter xuống dòng)"
+        composer_placeholder_for_eligibility(eligibility)
     }
+}
+
+fn collect_skill_workspace_paths(state: &WorkspaceState) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut paths = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            paths.push(PathBuf::from(trimmed));
+        }
+    };
+
+    for project in &state.snapshot.projects {
+        push_unique(&project.path);
+    }
+    for session in &state.snapshot.sessions {
+        push_unique(&session.workspace_path);
+    }
+    for session in state.synthetic_sessions.values() {
+        push_unique(&session.workspace_path);
+    }
+    if let Some(draft) = &state.new_session_draft {
+        push_unique(&draft.workspace_path);
+    }
+    paths
+}
+
+fn find_session_workspace_path(state: &WorkspaceState, session_id: &str) -> Option<String> {
+    state
+        .snapshot
+        .sessions
+        .iter()
+        .find(|sess| sess.id == session_id)
+        .or_else(|| state.synthetic_sessions.get(session_id))
+        .map(|sess| sess.workspace_path.trim().to_string())
+        .filter(|ws| !ws.is_empty())
+}
+
+fn collapse_whitespace_single_line(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn should_reset_chat_after_reload(
@@ -446,6 +495,7 @@ pub struct AgentDeskView {
     chat_rows: Vec<ChatRow>,
     diff_rows: Vec<DiffRow>,
     labels_by_id: HashMap<String, SessionLabel>,
+    skills_generation: u64,
 }
 
 impl AgentDeskView {
@@ -515,17 +565,19 @@ impl AgentDeskView {
             chat_rows: Vec::new(),
             diff_rows: Vec::new(),
             labels_by_id: HashMap::new(),
+            skills_generation: 0,
         };
         view.ensure_active_session_messages();
         view.rebuild_label_index();
         view.sync_inbox_list(true);
         view.sync_chat_list_reset();
         view.sync_composer_state(cx);
+        view.request_skills_discovery(cx);
         view
     }
 
     /// Reloads the workspace snapshot from disk, clears per-session turn errors,
-    /// invalidates cached Git diffs, refreshes active session messages, and notifies UI.
+    /// invalidates cached Git diffs, refreshes active session messages, rescans skills, and notifies UI.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.state.session_errors.clear();
         self.state.invalidate_all_diffs();
@@ -542,6 +594,7 @@ impl AgentDeskView {
             }
         }
         self.sync_composer_state(cx);
+        self.request_skills_discovery(cx);
         cx.notify();
     }
 
@@ -819,9 +872,36 @@ impl AgentDeskView {
         self.request_diff_file_load(session_id, path, cx);
     }
 
-    fn sync_composer_state(&self, cx: &mut Context<Self>) {
+    fn request_skills_discovery(&mut self, cx: &mut Context<Self>) {
+        self.skills_generation = self.skills_generation.saturating_add(1);
+        let generation = self.skills_generation;
+        let workspace_paths = collect_skill_workspace_paths(&self.state);
+        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+
+        cx.spawn(async move |this, cx| {
+            let skills = cx
+                .background_executor()
+                .spawn(
+                    async move { discover_installed_skills(home_dir.as_deref(), &workspace_paths) },
+                )
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if view.skills_generation == generation {
+                    view.state.set_installed_skills(skills);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sync_composer_state(&mut self, cx: &mut Context<Self>) {
         let eligibility = self.state.composer_eligibility();
-        let disabled = eligibility != ComposerEligibility::Enabled;
+        let disabled = !eligibility.is_editable();
+        if disabled {
+            self.state.close_composer_pickers();
+        }
         let placeholder =
             composer_placeholder(self.state.new_session_draft.is_some(), &eligibility);
         self.composer.update(cx, |composer, cx| {
@@ -892,6 +972,7 @@ impl AgentDeskView {
             }
         }
 
+        let mut reload_session_needs_chat_reset = false;
         if let Some(session_id) = effect.reload_session_id {
             if let Some(session) = self
                 .state
@@ -920,12 +1001,61 @@ impl AgentDeskView {
             if self.state.new_session_draft.is_none()
                 && self.state.selected_session_id.as_deref() == Some(session_id.as_str())
             {
-                self.sync_chat_list_reset();
-                chat_was_reset = true;
+                reload_session_needs_chat_reset = true;
             }
         }
 
-        if effect.chat_reset && !chat_was_reset {
+        if let Some((sid, queued)) = effect.dispatch_next_queued {
+            match find_session_workspace_path(&self.state, &sid) {
+                Some(workspace_path) => {
+                    match self.acp.send_prompt_with_model(
+                        sid.clone(),
+                        workspace_path,
+                        queued.prompt.clone(),
+                        queued.model.clone(),
+                    ) {
+                        Ok(()) => {
+                            self.state.session_errors.remove(&sid);
+                            self.state.streaming_turns.insert(
+                                sid.clone(),
+                                StreamingTurn {
+                                    user_prompt: queued.prompt,
+                                    assistant_text: String::new(),
+                                    thinking_text: String::new(),
+                                    activity: String::new(),
+                                    started_at_ms: now_ms,
+                                },
+                            );
+                            self.sync_inbox_list(false);
+                            if self.state.new_session_draft.is_none()
+                                && self.state.selected_session_id.as_deref() == Some(sid.as_str())
+                            {
+                                self.sync_chat_list_reset();
+                                chat_was_reset = true;
+                            }
+                        }
+                        Err(err) => {
+                            self.state.requeue_prompt_front(&sid, queued);
+                            self.state
+                                .session_errors
+                                .insert(sid, format!("Không thể gửi tin nhắn chờ: {err}"));
+                            self.sync_inbox_list(false);
+                        }
+                    }
+                }
+                None => {
+                    self.state.requeue_prompt_front(&sid, queued);
+                    self.state.session_errors.insert(
+                        sid,
+                        "Không thể gửi tin nhắn chờ: không có đường dẫn workspace hợp lệ."
+                            .to_string(),
+                    );
+                    self.sync_inbox_list(false);
+                }
+            }
+        }
+
+        if (reload_session_needs_chat_reset || effect.chat_reset) && !chat_was_reset {
             self.sync_chat_list_reset();
             chat_was_reset = true;
         }
@@ -1013,7 +1143,7 @@ impl AgentDeskView {
     }
 
     fn handle_submit_from_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.composer_eligibility() != ComposerEligibility::Enabled {
+        if !self.state.composer_eligibility().is_editable() {
             return;
         }
         let prompt = self
@@ -1030,14 +1160,19 @@ impl AgentDeskView {
             return;
         }
         let prompt = trimmed.to_string();
+        self.state.close_composer_pickers();
 
         if let Some(draft) = self.state.new_session_draft.clone() {
             if draft.submitting {
                 return;
             }
+            let model = self.state.effective_model_for_active();
             self.state.mark_draft_submitting();
             self.sync_composer_state(cx);
-            if let Err(err) = self.acp.start_session(draft.workspace_path, prompt.clone()) {
+            if let Err(err) =
+                self.acp
+                    .start_session_with_model(draft.workspace_path, prompt.clone(), model)
+            {
                 if let Some(active_draft) = &mut self.state.new_session_draft {
                     active_draft.submitting = false;
                 }
@@ -1051,7 +1186,22 @@ impl AgentDeskView {
             return;
         }
 
-        if self.state.composer_eligibility() != ComposerEligibility::Enabled {
+        let eligibility = self.state.composer_eligibility();
+        if eligibility == ComposerEligibility::QueueWhileBusy {
+            let Some(sess) = self.state.active_session().cloned() else {
+                self.composer.update(cx, |composer, cx| {
+                    composer.restore_text(prompt, cx);
+                });
+                cx.notify();
+                return;
+            };
+            let model = self.state.effective_model_for_active();
+            self.state.enqueue_prompt(&sess.id, prompt, model);
+            cx.notify();
+            return;
+        }
+
+        if eligibility != ComposerEligibility::Enabled {
             self.composer.update(cx, |composer, cx| {
                 composer.restore_text(prompt, cx);
             });
@@ -1067,16 +1217,20 @@ impl AgentDeskView {
             return;
         };
 
+        let model = self.state.effective_model_for_active();
+
         if self.state.chat_view_mode == ChatViewMode::Diff {
             self.state.set_chat_view_mode(ChatViewMode::Chat);
             self.sync_chat_list_reset();
             cx.notify();
         }
 
-        if let Err(err) = self
-            .acp
-            .send_prompt(sess.id.clone(), sess.workspace_path, prompt.clone())
-        {
+        if let Err(err) = self.acp.send_prompt_with_model(
+            sess.id.clone(),
+            sess.workspace_path,
+            prompt.clone(),
+            model,
+        ) {
             self.state.session_errors.insert(sess.id, err.to_string());
             self.composer.update(cx, |composer, cx| {
                 composer.restore_text(prompt, cx);
@@ -1085,6 +1239,154 @@ impl AgentDeskView {
             self.sync_composer_state(cx);
             cx.notify();
         }
+    }
+
+    fn handle_send_queued_now(
+        &mut self,
+        session_id: String,
+        queue_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.is_local_turn_active(&session_id) {
+            return;
+        }
+        let Some(queued) = self.state.take_queued_prompt_by_id(&session_id, queue_id) else {
+            return;
+        };
+        let Some(workspace_path) = find_session_workspace_path(&self.state, &session_id) else {
+            self.state.requeue_prompt_front(&session_id, queued);
+            self.state.session_errors.insert(
+                session_id,
+                "Không thể gửi tin nhắn chờ: không có đường dẫn workspace hợp lệ.".to_string(),
+            );
+            self.sync_inbox_list(false);
+            cx.notify();
+            return;
+        };
+
+        self.state.close_composer_pickers();
+        match self.acp.send_prompt_with_model(
+            session_id.clone(),
+            workspace_path,
+            queued.prompt.clone(),
+            queued.model.clone(),
+        ) {
+            Ok(()) => {
+                self.state.session_errors.remove(&session_id);
+                self.state.streaming_turns.insert(
+                    session_id.clone(),
+                    StreamingTurn {
+                        user_prompt: queued.prompt,
+                        assistant_text: String::new(),
+                        thinking_text: String::new(),
+                        activity: String::new(),
+                        started_at_ms: now_epoch_ms(),
+                    },
+                );
+                if self.state.new_session_draft.is_none()
+                    && self.state.selected_session_id.as_deref() == Some(session_id.as_str())
+                {
+                    if self.state.chat_view_mode == ChatViewMode::Diff {
+                        self.state.set_chat_view_mode(ChatViewMode::Chat);
+                    }
+                    self.sync_chat_list_reset();
+                }
+                self.sync_inbox_list(false);
+                self.sync_composer_state(cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.state.requeue_prompt_front(&session_id, queued);
+                self.state
+                    .session_errors
+                    .insert(session_id, format!("Không thể gửi tin nhắn chờ: {err}"));
+                self.sync_inbox_list(false);
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_edit_queued_prompt(
+        &mut self,
+        session_id: String,
+        queue_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(queued) = self.state.take_queued_prompt_by_id(&session_id, queue_id) else {
+            return;
+        };
+        let existing = self.composer.read(cx).content().to_string();
+        let merged = WorkspaceState::merge_queued_prompt_into_draft(&existing, &queued.prompt);
+        self.composer.update(cx, |composer, cx| {
+            composer.restore_text(merged, cx);
+        });
+        if let Some(model) = queued.model {
+            self.state
+                .selected_model_by_session
+                .insert(session_id, model);
+        }
+        self.state.close_composer_pickers();
+        let focus_handle = self.composer.read(cx).focus_handle().clone();
+        window.focus(&focus_handle);
+        cx.notify();
+    }
+
+    fn handle_remove_queued_prompt(
+        &mut self,
+        session_id: String,
+        queue_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.remove_queued_prompt(&session_id, queue_id) {
+            cx.notify();
+        }
+    }
+
+    fn handle_clear_queued_prompts(&mut self, session_id: String, cx: &mut Context<Self>) {
+        self.state.clear_queued_prompts(&session_id);
+        cx.notify();
+    }
+
+    fn handle_toggle_model_picker(&mut self, cx: &mut Context<Self>) {
+        if !self.state.composer_eligibility().is_editable() {
+            return;
+        }
+        self.state.toggle_model_picker();
+        cx.notify();
+    }
+
+    fn handle_select_model(&mut self, model_id: Option<String>, cx: &mut Context<Self>) {
+        self.state.set_model_for_active(model_id);
+        cx.notify();
+    }
+
+    fn handle_toggle_skill_picker(&mut self, cx: &mut Context<Self>) {
+        if !self.state.composer_eligibility().is_editable() {
+            return;
+        }
+        self.state.toggle_skill_picker();
+        cx.notify();
+    }
+
+    fn handle_select_skill(
+        &mut self,
+        skill_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer.update(cx, |composer, cx| {
+            composer.insert_skill_command(&skill_name, cx);
+        });
+        self.state.close_composer_pickers();
+        let focus_handle = self.composer.read(cx).focus_handle().clone();
+        window.focus(&focus_handle);
+        cx.notify();
+    }
+
+    fn handle_close_composer_pickers(&mut self, cx: &mut Context<Self>) {
+        self.state.close_composer_pickers();
+        cx.notify();
     }
 
     fn handle_cancel_active_turn(&mut self, cx: &mut Context<Self>) {
@@ -1841,6 +2143,14 @@ impl AgentDeskView {
 
         if let Some(perms_panel) = self.render_pending_permissions(now_ms, cx) {
             col = col.child(perms_panel);
+        }
+
+        if let Some(queue_strip) = self.render_composer_queue_strip(cx) {
+            col = col.child(queue_strip);
+        }
+
+        if let Some(picker_popover) = self.render_composer_picker_popover(cx) {
+            col = col.child(picker_popover);
         }
 
         if let Some(notice) = self.render_external_running_notice(active_session) {
@@ -3363,8 +3673,681 @@ impl AgentDeskView {
         )
     }
 
+    fn render_composer_queue_strip(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.state.new_session_draft.is_some() {
+            return None;
+        }
+        let session_id = self.state.selected_session_id.as_ref()?.clone();
+        let queued = self.state.queued_prompts_for_active();
+        if queued.is_empty() {
+            return None;
+        }
+
+        let count = queued.len();
+        let is_local_turn_active = self.state.is_local_turn_active(&session_id);
+        let header_text = if is_local_turn_active {
+            format!("Hàng chờ ({count}) · Tự gửi khi xong")
+        } else {
+            format!("Hàng chờ ({count}) · Đang tạm dừng")
+        };
+
+        let mut header = div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if is_local_turn_active {
+                        rgb(0x93c5fd)
+                    } else {
+                        rgb(0xfcd34d)
+                    })
+                    .child(header_text),
+            );
+
+        if count > 1 {
+            let clear_sid = session_id.clone();
+            header = header.child(
+                div()
+                    .id("composer-queue-clear-all")
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .bg(rgb(0x27272a))
+                    .hover(|style| style.bg(rgb(0x3f3f46)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xfca5a5))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_clear_queued_prompts(clear_sid.clone(), cx);
+                    }))
+                    .child("Xóa hết"),
+            );
+        }
+
+        let mut list_box = div()
+            .id("composer-queue-scroll")
+            .w_full()
+            .max_h(px(140.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0));
+
+        for (idx, item) in queued.into_iter().enumerate() {
+            let preview = collapse_whitespace_single_line(&item.prompt);
+            let q_id = item.id;
+
+            let mut left = div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0x71717a))
+                        .child(format!("#{}", idx + 1)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(0xe4e4e7))
+                        .child(preview),
+                );
+
+            if let Some(model_id) = item.model.as_deref() {
+                left = left.child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(px(140.0))
+                        .truncate()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(0x27272a))
+                        .text_xs()
+                        .text_color(rgb(0x93c5fd))
+                        .child(self.state.model_display_label(Some(model_id))),
+                );
+            }
+
+            let mut actions = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+            if !is_local_turn_active {
+                let send_sid = session_id.clone();
+                actions = actions.child(
+                    div()
+                        .id(SharedString::from(format!("queue-send-now-{q_id}")))
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(rgb(0x1e3a8a))
+                        .hover(|style| style.bg(rgb(0x1d4ed8)))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xdbeafe))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.handle_send_queued_now(send_sid.clone(), q_id, cx);
+                        }))
+                        .child("Gửi ngay"),
+                );
+            }
+
+            let edit_sid = session_id.clone();
+            let remove_sid = session_id.clone();
+            actions = actions
+                .child(
+                    div()
+                        .id(SharedString::from(format!("queue-edit-{q_id}")))
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(rgb(0x27272a))
+                        .hover(|style| style.bg(rgb(0x3f3f46)))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xe4e4e7))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.handle_edit_queued_prompt(edit_sid.clone(), q_id, window, cx);
+                        }))
+                        .child("Sửa"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("queue-remove-{q_id}")))
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(rgb(0x2a1215))
+                        .hover(|style| style.bg(rgb(0x7f1d1d)))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xfca5a5))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.handle_remove_queued_prompt(remove_sid.clone(), q_id, cx);
+                        }))
+                        .child("Xóa"),
+                );
+
+            list_box = list_box.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(0x27272a))
+                    .bg(rgb(0x18181b))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(left)
+                    .child(actions),
+            );
+        }
+
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(16.0))
+                .pt(px(8.0))
+                .pb(px(4.0))
+                .border_t_1()
+                .border_color(rgb(0x27272a))
+                .bg(rgb(0x0b0b0e))
+                .child(
+                    div()
+                        .w_full()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(rgb(0x27272a))
+                        .bg(rgb(0x111113))
+                        .flex()
+                        .flex_col()
+                        .child(header)
+                        .child(list_box),
+                ),
+        )
+    }
+
+    fn render_composer_picker_popover(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.state.composer_eligibility().is_editable() {
+            return None;
+        }
+        if self.state.model_picker_open {
+            Some(self.render_model_picker_popover(cx))
+        } else if self.state.skill_picker_open {
+            Some(self.render_skill_picker_popover(cx))
+        } else {
+            None
+        }
+    }
+
+    fn render_model_picker_popover(&self, cx: &mut Context<Self>) -> Div {
+        let active_effective = self.state.effective_model_for_active();
+        let has_explicit_override = if self.state.new_session_draft.is_some() {
+            self.state.draft_selected_model.is_some()
+        } else {
+            self.state
+                .selected_session_id
+                .as_deref()
+                .is_some_and(|sid| self.state.selected_model_by_session.contains_key(sid))
+        };
+        let default_selected = !has_explicit_override;
+
+        let header = div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xe4e4e7))
+                    .child("Chọn Model"),
+            )
+            .child(
+                div()
+                    .id("model-picker-close-btn")
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x18181b))
+                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_close_composer_pickers(cx);
+                    }))
+                    .child("✕"),
+            );
+
+        let mut list_box = div()
+            .id("model-picker-scroll")
+            .w_full()
+            .max_h(px(220.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(3.0));
+
+        let mut default_left = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .flex_1()
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if default_selected {
+                        rgb(0xffffff)
+                    } else {
+                        rgb(0xe4e4e7)
+                    })
+                    .child("Mặc định (ACP)"),
+            );
+        let default_subtitle_id = if default_selected {
+            active_effective
+                .as_deref()
+                .or(self.state.default_model_id.as_deref())
+        } else {
+            self.state.default_model_id.as_deref()
+        };
+        if let Some(default_id) = default_subtitle_id {
+            let label = self.state.model_display_label(Some(default_id));
+            default_left = default_left.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(0x71717a))
+                    .child(format!("· {label}")),
+            );
+        }
+
+        let mut default_row = div()
+            .id("model-option-default")
+            .w_full()
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if default_selected {
+                rgb_alpha(0x3b82f6, 0x80)
+            } else {
+                rgb(0x18181b)
+            })
+            .bg(if default_selected {
+                rgb_alpha(0x2563eb, 0x33)
+            } else {
+                rgb(0x18181b)
+            })
+            .hover(move |style| {
+                style.bg(if default_selected {
+                    rgb_alpha(0x2563eb, 0x44)
+                } else {
+                    rgb(0x27272a)
+                })
+            })
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.handle_select_model(None, cx);
+            }))
+            .child(default_left);
+
+        if default_selected {
+            default_row = default_row.child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0x93c5fd))
+                    .child("✓"),
+            );
+        }
+        list_box = list_box.child(default_row);
+
+        if self.state.available_models.is_empty() {
+            let mut note = div()
+                .w_full()
+                .px(px(8.0))
+                .py(px(6.0))
+                .flex()
+                .flex_col()
+                .gap(px(3.0));
+            if let Some(current_id) = active_effective.as_deref() {
+                note = note.child(div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
+                    "Model hiện tại: {}",
+                    self.state.model_display_label(Some(current_id))
+                )));
+            }
+            note =
+                note.child(div().text_xs().text_color(rgb(0x71717a)).child(
+                    "Danh sách model sẽ tự cập nhật sau lượt gửi đầu tiên tới Antigravity.",
+                ));
+            list_box = list_box.child(note);
+        } else {
+            for (idx, model) in self.state.available_models.iter().enumerate() {
+                let is_selected =
+                    has_explicit_override && active_effective.as_deref() == Some(model.id.as_str());
+                let is_default_tag = model.is_default
+                    || self.state.default_model_id.as_deref() == Some(model.id.as_str());
+                let display_name = if model.name.trim().is_empty() {
+                    model.id.clone()
+                } else {
+                    model.name.clone()
+                };
+                let show_raw_id = display_name != model.id;
+                let model_id = model.id.clone();
+
+                let mut left = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_selected {
+                                rgb(0xffffff)
+                            } else {
+                                rgb(0xe4e4e7)
+                            })
+                            .child(display_name),
+                    );
+
+                if show_raw_id {
+                    left = left.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .font_family("Menlo")
+                            .text_xs()
+                            .text_color(rgb(0x71717a))
+                            .child(model.id.clone()),
+                    );
+                }
+
+                if is_default_tag {
+                    left = left.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x27272a))
+                            .text_xs()
+                            .text_color(rgb(0xa1a1aa))
+                            .child("Mặc định"),
+                    );
+                }
+
+                let mut row = div()
+                    .id(("model-option", idx))
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if is_selected {
+                        rgb_alpha(0x3b82f6, 0x80)
+                    } else {
+                        rgb(0x18181b)
+                    })
+                    .bg(if is_selected {
+                        rgb_alpha(0x2563eb, 0x33)
+                    } else {
+                        rgb(0x18181b)
+                    })
+                    .hover(move |style| {
+                        style.bg(if is_selected {
+                            rgb_alpha(0x2563eb, 0x44)
+                        } else {
+                            rgb(0x27272a)
+                        })
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_select_model(Some(model_id.clone()), cx);
+                    }))
+                    .child(left);
+
+                if is_selected {
+                    row = row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x93c5fd))
+                            .child("✓"),
+                    );
+                }
+
+                list_box = list_box.child(row);
+            }
+        }
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(16.0))
+            .pt(px(8.0))
+            .pb(px(4.0))
+            .border_t_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x0b0b0e))
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x111113))
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .child(list_box),
+            )
+    }
+
+    fn render_skill_picker_popover(&self, cx: &mut Context<Self>) -> Div {
+        let skills = self.state.active_skills();
+        let header = div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xe4e4e7))
+                    .child(format!("Kỹ năng & Lệnh ({})", skills.len())),
+            )
+            .child(
+                div()
+                    .id("skill-picker-close-btn")
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x18181b))
+                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_close_composer_pickers(cx);
+                    }))
+                    .child("✕"),
+            );
+
+        let mut list_box = div()
+            .id("skill-picker-scroll")
+            .w_full()
+            .max_h(px(220.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(3.0));
+
+        if skills.is_empty() {
+            list_box = list_box.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .text_xs()
+                    .text_color(rgb(0x71717a))
+                    .child("Chưa tìm thấy kỹ năng nào."),
+            );
+        } else {
+            for (idx, skill) in skills.into_iter().enumerate() {
+                let skill_name = skill.name.clone();
+                let mut top_row = div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .font_family("Menlo")
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x93c5fd))
+                            .child(format!("/{}", skill.name)),
+                    );
+
+                let source = skill.source.trim();
+                if !source.is_empty() {
+                    top_row = top_row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x27272a))
+                            .text_xs()
+                            .text_color(rgb(0xa1a1aa))
+                            .child(source.to_string()),
+                    );
+                }
+
+                let mut row = div()
+                    .id(("skill-option", idx))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x18181b))
+                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.handle_select_skill(skill_name.clone(), window, cx);
+                    }))
+                    .child(top_row);
+
+                let desc = skill.description.trim();
+                if !desc.is_empty() {
+                    row = row.child(
+                        div()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(0xa1a1aa))
+                            .child(desc.to_string()),
+                    );
+                }
+
+                list_box = list_box.child(row);
+            }
+        }
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(16.0))
+            .pt(px(8.0))
+            .pb(px(4.0))
+            .border_t_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x0b0b0e))
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x111113))
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .child(list_box),
+            )
+    }
+
     fn render_composer_bar(&self, cx: &mut Context<Self>) -> Div {
         let eligibility = self.state.composer_eligibility();
+        let editable = eligibility.is_editable();
         let active_local_turn = self.state.new_session_draft.is_none()
             && self
                 .state
@@ -3372,7 +4355,182 @@ impl AgentDeskView {
                 .as_deref()
                 .is_some_and(|id| self.state.is_local_turn_active(id));
 
-        let action_btn: AnyElement = if active_local_turn {
+        let model_label = self
+            .state
+            .model_display_label(self.state.effective_model_for_active().as_deref());
+        let model_open = editable && self.state.model_picker_open;
+        let skill_open = editable && self.state.skill_picker_open;
+
+        let model_chip: AnyElement = if editable {
+            div()
+                .id("composer-model-picker-btn")
+                .max_w(px(240.0))
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if model_open {
+                    rgb(0x3b82f6)
+                } else {
+                    rgb(0x3f3f46)
+                })
+                .bg(if model_open {
+                    rgb_alpha(0x2563eb, 0x33)
+                } else {
+                    rgb(0x18181b)
+                })
+                .hover(move |style| {
+                    style.bg(if model_open {
+                        rgb_alpha(0x2563eb, 0x44)
+                    } else {
+                        rgb(0x27272a)
+                    })
+                })
+                .cursor_pointer()
+                .truncate()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if model_open {
+                    rgb(0xbfdbfe)
+                } else {
+                    rgb(0xd4d4d8)
+                })
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.handle_toggle_model_picker(cx);
+                }))
+                .child(format!("Model: {model_label} ▾"))
+                .into_any_element()
+        } else {
+            div()
+                .id("composer-model-picker-btn-disabled")
+                .max_w(px(240.0))
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(0x27272a))
+                .bg(rgb(0x141417))
+                .truncate()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(0x52525b))
+                .child(format!("Model: {model_label} ▾"))
+                .into_any_element()
+        };
+
+        let skill_btn: AnyElement = if editable {
+            div()
+                .id("composer-skill-picker-btn")
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if skill_open {
+                    rgb(0x3b82f6)
+                } else {
+                    rgb(0x3f3f46)
+                })
+                .bg(if skill_open {
+                    rgb_alpha(0x2563eb, 0x33)
+                } else {
+                    rgb(0x18181b)
+                })
+                .hover(move |style| {
+                    style.bg(if skill_open {
+                        rgb_alpha(0x2563eb, 0x44)
+                    } else {
+                        rgb(0x27272a)
+                    })
+                })
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if skill_open {
+                    rgb(0xbfdbfe)
+                } else {
+                    rgb(0xd4d4d8)
+                })
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.handle_toggle_skill_picker(cx);
+                }))
+                .child("/ Skill ▾")
+                .into_any_element()
+        } else {
+            div()
+                .id("composer-skill-picker-btn-disabled")
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(0x27272a))
+                .bg(rgb(0x141417))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(0x52525b))
+                .child("/ Skill ▾")
+                .into_any_element()
+        };
+
+        let toolbar_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(model_chip)
+            .child(skill_btn);
+
+        let action_btn: AnyElement = if eligibility == ComposerEligibility::QueueWhileBusy {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .id("composer-queue-btn")
+                        .h(px(40.0))
+                        .px(px(14.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(0x2563eb))
+                        .hover(|style| style.bg(rgb(0x1d4ed8)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .on_click(cx.listener(|this, _event, window, cx| {
+                            this.handle_submit_from_button(window, cx);
+                        }))
+                        .child("Xếp hàng"),
+                )
+                .child(
+                    div()
+                        .id("composer-stop-btn")
+                        .h(px(40.0))
+                        .px(px(14.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(0xdc2626))
+                        .hover(|style| style.bg(rgb(0xb91c1c)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.handle_cancel_active_turn(cx);
+                        }))
+                        .child("Dừng"),
+                )
+                .into_any_element()
+        } else if active_local_turn {
             div()
                 .id("composer-stop-btn")
                 .h(px(40.0))
@@ -3436,13 +4594,14 @@ impl AgentDeskView {
             .w_full()
             .flex_shrink_0()
             .px(px(16.0))
-            .py(px(12.0))
+            .py(px(10.0))
             .border_t_1()
             .border_color(rgb(0x27272a))
             .bg(rgb(0x0d0d10))
             .flex()
             .flex_col()
             .gap(px(6.0))
+            .child(toolbar_row)
             .child(
                 div()
                     .w_full()
@@ -3981,15 +5140,18 @@ mod tests {
     }
 
     #[test]
-    fn composer_disabled_hint_returns_none_when_enabled_and_distinct_hints_for_disabled_reasons() {
+    fn composer_disabled_hint_returns_none_when_editable_and_distinct_hints_for_disabled_reasons() {
         use crate::state::ComposerEligibility;
 
         assert_eq!(composer_disabled_hint(&ComposerEligibility::Enabled), None);
+        assert_eq!(
+            composer_disabled_hint(&ComposerEligibility::QueueWhileBusy),
+            None
+        );
 
         let disabled_cases = [
             ComposerEligibility::DisabledNonAntigravity,
             ComposerEligibility::DisabledMultiAgent,
-            ComposerEligibility::QueueWhileBusy,
             ComposerEligibility::DisabledNoWorkspacePath,
             ComposerEligibility::DisabledCreatingSession,
         ];
@@ -4000,7 +5162,33 @@ mod tests {
             assert!(!hint.trim().is_empty(), "empty hint for {reason:?}");
             assert!(seen.insert(hint), "duplicate hint for {reason:?}: {hint}");
         }
-        assert_eq!(seen.len(), 5);
+        assert_eq!(seen.len(), 4);
+    }
+
+    #[test]
+    fn composer_placeholder_for_eligibility_returns_expected_vietnamese_prompts() {
+        use crate::state::ComposerEligibility;
+
+        assert_eq!(
+            composer_placeholder_for_eligibility(&ComposerEligibility::Enabled),
+            "Nhập tin nhắn cho Antigravity... (Enter gửi, Shift+Enter xuống dòng)"
+        );
+        assert_eq!(
+            composer_placeholder_for_eligibility(&ComposerEligibility::QueueWhileBusy),
+            "Phiên đang chạy — nhập tin nhắn để xếp hàng chờ gửi tiếp..."
+        );
+
+        for reason in [
+            ComposerEligibility::DisabledNonAntigravity,
+            ComposerEligibility::DisabledMultiAgent,
+            ComposerEligibility::DisabledNoWorkspacePath,
+            ComposerEligibility::DisabledCreatingSession,
+        ] {
+            assert_eq!(
+                Some(composer_placeholder_for_eligibility(&reason)),
+                composer_disabled_hint(&reason)
+            );
+        }
     }
 
     #[test]
@@ -4154,6 +5342,101 @@ mod tests {
             &state_idle,
             state_idle.active_session()
         ));
+
+        // Local active turn (QueueWhileBusy) -> hide external running notice.
+        let mut state_busy = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![make_running(
+                "s-local",
+                AgentType::Antigravity,
+                false,
+                "/tmp/repo",
+            )],
+            ..Default::default()
+        });
+        state_busy.streaming_turns.insert(
+            "s-local".into(),
+            StreamingTurn {
+                user_prompt: "hi".into(),
+                assistant_text: String::new(),
+                thinking_text: String::new(),
+                activity: String::new(),
+                started_at_ms: 1,
+            },
+        );
+        assert_eq!(
+            state_busy.composer_eligibility(),
+            ComposerEligibility::QueueWhileBusy
+        );
+        assert!(!should_show_external_running_notice(
+            &state_busy,
+            state_busy.active_session()
+        ));
+    }
+
+    #[test]
+    fn skill_workspace_paths_and_session_lookup_deduplicate_and_trim() {
+        use agent_desk_core::models::{Project, WorkspaceSnapshot};
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![
+                Project {
+                    id: "p1".into(),
+                    name: "alpha".into(),
+                    path: " /ws/alpha ".into(),
+                    ..Default::default()
+                },
+                Project {
+                    id: "p2".into(),
+                    name: "empty".into(),
+                    path: "   ".into(),
+                    ..Default::default()
+                },
+            ],
+            sessions: vec![
+                Session {
+                    id: "s1".into(),
+                    workspace_path: "/ws/alpha".into(),
+                    ..Default::default()
+                },
+                Session {
+                    id: "s2".into(),
+                    workspace_path: "/ws/beta".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        state.synthetic_sessions.insert(
+            "s3".into(),
+            Session {
+                id: "s3".into(),
+                workspace_path: " /ws/gamma ".into(),
+                ..Default::default()
+            },
+        );
+
+        let paths = collect_skill_workspace_paths(&state);
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/ws/alpha"),
+                PathBuf::from("/ws/beta"),
+                PathBuf::from("/ws/gamma"),
+            ]
+        );
+        assert_eq!(
+            find_session_workspace_path(&state, "s1").as_deref(),
+            Some("/ws/alpha")
+        );
+        assert_eq!(
+            find_session_workspace_path(&state, "s3").as_deref(),
+            Some("/ws/gamma")
+        );
+        assert_eq!(find_session_workspace_path(&state, "missing"), None);
+        assert_eq!(
+            collapse_whitespace_single_line("  dòng 1\n\tdòng 2   xong "),
+            "dòng 1 dòng 2 xong"
+        );
     }
 
     #[test]
