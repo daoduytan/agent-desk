@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, PendingPermissionInfo};
+use agent_desk_core::gitdiff::{DiffFileSummary, SessionDiffSummary, SessionFileDiff};
 use agent_desk_core::models::{
     AgentType, ChatMessage, Session, SessionLabel, SessionLifecycleState, SessionStatus,
     WorkspaceSnapshot,
@@ -48,6 +49,78 @@ pub enum ChatRow {
     LoadMore { hidden_older: usize },
     Message { message_index: usize },
     StreamingTurn,
+}
+
+/// Active display mode for Column 3 (Chat stream vs Git diff viewer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatViewMode {
+    #[default]
+    Chat,
+    #[allow(dead_code)]
+    Diff,
+}
+
+/// File scope filter for the session Git diff viewer.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiffFilter {
+    #[default]
+    Task,
+    All,
+}
+
+/// Per-session cached Git diff summary, lazy file patches, expansion state, and generation guards.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct SessionDiffState {
+    pub summary: Option<SessionDiffSummary>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub filter: DiffFilter,
+    pub expanded_files: HashSet<String>,
+    pub file_loading: HashSet<String>,
+    pub file_patches: HashMap<String, SessionFileDiff>,
+    pub file_errors: HashMap<String, String>,
+    pub summary_generation: u64,
+    pub file_generations: HashMap<String, u64>,
+}
+
+/// Flattened virtualized row entry for the Git Diff Viewer `gpui::list`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffRow {
+    SummaryBar,
+    InlineError(String),
+    TruncatedSummary {
+        shown: usize,
+        total: usize,
+    },
+    FilterBar {
+        task_count: usize,
+        all_count: usize,
+        active_filter: DiffFilter,
+    },
+    EmptyState(&'static str),
+    FileHeader {
+        path: String,
+    },
+    FileStatus {
+        path: String,
+        message: String,
+        is_error: bool,
+    },
+    HunkHeader {
+        path: String,
+        header: String,
+    },
+    DiffLine {
+        path: String,
+        hunk_idx: usize,
+        line_idx: usize,
+    },
+    FileTruncated {
+        path: String,
+    },
 }
 
 /// Live local ACP turn being streamed before the disk transcript refreshes.
@@ -111,6 +184,9 @@ pub struct WorkspaceState {
     pub synthetic_sessions: HashMap<String, Session>,
     pub session_errors: HashMap<String, String>,
     pub new_session_draft: Option<NewSessionDraft>,
+    #[allow(dead_code)]
+    pub chat_view_mode: ChatViewMode,
+    pub diff_by_session: HashMap<String, SessionDiffState>,
 }
 
 impl WorkspaceState {
@@ -146,6 +222,8 @@ impl WorkspaceState {
             synthetic_sessions: HashMap::new(),
             session_errors: HashMap::new(),
             new_session_draft: None,
+            chat_view_mode: ChatViewMode::Chat,
+            diff_by_session: HashMap::new(),
         }
     }
 
@@ -601,6 +679,7 @@ impl WorkspaceState {
             workspace_path,
             submitting: false,
         });
+        self.chat_view_mode = ChatViewMode::Chat;
         Ok(())
     }
 
@@ -820,6 +899,7 @@ impl WorkspaceState {
                 self.streaming_turns.remove(&session_id);
                 self.pending_permissions
                     .retain(|_, perm| perm.session_id != session_id);
+                self.invalidate_session_diff(&session_id);
 
                 let final_synth_status = if error.is_some() {
                     SessionStatus::Error
@@ -953,6 +1033,358 @@ impl WorkspaceState {
             }
         };
         Some((project_name, workspace_path.to_string()))
+    }
+}
+
+impl WorkspaceState {
+    /// Switches Column 3 between Chat stream and Git diff viewer modes.
+    #[allow(dead_code)]
+    pub fn set_chat_view_mode(&mut self, mode: ChatViewMode) {
+        self.chat_view_mode = mode;
+    }
+
+    /// Returns the cached Git diff state for the active session, or `None` when in draft mode or unselected.
+    #[allow(dead_code)]
+    pub fn active_diff_state(&self) -> Option<&SessionDiffState> {
+        if self.new_session_draft.is_some() {
+            return None;
+        }
+        let session_id = self.selected_session_id.as_deref()?;
+        self.diff_by_session.get(session_id)
+    }
+
+    /// Returns `Some(total_files)` for the active session when its cached diff summary is a Git repo.
+    #[allow(dead_code)]
+    pub fn active_diff_file_count(&self) -> Option<usize> {
+        let summary = self.active_diff_state()?.summary.as_ref()?;
+        summary.is_git_repo.then_some(summary.total_files)
+    }
+
+    /// Resolves the effective diff filter, falling back to `All` when no task scope is available.
+    #[allow(dead_code)]
+    pub fn effective_diff_filter(
+        summary: &SessionDiffSummary,
+        requested: DiffFilter,
+    ) -> DiffFilter {
+        if !summary.has_task_filter {
+            DiffFilter::All
+        } else {
+            requested
+        }
+    }
+
+    /// Returns files from `summary` visible under the resolved diff filter.
+    #[allow(dead_code)]
+    pub fn visible_diff_files(
+        summary: &SessionDiffSummary,
+        requested: DiffFilter,
+    ) -> Vec<&DiffFileSummary> {
+        match Self::effective_diff_filter(summary, requested) {
+            DiffFilter::Task => summary
+                .files
+                .iter()
+                .filter(|file| file.touched_by_task)
+                .collect(),
+            DiffFilter::All => summary.files.iter().collect(),
+        }
+    }
+
+    /// Updates the active session's requested diff filter, returning `true` if the value changed.
+    #[allow(dead_code)]
+    pub fn set_diff_filter(&mut self, filter: DiffFilter) -> bool {
+        if self.new_session_draft.is_some() {
+            return false;
+        }
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return false;
+        };
+        let diff = self.diff_by_session.entry(session_id).or_default();
+        if diff.filter == filter {
+            return false;
+        }
+        diff.filter = filter;
+        true
+    }
+
+    /// Starts a summary load for `session_id`, bumping its generation and preserving any cached summary.
+    #[allow(dead_code)]
+    pub fn begin_diff_summary_load(&mut self, session_id: &str) -> u64 {
+        let diff = self
+            .diff_by_session
+            .entry(session_id.to_string())
+            .or_default();
+        diff.summary_generation = diff.summary_generation.saturating_add(1);
+        diff.loading = true;
+        if diff.summary.is_none() {
+            diff.error = None;
+        }
+        diff.summary_generation
+    }
+
+    /// Applies an async diff summary result if `generation` still matches; returns `false` if stale.
+    #[allow(dead_code)]
+    pub fn apply_diff_summary_result(
+        &mut self,
+        session_id: &str,
+        generation: u64,
+        result: Result<SessionDiffSummary, String>,
+    ) -> bool {
+        let Some(diff) = self.diff_by_session.get_mut(session_id) else {
+            return false;
+        };
+        if diff.summary_generation != generation {
+            return false;
+        }
+        diff.loading = false;
+        match result {
+            Ok(summary) => {
+                let valid_paths: HashSet<&str> = summary
+                    .files
+                    .iter()
+                    .map(|file| file.path.as_str())
+                    .collect();
+                diff.expanded_files
+                    .retain(|path| valid_paths.contains(path.as_str()));
+                diff.file_patches.clear();
+                diff.file_errors.clear();
+                diff.file_loading.clear();
+                for file_gen in diff.file_generations.values_mut() {
+                    *file_gen = file_gen.saturating_add(1);
+                }
+                diff.summary = Some(summary);
+                diff.error = None;
+            }
+            Err(err) => {
+                diff.error = Some(err);
+            }
+        }
+        true
+    }
+
+    /// Toggles file expansion for `path` and returns `true` only when a lazy file diff load is needed.
+    #[allow(dead_code)]
+    pub fn toggle_diff_file(&mut self, session_id: &str, path: &str) -> bool {
+        let diff = self
+            .diff_by_session
+            .entry(session_id.to_string())
+            .or_default();
+        if diff.expanded_files.remove(path) {
+            return false;
+        }
+        diff.expanded_files.insert(path.to_string());
+        let is_binary = diff
+            .summary
+            .as_ref()
+            .and_then(|summary| summary.files.iter().find(|file| file.path == path))
+            .is_some_and(|file| file.is_binary);
+        !is_binary && !diff.file_patches.contains_key(path) && !diff.file_loading.contains(path)
+    }
+
+    /// Starts a lazy file diff load for `path`, bumping its per-file generation and clearing prior errors.
+    #[allow(dead_code)]
+    pub fn begin_diff_file_load(&mut self, session_id: &str, path: &str) -> u64 {
+        let diff = self
+            .diff_by_session
+            .entry(session_id.to_string())
+            .or_default();
+        let generation = diff.file_generations.entry(path.to_string()).or_insert(0);
+        *generation = generation.saturating_add(1);
+        let current = *generation;
+        diff.file_loading.insert(path.to_string());
+        diff.file_errors.remove(path);
+        current
+    }
+
+    /// Applies an async single-file diff result if `generation` still matches; returns `false` if stale.
+    #[allow(dead_code)]
+    pub fn apply_diff_file_result(
+        &mut self,
+        session_id: &str,
+        path: &str,
+        generation: u64,
+        result: Result<SessionFileDiff, String>,
+    ) -> bool {
+        let Some(diff) = self.diff_by_session.get_mut(session_id) else {
+            return false;
+        };
+        if diff.file_generations.get(path).copied() != Some(generation) {
+            return false;
+        }
+        diff.file_loading.remove(path);
+        match result {
+            Ok(patch) => {
+                diff.file_patches.insert(path.to_string(), patch);
+                diff.file_errors.remove(path);
+            }
+            Err(err) => {
+                diff.file_errors.insert(path.to_string(), err);
+            }
+        }
+        true
+    }
+
+    /// Invalidates cached diff data for `session_id` and bumps generations to reject in-flight loads.
+    pub fn invalidate_session_diff(&mut self, session_id: &str) {
+        if let Some(diff) = self.diff_by_session.get_mut(session_id) {
+            reset_session_diff_cache(diff);
+        }
+    }
+
+    /// Invalidates cached diff data for every session and bumps generations to reject in-flight loads.
+    #[allow(dead_code)]
+    pub fn invalidate_all_diffs(&mut self) {
+        for diff in self.diff_by_session.values_mut() {
+            reset_session_diff_cache(diff);
+        }
+    }
+
+    /// Flattens the active session's Git diff state into virtualized rows for `gpui::list`.
+    #[allow(dead_code)]
+    pub fn build_diff_rows(&self) -> Vec<DiffRow> {
+        if self.new_session_draft.is_some() || self.selected_session_id.is_none() {
+            return Vec::new();
+        }
+        let Some(diff) = self.active_diff_state() else {
+            return vec![DiffRow::EmptyState("Đang chuẩn bị dữ liệu Git diff...")];
+        };
+        if diff.loading && diff.summary.is_none() {
+            return vec![DiffRow::EmptyState("Đang tải thay đổi Git...")];
+        }
+        let Some(summary) = &diff.summary else {
+            return match &diff.error {
+                Some(err) => vec![DiffRow::InlineError(err.clone())],
+                None => vec![DiffRow::EmptyState("Đang chuẩn bị dữ liệu Git diff...")],
+            };
+        };
+
+        let mut rows = Vec::new();
+        if let Some(err) = &diff.error {
+            rows.push(DiffRow::InlineError(err.clone()));
+        }
+        if !summary.is_git_repo {
+            rows.push(DiffRow::EmptyState(
+                "Thư mục dự án này không phải là kho Git nên không thể xem diff.",
+            ));
+            return rows;
+        }
+
+        rows.push(DiffRow::SummaryBar);
+        if summary.files.is_empty() {
+            rows.push(DiffRow::EmptyState(
+                "Chưa có thay đổi nào trong thư mục dự án này.",
+            ));
+            return rows;
+        }
+        if summary.truncated {
+            rows.push(DiffRow::TruncatedSummary {
+                shown: summary.files.len(),
+                total: summary.total_files,
+            });
+        }
+        if summary.has_task_filter {
+            let task_count = summary
+                .files
+                .iter()
+                .filter(|file| file.touched_by_task)
+                .count();
+            let all_count = summary.files.len();
+            let active_filter = Self::effective_diff_filter(summary, diff.filter);
+            rows.push(DiffRow::FilterBar {
+                task_count,
+                all_count,
+                active_filter,
+            });
+        }
+
+        let visible = Self::visible_diff_files(summary, diff.filter);
+        if visible.is_empty() {
+            rows.push(DiffRow::EmptyState(
+                "Không có tệp nào khớp bộ lọc hiện tại.",
+            ));
+            return rows;
+        }
+
+        for file in visible {
+            rows.push(DiffRow::FileHeader {
+                path: file.path.clone(),
+            });
+            if !diff.expanded_files.contains(&file.path) {
+                continue;
+            }
+            if diff.file_loading.contains(&file.path) && !diff.file_patches.contains_key(&file.path)
+            {
+                rows.push(DiffRow::FileStatus {
+                    path: file.path.clone(),
+                    message: "Đang tải nội dung diff...".to_string(),
+                    is_error: false,
+                });
+            } else if let Some(err) = diff.file_errors.get(&file.path) {
+                rows.push(DiffRow::FileStatus {
+                    path: file.path.clone(),
+                    message: err.clone(),
+                    is_error: true,
+                });
+            } else if file.is_binary
+                || diff
+                    .file_patches
+                    .get(&file.path)
+                    .is_some_and(|patch| patch.is_binary)
+            {
+                rows.push(DiffRow::FileStatus {
+                    path: file.path.clone(),
+                    message: "Tệp nhị phân — không hỗ trợ hiển thị diff dạng văn bản.".to_string(),
+                    is_error: false,
+                });
+            } else if let Some(patch) = diff.file_patches.get(&file.path) {
+                if patch.hunks.is_empty() {
+                    rows.push(DiffRow::FileStatus {
+                        path: file.path.clone(),
+                        message: "Không có thay đổi văn bản để hiển thị.".to_string(),
+                        is_error: false,
+                    });
+                } else {
+                    for (hunk_idx, hunk) in patch.hunks.iter().enumerate() {
+                        rows.push(DiffRow::HunkHeader {
+                            path: file.path.clone(),
+                            header: hunk.header.clone(),
+                        });
+                        for line_idx in 0..hunk.lines.len() {
+                            rows.push(DiffRow::DiffLine {
+                                path: file.path.clone(),
+                                hunk_idx,
+                                line_idx,
+                            });
+                        }
+                    }
+                }
+                if patch.truncated {
+                    rows.push(DiffRow::FileTruncated {
+                        path: file.path.clone(),
+                    });
+                }
+            } else {
+                rows.push(DiffRow::FileStatus {
+                    path: file.path.clone(),
+                    message: "Đang tải nội dung diff...".to_string(),
+                    is_error: false,
+                });
+            }
+        }
+
+        rows
+    }
+}
+
+fn reset_session_diff_cache(diff: &mut SessionDiffState) {
+    diff.summary = None;
+    diff.loading = false;
+    diff.error = None;
+    diff.file_loading.clear();
+    diff.file_patches.clear();
+    diff.file_errors.clear();
+    diff.summary_generation = diff.summary_generation.saturating_add(1);
+    for generation in diff.file_generations.values_mut() {
+        *generation = generation.saturating_add(1);
     }
 }
 
@@ -2191,6 +2623,703 @@ mod tests {
             state.composer_eligibility(),
             ComposerEligibility::DisabledCreatingSession
         );
+    }
+
+    fn make_diff_file(
+        path: &str,
+        status: agent_desk_core::gitdiff::DiffFileStatus,
+        touched_by_task: bool,
+        is_binary: bool,
+    ) -> agent_desk_core::gitdiff::DiffFileSummary {
+        agent_desk_core::gitdiff::DiffFileSummary {
+            path: path.to_string(),
+            old_path: String::new(),
+            status,
+            additions: if is_binary { 0 } else { 3 },
+            deletions: if is_binary { 0 } else { 1 },
+            is_binary,
+            touched_by_task,
+        }
+    }
+
+    fn make_diff_summary(
+        session_id: &str,
+        is_git_repo: bool,
+        has_task_filter: bool,
+        files: Vec<agent_desk_core::gitdiff::DiffFileSummary>,
+    ) -> agent_desk_core::gitdiff::SessionDiffSummary {
+        let total_files = files.len();
+        let total_additions = files.iter().map(|f| f.additions).sum();
+        let total_deletions = files.iter().map(|f| f.deletions).sum();
+        agent_desk_core::gitdiff::SessionDiffSummary {
+            session_id: session_id.to_string(),
+            workspace_path: "/ws/alpha".to_string(),
+            repo_root: if is_git_repo {
+                "/ws/alpha".to_string()
+            } else {
+                String::new()
+            },
+            branch: if is_git_repo {
+                "main".to_string()
+            } else {
+                String::new()
+            },
+            source: if is_git_repo {
+                agent_desk_core::gitdiff::DiffSource::WorkingTree
+            } else {
+                agent_desk_core::gitdiff::DiffSource::None
+            },
+            committed_range: None,
+            is_git_repo,
+            has_task_filter,
+            total_files,
+            truncated: false,
+            total_additions,
+            total_deletions,
+            files,
+        }
+    }
+
+    #[test]
+    fn diff_filter_and_visible_files_default_to_task_when_available_and_fallback_to_all() {
+        use agent_desk_core::gitdiff::DiffFileStatus;
+
+        let mut s1 = make_session("s1");
+        s1.workspace_path = "/ws/alpha".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s1],
+            ..WorkspaceSnapshot::default()
+        });
+
+        assert_eq!(state.chat_view_mode, ChatViewMode::Chat);
+        assert!(state.active_diff_state().is_none());
+        assert_eq!(state.active_diff_file_count(), None);
+
+        state.set_chat_view_mode(ChatViewMode::Diff);
+        assert_eq!(state.chat_view_mode, ChatViewMode::Diff);
+
+        let files = vec![
+            make_diff_file("src/a.rs", DiffFileStatus::Modified, true, false),
+            make_diff_file("src/b.rs", DiffFileStatus::Added, false, false),
+        ];
+
+        // When task filter is available, effective filter respects Task (default) and All.
+        let mut summary_with_task = make_diff_summary("s1", true, true, files.clone());
+        summary_with_task.total_files = 12;
+        summary_with_task.truncated = true;
+        assert_eq!(
+            WorkspaceState::effective_diff_filter(&summary_with_task, DiffFilter::Task),
+            DiffFilter::Task
+        );
+        assert_eq!(
+            WorkspaceState::effective_diff_filter(&summary_with_task, DiffFilter::All),
+            DiffFilter::All
+        );
+        let task_paths: Vec<&str> =
+            WorkspaceState::visible_diff_files(&summary_with_task, DiffFilter::Task)
+                .into_iter()
+                .map(|f| f.path.as_str())
+                .collect();
+        assert_eq!(task_paths, vec!["src/a.rs"]);
+        let all_paths: Vec<&str> =
+            WorkspaceState::visible_diff_files(&summary_with_task, DiffFilter::All)
+                .into_iter()
+                .map(|f| f.path.as_str())
+                .collect();
+        assert_eq!(all_paths, vec!["src/a.rs", "src/b.rs"]);
+
+        // When task filter is NOT available, requested Task falls back to All.
+        let summary_no_task = make_diff_summary("s1", true, false, files);
+        assert_eq!(
+            WorkspaceState::effective_diff_filter(&summary_no_task, DiffFilter::Task),
+            DiffFilter::All
+        );
+        let fallback_paths: Vec<&str> =
+            WorkspaceState::visible_diff_files(&summary_no_task, DiffFilter::Task)
+                .into_iter()
+                .map(|f| f.path.as_str())
+                .collect();
+        assert_eq!(fallback_paths, vec!["src/a.rs", "src/b.rs"]);
+
+        // set_diff_filter toggles active session filter and reports whether it changed.
+        assert!(!state.set_diff_filter(DiffFilter::Task));
+        assert!(state.set_diff_filter(DiffFilter::All));
+        assert!(!state.set_diff_filter(DiffFilter::All));
+        assert_eq!(
+            state.active_diff_state().map(|d| d.filter),
+            Some(DiffFilter::All)
+        );
+
+        // active_diff_file_count reports total_files for git repos and None for non-git repos.
+        let gen1 = state.begin_diff_summary_load("s1");
+        assert!(state.apply_diff_summary_result("s1", gen1, Ok(summary_with_task)));
+        assert_eq!(state.active_diff_file_count(), Some(12));
+
+        let gen2 = state.begin_diff_summary_load("s1");
+        let empty_git = make_diff_summary("s1", true, false, Vec::new());
+        assert!(state.apply_diff_summary_result("s1", gen2, Ok(empty_git)));
+        assert_eq!(state.active_diff_file_count(), Some(0));
+
+        let gen3 = state.begin_diff_summary_load("s1");
+        let non_git = make_diff_summary("s1", false, false, Vec::new());
+        assert!(state.apply_diff_summary_result("s1", gen3, Ok(non_git)));
+        assert_eq!(state.active_diff_file_count(), None);
+
+        // Without an active session, set_diff_filter is a no-op returning false.
+        let mut empty_state = WorkspaceState::new(WorkspaceSnapshot::default());
+        assert!(!empty_state.set_diff_filter(DiffFilter::All));
+    }
+
+    #[test]
+    fn diff_summary_and_file_generations_ignore_stale_results_and_reset_patches_on_refresh() {
+        use agent_desk_core::gitdiff::{
+            DiffFileStatus, DiffHunk, DiffLine, DiffLineType, SessionFileDiff,
+        };
+
+        let mut s1 = make_session("s1");
+        s1.workspace_path = "/ws/alpha".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s1],
+            ..WorkspaceSnapshot::default()
+        });
+
+        // Summary generation guard: stale gen1 ignored after gen2 begins.
+        let gen1 = state.begin_diff_summary_load("s1");
+        let gen2 = state.begin_diff_summary_load("s1");
+        assert!(gen2 > gen1);
+
+        let stale_summary = make_diff_summary(
+            "s1",
+            true,
+            false,
+            vec![make_diff_file(
+                "stale.rs",
+                DiffFileStatus::Modified,
+                false,
+                false,
+            )],
+        );
+        assert!(!state.apply_diff_summary_result("s1", gen1, Ok(stale_summary)));
+        assert!(state.active_diff_state().expect("diff state").loading);
+        assert!(
+            state
+                .active_diff_state()
+                .expect("diff state")
+                .summary
+                .is_none()
+        );
+
+        let fresh_summary = make_diff_summary(
+            "s1",
+            true,
+            false,
+            vec![
+                make_diff_file("src/keep.rs", DiffFileStatus::Modified, false, false),
+                make_diff_file("src/removed.rs", DiffFileStatus::Modified, false, false),
+                make_diff_file("assets/logo.png", DiffFileStatus::Added, false, true),
+            ],
+        );
+        assert!(state.apply_diff_summary_result("s1", gen2, Ok(fresh_summary)));
+        assert!(!state.active_diff_state().expect("diff state").loading);
+
+        // Toggle expand behavior: text file needs load, binary does not, collapse returns false.
+        assert!(state.toggle_diff_file("s1", "src/keep.rs"));
+        assert!(state.toggle_diff_file("s1", "src/removed.rs"));
+        assert!(!state.toggle_diff_file("s1", "assets/logo.png"));
+
+        // File generation guard: stale file_gen1 ignored after file_gen2 starts.
+        let fgen1 = state.begin_diff_file_load("s1", "src/keep.rs");
+        // Already loading -> toggling collapse then re-expand while still loading?
+        // First verify double-begin bumps generation and rejects fgen1.
+        let fgen2 = state.begin_diff_file_load("s1", "src/keep.rs");
+        assert!(fgen2 > fgen1);
+
+        let stale_patch = SessionFileDiff {
+            path: "src/keep.rs".into(),
+            hunks: vec![DiffHunk {
+                header: "@@ -1,1 +1,1 @@".into(),
+                lines: vec![DiffLine {
+                    line_type: DiffLineType::Add,
+                    old_line: 0,
+                    new_line: 1,
+                    content: "stale".into(),
+                }],
+            }],
+            ..SessionFileDiff::default()
+        };
+        assert!(!state.apply_diff_file_result("s1", "src/keep.rs", fgen1, Ok(stale_patch)));
+        assert!(
+            state
+                .active_diff_state()
+                .expect("diff state")
+                .file_loading
+                .contains("src/keep.rs")
+        );
+
+        let valid_patch = SessionFileDiff {
+            path: "src/keep.rs".into(),
+            hunks: vec![DiffHunk {
+                header: "@@ -1,1 +1,2 @@".into(),
+                lines: vec![DiffLine {
+                    line_type: DiffLineType::Add,
+                    old_line: 0,
+                    new_line: 2,
+                    content: "fresh".into(),
+                }],
+            }],
+            ..SessionFileDiff::default()
+        };
+        assert!(state.apply_diff_file_result("s1", "src/keep.rs", fgen2, Ok(valid_patch)));
+        assert!(
+            !state
+                .active_diff_state()
+                .expect("diff state")
+                .file_loading
+                .contains("src/keep.rs")
+        );
+
+        // Collapsing and re-expanding a cached file does not request another load.
+        assert!(!state.toggle_diff_file("s1", "src/keep.rs"));
+        assert!(!state.toggle_diff_file("s1", "src/keep.rs"));
+
+        // Start a file load on src/removed.rs before refresh so we can test post-refresh rejection.
+        let inflight_before_refresh = state.begin_diff_file_load("s1", "src/removed.rs");
+        // Failed refresh preserves existing cached summary and records error.
+        let gen3 = state.begin_diff_summary_load("s1");
+        assert!(
+            state
+                .active_diff_state()
+                .expect("diff state")
+                .summary
+                .is_some()
+        );
+        assert!(state.apply_diff_summary_result("s1", gen3, Err("git timeout".into())));
+        let diff_after_err = state.active_diff_state().expect("diff state");
+        assert!(diff_after_err.summary.is_some());
+        assert_eq!(diff_after_err.error.as_deref(), Some("git timeout"));
+
+        // Successful refresh prunes removed paths, clears patches/errors/loading, and rejects old file loads.
+        let gen4 = state.begin_diff_summary_load("s1");
+        let refreshed_summary = make_diff_summary(
+            "s1",
+            true,
+            false,
+            vec![make_diff_file(
+                "src/keep.rs",
+                DiffFileStatus::Modified,
+                false,
+                false,
+            )],
+        );
+        assert!(state.apply_diff_summary_result("s1", gen4, Ok(refreshed_summary)));
+        let diff = state.active_diff_state().expect("diff state");
+        assert!(diff.error.is_none());
+        assert!(diff.expanded_files.contains("src/keep.rs"));
+        assert!(!diff.expanded_files.contains("src/removed.rs"));
+        assert!(!diff.expanded_files.contains("assets/logo.png"));
+        assert!(diff.file_patches.is_empty());
+        assert!(diff.file_loading.is_empty());
+        assert!(diff.file_errors.is_empty());
+
+        // Pre-refresh file loads must be rejected even if the file still exists or was removed.
+        assert!(!state.apply_diff_file_result(
+            "s1",
+            "src/removed.rs",
+            inflight_before_refresh,
+            Ok(SessionFileDiff::default())
+        ));
+        assert!(!state.apply_diff_file_result(
+            "s1",
+            "src/keep.rs",
+            fgen2,
+            Ok(SessionFileDiff::default())
+        ));
+    }
+
+    #[test]
+    fn build_diff_rows_flattens_loading_error_non_git_empty_expanded_hunks_binary_and_truncation() {
+        use agent_desk_core::gitdiff::{
+            DiffFileStatus, DiffHunk, DiffLine, DiffLineType, SessionFileDiff,
+        };
+
+        // No active session -> empty rows.
+        let empty_state = WorkspaceState::new(WorkspaceSnapshot::default());
+        assert!(empty_state.build_diff_rows().is_empty());
+
+        let mut s1 = make_session("s1");
+        s1.workspace_path = "/ws/alpha".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s1],
+            ..WorkspaceSnapshot::default()
+        });
+
+        // No diff state yet -> preparing empty state.
+        assert_eq!(
+            state.build_diff_rows(),
+            vec![DiffRow::EmptyState("Đang chuẩn bị dữ liệu Git diff...")]
+        );
+
+        // Initial loading without cached summary.
+        let gen1 = state.begin_diff_summary_load("s1");
+        assert_eq!(
+            state.build_diff_rows(),
+            vec![DiffRow::EmptyState("Đang tải thay đổi Git...")]
+        );
+
+        // Initial error without cached summary.
+        assert!(state.apply_diff_summary_result("s1", gen1, Err("git failed".into())));
+        assert_eq!(
+            state.build_diff_rows(),
+            vec![DiffRow::InlineError("git failed".into())]
+        );
+
+        // Non-git repository.
+        let gen2 = state.begin_diff_summary_load("s1");
+        assert!(state.apply_diff_summary_result(
+            "s1",
+            gen2,
+            Ok(make_diff_summary("s1", false, false, Vec::new()))
+        ));
+        assert_eq!(
+            state.build_diff_rows(),
+            vec![DiffRow::EmptyState(
+                "Thư mục dự án này không phải là kho Git nên không thể xem diff."
+            )]
+        );
+
+        // Git repo with no changes.
+        let gen3 = state.begin_diff_summary_load("s1");
+        assert!(state.apply_diff_summary_result(
+            "s1",
+            gen3,
+            Ok(make_diff_summary("s1", true, false, Vec::new()))
+        ));
+        assert_eq!(
+            state.build_diff_rows(),
+            vec![
+                DiffRow::SummaryBar,
+                DiffRow::EmptyState("Chưa có thay đổi nào trong thư mục dự án này."),
+            ]
+        );
+
+        // Task filter active but 0 files touched by task -> filter bar + empty filter state.
+        let gen4 = state.begin_diff_summary_load("s1");
+        assert!(state.apply_diff_summary_result(
+            "s1",
+            gen4,
+            Ok(make_diff_summary(
+                "s1",
+                true,
+                true,
+                vec![make_diff_file(
+                    "other.rs",
+                    DiffFileStatus::Modified,
+                    false,
+                    false
+                )]
+            ))
+        ));
+        assert_eq!(
+            state.build_diff_rows(),
+            vec![
+                DiffRow::SummaryBar,
+                DiffRow::FilterBar {
+                    task_count: 0,
+                    all_count: 1,
+                    active_filter: DiffFilter::Task,
+                },
+                DiffRow::EmptyState("Không có tệp nào khớp bộ lọc hiện tại."),
+            ]
+        );
+
+        // Full layout: refresh error banner + SummaryBar + TruncatedSummary + FilterBar
+        // + expanded text with hunks/truncated + loading + error + binary + empty hunks + collapsed.
+        let mut rich_summary = make_diff_summary(
+            "s1",
+            true,
+            true,
+            vec![
+                make_diff_file("src/hunked.rs", DiffFileStatus::Modified, true, false),
+                make_diff_file("src/loading.rs", DiffFileStatus::Modified, true, false),
+                make_diff_file("src/errored.rs", DiffFileStatus::Modified, true, false),
+                make_diff_file("assets/bin.png", DiffFileStatus::Added, true, true),
+                make_diff_file("src/empty.rs", DiffFileStatus::Added, true, false),
+                make_diff_file("src/collapsed.rs", DiffFileStatus::Modified, true, false),
+                make_diff_file("src/untouched.rs", DiffFileStatus::Modified, false, false),
+            ],
+        );
+        rich_summary.total_files = 505;
+        rich_summary.truncated = true;
+
+        let gen5 = state.begin_diff_summary_load("s1");
+        assert!(state.apply_diff_summary_result("s1", gen5, Ok(rich_summary)));
+
+        // Expand files and populate states.
+        assert!(state.toggle_diff_file("s1", "src/hunked.rs"));
+        let fh = state.begin_diff_file_load("s1", "src/hunked.rs");
+        assert!(state.apply_diff_file_result(
+            "s1",
+            "src/hunked.rs",
+            fh,
+            Ok(SessionFileDiff {
+                path: "src/hunked.rs".into(),
+                truncated: true,
+                hunks: vec![DiffHunk {
+                    header: "@@ -1,2 +1,3 @@".into(),
+                    lines: vec![
+                        DiffLine {
+                            line_type: DiffLineType::Context,
+                            old_line: 1,
+                            new_line: 1,
+                            content: "fn main() {".into(),
+                        },
+                        DiffLine {
+                            line_type: DiffLineType::Add,
+                            old_line: 0,
+                            new_line: 2,
+                            content: "    println!(\"hi\");".into(),
+                        },
+                    ],
+                }],
+                ..SessionFileDiff::default()
+            })
+        ));
+
+        assert!(state.toggle_diff_file("s1", "src/loading.rs"));
+        let _fl = state.begin_diff_file_load("s1", "src/loading.rs");
+
+        assert!(state.toggle_diff_file("s1", "src/errored.rs"));
+        let fe = state.begin_diff_file_load("s1", "src/errored.rs");
+        assert!(state.apply_diff_file_result(
+            "s1",
+            "src/errored.rs",
+            fe,
+            Err("read failed".into())
+        ));
+
+        assert!(!state.toggle_diff_file("s1", "assets/bin.png"));
+
+        assert!(state.toggle_diff_file("s1", "src/empty.rs"));
+        let fem = state.begin_diff_file_load("s1", "src/empty.rs");
+        assert!(state.apply_diff_file_result(
+            "s1",
+            "src/empty.rs",
+            fem,
+            Ok(SessionFileDiff {
+                path: "src/empty.rs".into(),
+                hunks: Vec::new(),
+                ..SessionFileDiff::default()
+            })
+        ));
+
+        // Simulate a failed refresh so InlineError renders above the cached summary.
+        let gen6 = state.begin_diff_summary_load("s1");
+        assert!(state.apply_diff_summary_result("s1", gen6, Err("refresh failed".into())));
+
+        assert_eq!(
+            state.build_diff_rows(),
+            vec![
+                DiffRow::InlineError("refresh failed".into()),
+                DiffRow::SummaryBar,
+                DiffRow::TruncatedSummary {
+                    shown: 7,
+                    total: 505,
+                },
+                DiffRow::FilterBar {
+                    task_count: 6,
+                    all_count: 7,
+                    active_filter: DiffFilter::Task,
+                },
+                DiffRow::FileHeader {
+                    path: "src/hunked.rs".into(),
+                },
+                DiffRow::HunkHeader {
+                    path: "src/hunked.rs".into(),
+                    header: "@@ -1,2 +1,3 @@".into(),
+                },
+                DiffRow::DiffLine {
+                    path: "src/hunked.rs".into(),
+                    hunk_idx: 0,
+                    line_idx: 0,
+                },
+                DiffRow::DiffLine {
+                    path: "src/hunked.rs".into(),
+                    hunk_idx: 0,
+                    line_idx: 1,
+                },
+                DiffRow::FileTruncated {
+                    path: "src/hunked.rs".into(),
+                },
+                DiffRow::FileHeader {
+                    path: "src/loading.rs".into(),
+                },
+                DiffRow::FileStatus {
+                    path: "src/loading.rs".into(),
+                    message: "Đang tải nội dung diff...".into(),
+                    is_error: false,
+                },
+                DiffRow::FileHeader {
+                    path: "src/errored.rs".into(),
+                },
+                DiffRow::FileStatus {
+                    path: "src/errored.rs".into(),
+                    message: "read failed".into(),
+                    is_error: true,
+                },
+                DiffRow::FileHeader {
+                    path: "assets/bin.png".into(),
+                },
+                DiffRow::FileStatus {
+                    path: "assets/bin.png".into(),
+                    message: "Tệp nhị phân — không hỗ trợ hiển thị diff dạng văn bản.".into(),
+                    is_error: false,
+                },
+                DiffRow::FileHeader {
+                    path: "src/empty.rs".into(),
+                },
+                DiffRow::FileStatus {
+                    path: "src/empty.rs".into(),
+                    message: "Không có thay đổi văn bản để hiển thị.".into(),
+                    is_error: false,
+                },
+                DiffRow::FileHeader {
+                    path: "src/collapsed.rs".into(),
+                },
+            ]
+        );
+
+        // Opening a new-session draft yields empty diff rows.
+        assert_eq!(state.begin_new_session_draft(), Ok(()));
+        assert!(state.build_diff_rows().is_empty());
+    }
+
+    #[test]
+    fn turn_completed_invalidates_session_diff_cache_and_draft_resets_mode_to_chat() {
+        use agent_desk_core::gitdiff::{DiffFileStatus, SessionFileDiff};
+
+        let mut s1 = make_session("s1");
+        s1.workspace_path = "/ws/alpha".into();
+        s1.updated_at_ms = 200;
+        let mut s2 = make_session("s2");
+        s2.workspace_path = "/ws/beta".into();
+        s2.updated_at_ms = 100;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s1.clone(), s2.clone()],
+            ..WorkspaceSnapshot::default()
+        });
+
+        // Cache diffs for both s1 and s2.
+        let s1_gen = state.begin_diff_summary_load("s1");
+        assert!(state.apply_diff_summary_result(
+            "s1",
+            s1_gen,
+            Ok(make_diff_summary(
+                "s1",
+                true,
+                false,
+                vec![make_diff_file(
+                    "a.rs",
+                    DiffFileStatus::Modified,
+                    false,
+                    false
+                )]
+            ))
+        ));
+        let s1_inflight_summary = state.begin_diff_summary_load("s1");
+        let s1_inflight_file = state.begin_diff_file_load("s1", "a.rs");
+
+        let s2_gen = state.begin_diff_summary_load("s2");
+        assert!(state.apply_diff_summary_result(
+            "s2",
+            s2_gen,
+            Ok(make_diff_summary(
+                "s2",
+                true,
+                false,
+                vec![make_diff_file("b.rs", DiffFileStatus::Added, false, false)]
+            ))
+        ));
+
+        // Even while on Chat mode, TurnCompleted invalidates s1's diff cache and bumps generations.
+        state.set_chat_view_mode(ChatViewMode::Chat);
+        let _effect = state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s1".into(),
+                cancelled: false,
+                error: None,
+            },
+            300,
+        );
+        assert_eq!(state.active_diff_file_count(), None);
+        assert!(
+            state
+                .diff_by_session
+                .get("s1")
+                .expect("s1 diff entry")
+                .summary
+                .is_none()
+        );
+        assert!(
+            !state
+                .diff_by_session
+                .get("s1")
+                .expect("s1 diff entry")
+                .loading
+        );
+        // Stale pre-TurnCompleted summary & file responses for s1 must be rejected.
+        assert!(!state.apply_diff_summary_result(
+            "s1",
+            s1_inflight_summary,
+            Ok(make_diff_summary("s1", true, false, Vec::new()))
+        ));
+        assert!(!state.apply_diff_file_result(
+            "s1",
+            "a.rs",
+            s1_inflight_file,
+            Ok(SessionFileDiff::default())
+        ));
+        // s2 remains cached.
+        assert!(
+            state
+                .diff_by_session
+                .get("s2")
+                .expect("s2 diff entry")
+                .summary
+                .is_some()
+        );
+
+        // replace_snapshot preserves chat_view_mode and diff_by_session.
+        state.set_chat_view_mode(ChatViewMode::Diff);
+        state.replace_snapshot(WorkspaceSnapshot {
+            sessions: vec![s1, s2],
+            ..WorkspaceSnapshot::default()
+        });
+        assert_eq!(state.chat_view_mode, ChatViewMode::Diff);
+        assert!(
+            state
+                .diff_by_session
+                .get("s2")
+                .expect("s2 diff entry")
+                .summary
+                .is_some()
+        );
+
+        // invalidate_all_diffs clears s2's cached summary too.
+        state.invalidate_all_diffs();
+        assert!(
+            state
+                .diff_by_session
+                .get("s2")
+                .expect("s2 diff entry")
+                .summary
+                .is_none()
+        );
+
+        // begin_new_session_draft resets chat_view_mode back to Chat.
+        assert_eq!(state.chat_view_mode, ChatViewMode::Diff);
+        assert_eq!(state.begin_new_session_draft(), Ok(()));
+        assert_eq!(state.chat_view_mode, ChatViewMode::Chat);
     }
 
     mod e2e_acp_integration {
