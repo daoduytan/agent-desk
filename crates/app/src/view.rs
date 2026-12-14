@@ -1960,10 +1960,12 @@ impl AgentDeskView {
     }
 
     fn sync_wizard_input_to_active_step(&mut self, cx: &mut Context<Self>) {
+        let mut target_invalidated = false;
         if let Some((synced_id, _)) = &self.synced_wizard_target
             && !self.state.pending_permissions.contains_key(synced_id)
         {
             self.synced_wizard_target = None;
+            target_invalidated = true;
         }
 
         let question_perms: Vec<(String, usize)> = self
@@ -1998,7 +2000,7 @@ impl AgentDeskView {
         });
 
         self.active_wizard_perm_id = desired_target.as_ref().map(|(id, _)| id.clone());
-        if self.synced_wizard_target == desired_target {
+        if !target_invalidated && self.synced_wizard_target == desired_target {
             return;
         }
         self.synced_wizard_target = desired_target.clone();
@@ -4885,7 +4887,11 @@ impl AgentDeskView {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(0xf59e0b))
-                    .child(format!("Hỏi đáp · {}/{}", step_index + 1, total)),
+                    .child(format!(
+                        "Hỏi đáp · {}/{}",
+                        step_index.saturating_add(1),
+                        total
+                    )),
             );
 
         if current_q.is_multi_select {
