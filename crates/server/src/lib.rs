@@ -2,12 +2,13 @@ pub mod auth;
 pub mod live;
 pub mod routes;
 pub mod runtime;
+pub mod static_ui;
 
 use std::path::PathBuf;
 
 use agent_desk_core::AppInfo;
 
-pub use routes::{AppServerState, build_router};
+pub use routes::{AppServerState, ServerUiEvent, build_router};
 pub use runtime::{
     EmbeddedServerHandle, start_embedded_server, start_embedded_server_on_ephemeral_port,
 };

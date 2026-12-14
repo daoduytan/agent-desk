@@ -35,9 +35,13 @@ pub enum WsServerMessage {
         available_models: Vec<AgentModelInfo>,
         default_model_id: Option<String>,
         session_errors: HashMap<String, String>,
+        keep_awake: bool,
     },
     AcpEvent {
         event: AcpEvent,
+    },
+    KeepAwakeChanged {
+        keep_awake: bool,
     },
     Resync,
 }
@@ -273,7 +277,7 @@ impl ServerLiveState {
     }
 
     /// Builds the initial WebSocket `hello` snapshot message for a newly connected client.
-    pub fn hello_message(&self, app_info: &AppInfo) -> WsServerMessage {
+    pub fn hello_message(&self, app_info: &AppInfo, keep_awake: bool) -> WsServerMessage {
         WsServerMessage::Hello {
             app: app_info.clone(),
             pending_permissions: self.sorted_pending_permissions(),
@@ -281,6 +285,7 @@ impl ServerLiveState {
             available_models: self.available_models.clone(),
             default_model_id: self.default_model_id.clone(),
             session_errors: self.session_errors.clone(),
+            keep_awake,
         }
     }
 
@@ -816,7 +821,7 @@ mod tests {
         live.pending_permissions
             .insert("perm-1".to_string(), make_perm("perm-1", "s-1", 12346));
 
-        let hello = live.hello_message(&AppInfo::default());
+        let hello = live.hello_message(&AppInfo::default(), true);
         let hello_json: Value = serde_json::to_value(&hello).expect("hello should serialize");
         assert_eq!(hello_json["type"], "hello");
         assert_eq!(hello_json["app"]["name"], "Agent Desk");
@@ -828,6 +833,15 @@ mod tests {
         assert_eq!(hello_json["pendingPermissions"][0]["id"], "perm-1");
         assert_eq!(hello_json["pendingPermissions"][0]["createdAt"], 12346);
         assert_eq!(hello_json["sessionErrors"]["s-err"], "boom");
+        assert_eq!(hello_json["keepAwake"], true);
+
+        let keep_awake_json: Value =
+            serde_json::to_value(&WsServerMessage::KeepAwakeChanged { keep_awake: false })
+                .expect("keepAwakeChanged should serialize");
+        assert_eq!(
+            keep_awake_json,
+            serde_json::json!({ "type": "keepAwakeChanged", "keepAwake": false })
+        );
 
         let perm_msg = WsServerMessage::AcpEvent {
             event: AcpEvent::PermissionRequested(make_perm("perm-9", "s-9", 999)),

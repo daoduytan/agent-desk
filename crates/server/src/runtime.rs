@@ -5,11 +5,17 @@ use std::thread::{self, JoinHandle};
 
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::AcpManager;
+use agent_desk_core::keepawake::KeepAwakeManager;
+use agent_desk_core::network::{AccessEndpoint, AccessUrlKind, discover_access_endpoints};
+use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::workspace::WorkspacePaths;
 use tokio::sync::{broadcast, watch};
 
 use crate::live::{ServerLiveState, WsServerMessage};
-use crate::routes::{AppServerState, build_router, now_epoch_ms, write_unpoisoned};
+use crate::routes::{
+    AppServerState, ServerUiEvent, build_router, emit_ui_event_to, now_epoch_ms, read_unpoisoned,
+    write_unpoisoned,
+};
 use crate::{ServerConfig, ServerRuntimeStatus};
 
 const WS_BROADCAST_CAPACITY: usize = 256;
@@ -19,6 +25,9 @@ pub struct EmbeddedServerHandle {
     status: ServerRuntimeStatus,
     local_addr: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
+    ws_tx: broadcast::Sender<WsServerMessage>,
+    access_urls: Arc<RwLock<Vec<AccessEndpoint>>>,
+    ui_event_tx: Arc<Mutex<Vec<mpsc::Sender<ServerUiEvent>>>>,
     http_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -42,10 +51,44 @@ impl EmbeddedServerHandle {
         self.local_addr
     }
 
+    /// Returns the currently discovered phone/local access URLs for this server.
+    pub fn access_urls(&self) -> Vec<AccessEndpoint> {
+        read_unpoisoned(&self.access_urls).clone()
+    }
+
+    /// Subscribes to out-of-band server UI events over a standard `mpsc::Receiver`.
+    ///
+    /// If the server has already shut down, returns an immediately disconnected receiver.
+    pub fn subscribe_ui_events(&self) -> mpsc::Receiver<ServerUiEvent> {
+        let (tx, rx) = mpsc::channel();
+        let mut guard = match self.ui_event_tx.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !*self.shutdown_tx.borrow() {
+            guard.push(tx);
+        }
+        rx
+    }
+
+    /// Broadcasts a desktop-initiated Keep-Awake change to all connected WebSocket clients.
+    pub fn broadcast_keep_awake(&self, enabled: bool) {
+        let _ = self.ws_tx.send(WsServerMessage::KeepAwakeChanged {
+            keep_awake: enabled,
+        });
+    }
+
     /// Idempotently signals graceful shutdown to Axum and all active WebSocket connections,
-    /// then joins the HTTP runtime thread without blocking on the ACP bridge thread.
+    /// closes UI event subscribers, and joins the HTTP runtime thread without blocking on the ACP bridge thread.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        {
+            let mut guard = match self.ui_event_tx.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.clear();
+        }
         let thread_handle = match self.http_thread.lock() {
             Ok(mut guard) => guard.take(),
             Err(poisoned) => poisoned.into_inner().take(),
@@ -68,8 +111,19 @@ pub fn start_embedded_server(
     paths: WorkspacePaths,
     acp: Arc<AcpManager>,
     app_info: AppInfo,
+    keep_awake: Arc<KeepAwakeManager>,
+    settings_store: Option<Arc<SettingsStore>>,
 ) -> Result<EmbeddedServerHandle, String> {
-    start_inner(config, paths, acp, app_info, false)
+    start_inner(
+        config,
+        paths,
+        acp,
+        app_info,
+        keep_awake,
+        settings_store,
+        false,
+        true,
+    )
 }
 
 /// Starts the embedded Axum HTTP/WebSocket server allowing ephemeral port `0` (intended for loopback tests).
@@ -78,16 +132,31 @@ pub fn start_embedded_server_on_ephemeral_port(
     paths: WorkspacePaths,
     acp: Arc<AcpManager>,
     app_info: AppInfo,
+    keep_awake: Arc<KeepAwakeManager>,
+    settings_store: Option<Arc<SettingsStore>>,
 ) -> Result<EmbeddedServerHandle, String> {
-    start_inner(config, paths, acp, app_info, true)
+    start_inner(
+        config,
+        paths,
+        acp,
+        app_info,
+        keep_awake,
+        settings_store,
+        true,
+        false,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_inner(
     config: ServerConfig,
     paths: WorkspacePaths,
     acp: Arc<AcpManager>,
     app_info: AppInfo,
+    keep_awake: Arc<KeepAwakeManager>,
+    settings_store: Option<Arc<SettingsStore>>,
     allow_ephemeral_port: bool,
+    discover_network: bool,
 ) -> Result<EmbeddedServerHandle, String> {
     config.validate_for_bind(allow_ephemeral_port)?;
 
@@ -101,8 +170,9 @@ fn start_inner(
         .local_addr()
         .map_err(|err| format!("failed to resolve bound address: {err}"))?;
 
+    let local_url = config.local_url_for_port(actual_addr.port());
     let status = ServerRuntimeStatus::Running {
-        local_url: config.local_url_for_port(actual_addr.port()),
+        local_url: local_url.clone(),
         bind_addr: actual_addr.to_string(),
         auth_enabled: config.has_auth_token(),
     };
@@ -111,6 +181,13 @@ fn start_inner(
     let (ws_tx, _) = broadcast::channel::<WsServerMessage>(WS_BROADCAST_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let live = Arc::new(RwLock::new(ServerLiveState::default()));
+    let access_urls = Arc::new(RwLock::new(vec![AccessEndpoint {
+        kind: AccessUrlKind::Local,
+        label: "Local".to_string(),
+        url: local_url,
+    }]));
+    let ui_event_tx: Arc<Mutex<Vec<mpsc::Sender<ServerUiEvent>>>> =
+        Arc::new(Mutex::new(Vec::new()));
 
     let state = Arc::new(AppServerState {
         config,
@@ -120,10 +197,14 @@ fn start_inner(
         live: Arc::clone(&live),
         ws_tx: ws_tx.clone(),
         shutdown_rx: shutdown_rx.clone(),
+        keep_awake,
+        settings_store,
+        access_urls: Arc::clone(&access_urls),
+        ui_event_tx: Arc::clone(&ui_event_tx),
     });
 
     let bridge_live = Arc::clone(&live);
-    let bridge_ws_tx = ws_tx;
+    let bridge_ws_tx = ws_tx.clone();
     let bridge_shutdown_rx = shutdown_rx.clone();
     thread::Builder::new()
         .name("agent-desk-acp-bridge".to_string())
@@ -140,7 +221,7 @@ fn start_inner(
         .map_err(|err| format!("failed to spawn agent-desk-acp-bridge thread: {err}"))?;
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
-    let mut serve_shutdown_rx = shutdown_rx;
+    let mut serve_shutdown_rx = shutdown_rx.clone();
     let http_thread = match thread::Builder::new()
         .name("agent-desk-http".to_string())
         .spawn(move || {
@@ -192,12 +273,40 @@ fn start_inner(
     };
 
     match ready_rx.recv() {
-        Ok(Ok(())) => Ok(EmbeddedServerHandle {
-            status,
-            local_addr: actual_addr,
-            shutdown_tx,
-            http_thread: Mutex::new(Some(http_thread)),
-        }),
+        Ok(Ok(())) => {
+            if discover_network {
+                let discover_port = actual_addr.port();
+                let discover_urls = Arc::clone(&access_urls);
+                let discover_ui_tx = Arc::clone(&ui_event_tx);
+                let discover_shutdown_rx = shutdown_rx;
+                let _ = thread::Builder::new()
+                    .name("agent-desk-net-discover".to_string())
+                    .spawn(move || {
+                        if *discover_shutdown_rx.borrow() {
+                            return;
+                        }
+                        let urls = discover_access_endpoints(discover_port);
+                        if *discover_shutdown_rx.borrow() {
+                            return;
+                        }
+                        {
+                            let mut guard = write_unpoisoned(&discover_urls);
+                            *guard = urls.clone();
+                        }
+                        emit_ui_event_to(&discover_ui_tx, ServerUiEvent::AccessUrlsUpdated(urls));
+                    });
+            }
+
+            Ok(EmbeddedServerHandle {
+                status,
+                local_addr: actual_addr,
+                shutdown_tx,
+                ws_tx,
+                access_urls,
+                ui_event_tx,
+                http_thread: Mutex::new(Some(http_thread)),
+            })
+        }
         Ok(Err(err)) => {
             let _ = shutdown_tx.send(true);
             let _ = http_thread.join();

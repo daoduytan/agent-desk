@@ -84,6 +84,11 @@ pub fn build_auth_cookie_header(token: &str) -> String {
     format!("{AUTH_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/")
 }
 
+/// Formats the `Set-Cookie` header value used to clear the auth cookie on logout.
+pub fn build_clear_auth_cookie_header() -> String {
+    format!("{AUTH_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +194,14 @@ mod tests {
         assert_eq!(
             build_auth_cookie_header("pin-999"),
             "agent_desk_token=pin-999; HttpOnly; SameSite=Lax; Path=/"
+        );
+    }
+
+    #[test]
+    fn build_clear_auth_cookie_header_expires_cookie_immediately() {
+        assert_eq!(
+            build_clear_auth_cookie_header(),
+            "agent_desk_token=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
         );
     }
 }

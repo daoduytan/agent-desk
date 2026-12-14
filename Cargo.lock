@@ -44,6 +44,8 @@ version = "0.1.0"
 dependencies = [
  "agent-desk-core",
  "axum",
+ "mime_guess",
+ "rust-embed",
  "serde",
  "serde_json",
  "tokio",
