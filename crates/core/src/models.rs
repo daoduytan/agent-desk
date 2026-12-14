@@ -11,6 +11,7 @@ pub enum CoreError {
     Io(std::io::Error),
     Sqlite(String),
     Acp(String),
+    Git(String),
 }
 
 impl fmt::Display for CoreError {
@@ -19,6 +20,7 @@ impl fmt::Display for CoreError {
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::Sqlite(msg) => write!(f, "SQLite error: {msg}"),
             Self::Acp(msg) => write!(f, "{msg}"),
+            Self::Git(msg) => write!(f, "Git error: {msg}"),
         }
     }
 }
@@ -27,7 +29,7 @@ impl std::error::Error for CoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::Sqlite(_) | Self::Acp(_) => None,
+            Self::Sqlite(_) | Self::Acp(_) | Self::Git(_) => None,
         }
     }
 }
@@ -600,5 +602,9 @@ mod tests {
         let acp_err = CoreError::Acp("acp handshake failed".to_string());
         assert_eq!(acp_err.to_string(), "acp handshake failed");
         assert!(acp_err.source().is_none());
+
+        let git_err = CoreError::Git("rev-parse failed".to_string());
+        assert!(git_err.to_string().contains("rev-parse failed"));
+        assert!(git_err.source().is_none());
     }
 }
