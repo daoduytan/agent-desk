@@ -8,6 +8,7 @@ use std::sync::Arc;
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpConfig, AcpManager};
 use agent_desk_core::keepawake::KeepAwakeManager;
+use agent_desk_core::settings_store::{SettingsStore, default_state_db_path};
 use agent_desk_core::workspace::WorkspacePaths;
 use agent_desk_server::{ServerConfig, ServerRuntimeStatus, start_embedded_server};
 use gpui::{
@@ -64,14 +65,24 @@ fn main() {
         if server_config.home_dir.is_none() {
             server_config.home_dir = Some(home_dir.clone());
         }
+        let settings_store = SettingsStore::open(default_state_db_path(&home_dir))
+            .ok()
+            .map(Arc::new);
         let keep_awake = Arc::new(KeepAwakeManager::new_default());
+        if settings_store
+            .as_deref()
+            .and_then(|store| store.get_keep_awake().ok())
+            == Some(true)
+        {
+            let _ = keep_awake.set_enabled(true);
+        }
         let (server_handle, server_status) = match start_embedded_server(
             server_config,
             paths.clone(),
             Arc::clone(&acp_manager),
             app_info.clone(),
-            keep_awake,
-            None,
+            Arc::clone(&keep_awake),
+            settings_store.clone(),
         ) {
             Ok(handle) => {
                 let status = handle.status();
@@ -81,11 +92,14 @@ fn main() {
         };
 
         cx.on_app_quit({
+            let quit_server_handle = server_handle.clone();
+            let quit_keep_awake = Arc::clone(&keep_awake);
             let acp = Arc::clone(&acp_manager);
             move |_| {
-                if let Some(handle) = &server_handle {
+                if let Some(handle) = &quit_server_handle {
                     handle.shutdown();
                 }
+                quit_keep_awake.shutdown();
                 acp.shutdown();
                 async {}
             }
@@ -109,7 +123,10 @@ fn main() {
                         paths,
                         Arc::clone(&acp_manager),
                         acp_rx,
+                        server_handle.clone(),
                         server_status,
+                        Arc::clone(&keep_awake),
+                        settings_store,
                         window,
                         cx,
                     )

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpEvent, AcpManager, PendingPermissionInfo};
@@ -9,16 +9,19 @@ use agent_desk_core::gitdiff::{
     DiffFileStatus, DiffLineType, DiffSource, collect_session_diff_scope,
     compute_workspace_diff_summary, compute_workspace_file_diff,
 };
+use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::models::{
     ChatMessage, PromptAttachment, Session, SessionLabel, SessionLifecycleState, SessionStatus,
 };
+use agent_desk_core::network::{AccessEndpoint, AccessUrlKind};
+use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::discover_installed_skills;
 use agent_desk_core::workspace::{WorkspacePaths, load_session_messages, load_workspace_snapshot};
-use agent_desk_server::ServerRuntimeStatus;
+use agent_desk_server::{EmbeddedServerHandle, ServerRuntimeStatus, ServerUiEvent};
 use gpui::{
-    AnyElement, Context, Div, ElementId, Entity, FocusHandle, FontWeight, IntoElement,
-    ListAlignment, ListState, Render, Rgba, ScrollHandle, SharedString, Stateful, Task, Window,
-    div, list, prelude::*, px, rgb, rgba,
+    AnyElement, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, FontWeight,
+    IntoElement, ListAlignment, ListState, Render, Rgba, ScrollHandle, SharedString, Stateful,
+    Task, Window, div, list, prelude::*, px, rgb, rgba,
 };
 
 use crate::composer::ComposerView;
@@ -69,6 +72,81 @@ fn server_status_badge_model(status: &ServerRuntimeStatus) -> ServerStatusBadgeM
                 badge_text: "Lỗi".to_string(),
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServerFooterModel {
+    is_running: bool,
+    primary_url: Option<String>,
+    primary_label: String,
+    primary_text: String,
+    badge_text: String,
+    keep_awake_enabled: bool,
+    keep_awake_label: String,
+    has_multiple_urls: bool,
+}
+
+fn access_url_priority(kind: AccessUrlKind) -> u8 {
+    match kind {
+        AccessUrlKind::Tailscale => 0,
+        AccessUrlKind::Lan => 1,
+        AccessUrlKind::Bonjour => 2,
+        AccessUrlKind::Local => 3,
+    }
+}
+
+fn server_footer_model(
+    status: &ServerRuntimeStatus,
+    access_urls: &[AccessEndpoint],
+    keep_awake_enabled: bool,
+) -> ServerFooterModel {
+    let badge = server_status_badge_model(status);
+    let keep_awake_label = if keep_awake_enabled {
+        "Giữ thức: Bật"
+    } else {
+        "Giữ thức: Tắt"
+    }
+    .to_string();
+
+    match status {
+        ServerRuntimeStatus::Running { local_url, .. } => {
+            let preferred = access_urls
+                .iter()
+                .min_by_key(|endpoint| access_url_priority(endpoint.kind));
+            let (primary_url, primary_label, primary_text) = match preferred {
+                Some(endpoint) => (
+                    Some(endpoint.url.clone()),
+                    endpoint.label.clone(),
+                    endpoint.url.clone(),
+                ),
+                None => (
+                    Some(local_url.clone()),
+                    "Local".to_string(),
+                    local_url.clone(),
+                ),
+            };
+            ServerFooterModel {
+                is_running: true,
+                primary_url,
+                primary_label,
+                primary_text,
+                badge_text: badge.badge_text,
+                keep_awake_enabled,
+                keep_awake_label,
+                has_multiple_urls: access_urls.len() > 1,
+            }
+        }
+        ServerRuntimeStatus::Failed(_) => ServerFooterModel {
+            is_running: false,
+            primary_url: None,
+            primary_label: String::new(),
+            primary_text: badge.primary_text,
+            badge_text: badge.badge_text,
+            keep_awake_enabled,
+            keep_awake_label,
+            has_multiple_urls: false,
+        },
     }
 }
 
@@ -519,10 +597,19 @@ pub struct AgentDeskView {
     paths: WorkspacePaths,
     state: WorkspaceState,
     acp: Arc<AcpManager>,
+    server_handle: Option<Arc<EmbeddedServerHandle>>,
     server_status: ServerRuntimeStatus,
+    keep_awake: Arc<KeepAwakeManager>,
+    settings_store: Option<Arc<SettingsStore>>,
+    access_urls: Vec<AccessEndpoint>,
+    keep_awake_enabled: bool,
+    keep_awake_pending: bool,
+    show_access_urls: bool,
+    copied_url: Option<String>,
     composer: Entity<ComposerView>,
     expanded_perm_args: HashSet<String>,
     _acp_pump_task: Task<()>,
+    _server_ui_pump_task: Option<Task<()>>,
     focus_handle: FocusHandle,
     sidebar_scroll: ScrollHandle,
     inbox_list: ListState,
@@ -537,12 +624,16 @@ pub struct AgentDeskView {
 
 impl AgentDeskView {
     /// Initializes the 3-column view, focuses the root handle, loads initial workspace data,
-    /// wires the interactive Composer, and starts the zero-polling ACP event pump.
+    /// wires the interactive Composer, and starts the zero-polling ACP & server UI event pumps.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         paths: WorkspacePaths,
         acp: Arc<AcpManager>,
         acp_rx: mpsc::Receiver<AcpEvent>,
+        server_handle: Option<Arc<EmbeddedServerHandle>>,
         server_status: ServerRuntimeStatus,
+        keep_awake: Arc<KeepAwakeManager>,
+        settings_store: Option<Arc<SettingsStore>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -587,14 +678,51 @@ impl AgentDeskView {
             }
         });
 
+        let server_ui_pump_task = server_handle.as_ref().map(|handle| {
+            let mut ui_rx = handle.subscribe_ui_events();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let (ev, rx_back) = cx
+                        .background_executor()
+                        .spawn(async move { (ui_rx.recv().ok(), ui_rx) })
+                        .await;
+                    ui_rx = rx_back;
+                    let Some(ev) = ev else {
+                        break;
+                    };
+                    if this
+                        .update(cx, |view, cx| view.handle_server_ui_event(ev, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
+
+        let access_urls = server_handle
+            .as_ref()
+            .map(|handle| handle.access_urls())
+            .unwrap_or_default();
+        let keep_awake_enabled = keep_awake.is_enabled();
+
         let mut view = Self {
             paths,
             state,
             acp,
+            server_handle,
             server_status,
+            keep_awake,
+            settings_store,
+            access_urls,
+            keep_awake_enabled,
+            keep_awake_pending: false,
+            show_access_urls: false,
+            copied_url: None,
             composer,
             expanded_perm_args: HashSet::new(),
             _acp_pump_task: acp_pump_task,
+            _server_ui_pump_task: server_ui_pump_task,
             focus_handle,
             sidebar_scroll: ScrollHandle::new(),
             inbox_list: ListState::new(0, ListAlignment::Top, px(240.0)),
@@ -621,6 +749,10 @@ impl AgentDeskView {
         self.state.session_errors.clear();
         self.state.invalidate_all_diffs();
         reload_workspace_state(&self.paths, &mut self.state, now_epoch_ms());
+        if let Some(handle) = &self.server_handle {
+            self.access_urls = handle.access_urls();
+        }
+        self.keep_awake_enabled = self.keep_awake.is_enabled();
         self.rebuild_label_index();
         self.sync_inbox_list(true);
         self.sync_chat_list_reset();
@@ -635,6 +767,82 @@ impl AgentDeskView {
         self.sync_composer_state(cx);
         self.request_skills_discovery(cx);
         cx.notify();
+    }
+
+    fn handle_server_ui_event(&mut self, event: ServerUiEvent, cx: &mut Context<Self>) {
+        match event {
+            ServerUiEvent::KeepAwakeChanged(enabled) => {
+                self.keep_awake_enabled = enabled;
+                cx.notify();
+            }
+            ServerUiEvent::AccessUrlsUpdated(urls) => {
+                self.access_urls = urls;
+                cx.notify();
+            }
+        }
+    }
+
+    fn copy_access_url(&mut self, url: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+        self.copied_url = Some(url.clone());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1800))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.copied_url.as_deref() == Some(url.as_str()) {
+                    view.copied_url = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_keep_awake(&mut self, cx: &mut Context<Self>) {
+        if self.keep_awake_pending {
+            return;
+        }
+        let next = !self.keep_awake_enabled;
+        self.keep_awake_pending = true;
+        cx.notify();
+
+        let keep_awake = Arc::clone(&self.keep_awake);
+        let store = self.settings_store.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { keep_awake.set_enabled_persisted(next, store.as_deref()) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.keep_awake_pending = false;
+                match result {
+                    Ok(val) => {
+                        view.keep_awake_enabled = val;
+                        if view
+                            .state
+                            .load_error
+                            .as_deref()
+                            .is_some_and(|msg| msg.starts_with("Keep-Awake lỗi:"))
+                        {
+                            view.state.load_error = None;
+                        }
+                        if let Some(handle) = &view.server_handle {
+                            handle.broadcast_keep_awake(val);
+                        }
+                    }
+                    Err(err) => {
+                        view.keep_awake_enabled = view.keep_awake.is_enabled();
+                        view.state.load_error = Some(format!("Keep-Awake lỗi: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Toggles sidebar visibility and schedules a UI re-render.
@@ -1564,11 +1772,15 @@ impl AgentDeskView {
             .flex_col()
             .child(self.render_sidebar_header(cx))
             .child(scroll_body)
-            .child(self.render_sidebar_server_status())
+            .child(self.render_sidebar_server_status(cx))
     }
 
-    fn render_sidebar_server_status(&self) -> Div {
-        let model = server_status_badge_model(&self.server_status);
+    fn render_sidebar_server_status(&self, cx: &mut Context<Self>) -> Div {
+        let model = server_footer_model(
+            &self.server_status,
+            &self.access_urls,
+            self.keep_awake_enabled,
+        );
         let dot_color = if model.is_running { 0x22c55e } else { 0xf59e0b };
         let primary_text_color = if model.is_running { 0xd4d4d8 } else { 0xfcd34d };
 
@@ -1591,13 +1803,34 @@ impl AgentDeskView {
             ),
         };
 
+        let mut url_stack = div().flex().flex_1().min_w_0().flex_col().child(
+            div()
+                .w_full()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(rgb(primary_text_color))
+                .child(model.primary_text),
+        );
+        if !model.primary_label.is_empty() {
+            url_stack = url_stack.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(10.0))
+                    .text_color(rgb(0x71717a))
+                    .child(model.primary_label),
+            );
+        }
+
         let left = div()
             .flex()
             .flex_1()
             .min_w_0()
             .flex_row()
             .items_center()
-            .gap_2()
+            .gap(px(6.0))
             .child(
                 div()
                     .w(px(7.0))
@@ -1606,19 +1839,11 @@ impl AgentDeskView {
                     .flex_shrink_0()
                     .bg(rgb(dot_color)),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgb(primary_text_color))
-                    .child(model.primary_text),
-            );
+            .child(url_stack);
 
         let badge = div()
             .flex_shrink_0()
-            .px(px(6.0))
+            .px(px(5.0))
             .py(px(1.0))
             .rounded(px(999.0))
             .border_1()
@@ -1629,19 +1854,235 @@ impl AgentDeskView {
             .text_color(badge_text_color)
             .child(model.badge_text);
 
-        div()
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(rgb(0x27272a))
-            .px_3()
-            .py_2()
+        let copy_button_colors = |is_copied: bool| {
+            if is_copied {
+                (
+                    rgb_alpha(0x22c55e, 0x66),
+                    rgb_alpha(0x22c55e, 0x22),
+                    rgb(0x4ade80),
+                )
+            } else {
+                (rgb(0x3f3f46), rgb(0x27272a), rgb(0xd4d4d8))
+            }
+        };
+
+        let mut row1_right = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0();
+
+        if let Some(primary_url) = model.primary_url.clone() {
+            let is_copied = self.copied_url.as_deref() == Some(primary_url.as_str());
+            let (copy_border, copy_bg, copy_text) = copy_button_colors(is_copied);
+            let copy_url = primary_url.clone();
+            row1_right = row1_right.child(
+                div()
+                    .id("sidebar-copy-primary-url")
+                    .cursor_pointer()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(copy_border)
+                    .bg(copy_bg)
+                    .hover(|style| style.bg(rgb(0x3f3f46)))
+                    .text_xs()
+                    .text_color(copy_text)
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.copy_access_url(copy_url.clone(), cx);
+                    }))
+                    .child(if is_copied { "Đã chép" } else { "Copy" }),
+            );
+        }
+        row1_right = row1_right.child(badge);
+
+        let row1 = div()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .gap_2()
+            .gap(px(6.0))
             .child(left)
-            .child(badge)
+            .child(row1_right);
+
+        let mut footer = div()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(rgb(0x27272a))
+            .px(px(10.0))
+            .py(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(row1);
+
+        if self.show_access_urls
+            && model.has_multiple_urls
+            && model.is_running
+            && !self.access_urls.is_empty()
+        {
+            let mut sorted_urls: Vec<&AccessEndpoint> = self.access_urls.iter().collect();
+            sorted_urls.sort_by_key(|ep| access_url_priority(ep.kind));
+
+            let mut url_panel = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(6.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(0x27272a))
+                .bg(rgb(0x111113));
+
+            for (idx, endpoint) in sorted_urls.into_iter().enumerate() {
+                let is_copied = self.copied_url.as_deref() == Some(endpoint.url.as_str());
+                let (copy_border, copy_bg, copy_text) = copy_button_colors(is_copied);
+                let url_to_copy = endpoint.url.clone();
+                let ep_row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xa1a1aa))
+                            .child(endpoint.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(0xd4d4d8))
+                            .child(endpoint.url.clone()),
+                    )
+                    .child(
+                        div()
+                            .id(("sidebar-copy-access-url", idx))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(copy_border)
+                            .bg(copy_bg)
+                            .hover(|style| style.bg(rgb(0x3f3f46)))
+                            .text_xs()
+                            .text_color(copy_text)
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.copy_access_url(url_to_copy.clone(), cx);
+                            }))
+                            .child(if is_copied { "Đã chép" } else { "Copy" }),
+                    );
+                url_panel = url_panel.child(ep_row);
+            }
+
+            footer = footer.child(url_panel);
+        }
+
+        let (awake_border, awake_bg, awake_text, awake_dot) = if self.keep_awake_pending {
+            (rgb(0x3f3f46), rgb(0x27272a), rgb(0xa1a1aa), 0x71717a)
+        } else if model.keep_awake_enabled {
+            (
+                rgb_alpha(0xf59e0b, 0x66),
+                rgb_alpha(0xf59e0b, 0x22),
+                rgb(0xfcd34d),
+                0xf59e0b,
+            )
+        } else {
+            (rgb(0x3f3f46), rgb(0x27272a), rgb(0xa1a1aa), 0x52525b)
+        };
+
+        let keep_awake_label = if self.keep_awake_pending {
+            "Đang đổi...".to_string()
+        } else {
+            model.keep_awake_label
+        };
+
+        let mut keep_awake_btn = div()
+            .id("sidebar-keep-awake-toggle")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .px(px(8.0))
+            .py(px(3.0))
+            .rounded(px(999.0))
+            .border_1()
+            .border_color(awake_border)
+            .bg(awake_bg)
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(awake_text)
+            .child(
+                div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(rgb(awake_dot)),
+            )
+            .child(keep_awake_label);
+
+        if !self.keep_awake_pending {
+            keep_awake_btn = keep_awake_btn
+                .cursor_pointer()
+                .hover(|style| {
+                    if model.keep_awake_enabled {
+                        style.bg(rgb_alpha(0xf59e0b, 0x33))
+                    } else {
+                        style.bg(rgb(0x3f3f46))
+                    }
+                })
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.toggle_keep_awake(cx);
+                }));
+        }
+
+        let mut row2 = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(keep_awake_btn);
+
+        if model.has_multiple_urls {
+            let toggle_text = if self.show_access_urls {
+                "Link ▴"
+            } else {
+                "Link ▾"
+            };
+            row2 = row2.child(
+                div()
+                    .id("sidebar-toggle-access-urls")
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x27272a))
+                    .hover(|style| style.bg(rgb(0x3f3f46)))
+                    .text_xs()
+                    .text_color(rgb(0xd4d4d8))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.show_access_urls = !this.show_access_urls;
+                        cx.notify();
+                    }))
+                    .child(toggle_text),
+            );
+        }
+
+        footer.child(row2)
     }
 
     fn render_sidebar_header(&self, cx: &mut Context<Self>) -> Div {
@@ -5716,5 +6157,151 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn server_footer_model_prefers_tailscale_lan_bonjour_local_regardless_of_order() {
+        let running_pin = ServerRuntimeStatus::Running {
+            local_url: "http://localhost:7420".to_string(),
+            bind_addr: "0.0.0.0:7420".to_string(),
+            auth_enabled: true,
+        };
+        let local = AccessEndpoint {
+            kind: AccessUrlKind::Local,
+            label: "Local".to_string(),
+            url: "http://localhost:7420".to_string(),
+        };
+        let bonjour = AccessEndpoint {
+            kind: AccessUrlKind::Bonjour,
+            label: "Bonjour".to_string(),
+            url: "http://macbook.local:7420".to_string(),
+        };
+        let lan = AccessEndpoint {
+            kind: AccessUrlKind::Lan,
+            label: "LAN".to_string(),
+            url: "http://192.168.1.20:7420".to_string(),
+        };
+        let tailscale = AccessEndpoint {
+            kind: AccessUrlKind::Tailscale,
+            label: "Tailscale".to_string(),
+            url: "http://100.64.0.9:7420".to_string(),
+        };
+
+        // Reversed priority order: Tailscale still wins.
+        let all_urls = vec![
+            local.clone(),
+            bonjour.clone(),
+            lan.clone(),
+            tailscale.clone(),
+        ];
+        let model = server_footer_model(&running_pin, &all_urls, false);
+        assert_eq!(
+            model,
+            ServerFooterModel {
+                is_running: true,
+                primary_url: Some("http://100.64.0.9:7420".to_string()),
+                primary_label: "Tailscale".to_string(),
+                primary_text: "http://100.64.0.9:7420".to_string(),
+                badge_text: "PIN".to_string(),
+                keep_awake_enabled: false,
+                keep_awake_label: "Giữ thức: Tắt".to_string(),
+                has_multiple_urls: true,
+            }
+        );
+
+        // Without Tailscale: LAN wins over Bonjour and Local.
+        let lan_model =
+            server_footer_model(&running_pin, &[local.clone(), bonjour.clone(), lan], false);
+        assert_eq!(
+            lan_model.primary_url.as_deref(),
+            Some("http://192.168.1.20:7420")
+        );
+        assert_eq!(lan_model.primary_label, "LAN");
+        assert!(lan_model.has_multiple_urls);
+
+        // Without Tailscale & LAN: Bonjour wins over Local.
+        let bonjour_model = server_footer_model(&running_pin, &[local.clone(), bonjour], false);
+        assert_eq!(
+            bonjour_model.primary_url.as_deref(),
+            Some("http://macbook.local:7420")
+        );
+        assert_eq!(bonjour_model.primary_label, "Bonjour");
+        assert!(bonjour_model.has_multiple_urls);
+
+        // Single Local endpoint -> has_multiple_urls is false.
+        let single_local = server_footer_model(&running_pin, &[local], false);
+        assert_eq!(
+            single_local.primary_url.as_deref(),
+            Some("http://localhost:7420")
+        );
+        assert_eq!(single_local.primary_label, "Local");
+        assert!(!single_local.has_multiple_urls);
+
+        // Empty access_urls -> falls back to status.local_url.
+        let fallback = server_footer_model(&running_pin, &[], false);
+        assert_eq!(
+            fallback.primary_url.as_deref(),
+            Some("http://localhost:7420")
+        );
+        assert_eq!(fallback.primary_label, "Local");
+        assert_eq!(fallback.primary_text, "http://localhost:7420");
+        assert!(!fallback.has_multiple_urls);
+    }
+
+    #[test]
+    fn server_footer_model_formats_keep_awake_label_and_failed_state() {
+        let running_open = ServerRuntimeStatus::Running {
+            local_url: "http://127.0.0.1:8899".to_string(),
+            bind_addr: "127.0.0.1:8899".to_string(),
+            auth_enabled: false,
+        };
+        let awake_on = server_footer_model(&running_open, &[], true);
+        assert!(awake_on.is_running);
+        assert_eq!(awake_on.badge_text, "Mở");
+        assert!(awake_on.keep_awake_enabled);
+        assert_eq!(awake_on.keep_awake_label, "Giữ thức: Bật");
+
+        let awake_off = server_footer_model(&running_open, &[], false);
+        assert!(!awake_off.keep_awake_enabled);
+        assert_eq!(awake_off.keep_awake_label, "Giữ thức: Tắt");
+
+        let long_vn_error = "Không thể mở cổng 7420 vì địa chỉ đã được sử dụng\nbởi một tiến trình khác trên máy cục bộ";
+        let urls = vec![
+            AccessEndpoint {
+                kind: AccessUrlKind::Tailscale,
+                label: "Tailscale".to_string(),
+                url: "http://100.64.0.9:7420".to_string(),
+            },
+            AccessEndpoint {
+                kind: AccessUrlKind::Local,
+                label: "Local".to_string(),
+                url: "http://localhost:7420".to_string(),
+            },
+        ];
+        let failed = server_footer_model(
+            &ServerRuntimeStatus::Failed(long_vn_error.to_string()),
+            &urls,
+            true,
+        );
+        assert!(!failed.is_running);
+        assert_eq!(failed.primary_url, None);
+        assert_eq!(failed.primary_label, "");
+        assert!(failed.primary_text.starts_with("Server tắt · "));
+        assert!(failed.primary_text.ends_with('…'));
+        assert!(!failed.primary_text.contains('\n'));
+        assert_eq!(failed.badge_text, "Lỗi");
+        assert!(failed.keep_awake_enabled);
+        assert_eq!(failed.keep_awake_label, "Giữ thức: Bật");
+        assert!(!failed.has_multiple_urls);
+
+        let blank_failed = server_footer_model(
+            &ServerRuntimeStatus::Failed("   \t\n ".to_string()),
+            &[],
+            false,
+        );
+        assert_eq!(blank_failed.primary_text, "Server tắt");
+        assert_eq!(blank_failed.primary_url, None);
+        assert_eq!(blank_failed.badge_text, "Lỗi");
+        assert_eq!(blank_failed.keep_awake_label, "Giữ thức: Tắt");
     }
 }
