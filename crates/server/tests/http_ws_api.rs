@@ -11,6 +11,7 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpConfig, AcpManager, AcpStarter, AcpTransport};
+use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use agent_desk_core::keepawake::{KeepAwakeManager, SleepInhibitor};
 use agent_desk_core::models::CoreError;
 use agent_desk_core::settings_store::SettingsStore;
@@ -306,6 +307,10 @@ impl SleepInhibitor for FakeSleepInhibitor {
     }
 }
 
+fn make_default_auto_approve() -> Arc<AutoApproveManager> {
+    Arc::new(AutoApproveManager::new(AutoApproveConfig::default()))
+}
+
 fn make_fake_keep_awake() -> (Arc<KeepAwakeManager>, Arc<FakeSleepInhibitor>) {
     let inhibitor = Arc::new(FakeSleepInhibitor::new());
     let mgr = Arc::new(KeepAwakeManager::with_inhibitor(inhibitor.clone()));
@@ -559,6 +564,7 @@ async fn health_is_public_and_protected_routes_enforce_pin_bearer_query_and_cook
         AppInfo::default(),
         keep_awake,
         None,
+        make_default_auto_approve(),
     )
     .expect("server should start on ephemeral port");
     let addr = handle.local_addr();
@@ -736,6 +742,7 @@ async fn state_messages_skills_and_diff_endpoints_serve_temp_workspace_and_rejec
         AppInfo::default(),
         keep_awake,
         None,
+        make_default_auto_approve(),
     )
     .expect("server should start");
     let addr = handle.local_addr();
@@ -1065,6 +1072,7 @@ async fn websocket_sends_hello_streams_live_acp_event_and_unblocks_graceful_shut
         AppInfo::default(),
         keep_awake,
         None,
+        make_default_auto_approve(),
     )
     .expect("server should start");
     let addr = handle.local_addr();
@@ -1169,6 +1177,7 @@ fn bind_conflict_returns_err_without_panicking() {
         AppInfo::default(),
         keep_awake,
         None,
+        make_default_auto_approve(),
     )
     .expect_err("binding an already-occupied port must return Err");
     assert!(!err.is_empty(), "expected descriptive bind error message");
@@ -1197,6 +1206,7 @@ async fn embedded_pwa_serves_static_assets_spa_fallback_and_keeps_api_hook_404_j
         AppInfo::default(),
         keep_awake,
         None,
+        make_default_auto_approve(),
     )
     .expect("server should start");
     let addr = handle.local_addr();
@@ -1286,6 +1296,7 @@ async fn keep_awake_endpoint_persists_broadcasts_ws_and_delivers_ui_events() {
         AppInfo::default(),
         Arc::clone(&keep_awake),
         Some(Arc::clone(&store)),
+        make_default_auto_approve(),
     )
     .expect("server should start");
     let addr = handle.local_addr();
@@ -1552,6 +1563,7 @@ async fn web_push_endpoints_encrypt_deliver_to_mock_gateway_and_prune_410_gone()
         AppInfo::default(),
         keep_awake,
         Some(Arc::clone(&store)),
+        make_default_auto_approve(),
     )
     .expect("server should start");
     let addr = handle.local_addr();
@@ -1755,10 +1767,12 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
         AppInfo::default(),
         Arc::clone(&keep_awake),
         Some(Arc::clone(&store)),
+        make_default_auto_approve(),
     )
     .expect("server should start");
     let addr = handle.local_addr();
     let auth_header = ("Authorization", "Bearer hook-pin");
+    let ui_rx = handle.subscribe_ui_events();
 
     // 1. Connect WS and verify initial hello has remoteIntercept: false
     let mut ws = RawWsClient::connect(addr, "/ws?token=hook-pin")
@@ -1876,6 +1890,10 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
     assert_eq!(perm_req["event"]["data"]["sessionId"], "conv-hook-1");
     assert_eq!(perm_req["event"]["data"]["toolName"], "run_command");
     assert_eq!(perm_req["event"]["data"]["summary"], "git push origin main");
+    assert!(matches!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::HookPermissionRequested(ref info) if info.id == perm_id
+    ));
 
     let decide_resp = send_http(
         addr,
@@ -1905,6 +1923,13 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
     assert_eq!(perm_resolved["event"]["kind"], "permissionResolved");
     assert_eq!(perm_resolved["event"]["data"]["permId"], perm_id);
     assert_eq!(perm_resolved["event"]["data"]["sessionId"], "conv-hook-1");
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::HookPermissionResolved {
+            perm_id: perm_id.clone(),
+            session_id: "conv-hook-1".to_string(),
+        }
+    );
 
     // 5. Abrupt TCP disconnect before deciding triggers RAII PendingHookGuard cleanup!
     let drop_payload = json!({
@@ -1939,6 +1964,10 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
         .to_string();
     assert!(drop_perm_id.starts_with("hook-perm-"));
     assert_eq!(drop_perm["event"]["data"]["sessionId"], "conv-hook-drop");
+    assert!(matches!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::HookPermissionRequested(ref info) if info.id == drop_perm_id
+    ));
 
     // Abruptly close the TCP connection without waiting for a response.
     drop(raw_stream);
@@ -1954,6 +1983,13 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
     assert_eq!(
         drop_resolved["event"]["data"]["sessionId"],
         "conv-hook-drop"
+    );
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::HookPermissionResolved {
+            perm_id: drop_perm_id,
+            session_id: "conv-hook-drop".to_string(),
+        }
     );
 
     let state_after_drop = send_http(addr, "GET", "/api/state", &[auth_header], None).await;
@@ -2008,6 +2044,7 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
         push: None,
         push_tx: None,
         hook_bridge: Arc::new(HookBridge::new(true)),
+        auto_approve: make_default_auto_approve(),
     });
     let bare_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bare_addr = bare_listener.local_addr().unwrap();
@@ -2042,6 +2079,712 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
     assert_eq!(push_unavail_test.status, 503);
 
     bare_task.abort();
+    drop(ws);
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn hook_ask_question_submits_answers_and_skips_with_formatted_reason() {
+    let temp = TempDir::new("hook-ask-wizard");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let acp = make_fake_acp("s-hook-ask", "noop");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("ask-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        Arc::clone(&keep_awake),
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer ask-pin");
+    let ui_rx = handle.subscribe_ui_events();
+
+    let mut ws = RawWsClient::connect(addr, "/ws?token=ask-pin")
+        .await
+        .expect("ws handshake should succeed");
+    let _hello_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for hello");
+
+    let toggle_resp = send_http(
+        addr,
+        "POST",
+        "/api/settings/remote-intercept",
+        &[auth_header, ("Content-Type", "application/json")],
+        Some(r#"{"enabled":true}"#),
+    )
+    .await;
+    assert_eq!(toggle_resp.status, 200);
+    let _ws_toggle = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for remoteInterceptChanged");
+
+    // 1. Submit ask_question with 2 questions -> returns formatted answer reason
+    let ask_payload = json!({
+        "conversationId": "conv-ask-1",
+        "workspacePaths": ["/tmp/demo-ask"],
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "ask_question",
+            "args": {
+                "questions": [
+                    {
+                        "question": "Which DB?",
+                        "options": ["SQLite", "Postgres"],
+                        "isMultiSelect": false
+                    },
+                    {
+                        "question": "Extra modules?",
+                        "options": ["Push", "Metrics"],
+                        "isMultiSelect": true
+                    }
+                ]
+            }
+        }
+    })
+    .to_string();
+
+    let hook_task = tokio::spawn(async move {
+        send_http(
+            addr,
+            "POST",
+            "/hook/PreToolUse",
+            &[("Content-Type", "application/json")],
+            Some(&ask_payload),
+        )
+        .await
+    });
+
+    let perm_req_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for ask permissionRequested");
+    let perm_req: Value = serde_json::from_str(&perm_req_raw).unwrap();
+    assert_eq!(perm_req["type"], "acpEvent");
+    assert_eq!(perm_req["event"]["kind"], "permissionRequested");
+    let perm_data = &perm_req["event"]["data"];
+    let perm_id = perm_data["id"].as_str().expect("perm id").to_string();
+    assert!(perm_id.starts_with("hook-perm-"));
+    assert_eq!(perm_data["sessionId"], "conv-ask-1");
+    assert_eq!(perm_data["toolName"], "ask_question");
+    assert_eq!(perm_data["summary"], "Which DB?");
+    assert_eq!(perm_data["questions"].as_array().unwrap().len(), 2);
+    assert_eq!(perm_data["questions"][0]["question"], "Which DB?");
+    assert_eq!(perm_data["questions"][1]["isMultiSelect"], true);
+
+    let ui_req = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    match ui_req {
+        ServerUiEvent::HookPermissionRequested(info) => {
+            assert_eq!(info.id, perm_id);
+            assert_eq!(info.session_id, "conv-ask-1");
+            assert_eq!(info.questions.len(), 2);
+        }
+        other => panic!("expected HookPermissionRequested, got {other:?}"),
+    }
+
+    let state_with_ask = send_http(addr, "GET", "/api/state", &[auth_header], None).await;
+    assert_eq!(state_with_ask.status, 200);
+    let pending = state_with_ask.json()["pendingPermissions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["id"], perm_id);
+    assert_eq!(pending[0]["questions"].as_array().unwrap().len(), 2);
+
+    let decide_resp = send_http(
+        addr,
+        "POST",
+        &format!("/api/permissions/{perm_id}/decide"),
+        &[auth_header, ("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "allow": true,
+                "answers": [
+                    {
+                        "question": "Which DB?",
+                        "selectedOptions": ["SQLite"],
+                        "customText": "with WAL",
+                        "skipped": false
+                    },
+                    {
+                        "question": "Extra modules?",
+                        "selectedOptions": ["Push", "Metrics"],
+                        "customText": "",
+                        "skipped": false
+                    }
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(decide_resp.status, 200);
+
+    let hook_resp = tokio::time::timeout(Duration::from_secs(2), hook_task)
+        .await
+        .expect("ask_question hook response timed out")
+        .unwrap();
+    assert_eq!(hook_resp.status, 200);
+    let hook_json = hook_resp.json();
+    assert_eq!(hook_json["decision"], "deny");
+    assert_eq!(
+        hook_json["reason"],
+        "User answered via Agent Desk (do not ask again):\n- Which DB?: SQLite (with WAL)\n- Extra modules?: Push, Metrics"
+    );
+
+    let ws_resolved_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for permissionResolved");
+    let ws_resolved: Value = serde_json::from_str(&ws_resolved_raw).unwrap();
+    assert_eq!(ws_resolved["event"]["kind"], "permissionResolved");
+    assert_eq!(ws_resolved["event"]["data"]["permId"], perm_id);
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::HookPermissionResolved {
+            perm_id: perm_id.clone(),
+            session_id: "conv-ask-1".to_string(),
+        }
+    );
+
+    // 2. Skip user_question (allow: false) -> returns skipped reason
+    let skip_payload = json!({
+        "conversationId": "conv-ask-2",
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "user_question",
+            "args": {
+                "questions": [
+                    { "question": "Skip this?", "options": ["Yes", "No"] }
+                ]
+            }
+        }
+    })
+    .to_string();
+
+    let skip_task = tokio::spawn(async move {
+        send_http(
+            addr,
+            "POST",
+            "/hook/PreToolUse",
+            &[("Content-Type", "application/json")],
+            Some(&skip_payload),
+        )
+        .await
+    });
+
+    let skip_req_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for skip permissionRequested");
+    let skip_req: Value = serde_json::from_str(&skip_req_raw).unwrap();
+    let skip_perm_id = skip_req["event"]["data"]["id"]
+        .as_str()
+        .expect("skip perm id")
+        .to_string();
+    assert!(matches!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::HookPermissionRequested(ref info) if info.id == skip_perm_id
+    ));
+
+    let skip_decide = send_http(
+        addr,
+        "POST",
+        &format!("/api/permissions/{skip_perm_id}/decide"),
+        &[auth_header, ("Content-Type", "application/json")],
+        Some(r#"{"allow":false}"#),
+    )
+    .await;
+    assert_eq!(skip_decide.status, 200);
+
+    let skip_hook_resp = tokio::time::timeout(Duration::from_secs(2), skip_task)
+        .await
+        .expect("skip hook response timed out")
+        .unwrap();
+    assert_eq!(skip_hook_resp.status, 200);
+    let skip_json = skip_hook_resp.json();
+    assert_eq!(skip_json["decision"], "deny");
+    assert_eq!(
+        skip_json["reason"],
+        "User skipped the question via Agent Desk."
+    );
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::HookPermissionResolved {
+            perm_id: skip_perm_id,
+            session_id: "conv-ask-2".to_string(),
+        }
+    );
+
+    drop(ws);
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn auto_approve_api_persists_handles_recommended_ask_and_sweeps_pending() {
+    let temp = TempDir::new("auto-approve-api");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let acp = make_fake_acp("s-aa", "noop");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+    let auto_approve = Arc::new(AutoApproveManager::new(
+        store.get_auto_approve_config().unwrap(),
+    ));
+
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("aa-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        Arc::clone(&keep_awake),
+        Some(Arc::clone(&store)),
+        Arc::clone(&auto_approve),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer aa-pin");
+    let ui_rx = handle.subscribe_ui_events();
+
+    let mut ws = RawWsClient::connect(addr, "/ws?token=aa-pin")
+        .await
+        .expect("ws handshake should succeed");
+    let hello_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for hello");
+    let hello: Value = serde_json::from_str(&hello_raw).unwrap();
+    assert_eq!(hello["type"], "hello");
+    assert_eq!(hello["remoteIntercept"], false);
+    assert_eq!(hello["autoApprove"]["global"], false);
+    assert_eq!(hello["autoApprove"]["projects"], json!({}));
+    assert_eq!(hello["autoApprove"]["sessions"], json!({}));
+
+    // Unauthenticated & missing target validation
+    let unauth = send_http(
+        addr,
+        "POST",
+        "/api/settings/auto-approve",
+        &[("Content-Type", "application/json")],
+        Some(r#"{"scope":"global","enabled":true}"#),
+    )
+    .await;
+    assert_eq!(unauth.status, 401);
+
+    let missing_proj = send_http(
+        addr,
+        "POST",
+        "/api/settings/auto-approve",
+        &[auth_header, ("Content-Type", "application/json")],
+        Some(r#"{"scope":"project","enabled":true}"#),
+    )
+    .await;
+    assert_eq!(missing_proj.status, 400);
+
+    // 1. Enable global auto-approve (persists, updates /api/state, WS + UI event)
+    let enable_global = send_http(
+        addr,
+        "POST",
+        "/api/settings/auto-approve",
+        &[auth_header, ("Content-Type", "application/json")],
+        Some(r#"{"scope":"global","enabled":true}"#),
+    )
+    .await;
+    assert_eq!(enable_global.status, 200);
+    assert_eq!(enable_global.json()["autoApprove"]["global"], true);
+    assert!(store.get_auto_approve_config().unwrap().global);
+
+    let state_after_global = send_http(addr, "GET", "/api/state", &[auth_header], None).await;
+    assert_eq!(state_after_global.status, 200);
+    assert_eq!(state_after_global.json()["autoApprove"]["global"], true);
+
+    let ws_global_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for global autoApproveChanged");
+    let ws_global: Value = serde_json::from_str(&ws_global_raw).unwrap();
+    assert_eq!(ws_global["type"], "autoApproveChanged");
+    assert_eq!(ws_global["autoApprove"]["global"], true);
+    assert!(matches!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::AutoApproveChanged(ref c) if c.global
+    ));
+
+    // 2. Even with remoteIntercept == false, global auto-approve immediately resolves
+    //    ask_question with (Recommended) / (Đề xuất) and run_command!
+    let rec_ask_resp = send_http(
+        addr,
+        "POST",
+        "/hook/PreToolUse",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "conversationId": "conv-rec-1",
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "ask_question",
+                    "args": {
+                        "questions": [
+                            { "question": "DB?", "options": ["(Recommended) SQLite", "Postgres"] },
+                            { "question": "Mode?", "options": ["Manual", "(Đề xuất) WAL"] }
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(rec_ask_resp.status, 200);
+    let rec_ask_json = rec_ask_resp.json();
+    assert_eq!(rec_ask_json["decision"], "deny");
+    assert_eq!(
+        rec_ask_json["reason"],
+        "User answered via Agent Desk (do not ask again):\n- DB?: (Recommended) SQLite\n- Mode?: (Đề xuất) WAL"
+    );
+
+    let auto_cmd_resp = send_http(
+        addr,
+        "POST",
+        "/hook/PreToolUse",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "conversationId": "conv-rec-1",
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": { "BypassSandbox": true, "CommandLine": "cargo test" }
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(auto_cmd_resp.status, 200);
+    assert_eq!(auto_cmd_resp.json()["decision"], "allow");
+    assert_eq!(
+        auto_cmd_resp.json()["reason"],
+        "Auto-approved by Agent Desk"
+    );
+
+    // 3. Disable global, enable remoteIntercept, queue manual ask_question + run_command + recommended ask_question,
+    //    then enable Project auto-approve and verify sweep resolves eligible pending hooks!
+    let disable_global = send_http(
+        addr,
+        "POST",
+        "/api/settings/auto-approve",
+        &[auth_header, ("Content-Type", "application/json")],
+        Some(r#"{"scope":"global","enabled":false}"#),
+    )
+    .await;
+    assert_eq!(disable_global.status, 200);
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .unwrap();
+    let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let enable_ri = send_http(
+        addr,
+        "POST",
+        "/api/settings/remote-intercept",
+        &[auth_header, ("Content-Type", "application/json")],
+        Some(r#"{"enabled":true}"#),
+    )
+    .await;
+    assert_eq!(enable_ri.status, 200);
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .unwrap();
+
+    // Queue ask_question WITHOUT (Recommended)
+    let manual_ask_payload = json!({
+        "conversationId": "conv-sweep-1",
+        "workspacePaths": ["/tmp/Demo-Proj"],
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "ask_question",
+            "args": {
+                "questions": [{ "question": "Manual choice?", "options": ["Opt A", "Opt B"] }]
+            }
+        }
+    })
+    .to_string();
+    let manual_task = tokio::spawn(async move {
+        send_http(
+            addr,
+            "POST",
+            "/hook/PreToolUse",
+            &[("Content-Type", "application/json")],
+            Some(&manual_ask_payload),
+        )
+        .await
+    });
+    let ws_m_req: Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let manual_perm_id = ws_m_req["event"]["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    // Queue run_command on Demo-Proj
+    let sweep_cmd_payload = json!({
+        "conversationId": "conv-sweep-1",
+        "workspacePaths": ["/tmp/Demo-Proj"],
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "run_command",
+            "args": { "BypassSandbox": true, "CommandLine": "git push" }
+        }
+    })
+    .to_string();
+    let sweep_cmd_task = tokio::spawn(async move {
+        send_http(
+            addr,
+            "POST",
+            "/hook/PreToolUse",
+            &[("Content-Type", "application/json")],
+            Some(&sweep_cmd_payload),
+        )
+        .await
+    });
+    let ws_c_req: Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let sweep_cmd_perm_id = ws_c_req["event"]["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    // Queue ask_question WITH (Recommended) via cwd fallback
+    let sweep_rec_payload = json!({
+        "conversationId": "conv-sweep-2",
+        "cwd": "/tmp/demo-proj",
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "ask_question",
+            "args": {
+                "questions": [{ "question": "Confirm?", "options": ["(Recommended) Yes", "No"] }]
+            }
+        }
+    })
+    .to_string();
+    let sweep_rec_task = tokio::spawn(async move {
+        send_http(
+            addr,
+            "POST",
+            "/hook/PreToolUse",
+            &[("Content-Type", "application/json")],
+            Some(&sweep_rec_payload),
+        )
+        .await
+    });
+    let ws_r_req: Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let sweep_rec_perm_id = ws_r_req["event"]["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    // Enable project auto-approve for "Demo-Proj" -> sweeps cmd + rec_ask, leaves manual_ask!
+    let enable_proj = send_http(
+        addr,
+        "POST",
+        "/api/settings/auto-approve",
+        &[auth_header, ("Content-Type", "application/json")],
+        Some(r#"{"scope":"project","target":"Demo-Proj","enabled":true}"#),
+    )
+    .await;
+    assert_eq!(enable_proj.status, 200);
+    assert_eq!(
+        enable_proj.json()["autoApprove"]["projects"]["demo-proj"],
+        true
+    );
+
+    let cmd_hook_resp = tokio::time::timeout(Duration::from_secs(2), sweep_cmd_task)
+        .await
+        .expect("swept command hook timed out")
+        .unwrap();
+    assert_eq!(cmd_hook_resp.status, 200);
+    assert_eq!(cmd_hook_resp.json()["decision"], "allow");
+    assert_eq!(
+        cmd_hook_resp.json()["reason"],
+        "Auto-approved by Agent Desk"
+    );
+
+    let rec_hook_resp = tokio::time::timeout(Duration::from_secs(2), sweep_rec_task)
+        .await
+        .expect("swept recommended ask hook timed out")
+        .unwrap();
+    assert_eq!(rec_hook_resp.status, 200);
+    assert_eq!(rec_hook_resp.json()["decision"], "deny");
+    assert_eq!(
+        rec_hook_resp.json()["reason"],
+        "User answered via Agent Desk (do not ask again):\n- Confirm?: (Recommended) Yes"
+    );
+
+    // Collect WS frames: 2 permissionResolved + 1 autoApproveChanged
+    let mut resolved_ws_ids = Vec::new();
+    let mut saw_proj_changed_ws = false;
+    for _ in 0..3 {
+        let frame: Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        match frame["type"].as_str() {
+            Some("acpEvent") if frame["event"]["kind"] == "permissionResolved" => {
+                resolved_ws_ids.push(
+                    frame["event"]["data"]["permId"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                );
+            }
+            Some("autoApproveChanged") => {
+                assert_eq!(frame["autoApprove"]["projects"]["demo-proj"], true);
+                saw_proj_changed_ws = true;
+            }
+            other => panic!("unexpected WS frame: {other:?} -> {frame}"),
+        }
+    }
+    assert!(saw_proj_changed_ws);
+    assert!(resolved_ws_ids.contains(&sweep_cmd_perm_id));
+    assert!(resolved_ws_ids.contains(&sweep_rec_perm_id));
+
+    // Collect UI events: 2 HookPermissionResolved + 1 AutoApproveChanged
+    let mut resolved_ui_ids = Vec::new();
+    let mut saw_proj_changed_ui = false;
+    for _ in 0..3 {
+        match ui_rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            ServerUiEvent::HookPermissionResolved { perm_id, .. } => {
+                resolved_ui_ids.push(perm_id);
+            }
+            ServerUiEvent::AutoApproveChanged(cfg) => {
+                assert_eq!(cfg.projects.get("demo-proj"), Some(&true));
+                saw_proj_changed_ui = true;
+            }
+            other => panic!("unexpected UI event: {other:?}"),
+        }
+    }
+    assert!(saw_proj_changed_ui);
+    assert!(resolved_ui_ids.contains(&sweep_cmd_perm_id));
+    assert!(resolved_ui_ids.contains(&sweep_rec_perm_id));
+
+    // Manual ask_question without (Recommended) MUST still be pending
+    let state_remaining = send_http(addr, "GET", "/api/state", &[auth_header], None).await;
+    assert_eq!(state_remaining.status, 200);
+    let remaining_perms = state_remaining.json()["pendingPermissions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(remaining_perms.len(), 1);
+    assert_eq!(remaining_perms[0]["id"], manual_perm_id);
+
+    // Cleanly skip remaining manual ask_question via EmbeddedServerHandle::decide_hook_permission
+    assert!(
+        handle
+            .decide_hook_permission("hook-perm-missing", false, None, None)
+            .is_err()
+    );
+    handle
+        .decide_hook_permission(&manual_perm_id, false, None, None)
+        .expect("handle.decide_hook_permission should resolve manual ask");
+    let manual_resp = tokio::time::timeout(Duration::from_secs(2), manual_task)
+        .await
+        .expect("manual ask hook timed out")
+        .unwrap();
+    assert_eq!(
+        manual_resp.json()["reason"],
+        "User skipped the question via Agent Desk."
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .unwrap();
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::HookPermissionResolved {
+            perm_id: manual_perm_id,
+            session_id: "conv-sweep-1".to_string(),
+        }
+    );
+
+    // Verify EmbeddedServerHandle::broadcast_auto_approve and session scope API + sweep helper
+    let session_enable = send_http(
+        addr,
+        "POST",
+        "/api/settings/auto-approve",
+        &[auth_header, ("Content-Type", "application/json")],
+        Some(r#"{"scope":"session","target":"conv-sess-only","enabled":true}"#),
+    )
+    .await;
+    assert_eq!(session_enable.status, 200);
+    assert_eq!(
+        session_enable.json()["autoApprove"]["sessions"]["conv-sess-only"],
+        true
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .unwrap();
+    let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let mut desktop_cfg = auto_approve.snapshot();
+    desktop_cfg.global = true;
+    handle.broadcast_auto_approve(desktop_cfg);
+    let ws_desktop: Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ws_desktop["type"], "autoApproveChanged");
+    assert_eq!(ws_desktop["autoApprove"]["global"], true);
+
+    assert_eq!(
+        handle.sweep_auto_approve_pending(&auto_approve.snapshot(), &HashMap::new()),
+        0
+    );
+
     drop(ws);
     handle.shutdown();
     acp.shutdown();

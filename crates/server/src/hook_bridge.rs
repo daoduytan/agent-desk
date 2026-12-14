@@ -4,6 +4,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use agent_desk_core::acp::PendingPermissionInfo;
+use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveVerdict, evaluate_auto_approve};
+use agent_desk_core::questions::{AskQuestionAnswer, AskQuestionItem};
 use agent_desk_core::settings_store::SettingsStore;
 use tokio::sync::oneshot;
 
@@ -11,14 +13,28 @@ pub const HOOK_PERM_ID_PREFIX: &str = "hook-perm-";
 pub const DEFAULT_HOOK_DECISION_TIMEOUT: Duration = Duration::from_secs(580);
 
 /// Decision sent back to a waiting `POST /hook/PreToolUse` handler.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookDecision {
     pub allow: bool,
+    pub reason: Option<String>,
+    pub answers: Option<Vec<AskQuestionAnswer>>,
+}
+
+impl HookDecision {
+    /// Creates a simple allow/deny decision with no custom reason or structured answers.
+    pub fn simple(allow: bool) -> Self {
+        Self {
+            allow,
+            reason: None,
+            answers: None,
+        }
+    }
 }
 
 #[derive(Debug)]
 struct HookPendingEntry {
     info: PendingPermissionInfo,
+    project_name: Option<String>,
     tx: oneshot::Sender<HookDecision>,
 }
 
@@ -80,16 +96,22 @@ impl HookBridge {
     }
 
     /// Registers a new pending hook permission and returns its metadata plus a oneshot receiver.
+    #[allow(clippy::too_many_arguments)]
     pub fn register_permission(
         &self,
         session_id: String,
+        project_name: Option<String>,
         tool_name: String,
         summary: String,
         args_json: String,
+        questions: Vec<AskQuestionItem>,
         created_at_ms: i64,
     ) -> (PendingPermissionInfo, oneshot::Receiver<HookDecision>) {
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
         let id = format!("{HOOK_PERM_ID_PREFIX}{seq}");
+        let normalized_project = project_name
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty());
         let info = PendingPermissionInfo {
             id: id.clone(),
             session_id,
@@ -97,7 +119,7 @@ impl HookBridge {
             summary,
             args_json,
             created_at_ms,
-            questions: Vec::new(),
+            questions,
         };
         let (tx, rx) = oneshot::channel();
         let mut pending = self.lock_pending();
@@ -105,20 +127,95 @@ impl HookBridge {
             id,
             HookPendingEntry {
                 info: info.clone(),
+                project_name: normalized_project,
                 tx,
             },
         );
         (info, rx)
     }
 
-    /// Resolves a pending hook permission by sending `allow` to the waiting HTTP handler.
-    pub fn decide(&self, perm_id: &str, allow: bool) -> Option<PendingPermissionInfo> {
+    /// Resolves a pending hook permission with a full [`HookDecision`] (including answers/reason).
+    pub fn decide_with_answers(
+        &self,
+        perm_id: &str,
+        decision: HookDecision,
+    ) -> Option<PendingPermissionInfo> {
         let entry = {
             let mut pending = self.lock_pending();
             pending.remove(perm_id)?
         };
-        let _ = entry.tx.send(HookDecision { allow });
+        let _ = entry.tx.send(decision);
         Some(entry.info)
+    }
+
+    /// Resolves a pending hook permission by sending `allow` to the waiting HTTP handler.
+    pub fn decide(&self, perm_id: &str, allow: bool) -> Option<PendingPermissionInfo> {
+        self.decide_with_answers(perm_id, HookDecision::simple(allow))
+    }
+
+    /// Evaluates queued hook permissions against `cfg` and immediately resolves eligible ones.
+    pub fn sweep_auto_approve_pending(
+        &self,
+        cfg: &AutoApproveConfig,
+        session_projects: &HashMap<String, String>,
+    ) -> Vec<PendingPermissionInfo> {
+        let to_resolve: Vec<(HookPendingEntry, HookDecision)> = {
+            let mut pending = self.lock_pending();
+            let mut matched: Vec<(String, HookDecision)> = Vec::new();
+            for (perm_id, entry) in pending.iter() {
+                let project_name = session_projects
+                    .get(&entry.info.session_id)
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or(entry.project_name.as_deref());
+                match evaluate_auto_approve(
+                    cfg,
+                    &entry.info.session_id,
+                    project_name,
+                    &entry.info.tool_name,
+                    &entry.info.questions,
+                ) {
+                    AutoApproveVerdict::Manual => {}
+                    AutoApproveVerdict::ApproveTool => {
+                        matched.push((
+                            perm_id.clone(),
+                            HookDecision {
+                                allow: true,
+                                reason: Some("Auto-approved by Agent Desk".to_string()),
+                                answers: None,
+                            },
+                        ));
+                    }
+                    AutoApproveVerdict::ApproveAskQuestions(answers) => {
+                        matched.push((
+                            perm_id.clone(),
+                            HookDecision {
+                                allow: true,
+                                reason: Some("Auto-approved (recommended)".to_string()),
+                                answers: Some(answers),
+                            },
+                        ));
+                    }
+                }
+            }
+            matched.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let mut drained = Vec::with_capacity(matched.len());
+            for (perm_id, decision) in matched {
+                if let Some(entry) = pending.remove(&perm_id) {
+                    drained.push((entry, decision));
+                }
+            }
+            drained
+        };
+
+        let mut resolved = Vec::with_capacity(to_resolve.len());
+        for (entry, decision) in to_resolve {
+            let _ = entry.tx.send(decision);
+            resolved.push(entry.info);
+        }
+        resolved
     }
 
     /// Cancels and removes a pending hook permission (idempotent), dropping its oneshot sender.
@@ -186,16 +283,20 @@ mod tests {
         let bridge = HookBridge::new(true);
         let (info1, rx1) = bridge.register_permission(
             "sess-1".to_string(),
+            Some("ProjectA".to_string()),
             "run_command".to_string(),
             "cargo test".to_string(),
             r#"{"BypassSandbox":true}"#.to_string(),
+            Vec::new(),
             1_700_000_000_000,
         );
         let (info2, rx2) = bridge.register_permission(
             "sess-2".to_string(),
+            None,
             "ask_question".to_string(),
             "Proceed?".to_string(),
             "{}".to_string(),
+            Vec::new(),
             1_700_000_001_000,
         );
 
@@ -210,14 +311,196 @@ mod tests {
 
         let decided1 = bridge.decide(&info1.id, true);
         assert_eq!(decided1, Some(info1.clone()));
-        assert_eq!(rx1.await.unwrap(), HookDecision { allow: true });
+        assert_eq!(rx1.await.unwrap(), HookDecision::simple(true));
 
         // Second decision for same id returns None.
         assert_eq!(bridge.decide(&info1.id, false), None);
 
         let decided2 = bridge.decide(&info2.id, false);
         assert_eq!(decided2, Some(info2));
-        assert_eq!(rx2.await.unwrap(), HookDecision { allow: false });
+        assert_eq!(rx2.await.unwrap(), HookDecision::simple(false));
+    }
+
+    #[tokio::test]
+    async fn decide_with_answers_delivers_reason_and_structured_answers() {
+        use agent_desk_core::questions::{AskQuestionAnswer, AskQuestionItem};
+
+        let bridge = HookBridge::new(true);
+        let questions = vec![
+            AskQuestionItem {
+                question: "Pick DB?".to_string(),
+                options: vec!["SQLite".to_string(), "Postgres".to_string()],
+                is_multi_select: false,
+            },
+            AskQuestionItem {
+                question: "Modules?".to_string(),
+                options: vec!["Push".to_string(), "Diff".to_string()],
+                is_multi_select: true,
+            },
+        ];
+        let (info, rx) = bridge.register_permission(
+            "sess-ask".to_string(),
+            Some("Agent-Desk".to_string()),
+            "ask_question".to_string(),
+            "Pick DB?".to_string(),
+            "{}".to_string(),
+            questions.clone(),
+            1_700_000_002_000,
+        );
+        assert_eq!(info.questions, questions);
+
+        let answers = vec![
+            AskQuestionAnswer {
+                question: "Pick DB?".to_string(),
+                selected_options: vec!["SQLite".to_string()],
+                custom_text: String::new(),
+                skipped: false,
+            },
+            AskQuestionAnswer {
+                question: "Modules?".to_string(),
+                selected_options: vec!["Push".to_string(), "Diff".to_string()],
+                custom_text: "with tests".to_string(),
+                skipped: false,
+            },
+        ];
+        let expected = HookDecision {
+            allow: true,
+            reason: Some("Answered".to_string()),
+            answers: Some(answers),
+        };
+        assert_eq!(
+            bridge.decide_with_answers(&info.id, expected.clone()),
+            Some(info.clone())
+        );
+        assert_eq!(rx.await.unwrap(), expected);
+        assert_eq!(
+            bridge.decide_with_answers(&info.id, HookDecision::simple(false)),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_auto_approve_pending_resolves_tools_and_recommended_asks() {
+        use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveScope};
+        use agent_desk_core::questions::{AskQuestionAnswer, AskQuestionItem};
+
+        let bridge = HookBridge::new(true);
+        let (p_tool, rx_tool) = bridge.register_permission(
+            "s-proj".to_string(),
+            Some("Alpha".to_string()),
+            "run_command".to_string(),
+            "git push".to_string(),
+            "{}".to_string(),
+            Vec::new(),
+            100,
+        );
+        let (p_ask_rec, rx_ask_rec) = bridge.register_permission(
+            "s-proj".to_string(),
+            Some("Alpha".to_string()),
+            "ask_question".to_string(),
+            "Choose?".to_string(),
+            "{}".to_string(),
+            vec![
+                AskQuestionItem {
+                    question: "Choose?".to_string(),
+                    options: vec!["(Recommended) Fast".to_string(), "Slow".to_string()],
+                    is_multi_select: false,
+                },
+                AskQuestionItem {
+                    question: "Storage?".to_string(),
+                    options: vec!["Memory".to_string(), "(Đề xuất) SQLite".to_string()],
+                    is_multi_select: false,
+                },
+            ],
+            101,
+        );
+        let (p_ask_manual, mut rx_ask_manual) = bridge.register_permission(
+            "s-proj".to_string(),
+            Some("Alpha".to_string()),
+            "ask_question".to_string(),
+            "Manual?".to_string(),
+            "{}".to_string(),
+            vec![AskQuestionItem {
+                question: "Manual?".to_string(),
+                options: vec!["Opt A".to_string(), "Opt B".to_string()],
+                is_multi_select: false,
+            }],
+            102,
+        );
+        let (p_override, rx_override) = bridge.register_permission(
+            "s-ext".to_string(),
+            None,
+            "run_command".to_string(),
+            "cargo test".to_string(),
+            "{}".to_string(),
+            Vec::new(),
+            103,
+        );
+        let (p_other, mut rx_other) = bridge.register_permission(
+            "s-other".to_string(),
+            Some("Beta".to_string()),
+            "run_command".to_string(),
+            "ls".to_string(),
+            "{}".to_string(),
+            Vec::new(),
+            104,
+        );
+
+        let mut cfg = AutoApproveConfig::default();
+        cfg.apply_scope_change(AutoApproveScope::Project, Some("alpha"), true)
+            .unwrap();
+        let session_projects = HashMap::from([("s-ext".to_string(), "Alpha".to_string())]);
+
+        let resolved = bridge.sweep_auto_approve_pending(&cfg, &session_projects);
+        let resolved_ids: Vec<&str> = resolved.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(resolved.len(), 3);
+        assert!(resolved_ids.contains(&p_tool.id.as_str()));
+        assert!(resolved_ids.contains(&p_ask_rec.id.as_str()));
+        assert!(resolved_ids.contains(&p_override.id.as_str()));
+
+        assert_eq!(
+            rx_tool.await.unwrap(),
+            HookDecision {
+                allow: true,
+                reason: Some("Auto-approved by Agent Desk".to_string()),
+                answers: None,
+            }
+        );
+        assert_eq!(
+            rx_override.await.unwrap(),
+            HookDecision {
+                allow: true,
+                reason: Some("Auto-approved by Agent Desk".to_string()),
+                answers: None,
+            }
+        );
+        assert_eq!(
+            rx_ask_rec.await.unwrap(),
+            HookDecision {
+                allow: true,
+                reason: Some("Auto-approved (recommended)".to_string()),
+                answers: Some(vec![
+                    AskQuestionAnswer {
+                        question: "Choose?".to_string(),
+                        selected_options: vec!["(Recommended) Fast".to_string()],
+                        custom_text: String::new(),
+                        skipped: false,
+                    },
+                    AskQuestionAnswer {
+                        question: "Storage?".to_string(),
+                        selected_options: vec!["(Đề xuất) SQLite".to_string()],
+                        custom_text: String::new(),
+                        skipped: false,
+                    },
+                ]),
+            }
+        );
+
+        // Non-recommended ask_question and unmatched project stay pending.
+        assert!(rx_ask_manual.try_recv().is_err());
+        assert!(rx_other.try_recv().is_err());
+        assert_eq!(bridge.decide(&p_ask_manual.id, false), Some(p_ask_manual));
+        assert_eq!(bridge.decide(&p_other.id, true), Some(p_other));
     }
 
     #[tokio::test]
@@ -225,9 +508,11 @@ mod tests {
         let bridge = HookBridge::new(true);
         let (info, rx) = bridge.register_permission(
             "sess-cancel".to_string(),
+            None,
             "run_command".to_string(),
             "rm -rf /tmp/demo".to_string(),
             "{}".to_string(),
+            Vec::new(),
             1234,
         );
 
