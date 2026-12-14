@@ -97,6 +97,7 @@ impl HookBridge {
             summary,
             args_json,
             created_at_ms,
+            questions: Vec::new(),
         };
         let (tx, rx) = oneshot::channel();
         let mut pending = self.lock_pending();

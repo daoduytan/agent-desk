@@ -19,7 +19,11 @@ use crate::acp::wire::{
     build_session_prompt_params, build_session_set_model_params, parse_acp_models,
     parse_permission_request, parse_session_update,
 };
+use crate::auto_approve::{
+    AutoApproveConfig, AutoApproveManager, AutoApproveVerdict, evaluate_auto_approve,
+};
 use crate::models::CoreError;
+use crate::questions::AskQuestionItem;
 
 const DEFAULT_APP_DATA_DIR: &str = "antigravity";
 const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -124,6 +128,8 @@ struct PendingPermission {
     proc: Arc<AcpProcess>,
     req_id: Value,
     session_id: String,
+    tool_name: String,
+    questions: Vec<AskQuestionItem>,
     allow_option_id: String,
     deny_option_id: String,
 }
@@ -135,6 +141,7 @@ struct ManagerState {
     initializing_proc: Option<ManagedProcess>,
     loaded_sessions: HashSet<String>,
     session_models: HashMap<String, String>,
+    session_projects: HashMap<String, String>,
     active_turns: HashMap<String, ActiveTurn>,
     startup_cancels: HashMap<u64, Arc<AtomicBool>>,
     pending_permissions: HashMap<String, PendingPermission>,
@@ -143,10 +150,11 @@ struct ManagerState {
 
 struct ManagerInner {
     cfg: AcpConfig,
+    auto_approve: Option<Arc<AutoApproveManager>>,
     // Strict leaf lock: never acquire `state` or `init_mu` and never invoke callbacks while held.
     subscribers: Mutex<Vec<mpsc::Sender<AcpEvent>>>,
     // Serializes subprocess spawning and `initialize` so concurrent turns share one `agy acp` child.
-    // Lock ordering: always acquire `init_mu` -> `state` -> `subscribers`.
+    // Lock ordering: always acquire `AutoApproveManager` -> `init_mu` -> `state` -> `subscribers`.
     init_mu: Mutex<()>,
     shutting_down: AtomicBool,
     next_seq: AtomicU64,
@@ -181,9 +189,18 @@ impl AcpManager {
     ///
     /// The `agy acp` subprocess is spawned lazily on the first session or prompt dispatch.
     pub fn new(cfg: AcpConfig) -> (Self, mpsc::Receiver<AcpEvent>) {
+        Self::with_auto_approve(cfg, None)
+    }
+
+    /// Creates a new [`AcpManager`] optionally wired to a shared [`AutoApproveManager`].
+    pub fn with_auto_approve(
+        cfg: AcpConfig,
+        auto_approve: Option<Arc<AutoApproveManager>>,
+    ) -> (Self, mpsc::Receiver<AcpEvent>) {
         let (event_tx, event_rx) = mpsc::channel();
         let inner = Arc::new(ManagerInner {
             cfg,
+            auto_approve,
             subscribers: Mutex::new(vec![event_tx]),
             init_mu: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
@@ -314,6 +331,11 @@ impl AcpManager {
             )));
         }
 
+        if !trimmed_ws.is_empty() {
+            state
+                .session_projects
+                .insert(sid.clone(), project_name_from_workspace(&trimmed_ws));
+        }
         state.active_turns.insert(
             sid.clone(),
             ActiveTurn {
@@ -423,6 +445,77 @@ impl AcpManager {
         write_res
     }
 
+    /// Evaluates queued ACP permissions against `cfg` and immediately approves eligible ones.
+    ///
+    /// Returns the number of permissions auto-approved during this sweep.
+    pub fn sweep_auto_approve_pending(
+        &self,
+        cfg: &AutoApproveConfig,
+        session_projects: &HashMap<String, String>,
+    ) -> usize {
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return 0;
+        }
+
+        let to_approve: Vec<(String, PendingPermission)> = {
+            let mut state = lock_unpoisoned(&self.inner.state);
+            if state.closed || self.inner.shutting_down.load(Ordering::Acquire) {
+                return 0;
+            }
+            let mut matching_ids: Vec<String> = state
+                .pending_permissions
+                .iter()
+                .filter(|&(_, perm)| {
+                    let project_name = session_projects
+                        .get(&perm.session_id)
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            state
+                                .session_projects
+                                .get(&perm.session_id)
+                                .map(String::as_str)
+                        });
+                    resolve_auto_approve_option_id(
+                        cfg,
+                        &perm.session_id,
+                        project_name,
+                        &perm.tool_name,
+                        &perm.questions,
+                        &perm.allow_option_id,
+                    )
+                    .is_some()
+                })
+                .map(|(pid, _)| pid.clone())
+                .collect();
+            matching_ids.sort();
+
+            let mut drained = Vec::with_capacity(matching_ids.len());
+            for pid in matching_ids {
+                if let Some(perm) = state.pending_permissions.remove(&pid) {
+                    drained.push((pid, perm));
+                }
+            }
+            drained
+        };
+
+        let count = to_approve.len();
+        for (perm_id, perm) in to_approve {
+            if !perm.proc.is_closed() {
+                let _ = perm.proc.respond_result(
+                    perm.req_id,
+                    build_permission_selected_result(perm.allow_option_id.trim()),
+                );
+            }
+            self.inner.emit_event(AcpEvent::PermissionResolved {
+                perm_id,
+                session_id: perm.session_id,
+            });
+        }
+        count
+    }
+
     /// Idempotently cancels all active turns and pending permissions, terminates the `agy acp`
     /// subprocess, and joins background worker threads cleanly.
     pub fn shutdown(&self) {
@@ -441,6 +534,7 @@ impl AcpManager {
             }
             state.loaded_sessions.clear();
             state.session_models.clear();
+            state.session_projects.clear();
             let proc = state.proc.take().map(|mp| mp.proc);
             let init_proc = state.initializing_proc.take().map(|mp| mp.proc);
             let pending_perms: Vec<(String, PendingPermission)> =
@@ -609,6 +703,12 @@ fn create_session_and_register(
     // Register the active turn BEFORE emitting SessionCreated so an immediate
     // cancel_session(&session_id) triggered by SessionCreated finds `cancel_flag`.
     state.loaded_sessions.insert(session_id.clone());
+    if !workspace_path.trim().is_empty() {
+        state.session_projects.insert(
+            session_id.clone(),
+            project_name_from_workspace(workspace_path),
+        );
+    }
     if let Some(current_model_id) = &parsed_models.current_model_id {
         state
             .session_models
@@ -1053,8 +1153,16 @@ fn handle_server_request(
         format!("perm-{}-acp-{perm_seq}", parsed.session_id)
     };
     let created_at_ms = current_epoch_ms();
+    // Strict lock ordering: snapshot AutoApproveManager BEFORE locking `inner.state`.
+    let auto_approve_cfg = inner.auto_approve.as_ref().map(|mgr| mgr.snapshot());
 
-    let auto_cancelled = {
+    enum PermissionRequestAction {
+        AutoCancel,
+        AutoApprove(String),
+        Pending,
+    }
+
+    let action = {
         let mut state = lock_unpoisoned(&inner.state);
         let has_active_uncancelled_turn = if parsed.session_id.is_empty() {
             state
@@ -1071,36 +1179,83 @@ fn handle_server_request(
             || inner.shutting_down.load(Ordering::Acquire)
             || !has_active_uncancelled_turn
         {
-            true
+            PermissionRequestAction::AutoCancel
         } else {
-            state.pending_permissions.insert(
-                perm_id.clone(),
-                PendingPermission {
-                    proc_seq,
-                    proc: Arc::clone(proc),
-                    req_id: id.clone(),
-                    session_id: parsed.session_id.clone(),
-                    allow_option_id: parsed.allow_option_id,
-                    deny_option_id: parsed.deny_option_id,
-                },
-            );
-            // Emit while still holding `state` so PermissionRequested always precedes
-            // any subsequent PermissionResolved / TurnCompleted for this request.
-            inner.emit_event(AcpEvent::PermissionRequested(PendingPermissionInfo {
-                id: perm_id,
-                session_id: parsed.session_id,
-                tool_name: parsed.tool_name,
-                summary: parsed.summary,
-                args_json: parsed.args_json,
-                created_at_ms,
-            }));
-            false
+            let project_name = state
+                .session_projects
+                .get(&parsed.session_id)
+                .map(String::as_str);
+            if let Some(cfg) = auto_approve_cfg.as_ref()
+                && let Some(option_id) = resolve_auto_approve_option_id(
+                    cfg,
+                    &parsed.session_id,
+                    project_name,
+                    &parsed.tool_name,
+                    &parsed.questions,
+                    &parsed.allow_option_id,
+                )
+            {
+                PermissionRequestAction::AutoApprove(option_id.to_string())
+            } else {
+                state.pending_permissions.insert(
+                    perm_id.clone(),
+                    PendingPermission {
+                        proc_seq,
+                        proc: Arc::clone(proc),
+                        req_id: id.clone(),
+                        session_id: parsed.session_id.clone(),
+                        tool_name: parsed.tool_name.clone(),
+                        questions: parsed.questions.clone(),
+                        allow_option_id: parsed.allow_option_id,
+                        deny_option_id: parsed.deny_option_id,
+                    },
+                );
+                // Emit while still holding `state` so PermissionRequested always precedes
+                // any subsequent PermissionResolved / TurnCompleted for this request.
+                inner.emit_event(AcpEvent::PermissionRequested(PendingPermissionInfo {
+                    id: perm_id,
+                    session_id: parsed.session_id,
+                    tool_name: parsed.tool_name,
+                    summary: parsed.summary,
+                    args_json: parsed.args_json,
+                    created_at_ms,
+                    questions: parsed.questions,
+                }));
+                PermissionRequestAction::Pending
+            }
         }
     };
 
-    if auto_cancelled && !proc.is_closed() {
-        let _ = proc.respond_result(id, build_permission_cancelled_result());
+    match action {
+        PermissionRequestAction::AutoCancel => {
+            if !proc.is_closed() {
+                let _ = proc.respond_result(id, build_permission_cancelled_result());
+            }
+        }
+        PermissionRequestAction::AutoApprove(option_id) => {
+            if !proc.is_closed() {
+                let _ = proc.respond_result(id, build_permission_selected_result(&option_id));
+            }
+        }
+        PermissionRequestAction::Pending => {}
     }
+}
+
+fn resolve_auto_approve_option_id<'a>(
+    cfg: &AutoApproveConfig,
+    session_id: &str,
+    project_name: Option<&str>,
+    tool_name: &str,
+    questions: &[AskQuestionItem],
+    allow_option_id: &'a str,
+) -> Option<&'a str> {
+    let trimmed_opt = allow_option_id.trim();
+    if trimmed_opt.is_empty() {
+        return None;
+    }
+    (evaluate_auto_approve(cfg, session_id, project_name, tool_name, questions)
+        != AutoApproveVerdict::Manual)
+        .then_some(trimmed_opt)
 }
 
 fn handle_server_notification(inner: &Arc<ManagerInner>, method: &str, params: &Value) {
@@ -3551,6 +3706,7 @@ mod tests {
             summary: "cargo test".to_string(),
             args_json: r#"{"cmd":"cargo test"}"#.to_string(),
             created_at_ms: 1_700_000_000_123,
+            questions: Vec::new(),
         };
         let perm_json =
             serde_json::to_value(&perm).expect("PendingPermissionInfo should serialize");
@@ -3676,5 +3832,571 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn with_auto_approve_approves_enabled_project_tools_and_keeps_unrecommended_ask_manual() {
+        use crate::auto_approve::{AutoApproveConfig, AutoApproveManager, AutoApproveScope};
+        use crate::questions::AskQuestionItem;
+
+        let mut initial_cfg = AutoApproveConfig::default();
+        initial_cfg
+            .apply_scope_change(AutoApproveScope::Project, Some("Agent-Desk"), true)
+            .expect("enable project auto-approve");
+        let auto_approve = Arc::new(AutoApproveManager::new(initial_cfg));
+
+        let starter = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+
+                // Turn 1: start_session -> session/new + session/prompt on sess-new
+                let new_req = read_json_line(&mut reader).expect("session/new");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "result": { "sessionId": "sess-new" }
+                    }),
+                );
+                let p1 = read_json_line(&mut reader).expect("prompt 1");
+
+                // Tool permission in enabled project -> auto-approved immediately!
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 910,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sess-new",
+                            "toolCall": {
+                                "toolCallId": "tc-auto-tool",
+                                "kind": "run_command",
+                                "title": "",
+                                "rawInput": { "CommandLine": "cargo fmt --check" }
+                            },
+                            "options": [
+                                { "optionId": "allow-once-tool", "name": "Allow once", "kind": "allow_once" },
+                                { "optionId": "deny-once-tool", "name": "Reject once", "kind": "reject_once" }
+                            ]
+                        }
+                    }),
+                );
+                let auto_tool_resp = read_json_line(&mut reader).expect("auto tool resp");
+                assert_eq!(auto_tool_resp["id"], 910);
+                assert_eq!(
+                    auto_tool_resp["result"],
+                    json!({ "outcome": { "outcome": "selected", "optionId": "allow-once-tool" } })
+                );
+
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": p1["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+
+                // Turn 2: send_prompt -> session/load + session/prompt on sess-loaded
+                let load_req = read_json_line(&mut reader).expect("session/load");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": load_req["id"],
+                        "result": {}
+                    }),
+                );
+                let p2 = read_json_line(&mut reader).expect("prompt 2");
+
+                // ask_question WITHOUT (Recommended) -> MUST stay manual (emit PermissionRequested).
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 911,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sess-loaded",
+                            "toolCall": {
+                                "toolCallId": "tc-manual-ask",
+                                "kind": "ask_question",
+                                "title": "Ask Question",
+                                "rawInput": {
+                                    "questions": [
+                                        {
+                                            "question": "Pick database?",
+                                            "options": ["SQLite", "Postgres"]
+                                        }
+                                    ]
+                                }
+                            },
+                            "options": [
+                                { "optionId": "allow-ask-manual", "name": "Allow once", "kind": "allow_once" },
+                                { "optionId": "deny-ask-manual", "name": "Reject once", "kind": "reject_once" }
+                            ]
+                        }
+                    }),
+                );
+                let manual_ask_resp = read_json_line(&mut reader).expect("manual ask resp");
+                assert_eq!(manual_ask_resp["id"], 911);
+                assert_eq!(
+                    manual_ask_resp["result"],
+                    json!({ "outcome": { "outcome": "selected", "optionId": "allow-ask-manual" } })
+                );
+
+                // ask_question WITH (Recommended) -> auto-approved immediately!
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 912,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sess-loaded",
+                            "toolCall": {
+                                "toolCallId": "tc-auto-ask",
+                                "kind": "ask_question",
+                                "title": "Ask Question",
+                                "rawInput": {
+                                    "questions": [
+                                        {
+                                            "question": "Use WAL?",
+                                            "options": ["(Recommended) Yes", "No"]
+                                        }
+                                    ]
+                                }
+                            },
+                            "options": [
+                                { "optionId": "allow-ask-rec", "name": "Allow once", "kind": "allow_once" }
+                            ]
+                        }
+                    }),
+                );
+                let auto_ask_resp = read_json_line(&mut reader).expect("auto ask resp");
+                assert_eq!(auto_ask_resp["id"], 912);
+                assert_eq!(
+                    auto_ask_resp["result"],
+                    json!({ "outcome": { "outcome": "selected", "optionId": "allow-ask-rec" } })
+                );
+
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": p2["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+
+        let (manager, rx) = AcpManager::with_auto_approve(
+            AcpConfig {
+                binary_path: Some(PathBuf::from("/fake/agy")),
+                app_data_dir: "antigravity".to_string(),
+                disable_sandbox: false,
+                starter: starter.clone(),
+            },
+            Some(auto_approve),
+        );
+
+        manager
+            .start_session("/ws/agent-desk/".to_string(), "turn 1".to_string())
+            .expect("start_session succeeds");
+        let turn1_events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(
+            !turn1_events
+                .iter()
+                .any(|ev| matches!(ev, AcpEvent::PermissionRequested(_))),
+            "auto-approved tool must not emit PermissionRequested: {turn1_events:?}"
+        );
+
+        manager
+            .send_prompt(
+                "sess-loaded".to_string(),
+                "/ws/agent-desk".to_string(),
+                "turn 2".to_string(),
+            )
+            .expect("send_prompt succeeds");
+        let pre_manual = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::PermissionRequested(_))
+        });
+        let perm_info = pre_manual
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::PermissionRequested(info) => Some(info.clone()),
+                _ => None,
+            })
+            .expect("manual ask_question should emit PermissionRequested");
+        assert_eq!(perm_info.summary, "Pick database?");
+        assert_eq!(
+            perm_info.questions,
+            vec![AskQuestionItem {
+                question: "Pick database?".to_string(),
+                options: vec!["SQLite".to_string(), "Postgres".to_string()],
+                is_multi_select: false,
+            }]
+        );
+
+        manager
+            .decide_permission(&perm_info.id, true)
+            .expect("decide manual ask_question");
+
+        let turn2_events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(
+            !turn2_events
+                .iter()
+                .any(|ev| matches!(ev, AcpEvent::PermissionRequested(_))),
+            "auto-approved recommended ask_question must not emit PermissionRequested: {turn2_events:?}"
+        );
+
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn sweep_auto_approve_pending_resolves_eligible_queued_permissions_and_skips_manual_or_empty_option()
+     {
+        use crate::auto_approve::{AutoApproveConfig, AutoApproveManager, AutoApproveScope};
+
+        let auto_approve = Arc::new(AutoApproveManager::new(AutoApproveConfig::default()));
+
+        let starter = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+                let load_req = read_json_line(&mut reader).expect("session/load");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": load_req["id"],
+                        "result": {}
+                    }),
+                );
+                let prompt_req = read_json_line(&mut reader).expect("session/prompt");
+
+                // 1. Queued ask_question WITH (Recommended) -> eligible once project enabled.
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 801,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sess-sweep",
+                            "toolCall": {
+                                "toolCallId": "tc-801",
+                                "kind": "ask_question",
+                                "title": "Ask Question",
+                                "rawInput": {
+                                    "questions": [
+                                        {
+                                            "question": "Use recommended?",
+                                            "options": ["(Recommended) Yes", "No"]
+                                        }
+                                    ]
+                                }
+                            },
+                            "options": [
+                                { "optionId": "allow-rec", "name": "Allow once", "kind": "allow_once" }
+                            ]
+                        }
+                    }),
+                );
+                // 2. Queued ask_question WITHOUT (Recommended) -> must remain manual.
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 802,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sess-sweep",
+                            "toolCall": {
+                                "toolCallId": "tc-802",
+                                "kind": "ask_question",
+                                "title": "Ask Question",
+                                "rawInput": {
+                                    "questions": [
+                                        {
+                                            "question": "Pick manually?",
+                                            "options": ["Alpha", "Beta"]
+                                        }
+                                    ]
+                                }
+                            },
+                            "options": [
+                                { "optionId": "allow-man", "name": "Allow once", "kind": "allow_once" }
+                            ]
+                        }
+                    }),
+                );
+                // 3. Queued run_command with empty options (empty allow_option_id) -> must NOT auto-approve.
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 803,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sess-sweep",
+                            "toolCall": {
+                                "toolCallId": "tc-803",
+                                "kind": "run_command",
+                                "title": "cargo check"
+                            },
+                            "options": []
+                        }
+                    }),
+                );
+
+                // Expect swept response for 801, then manual responses for 802 & 803.
+                let mut responses = HashMap::new();
+                while responses.len() < 3 {
+                    let Some(msg) = read_json_line(&mut reader) else {
+                        break;
+                    };
+                    if let Some(id) = msg.get("id").and_then(Value::as_i64) {
+                        responses.insert(id, msg["result"].clone());
+                    }
+                }
+                assert_eq!(
+                    responses.get(&801),
+                    Some(&json!({ "outcome": { "outcome": "selected", "optionId": "allow-rec" } }))
+                );
+                assert_eq!(
+                    responses.get(&802),
+                    Some(&json!({ "outcome": { "outcome": "selected", "optionId": "allow-man" } }))
+                );
+                assert_eq!(
+                    responses.get(&803),
+                    Some(&json!({ "outcome": { "outcome": "cancelled" } }))
+                );
+
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt_req["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+
+                // Turn 2: sess-ext (blank workspace_path) receives a run_command permission
+                // resolved via explicit `session_projects` parameter in sweep_auto_approve_pending.
+                let load_ext = read_json_line(&mut reader).expect("session/load ext");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": load_ext["id"],
+                        "result": {}
+                    }),
+                );
+                let prompt_ext = read_json_line(&mut reader).expect("session/prompt ext");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 804,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sess-ext",
+                            "toolCall": {
+                                "toolCallId": "tc-804",
+                                "kind": "run_command",
+                                "title": "cargo clippy"
+                            },
+                            "options": [
+                                { "optionId": "allow-ext", "name": "Allow once", "kind": "allow_once" }
+                            ]
+                        }
+                    }),
+                );
+                let ext_resp = read_json_line(&mut reader).expect("resp 804");
+                assert_eq!(ext_resp["id"], 804);
+                assert_eq!(
+                    ext_resp["result"],
+                    json!({ "outcome": { "outcome": "selected", "optionId": "allow-ext" } })
+                );
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt_ext["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+
+        let (manager, rx) = AcpManager::with_auto_approve(
+            AcpConfig {
+                binary_path: Some(PathBuf::from("/fake/agy")),
+                app_data_dir: "antigravity".to_string(),
+                disable_sandbox: false,
+                starter: starter.clone(),
+            },
+            Some(Arc::clone(&auto_approve)),
+        );
+
+        manager
+            .send_prompt(
+                "sess-sweep".to_string(),
+                "/ws/sweep-proj".to_string(),
+                "queue permissions".to_string(),
+            )
+            .expect("send_prompt succeeds");
+
+        let mut requested = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while requested.len() < 3 {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or(Duration::ZERO);
+            assert!(
+                !rem.is_zero(),
+                "timed out waiting for 3 PermissionRequested"
+            );
+            if let AcpEvent::PermissionRequested(info) = rx.recv_timeout(rem).expect("event") {
+                requested.push(info);
+            }
+        }
+        let rec_perm_id = requested
+            .iter()
+            .find(|p| p.summary == "Use recommended?")
+            .expect("rec perm")
+            .id
+            .clone();
+        let manual_perm_id = requested
+            .iter()
+            .find(|p| p.summary == "Pick manually?")
+            .expect("manual perm")
+            .id
+            .clone();
+        let empty_opt_perm_id = requested
+            .iter()
+            .find(|p| p.summary == "cargo check")
+            .expect("empty opt perm")
+            .id
+            .clone();
+
+        let next_cfg = auto_approve
+            .set_scope_persisted(AutoApproveScope::Project, Some("Sweep-Proj"), true, None)
+            .expect("enable project auto-approve");
+
+        // Passing empty map verifies fallback to state.session_projects populated by send_prompt_with_model.
+        let swept = manager.sweep_auto_approve_pending(&next_cfg, &HashMap::new());
+        assert_eq!(swept, 1);
+
+        let swept_events = recv_until(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, AcpEvent::PermissionResolved { perm_id, .. } if perm_id == &rec_perm_id),
+        );
+        assert!(swept_events.contains(&AcpEvent::PermissionResolved {
+            perm_id: rec_perm_id,
+            session_id: "sess-sweep".to_string(),
+        }));
+
+        // Remaining 2 permissions stay pending until manually decided.
+        // Calling sweep with an explicit session_projects override for an unrelated project leaves them manual.
+        let mut other_cfg = AutoApproveConfig::default();
+        other_cfg
+            .apply_scope_change(AutoApproveScope::Project, Some("External-Proj"), true)
+            .expect("enable external project");
+        assert_eq!(
+            manager.sweep_auto_approve_pending(&other_cfg, &HashMap::new()),
+            0
+        );
+
+        // Now pass an explicit session_projects override mapping sess-sweep -> External-Proj:
+        // req 802 (manual ask without Recommended) and req 803 (empty allow_option_id) MUST still stay manual!
+        let override_projects =
+            HashMap::from([("sess-sweep".to_string(), "External-Proj".to_string())]);
+        assert_eq!(
+            manager.sweep_auto_approve_pending(&other_cfg, &override_projects),
+            0
+        );
+
+        manager
+            .decide_permission(&manual_perm_id, true)
+            .expect("manual ask perm should still be pending");
+        manager
+            .decide_permission(&empty_opt_perm_id, false)
+            .expect("empty option perm should still be pending");
+
+        recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+
+        // Turn 2: blank workspace_path leaves state.session_projects empty for sess-ext,
+        // so sweep_auto_approve_pending resolves it via the explicit `session_projects` argument.
+        manager
+            .send_prompt(
+                "sess-ext".to_string(),
+                "   ".to_string(),
+                "run ext".to_string(),
+            )
+            .expect("send_prompt ext succeeds");
+        let ext_req = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::PermissionRequested(_))
+        });
+        let ext_perm_id = ext_req
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::PermissionRequested(info) => Some(info.id.clone()),
+                _ => None,
+            })
+            .expect("ext perm requested");
+
+        assert_eq!(
+            manager.sweep_auto_approve_pending(&other_cfg, &HashMap::new()),
+            0
+        );
+        let ext_projects = HashMap::from([("sess-ext".to_string(), "External-Proj".to_string())]);
+        assert_eq!(
+            manager.sweep_auto_approve_pending(&other_cfg, &ext_projects),
+            1
+        );
+        let ext_done = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(ext_done.contains(&AcpEvent::PermissionResolved {
+            perm_id: ext_perm_id,
+            session_id: "sess-ext".to_string(),
+        }));
+
+        manager.shutdown();
+        assert_eq!(
+            manager.sweep_auto_approve_pending(&next_cfg, &HashMap::new()),
+            0
+        );
+        starter.join_servers();
     }
 }

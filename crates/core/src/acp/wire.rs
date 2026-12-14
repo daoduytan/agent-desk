@@ -5,6 +5,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::questions::{AskQuestionItem, is_ask_tool, parse_ask_question_items};
+
 /// JSON-RPC 2.0 protocol version tag required on all ACP messages.
 pub const JSONRPC_VERSION: &str = "2.0";
 
@@ -203,6 +205,7 @@ pub struct ParsedPermissionRequest {
     pub args_json: String,
     pub allow_option_id: String,
     pub deny_option_id: String,
+    pub questions: Vec<AskQuestionItem>,
 }
 
 /// Public permission metadata tracked by `AcpManager` and displayed in the UI.
@@ -216,6 +219,8 @@ pub struct PendingPermissionInfo {
     pub args_json: String,
     #[serde(rename = "createdAt")]
     pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<AskQuestionItem>,
 }
 
 /// Model metadata advertised by an ACP server in `session/new` or `session/load`.
@@ -616,7 +621,28 @@ pub fn parse_permission_request(params: &Value) -> Result<ParsedPermissionReques
         None => "{}".to_string(),
     };
 
-    if (summary.is_empty() || summary.eq_ignore_ascii_case(&tool_name))
+    let questions = if is_ask_tool(&tool_name)
+        || raw_input_val
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|obj| obj.contains_key("questions"))
+    {
+        raw_input_val
+            .as_ref()
+            .map(parse_ask_question_items)
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    if let Some(first_question) = questions.first()
+        && (summary.is_empty()
+            || summary.eq_ignore_ascii_case(&tool_name)
+            || is_ask_tool(&tool_name)
+            || summary.eq_ignore_ascii_case("Ask Question"))
+    {
+        summary = first_question.question.clone();
+    } else if (summary.is_empty() || summary.eq_ignore_ascii_case(&tool_name))
         && let Some(raw_args) = raw_input_val.as_ref().and_then(Value::as_object)
     {
         if let Some(cmd) = extract_non_empty_arg(raw_args, "CommandLine")
@@ -642,6 +668,7 @@ pub fn parse_permission_request(params: &Value) -> Result<ParsedPermissionReques
         args_json,
         allow_option_id,
         deny_option_id,
+        questions,
     })
 }
 
@@ -1114,6 +1141,128 @@ mod tests {
         assert_eq!(empty_raw_req.tool_name, "Check status");
         assert_eq!(empty_raw_req.summary, "Check status");
         assert_eq!(empty_raw_req.args_json, "{}");
+        assert!(empty_raw_req.questions.is_empty());
+    }
+
+    #[test]
+    fn parse_permission_request_extracts_questions_and_prefers_first_question_summary() {
+        let ask_req = parse_permission_request(&json!({
+            "sessionId": "sess-q1",
+            "toolCall": {
+                "toolCallId": "tc-q1",
+                "kind": "ask_question",
+                "title": "Ask Question",
+                "rawInput": {
+                    "questions": [
+                        {
+                            "question": "Which storage engine?",
+                            "options": ["(Recommended) SQLite", "Postgres"],
+                            "isMultiSelect": false
+                        },
+                        {
+                            "question": "Enable extensions?",
+                            "options": ["FTS5", "JSON1"],
+                            "is_multi_select": true
+                        }
+                    ]
+                }
+            },
+            "options": [
+                { "optionId": "allow-q", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "deny-q", "name": "Reject once", "kind": "reject_once" }
+            ]
+        }))
+        .expect("ask_question permission request should parse");
+
+        assert_eq!(ask_req.tool_name, "ask_question");
+        assert_eq!(ask_req.summary, "Which storage engine?");
+        assert_eq!(ask_req.questions.len(), 2);
+        assert_eq!(ask_req.questions[0].question, "Which storage engine?");
+        assert_eq!(
+            ask_req.questions[0].options,
+            vec!["(Recommended) SQLite", "Postgres"]
+        );
+        assert!(!ask_req.questions[0].is_multi_select);
+        assert_eq!(ask_req.questions[1].question, "Enable extensions?");
+        assert!(ask_req.questions[1].is_multi_select);
+
+        // Even when kind is generic and title is "Ask Question", rawInput.questions extracts items
+        // and promotes questions[0].question as the summary.
+        let generic_ask = parse_permission_request(&json!({
+            "sessionId": "sess-q2",
+            "toolCall": {
+                "toolCallId": "tc-q2",
+                "kind": "other",
+                "title": "Ask Question",
+                "rawInput": {
+                    "questions": [
+                        {
+                            "question": "Proceed with migration?",
+                            "options": ["Yes", "No"]
+                        }
+                    ]
+                }
+            },
+            "options": []
+        }))
+        .expect("generic Ask Question request should parse");
+        assert_eq!(generic_ask.summary, "Proceed with migration?");
+        assert_eq!(generic_ask.questions.len(), 1);
+
+        // When tool is ask_question/user_question with a custom title, first question still wins.
+        let user_q = parse_permission_request(&json!({
+            "sessionId": "sess-q3",
+            "toolCall": {
+                "toolCallId": "tc-q3",
+                "kind": "user_question",
+                "title": "Waiting on user",
+                "rawInput": {
+                    "questions": r#"[{"question":"Pick branch?","options":["main","dev"]}]"#
+                }
+            },
+            "options": []
+        }))
+        .expect("user_question request should parse");
+        assert_eq!(user_q.summary, "Pick branch?");
+        assert_eq!(user_q.questions.len(), 1);
+    }
+
+    #[test]
+    fn pending_permission_info_skips_serializing_empty_questions() {
+        let empty = PendingPermissionInfo {
+            id: "perm-empty".to_string(),
+            session_id: "sess-1".to_string(),
+            tool_name: "run_command".to_string(),
+            summary: "cargo test".to_string(),
+            args_json: "{}".to_string(),
+            created_at_ms: 100,
+            questions: Vec::new(),
+        };
+        let empty_json = serde_json::to_value(&empty).expect("serialize empty questions");
+        assert!(empty_json.get("questions").is_none());
+
+        let with_q = PendingPermissionInfo {
+            id: "perm-q".to_string(),
+            session_id: "sess-1".to_string(),
+            tool_name: "ask_question".to_string(),
+            summary: "Pick DB?".to_string(),
+            args_json: "{}".to_string(),
+            created_at_ms: 200,
+            questions: vec![AskQuestionItem {
+                question: "Pick DB?".to_string(),
+                options: vec!["SQLite".to_string()],
+                is_multi_select: true,
+            }],
+        };
+        let q_json = serde_json::to_value(&with_q).expect("serialize with questions");
+        assert_eq!(
+            q_json["questions"],
+            json!([{
+                "question": "Pick DB?",
+                "options": ["SQLite"],
+                "isMultiSelect": true
+            }])
+        );
     }
 
     #[test]

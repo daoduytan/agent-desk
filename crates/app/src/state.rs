@@ -2374,6 +2374,7 @@ mod tests {
                 summary: "cargo test".into(),
                 args_json: "{}".into(),
                 created_at_ms: 1100,
+                questions: Vec::new(),
             },
         );
         assert_eq!(
@@ -2554,6 +2555,7 @@ mod tests {
             summary: "Edit file B".into(),
             args_json: "{}".into(),
             created_at_ms: 2300,
+            questions: Vec::new(),
         };
         let perm_a = PendingPermissionInfo {
             id: "perm-a".into(),
@@ -2562,6 +2564,7 @@ mod tests {
             summary: "Run test A".into(),
             args_json: "{}".into(),
             created_at_ms: 2300,
+            questions: Vec::new(),
         };
         let perm_early = PendingPermissionInfo {
             id: "perm-z".into(),
@@ -2570,6 +2573,7 @@ mod tests {
             summary: "Read file".into(),
             args_json: "{}".into(),
             created_at_ms: 2290,
+            questions: Vec::new(),
         };
         let perm_other = PendingPermissionInfo {
             id: "perm-other".into(),
@@ -2578,6 +2582,7 @@ mod tests {
             summary: "Other".into(),
             args_json: "{}".into(),
             created_at_ms: 2200,
+            questions: Vec::new(),
         };
 
         for perm in [perm_b, perm_a, perm_early, perm_other] {
@@ -2796,6 +2801,7 @@ mod tests {
                 summary: "ls".into(),
                 args_json: "{}".into(),
                 created_at_ms: 5100,
+                questions: Vec::new(),
             }),
             5100,
         );
