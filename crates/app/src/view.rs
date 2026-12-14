@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpEvent, AcpManager, PendingPermissionInfo};
+use agent_desk_core::auto_approve::{AutoApproveManager, AutoApproveScope, normalize_project_key};
 use agent_desk_core::gitdiff::{
     DiffFileStatus, DiffLineType, DiffSource, collect_session_diff_scope,
     compute_workspace_diff_summary, compute_workspace_file_diff,
@@ -14,14 +15,17 @@ use agent_desk_core::models::{
     ChatMessage, PromptAttachment, Session, SessionLabel, SessionLifecycleState, SessionStatus,
 };
 use agent_desk_core::network::{AccessEndpoint, AccessUrlKind};
+use agent_desk_core::questions::{AskQuestionAnswer, split_recommended_option};
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::discover_installed_skills;
 use agent_desk_core::workspace::{WorkspacePaths, load_session_messages, load_workspace_snapshot};
-use agent_desk_server::{EmbeddedServerHandle, ServerRuntimeStatus, ServerUiEvent};
+use agent_desk_server::{
+    EmbeddedServerHandle, HOOK_PERM_ID_PREFIX, ServerRuntimeStatus, ServerUiEvent,
+};
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, FontWeight,
     IntoElement, ListAlignment, ListState, Render, Rgba, ScrollHandle, SharedString, Stateful,
-    Task, Window, div, list, prelude::*, px, rgb, rgba,
+    Subscription, Task, Window, div, list, prelude::*, px, rgb, rgba,
 };
 
 use crate::composer::ComposerView;
@@ -38,8 +42,136 @@ gpui::actions!(
 const TOOL_SUMMARY_MAX_CHARS: usize = 80;
 const THINKING_PREVIEW_MAX_CHARS: usize = 96;
 const SERVER_ERROR_MAX_CHARS: usize = 48;
+const PROJECT_AUTO_APPROVE_MAX_CHARS: usize = 20;
 const MAX_DISPLAYED_WARNINGS: usize = 3;
 const MSG_LOAD_ERR_PREFIX: &str = "Không thể tải tin nhắn:";
+const AUTO_APPROVE_ERR_PREFIX: &str = "Auto-Approve lỗi:";
+
+/// Formats the Global Auto-Approve pill label for the sidebar footer.
+pub fn global_auto_approve_label(enabled: bool) -> &'static str {
+    if enabled {
+        "Tự duyệt: Bật"
+    } else {
+        "Tự duyệt: Tắt"
+    }
+}
+
+/// Formats the Project-scoped Auto-Approve pill label with UTF-8 char-safe truncation.
+pub fn project_auto_approve_label(project: &str, enabled: bool) -> String {
+    let clean = truncate_chars(project, PROJECT_AUTO_APPROVE_MAX_CHARS);
+    let status = if enabled { "Bật" } else { "Tắt" };
+    if clean.is_empty() {
+        format!("Tự duyệt dự án: {status}")
+    } else {
+        format!("Tự duyệt {clean}: {status}")
+    }
+}
+
+/// Formats the Session header Auto-Approve badge distinguishing direct override vs inherited scope.
+pub fn session_auto_approve_badge(direct: bool, source: Option<AutoApproveScope>) -> &'static str {
+    if direct {
+        "Tự duyệt: Bật"
+    } else {
+        match source {
+            Some(AutoApproveScope::Session) => "Tự duyệt: Bật",
+            Some(AutoApproveScope::Project) => "Tự duyệt · Dự án",
+            Some(AutoApproveScope::Global) => "Tự duyệt · Toàn cục",
+            None => "Tự duyệt: Tắt",
+        }
+    }
+}
+
+fn auto_approve_pill_colors(
+    pending: bool,
+    direct_on: bool,
+    inherited_on: bool,
+) -> (Rgba, Rgba, Rgba, u32) {
+    if pending {
+        (rgb(0x3f3f46), rgb(0x27272a), rgb(0xa1a1aa), 0x71717a)
+    } else if direct_on {
+        (
+            rgb_alpha(0x22c55e, 0x66),
+            rgb_alpha(0x22c55e, 0x22),
+            rgb(0x4ade80),
+            0x22c55e,
+        )
+    } else if inherited_on {
+        (
+            rgb_alpha(0x22c55e, 0x44),
+            rgb_alpha(0x22c55e, 0x16),
+            rgb(0x86efac),
+            0x4ade80,
+        )
+    } else {
+        (rgb(0x3f3f46), rgb(0x27272a), rgb(0xa1a1aa), 0x52525b)
+    }
+}
+
+fn auto_approve_pill_base(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    pending: bool,
+    direct_on: bool,
+    inherited_on: bool,
+) -> Stateful<Div> {
+    let (aa_border, aa_bg, aa_text, aa_dot) =
+        auto_approve_pill_colors(pending, direct_on, inherited_on);
+    let mut pill = div()
+        .id(id)
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded(px(999.0))
+        .border_1()
+        .border_color(aa_border)
+        .bg(aa_bg)
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(aa_text)
+        .child(
+            div()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(rgb(aa_dot)),
+        )
+        .child(label.into());
+    if !pending {
+        pill = pill.cursor_pointer().hover(move |style| {
+            if direct_on {
+                style.bg(rgb_alpha(0x22c55e, 0x33))
+            } else if inherited_on {
+                style.bg(rgb_alpha(0x22c55e, 0x28))
+            } else {
+                style.bg(rgb(0x3f3f46))
+            }
+        });
+    }
+    pill
+}
+
+fn collect_session_projects(state: &WorkspaceState) -> HashMap<String, String> {
+    let mut session_projects = HashMap::new();
+    for sess in state
+        .snapshot
+        .sessions
+        .iter()
+        .chain(state.synthetic_sessions.values())
+    {
+        let project = sess.project_name.trim();
+        if !project.is_empty() {
+            session_projects
+                .entry(sess.id.clone())
+                .or_insert_with(|| project.to_string());
+        }
+    }
+    session_projects
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ServerStatusBadgeModel {
@@ -601,13 +733,19 @@ pub struct AgentDeskView {
     server_status: ServerRuntimeStatus,
     keep_awake: Arc<KeepAwakeManager>,
     settings_store: Option<Arc<SettingsStore>>,
+    auto_approve: Arc<AutoApproveManager>,
     access_urls: Vec<AccessEndpoint>,
     keep_awake_enabled: bool,
     keep_awake_pending: bool,
+    auto_approve_pending: bool,
     show_access_urls: bool,
     copied_url: Option<String>,
     composer: Entity<ComposerView>,
+    wizard_input: Entity<ComposerView>,
+    active_wizard_perm_id: Option<String>,
+    synced_wizard_target: Option<(String, usize)>,
     expanded_perm_args: HashSet<String>,
+    _wizard_observe_subscription: Subscription,
     _acp_pump_task: Task<()>,
     _server_ui_pump_task: Option<Task<()>>,
     focus_handle: FocusHandle,
@@ -634,16 +772,18 @@ impl AgentDeskView {
         server_status: ServerRuntimeStatus,
         keep_awake: Arc<KeepAwakeManager>,
         settings_store: Option<Arc<SettingsStore>>,
+        auto_approve: Arc<AutoApproveManager>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
 
-        let state = match load_workspace_snapshot(&paths, now_epoch_ms()) {
+        let mut state = match load_workspace_snapshot(&paths, now_epoch_ms()) {
             Ok(snapshot) => WorkspaceState::new(snapshot),
             Err(err) => WorkspaceState::from_error(format!("Không thể tải workspace: {err}")),
         };
+        state.auto_approve = auto_approve.snapshot();
 
         let view_weak = cx.entity().downgrade();
         let composer = cx.new(|cx| {
@@ -656,6 +796,25 @@ impl AgentDeskView {
                 },
                 cx,
             )
+        });
+
+        let wizard_weak = cx.entity().downgrade();
+        let wizard_input = cx.new(|cx| {
+            let mut input = ComposerView::new(
+                "Nhập câu trả lời khác (tùy chọn)...",
+                move |_prompt, window, cx| {
+                    let _ = wizard_weak.update(cx, |this, cx| {
+                        this.handle_wizard_enter(window, cx);
+                    });
+                },
+                cx,
+            );
+            input.set_allow_empty_submit(true);
+            input.set_clear_on_submit(false);
+            input
+        });
+        let wizard_observe_subscription = cx.observe(&wizard_input, |this, input, cx| {
+            this.handle_wizard_input_changed(&input, cx);
         });
 
         let mut rx = acp_rx;
@@ -714,13 +873,19 @@ impl AgentDeskView {
             server_status,
             keep_awake,
             settings_store,
+            auto_approve,
             access_urls,
             keep_awake_enabled,
             keep_awake_pending: false,
+            auto_approve_pending: false,
             show_access_urls: false,
             copied_url: None,
             composer,
+            wizard_input,
+            active_wizard_perm_id: None,
+            synced_wizard_target: None,
             expanded_perm_args: HashSet::new(),
+            _wizard_observe_subscription: wizard_observe_subscription,
             _acp_pump_task: acp_pump_task,
             _server_ui_pump_task: server_ui_pump_task,
             focus_handle,
@@ -739,6 +904,7 @@ impl AgentDeskView {
         view.sync_inbox_list(true);
         view.sync_chat_list_reset();
         view.sync_composer_state(cx);
+        view.sync_wizard_input_to_active_step(cx);
         view.request_skills_discovery(cx);
         view
     }
@@ -746,6 +912,7 @@ impl AgentDeskView {
     /// Reloads the workspace snapshot from disk, clears per-session turn errors,
     /// invalidates cached Git diffs, refreshes active session messages, rescans skills, and notifies UI.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.flush_wizard_input_to_draft(cx);
         self.state.session_errors.clear();
         self.state.invalidate_all_diffs();
         reload_workspace_state(&self.paths, &mut self.state, now_epoch_ms());
@@ -765,6 +932,7 @@ impl AgentDeskView {
             }
         }
         self.sync_composer_state(cx);
+        self.sync_wizard_input_to_active_step(cx);
         self.request_skills_discovery(cx);
         cx.notify();
     }
@@ -779,9 +947,27 @@ impl AgentDeskView {
                 self.access_urls = urls;
                 cx.notify();
             }
-            ServerUiEvent::AutoApproveChanged(_)
-            | ServerUiEvent::HookPermissionRequested(_)
-            | ServerUiEvent::HookPermissionResolved { .. } => {}
+            ServerUiEvent::AutoApproveChanged(cfg) => {
+                self.state.auto_approve = cfg;
+                cx.notify();
+            }
+            ServerUiEvent::HookPermissionRequested(info) => {
+                let unknown = self.state.apply_hook_permission_requested(info);
+                self.sync_inbox_list(false);
+                self.sync_wizard_input_to_active_step(cx);
+                if unknown {
+                    self.reload(cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            ServerUiEvent::HookPermissionResolved { perm_id, .. } => {
+                self.state.apply_hook_permission_resolved(&perm_id);
+                self.expanded_perm_args.remove(&perm_id);
+                self.sync_inbox_list(false);
+                self.sync_wizard_input_to_active_step(cx);
+                cx.notify();
+            }
         }
     }
 
@@ -840,6 +1026,71 @@ impl AgentDeskView {
                     Err(err) => {
                         view.keep_awake_enabled = view.keep_awake.is_enabled();
                         view.state.load_error = Some(format!("Keep-Awake lỗi: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_auto_approve(
+        &mut self,
+        scope: AutoApproveScope,
+        target: Option<String>,
+        next_enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.auto_approve_pending {
+            return;
+        }
+        self.auto_approve_pending = true;
+        cx.notify();
+
+        let auto_approve = Arc::clone(&self.auto_approve);
+        let store = self.settings_store.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    auto_approve.set_scope_persisted(
+                        scope,
+                        target.as_deref(),
+                        next_enabled,
+                        store.as_deref(),
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.auto_approve_pending = false;
+                match result {
+                    Ok(cfg) => {
+                        view.state.auto_approve = cfg.clone();
+                        if view
+                            .state
+                            .load_error
+                            .as_deref()
+                            .is_some_and(|msg| msg.starts_with(AUTO_APPROVE_ERR_PREFIX))
+                        {
+                            view.state.load_error = None;
+                        }
+                        if let Some(handle) = &view.server_handle {
+                            handle.broadcast_auto_approve(cfg.clone());
+                        }
+                        if next_enabled {
+                            let session_projects = collect_session_projects(&view.state);
+                            if let Some(handle) = &view.server_handle {
+                                let _ = handle.sweep_auto_approve_pending(&cfg, &session_projects);
+                            } else {
+                                let _ =
+                                    view.acp.sweep_auto_approve_pending(&cfg, &session_projects);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        view.state.auto_approve = view.auto_approve.snapshot();
+                        view.state.load_error = Some(format!("{AUTO_APPROVE_ERR_PREFIX} {err}"));
                     }
                 }
                 cx.notify();
@@ -1169,7 +1420,8 @@ impl AgentDeskView {
                 self.expanded_perm_args.remove(perm_id);
             }
             AcpEvent::ProcessExited { .. } => {
-                self.expanded_perm_args.clear();
+                self.expanded_perm_args
+                    .retain(|id| id.starts_with(HOOK_PERM_ID_PREFIX));
             }
             _ => {}
         }
@@ -1356,6 +1608,7 @@ impl AgentDeskView {
             .retain(|id| self.state.pending_permissions.contains_key(id));
 
         self.sync_composer_state(cx);
+        self.sync_wizard_input_to_active_step(cx);
         cx.notify();
     }
 
@@ -1370,10 +1623,12 @@ impl AgentDeskView {
             window.focus(&focus_handle);
             return;
         }
+        self.flush_wizard_input_to_draft(cx);
         match self.state.begin_new_session_draft() {
             Ok(()) => {
                 self.state.load_error = None;
                 self.sync_composer_state(cx);
+                self.sync_wizard_input_to_active_step(cx);
                 let focus_handle = self.composer.read(cx).focus_handle().clone();
                 window.focus(&focus_handle);
             }
@@ -1389,6 +1644,7 @@ impl AgentDeskView {
         self.ensure_active_session_messages();
         self.sync_chat_list_reset();
         self.sync_composer_state(cx);
+        self.sync_wizard_input_to_active_step(cx);
         cx.notify();
     }
 
@@ -1649,7 +1905,257 @@ impl AgentDeskView {
         }
     }
 
+    fn active_wizard_step_index(&self, perm_id: &str) -> Option<usize> {
+        let total = self
+            .state
+            .pending_permissions_for_active()
+            .into_iter()
+            .find(|perm| perm.id == perm_id && !perm.questions.is_empty())
+            .map(|perm| perm.questions.len())?;
+        let step = self
+            .state
+            .question_drafts
+            .get(perm_id)
+            .map_or(0, |draft| draft.step_index)
+            .min(total.saturating_sub(1));
+        Some(step)
+    }
+
+    fn sync_active_wizard_text(&mut self, text: String) -> bool {
+        let Some(perm_id) = self.active_wizard_perm_id.clone() else {
+            return false;
+        };
+        let Some(step_index) = self.active_wizard_step_index(&perm_id) else {
+            return false;
+        };
+        let existing = self
+            .state
+            .question_drafts
+            .get(&perm_id)
+            .and_then(|draft| draft.custom_texts.get(&step_index))
+            .map(String::as_str)
+            .unwrap_or("");
+        if existing == text {
+            return false;
+        }
+        self.state
+            .set_question_custom_text(&perm_id, step_index, text);
+        true
+    }
+
+    fn handle_wizard_input_changed(
+        &mut self,
+        input: &Entity<ComposerView>,
+        cx: &mut Context<Self>,
+    ) {
+        let text = input.read(cx).content().to_string();
+        if self.sync_active_wizard_text(text) {
+            cx.notify();
+        }
+    }
+
+    fn flush_wizard_input_to_draft(&mut self, cx: &Context<Self>) {
+        let text = self.wizard_input.read(cx).content().to_string();
+        let _ = self.sync_active_wizard_text(text);
+    }
+
+    fn sync_wizard_input_to_active_step(&mut self, cx: &mut Context<Self>) {
+        if let Some((synced_id, _)) = &self.synced_wizard_target
+            && !self.state.pending_permissions.contains_key(synced_id)
+        {
+            self.synced_wizard_target = None;
+        }
+
+        let question_perms: Vec<(String, usize)> = self
+            .state
+            .pending_permissions_for_active()
+            .into_iter()
+            .filter(|perm| !perm.questions.is_empty())
+            .map(|perm| (perm.id.clone(), perm.questions.len()))
+            .collect();
+
+        let selected = self
+            .active_wizard_perm_id
+            .as_deref()
+            .and_then(|id| question_perms.iter().find(|(pid, _)| pid == id))
+            .or_else(|| question_perms.first())
+            .cloned();
+
+        let desired_target = selected.map(|(perm_id, total)| {
+            let max_step = total.saturating_sub(1);
+            if let Some(draft) = self.state.question_drafts.get_mut(&perm_id)
+                && draft.step_index > max_step
+            {
+                draft.step_index = max_step;
+            }
+            let step_index = self
+                .state
+                .question_drafts
+                .get(&perm_id)
+                .map_or(0, |draft| draft.step_index)
+                .min(max_step);
+            (perm_id, step_index)
+        });
+
+        self.active_wizard_perm_id = desired_target.as_ref().map(|(id, _)| id.clone());
+        if self.synced_wizard_target == desired_target {
+            return;
+        }
+        self.synced_wizard_target = desired_target.clone();
+
+        let target_text = match desired_target {
+            Some((perm_id, step_index)) => self
+                .state
+                .question_drafts
+                .get(&perm_id)
+                .and_then(|draft| draft.custom_texts.get(&step_index))
+                .cloned()
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+
+        if self.wizard_input.read(cx).content() != target_text {
+            self.wizard_input.update(cx, |input, cx| {
+                input.restore_text(target_text, cx);
+            });
+        }
+    }
+
+    fn handle_select_wizard_card(
+        &mut self,
+        perm_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_wizard_input_to_draft(cx);
+        self.active_wizard_perm_id = Some(perm_id);
+        self.sync_wizard_input_to_active_step(cx);
+        let focus_handle = self.wizard_input.read(cx).focus_handle().clone();
+        window.focus(&focus_handle);
+        cx.notify();
+    }
+
+    fn handle_toggle_question_option(
+        &mut self,
+        perm_id: &str,
+        step_index: usize,
+        option: &str,
+        is_multi_select: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_wizard_input_to_draft(cx);
+        self.state
+            .toggle_question_option(perm_id, step_index, option, is_multi_select);
+        if self.active_wizard_perm_id.as_deref() != Some(perm_id) {
+            self.active_wizard_perm_id = Some(perm_id.to_string());
+            self.sync_wizard_input_to_active_step(cx);
+        }
+        cx.notify();
+    }
+
+    fn handle_step_question(
+        &mut self,
+        perm_id: &str,
+        delta: isize,
+        total_steps: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_wizard_input_to_draft(cx);
+        self.state.step_question(perm_id, delta, total_steps);
+        self.active_wizard_perm_id = Some(perm_id.to_string());
+        self.sync_wizard_input_to_active_step(cx);
+        cx.notify();
+    }
+
+    fn handle_wizard_enter(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_wizard_input_to_draft(cx);
+        let Some(perm_id) = self.active_wizard_perm_id.clone() else {
+            return;
+        };
+        let Some(total) = self
+            .state
+            .pending_permissions_for_active()
+            .into_iter()
+            .find(|perm| perm.id == perm_id && !perm.questions.is_empty())
+            .map(|perm| perm.questions.len())
+        else {
+            return;
+        };
+        let step_index = self
+            .state
+            .question_drafts
+            .get(&perm_id)
+            .map_or(0, |draft| draft.step_index)
+            .min(total.saturating_sub(1));
+        if !self.state.is_question_step_answered(&perm_id, step_index) {
+            return;
+        }
+        if step_index.saturating_add(1) < total {
+            self.handle_step_question(&perm_id, 1, total, cx);
+        } else {
+            self.handle_submit_question_answers(&perm_id, cx);
+        }
+    }
+
+    fn send_hook_permission_decision(
+        &mut self,
+        perm_id: &str,
+        allow: bool,
+        reason: Option<String>,
+        answers: Option<Vec<AskQuestionAnswer>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = &self.server_handle else {
+            self.state.load_error =
+                Some("Server nội bộ chưa sẵn sàng để phản hồi hook.".to_string());
+            cx.notify();
+            return;
+        };
+        match handle.decide_hook_permission(perm_id, allow, reason, answers) {
+            Ok(()) => {
+                self.state.apply_hook_permission_resolved(perm_id);
+                self.expanded_perm_args.remove(perm_id);
+                self.sync_inbox_list(false);
+                self.sync_wizard_input_to_active_step(cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.state.load_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_submit_question_answers(&mut self, perm_id: &str, cx: &mut Context<Self>) {
+        self.flush_wizard_input_to_draft(cx);
+        let Some(questions) = self
+            .state
+            .pending_permissions
+            .get(perm_id)
+            .map(|perm| perm.questions.clone())
+        else {
+            return;
+        };
+        let (answers, summary) = self.state.build_question_submission(perm_id, &questions);
+
+        if perm_id.starts_with(HOOK_PERM_ID_PREFIX) {
+            let reason = (!summary.trim().is_empty()).then_some(summary);
+            self.send_hook_permission_decision(perm_id, true, reason, Some(answers), cx);
+            return;
+        }
+
+        if let Err(err) = self.acp.decide_permission(perm_id, true) {
+            self.state.load_error = Some(err.to_string());
+            cx.notify();
+        }
+    }
+
     fn handle_permission_decision(&mut self, perm_id: &str, allow: bool, cx: &mut Context<Self>) {
+        if perm_id.starts_with(HOOK_PERM_ID_PREFIX) {
+            self.send_hook_permission_decision(perm_id, allow, None, None, cx);
+            return;
+        }
+
         if let Err(err) = self.acp.decide_permission(perm_id, allow) {
             self.state.load_error = Some(err.to_string());
             cx.notify();
@@ -1707,6 +2213,7 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut WorkspaceState),
     ) {
+        self.flush_wizard_input_to_draft(cx);
         let prev_session_id = self.state.selected_session_id.clone();
         let was_draft = self.state.new_session_draft.is_some();
         update(&mut self.state);
@@ -1729,6 +2236,7 @@ impl AgentDeskView {
             }
         }
         self.sync_composer_state(cx);
+        self.sync_wizard_input_to_active_step(cx);
         cx.notify();
     }
 
@@ -2049,13 +2557,34 @@ impl AgentDeskView {
                 }));
         }
 
+        let global_auto_enabled = self.state.auto_approve.global;
+        let auto_approve_label = if self.auto_approve_pending {
+            "Đang đổi..."
+        } else {
+            global_auto_approve_label(global_auto_enabled)
+        };
+        let auto_approve_btn = auto_approve_pill_base(
+            "sidebar-auto-approve-toggle",
+            auto_approve_label,
+            self.auto_approve_pending,
+            global_auto_enabled,
+            false,
+        )
+        .when(!self.auto_approve_pending, |pill| {
+            pill.on_click(cx.listener(move |this, _event, _window, cx| {
+                this.toggle_auto_approve(AutoApproveScope::Global, None, !global_auto_enabled, cx);
+            }))
+        });
+
         let mut row2 = div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(6.0))
-            .child(keep_awake_btn);
+            .child(keep_awake_btn)
+            .child(auto_approve_btn);
 
         if model.has_multiple_urls {
             let toggle_text = if self.show_access_urls {
@@ -2315,6 +2844,68 @@ impl AgentDeskView {
             .child(left_controls)
             .child(right_controls);
 
+        let project_subbar = self
+            .state
+            .selected_project
+            .as_deref()
+            .map(str::trim)
+            .filter(|proj| !proj.is_empty())
+            .map(|proj| {
+                let proj_key = normalize_project_key(proj);
+                let proj_enabled = self
+                    .state
+                    .auto_approve
+                    .projects
+                    .iter()
+                    .any(|(k, &v)| v && normalize_project_key(k) == proj_key);
+                let label = if self.auto_approve_pending {
+                    "Đang đổi...".to_string()
+                } else {
+                    project_auto_approve_label(proj, proj_enabled)
+                };
+                let target_proj = proj.to_string();
+                let pill = auto_approve_pill_base(
+                    "inbox-project-auto-approve-toggle",
+                    label,
+                    self.auto_approve_pending,
+                    proj_enabled,
+                    false,
+                )
+                .when(!self.auto_approve_pending, |pill| {
+                    pill.on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.toggle_auto_approve(
+                            AutoApproveScope::Project,
+                            Some(target_proj.clone()),
+                            !proj_enabled,
+                            cx,
+                        );
+                    }))
+                });
+
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .border_b_1()
+                    .border_color(rgb(0x27272a))
+                    .bg(rgb(0x141417))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(0xa1a1aa))
+                            .child(format!("Dự án: {proj}")),
+                    )
+                    .child(pill)
+            });
+
         let body: AnyElement = if self.inbox_rows.is_empty() {
             let hint = if self.state.has_active_filters() {
                 "Không có phiên nào khớp bộ lọc hiện tại."
@@ -2382,7 +2973,7 @@ impl AgentDeskView {
             .into_any_element()
         };
 
-        div()
+        let mut inbox_col = div()
             .w(px(320.0))
             .h_full()
             .flex_shrink_0()
@@ -2391,8 +2982,11 @@ impl AgentDeskView {
             .border_color(rgb(0x27272a))
             .flex()
             .flex_col()
-            .child(header)
-            .child(body)
+            .child(header);
+        if let Some(subbar) = project_subbar {
+            inbox_col = inbox_col.child(subbar);
+        }
+        inbox_col.child(body)
     }
 
     fn render_session_card(
@@ -2884,6 +3478,43 @@ impl AgentDeskView {
                             .text_color(rgb(0xd4d4d8))
                             .child(lifecycle_label(sess.lifecycle_state)),
                     );
+
+                let session_direct = self
+                    .state
+                    .auto_approve
+                    .sessions
+                    .iter()
+                    .any(|(k, &v)| v && k.trim() == sess.id.trim());
+                let session_project =
+                    (!sess.project_name.trim().is_empty()).then_some(sess.project_name.as_str());
+                let auto_source = self
+                    .state
+                    .effective_auto_approve_source(&sess.id, session_project);
+                let inherited_on = !session_direct && auto_source.is_some();
+                let aa_label = if self.auto_approve_pending {
+                    "Đang đổi..."
+                } else {
+                    session_auto_approve_badge(session_direct, auto_source)
+                };
+                let toggle_session_id = sess.id.clone();
+                let session_aa_pill = auto_approve_pill_base(
+                    "chat-session-auto-approve-toggle",
+                    aa_label,
+                    self.auto_approve_pending,
+                    session_direct,
+                    inherited_on,
+                )
+                .when(!self.auto_approve_pending, |pill| {
+                    pill.on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.toggle_auto_approve(
+                            AutoApproveScope::Session,
+                            Some(toggle_session_id.clone()),
+                            !session_direct,
+                            cx,
+                        );
+                    }))
+                });
+                header_right = header_right.child(session_aa_pill);
 
                 if self.state.chat_view_mode == ChatViewMode::Chat {
                     let thinking_label = if self.state.show_all_thinking {
@@ -4017,6 +4648,7 @@ impl AgentDeskView {
             return None;
         }
 
+        let has_wizard = perms.iter().any(|perm| !perm.questions.is_empty());
         let mut cards = div().w_full().flex().flex_col().gap(px(8.0));
         for perm in perms {
             cards = cards.child(self.render_permission_card(perm, now_ms, cx));
@@ -4027,7 +4659,7 @@ impl AgentDeskView {
                 .id("pending-perms-scroll")
                 .w_full()
                 .flex_shrink_0()
-                .max_h(px(280.0))
+                .max_h(px(if has_wizard { 360.0 } else { 280.0 }))
                 .overflow_y_scroll()
                 .overflow_x_hidden()
                 .px(px(16.0))
@@ -4046,6 +4678,10 @@ impl AgentDeskView {
         now_ms: i64,
         cx: &mut Context<Self>,
     ) -> Div {
+        if !perm.questions.is_empty() {
+            return self.render_question_wizard_card(perm, now_ms, cx);
+        }
+
         let perm_id = perm.id.clone();
         let expanded = self.expanded_perm_args.contains(&perm_id);
         let rel_time = format_relative_time(perm.created_at_ms, now_ms);
@@ -4210,6 +4846,323 @@ impl AgentDeskView {
                     .child("Từ chối"),
             );
 
+        card.child(actions)
+    }
+
+    fn render_question_wizard_card(
+        &self,
+        perm: &PendingPermissionInfo,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let perm_id = perm.id.clone();
+        let total = perm.questions.len();
+        let draft = self.state.question_drafts.get(&perm_id);
+        let step_index = draft
+            .map_or(0, |d| d.step_index)
+            .min(total.saturating_sub(1));
+        let current_q = &perm.questions[step_index];
+        let selected_options = draft.and_then(|d| d.selected_options.get(&step_index));
+        let is_last = step_index.saturating_add(1) >= total;
+        let can_proceed = self.state.is_question_step_answered(&perm_id, step_index);
+        let is_active_wizard = self.active_wizard_perm_id.as_deref() == Some(perm_id.as_str());
+        let rel_time = format_relative_time(perm.created_at_ms, now_ms);
+
+        let mut left_header = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0xf59e0b, 0x66))
+                    .bg(rgb_alpha(0xf59e0b, 0x26))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xf59e0b))
+                    .child(format!("Hỏi đáp · {}/{}", step_index + 1, total)),
+            );
+
+        if current_q.is_multi_select {
+            left_header = left_header.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x3b82f6, 0x66))
+                    .bg(rgb_alpha(0x3b82f6, 0x22))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0x93c5fd))
+                    .child("Chọn nhiều"),
+            );
+        }
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(left_header)
+            .when(!rel_time.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(rgb(0xa1a1aa))
+                        .child(rel_time),
+                )
+            });
+
+        let mut card = div()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(rgb_alpha(0xf59e0b, 0x88))
+            .bg(rgb(0x1c160b))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(header)
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xf4f4f5))
+                    .child(current_q.question.clone()),
+            );
+
+        if !current_q.options.is_empty() {
+            let mut opts_box = div().w_full().flex().flex_col().gap(px(4.0));
+            for (opt_idx, opt) in current_q.options.iter().enumerate() {
+                let is_selected =
+                    selected_options.is_some_and(|opts| opts.iter().any(|item| item == opt));
+                let (recommended, label) = split_recommended_option(opt);
+                let opt_perm_id = perm_id.clone();
+                let opt_val = opt.clone();
+                let is_multi_select = current_q.is_multi_select;
+
+                let mut marker = div()
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .when(!is_multi_select, |el| el.rounded_full())
+                    .when(is_multi_select, |el| el.rounded(px(4.0)));
+                if is_selected {
+                    marker = marker
+                        .border_color(rgb(0x3b82f6))
+                        .bg(rgb(0x2563eb))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xffffff))
+                        .child("✓");
+                } else {
+                    marker = marker.border_color(rgb(0x52525b)).bg(rgb(0x18181b));
+                }
+
+                let mut row = div()
+                    .id(SharedString::from(format!(
+                        "wizard-opt-{perm_id}-{step_index}-{opt_idx}"
+                    )))
+                    .w_full()
+                    .min_w(px(0.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if is_selected {
+                        rgb_alpha(0x3b82f6, 0x80)
+                    } else {
+                        rgb(0x27272a)
+                    })
+                    .bg(if is_selected {
+                        rgb_alpha(0x2563eb, 0x26)
+                    } else {
+                        rgb(0x18181b)
+                    })
+                    .hover(move |style| {
+                        style.bg(if is_selected {
+                            rgb_alpha(0x2563eb, 0x36)
+                        } else {
+                            rgb(0x27272a)
+                        })
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_toggle_question_option(
+                            &opt_perm_id,
+                            step_index,
+                            &opt_val,
+                            is_multi_select,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(marker)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_xs()
+                                    .text_color(if is_selected {
+                                        rgb(0xffffff)
+                                    } else {
+                                        rgb(0xe4e4e7)
+                                    })
+                                    .child(label),
+                            ),
+                    );
+
+                if recommended {
+                    row = row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(999.0))
+                            .border_1()
+                            .border_color(rgb_alpha(0x22c55e, 0x66))
+                            .bg(rgb_alpha(0x22c55e, 0x22))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0x4ade80))
+                            .child("Đề xuất"),
+                    );
+                }
+
+                opts_box = opts_box.child(row);
+            }
+            card = card.child(opts_box);
+        }
+
+        if is_active_wizard {
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .child(self.wizard_input.clone()),
+            );
+        } else {
+            let activate_id = perm_id.clone();
+            card = card.child(
+                div().flex().child(
+                    div()
+                        .id(SharedString::from(format!("wizard-activate-{perm_id}")))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(rgb(0x3f3f46))
+                        .bg(rgb(0x18181b))
+                        .hover(|style| style.bg(rgb(0x27272a)))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgb(0xd4d4d8))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.handle_select_wizard_card(activate_id.clone(), window, cx);
+                        }))
+                        .child("Chọn để trả lời thẻ này"),
+                ),
+            );
+        }
+
+        let mut actions = div().flex().items_center().gap(px(8.0));
+        if step_index > 0 {
+            let back_id = perm_id.clone();
+            actions = actions.child(
+                div()
+                    .id(SharedString::from(format!("wizard-back-{perm_id}")))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x27272a))
+                    .hover(|style| style.bg(rgb(0x3f3f46)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xe4e4e7))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_step_question(&back_id, -1, total, cx);
+                    }))
+                    .child("Quay lại"),
+            );
+        }
+
+        let primary_label = if is_last {
+            "Gửi câu trả lời"
+        } else {
+            "Tiếp theo"
+        };
+        let mut primary_btn = div()
+            .id(SharedString::from(format!("wizard-next-{perm_id}")))
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(primary_label);
+        if can_proceed {
+            let next_id = perm_id.clone();
+            primary_btn = primary_btn
+                .bg(rgb(0x2563eb))
+                .hover(|style| style.bg(rgb(0x1d4ed8)))
+                .cursor_pointer()
+                .text_color(rgb(0xffffff))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    if is_last {
+                        this.handle_submit_question_answers(&next_id, cx);
+                    } else {
+                        this.handle_step_question(&next_id, 1, total, cx);
+                    }
+                }));
+        } else {
+            primary_btn = primary_btn.bg(rgb(0x27272a)).text_color(rgb(0x71717a));
+        }
+
+        let skip_id = perm_id.clone();
+        let skip_btn = div()
+            .id(SharedString::from(format!("wizard-skip-{perm_id}")))
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .bg(rgb(0xdc2626))
+            .hover(|style| style.bg(rgb(0xb91c1c)))
+            .cursor_pointer()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(0xffffff))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.handle_permission_decision(&skip_id, false, cx);
+            }))
+            .child("Bỏ qua");
+
+        actions = actions.child(primary_btn).child(skip_btn);
         card.child(actions)
     }
 
@@ -6306,5 +7259,48 @@ mod tests {
         assert_eq!(blank_failed.primary_url, None);
         assert_eq!(blank_failed.badge_text, "Lỗi");
         assert_eq!(blank_failed.keep_awake_label, "Giữ thức: Tắt");
+    }
+
+    #[test]
+    fn auto_approve_label_helpers_format_all_scopes_and_inherited_badges() {
+        use agent_desk_core::auto_approve::AutoApproveScope;
+
+        assert_eq!(global_auto_approve_label(true), "Tự duyệt: Bật");
+        assert_eq!(global_auto_approve_label(false), "Tự duyệt: Tắt");
+
+        assert_eq!(
+            project_auto_approve_label("agent-desk", true),
+            "Tự duyệt agent-desk: Bật"
+        );
+        assert_eq!(
+            project_auto_approve_label("agent-desk", false),
+            "Tự duyệt agent-desk: Tắt"
+        );
+        assert_eq!(
+            project_auto_approve_label("   ", true),
+            "Tự duyệt dự án: Bật"
+        );
+        let long_vn = "Dự án rất dài tiếng Việt có dấu ă â đ ê ô ơ ư";
+        let compact = project_auto_approve_label(long_vn, true);
+        assert!(compact.starts_with("Tự duyệt "));
+        assert!(compact.ends_with("…: Bật"));
+
+        assert_eq!(
+            session_auto_approve_badge(true, Some(AutoApproveScope::Session)),
+            "Tự duyệt: Bật"
+        );
+        assert_eq!(
+            session_auto_approve_badge(true, Some(AutoApproveScope::Global)),
+            "Tự duyệt: Bật"
+        );
+        assert_eq!(
+            session_auto_approve_badge(false, Some(AutoApproveScope::Global)),
+            "Tự duyệt · Toàn cục"
+        );
+        assert_eq!(
+            session_auto_approve_badge(false, Some(AutoApproveScope::Project)),
+            "Tự duyệt · Dự án"
+        );
+        assert_eq!(session_auto_approve_badge(false, None), "Tự duyệt: Tắt");
     }
 }
