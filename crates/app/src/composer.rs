@@ -133,7 +133,9 @@ impl ComposerState {
     }
 
     pub fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
-        str_range_from_utf16(&self.content, range)
+        let start = self.offset_from_utf16(range.start);
+        let end = self.offset_from_utf16(range.end);
+        if start <= end { start..end } else { end..start }
     }
 
     pub fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
