@@ -1,0 +1,614 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ApiError,
+  connectWebSocket,
+  getHealth,
+  getState,
+  logoutAuth,
+  verifyAuth,
+} from "./api";
+import { NewSessionSheet } from "./components/NewSessionSheet";
+import { PinGate } from "./components/PinGate";
+import { SessionDetail } from "./components/SessionDetail";
+import { SessionInbox } from "./components/SessionInbox";
+import { SettingsSheet } from "./components/SettingsSheet";
+import type {
+  AccessEndpoint,
+  AcpEvent,
+  AgentModelInfo,
+  AppInfo,
+  PendingPermissionInfo,
+  Project,
+  ServerStreamingTurn,
+  Session,
+  WsConnectionStatus,
+  WsServerMessage,
+} from "./types";
+
+const DEFAULT_APP_INFO: AppInfo = {
+  name: "Agent Desk",
+  version: "0.1.0",
+  defaultDataDirName: ".agent-manager",
+};
+
+function parseSessionIdFromHash(hash: string): string | null {
+  const cleaned = hash.replace(/^#/, "");
+  const match = /^\/session\/([^/?#]+)/.exec(cleaned);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+function navigateToHash(hash: string) {
+  if (window.location.hash !== hash) {
+    window.location.hash = hash;
+  }
+}
+
+function turnsArrayToMap(
+  turns: ServerStreamingTurn[]
+): Record<string, ServerStreamingTurn> {
+  const map: Record<string, ServerStreamingTurn> = {};
+  for (const turn of turns) {
+    map[turn.sessionId] = turn;
+  }
+  return map;
+}
+
+function titleFromPrompt(prompt: string): string {
+  const line = prompt.trim().split("\n")[0]?.trim() ?? "";
+  if (line.length <= 60) return line || "Phiên mới";
+  return `${line.slice(0, 57)}...`;
+}
+
+export function App() {
+  const [booting, setBooting] = useState(true);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const [appInfo, setAppInfo] = useState<AppInfo>(DEFAULT_APP_INFO);
+  const [wsStatus, setWsStatus] = useState<WsConnectionStatus>("disconnected");
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [pendingPermissions, setPendingPermissions] = useState<
+    PendingPermissionInfo[]
+  >([]);
+  const [streamingTurns, setStreamingTurns] = useState<
+    Record<string, ServerStreamingTurn>
+  >({});
+  const [availableModels, setAvailableModels] = useState<AgentModelInfo[]>([]);
+  const [defaultModelId, setDefaultModelId] = useState<string | null>(null);
+  const [sessionErrors, setSessionErrors] = useState<Record<string, string>>(
+    {}
+  );
+  const [keepAwake, setKeepAwake] = useState(false);
+  const [accessUrls, setAccessUrls] = useState<AccessEndpoint[]>([]);
+
+  const [loadingState, setLoadingState] = useState(false);
+  const [globalError, setGlobalError] = useState<string | null>(null);
+
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(() =>
+    parseSessionIdFromHash(window.location.hash)
+  );
+  const [sessionRefreshMap, setSessionRefreshMap] = useState<
+    Record<string, number>
+  >({});
+
+  const [newSessionOpen, setNewSessionOpen] = useState(false);
+  const [pendingCreateError, setPendingCreateError] = useState<string | null>(
+    null
+  );
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const awaitingNewSessionRef = useRef(false);
+
+  const loadState = useCallback(async () => {
+    setLoadingState(true);
+    try {
+      const state = await getState();
+      setAppInfo(state.app);
+      setSessions(state.sessions);
+      setProjects(state.projects);
+      setPendingPermissions(state.pendingPermissions);
+      setStreamingTurns(turnsArrayToMap(state.streamingTurns));
+      setAvailableModels(state.availableModels);
+      setDefaultModelId(state.defaultModelId);
+      setSessionErrors(state.sessionErrors);
+      setKeepAwake(Boolean(state.keepAwake));
+      setAccessUrls(state.accessUrls ?? []);
+      setAuthenticated(true);
+      setGlobalError(null);
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthRequired(true);
+        setAuthenticated(false);
+        return false;
+      }
+      setGlobalError(
+        err instanceof Error ? err.message : "Không thể tải dữ liệu máy chủ."
+      );
+      return false;
+    } finally {
+      setLoadingState(false);
+    }
+  }, []);
+
+  // Boot: handle ?token= auto-verify + strip from URL, check health, load initial state
+  useEffect(() => {
+    let cancelled = false;
+
+    const boot = async () => {
+      try {
+        const currentUrl = new URL(window.location.href);
+        const queryToken = currentUrl.searchParams.get("token");
+        if (queryToken !== null) {
+          currentUrl.searchParams.delete("token");
+          const cleaned =
+            currentUrl.pathname +
+            (currentUrl.searchParams.toString()
+              ? `?${currentUrl.searchParams.toString()}`
+              : "") +
+            currentUrl.hash;
+          window.history.replaceState(null, "", cleaned);
+
+          const trimmed = queryToken.trim();
+          if (trimmed.length > 0) {
+            try {
+              await verifyAuth(trimmed);
+            } catch (err) {
+              if (!cancelled) {
+                setAuthError(
+                  err instanceof ApiError && err.status === 401
+                    ? "Liên kết chứa mã PIN không hợp lệ."
+                    : "Không thể xác thực bằng liên kết."
+                );
+              }
+            }
+          }
+        }
+
+        const health = await getHealth();
+        if (cancelled) return;
+        setAppInfo(health.app);
+        setAuthRequired(health.authRequired);
+
+        await loadState();
+      } catch (err) {
+        if (!cancelled) {
+          setGlobalError(
+            err instanceof Error
+              ? err.message
+              : "Không thể kết nối máy chủ Agent Desk."
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setBooting(false);
+        }
+      }
+    };
+
+    void boot();
+    return () => {
+      cancelled = true;
+    };
+  }, [loadState]);
+
+  // Hash navigation + SW notificationclick listener
+  useEffect(() => {
+    const onHashChange = () => {
+      setActiveSessionId(parseSessionIdFromHash(window.location.hash));
+    };
+    window.addEventListener("hashchange", onHashChange);
+
+    const onSwMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; url?: string } | null;
+      if (!data || data.type !== "NAVIGATE_HASH" || !data.url) return;
+      try {
+        const parsed = new URL(data.url, window.location.origin);
+        if (parsed.hash) {
+          navigateToHash(parsed.hash);
+          setActiveSessionId(parseSessionIdFromHash(parsed.hash));
+        }
+      } catch {
+        // Ignore invalid navigation payload.
+      }
+    };
+
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.addEventListener("message", onSwMessage);
+    }
+
+    return () => {
+      window.removeEventListener("hashchange", onHashChange);
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.removeEventListener("message", onSwMessage);
+      }
+    };
+  }, []);
+
+  const applyAcpEvent = useCallback(
+    (event: AcpEvent) => {
+      const now = Date.now();
+      switch (event.kind) {
+        case "sessionCreated": {
+          const { sessionId, workspacePath, projectName, prompt } = event.data;
+          const resolvedProject =
+            projectName.trim() ||
+            workspacePath.split("/").filter(Boolean).pop() ||
+            "Workspace";
+
+          const synthetic: Session = {
+            id: sessionId,
+            nodeId: "",
+            agentType: "antigravity",
+            workspacePath,
+            projectName: resolvedProject,
+            title: titleFromPrompt(prompt),
+            status: "running",
+            summary: "",
+            activity: "",
+            parentSessionId: "",
+            labelIds: [],
+            groupId: "",
+            pinnedAt: null,
+            lifecycleState: "active",
+            model: "",
+            isMultiAgent: false,
+            lastCompletedAt: null,
+            updatedAt: now,
+          };
+
+          setSessions((prev) => {
+            const exists = prev.some((s) => s.id === sessionId);
+            if (exists) {
+              return prev.map((s) =>
+                s.id === sessionId
+                  ? { ...s, status: "running", updatedAt: now }
+                  : s
+              );
+            }
+            return [synthetic, ...prev];
+          });
+
+          setStreamingTurns((prev) => ({
+            ...prev,
+            [sessionId]: {
+              sessionId,
+              userPrompt: prompt,
+              assistantText: "",
+              thoughtText: "",
+              startedAt: now,
+            },
+          }));
+
+          setSessionErrors((prev) => {
+            if (!(sessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[sessionId];
+            return next;
+          });
+
+          if (awaitingNewSessionRef.current) {
+            awaitingNewSessionRef.current = false;
+            setNewSessionOpen(false);
+            setPendingCreateError(null);
+            navigateToHash(`#/session/${encodeURIComponent(sessionId)}`);
+            setActiveSessionId(sessionId);
+          }
+          break;
+        }
+
+        case "sessionCreateFailed": {
+          awaitingNewSessionRef.current = false;
+          setPendingCreateError(event.data.error);
+          break;
+        }
+
+        case "turnStarted": {
+          const { sessionId, prompt } = event.data;
+          setStreamingTurns((prev) => ({
+            ...prev,
+            [sessionId]: {
+              sessionId,
+              userPrompt: prompt,
+              assistantText: "",
+              thoughtText: "",
+              startedAt: now,
+            },
+          }));
+          setSessionErrors((prev) => {
+            if (!(sessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[sessionId];
+            return next;
+          });
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === sessionId
+                ? { ...s, status: "running", updatedAt: now }
+                : s
+            )
+          );
+          break;
+        }
+
+        case "update": {
+          const { sessionId, kind, text } = event.data;
+          if (kind === "agentMessageChunk" || kind === "agentThoughtChunk") {
+            setStreamingTurns((prev) => {
+              const existing = prev[sessionId] ?? {
+                sessionId,
+                userPrompt: "",
+                assistantText: "",
+                thoughtText: "",
+                startedAt: now,
+              };
+              const updated: ServerStreamingTurn =
+                kind === "agentMessageChunk"
+                  ? {
+                      ...existing,
+                      assistantText: existing.assistantText + text,
+                    }
+                  : {
+                      ...existing,
+                      thoughtText: existing.thoughtText + text,
+                    };
+              return { ...prev, [sessionId]: updated };
+            });
+          }
+          break;
+        }
+
+        case "permissionRequested": {
+          const perm = event.data;
+          setPendingPermissions((prev) => {
+            const filtered = prev.filter((p) => p.id !== perm.id);
+            return [...filtered, perm];
+          });
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === perm.sessionId
+                ? { ...s, status: "waiting_permission", updatedAt: now }
+                : s
+            )
+          );
+          break;
+        }
+
+        case "permissionResolved": {
+          const { permId } = event.data;
+          setPendingPermissions((prev) => prev.filter((p) => p.id !== permId));
+          break;
+        }
+
+        case "turnCompleted": {
+          const { sessionId, error } = event.data;
+          setStreamingTurns((prev) => {
+            if (!(sessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[sessionId];
+            return next;
+          });
+          setPendingPermissions((prev) =>
+            prev.filter((p) => p.sessionId !== sessionId)
+          );
+          if (error) {
+            setSessionErrors((prev) => ({ ...prev, [sessionId]: error }));
+          }
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === sessionId
+                ? { ...s, status: error ? "error" : "idle", updatedAt: now }
+                : s
+            )
+          );
+          setSessionRefreshMap((prev) => ({
+            ...prev,
+            [sessionId]: (prev[sessionId] ?? 0) + 1,
+          }));
+          void loadState();
+          break;
+        }
+
+        case "modelsDiscovered": {
+          const { models, currentModelId } = event.data;
+          if (models.length > 0) {
+            setAvailableModels(models);
+          }
+          if (currentModelId && currentModelId.trim()) {
+            setDefaultModelId(currentModelId.trim());
+          }
+          break;
+        }
+
+        case "processExited": {
+          setStreamingTurns({});
+          setPendingPermissions([]);
+          if (event.data.reason) {
+            setGlobalError(`Tiến trình ACP đã thoát: ${event.data.reason}`);
+          }
+          void loadState();
+          break;
+        }
+      }
+    },
+    [loadState]
+  );
+
+  // Live WebSocket connection when authenticated
+  useEffect(() => {
+    if (!authenticated) {
+      setWsStatus("disconnected");
+      return;
+    }
+
+    const conn = connectWebSocket({
+      onStatusChange: setWsStatus,
+      onMessage: (msg: WsServerMessage) => {
+        switch (msg.type) {
+          case "hello":
+            setAppInfo(msg.app);
+            setPendingPermissions(msg.pendingPermissions);
+            setStreamingTurns(turnsArrayToMap(msg.streamingTurns));
+            setAvailableModels(msg.availableModels);
+            setDefaultModelId(msg.defaultModelId);
+            setSessionErrors(msg.sessionErrors);
+            if (typeof msg.keepAwake === "boolean") {
+              setKeepAwake(msg.keepAwake);
+            }
+            break;
+          case "acpEvent":
+            applyAcpEvent(msg.event);
+            break;
+          case "keepAwakeChanged":
+            setKeepAwake(msg.keepAwake);
+            break;
+          case "resync":
+            void loadState();
+            break;
+        }
+      },
+    });
+
+    return () => {
+      conn.close();
+    };
+  }, [authenticated, applyAcpEvent, loadState]);
+
+  const activeSession = useMemo(() => {
+    if (!activeSessionId) return null;
+    return sessions.find((s) => s.id === activeSessionId) ?? null;
+  }, [sessions, activeSessionId]);
+
+  const activeSessionPermissions = useMemo(() => {
+    if (!activeSessionId) return [];
+    return pendingPermissions.filter((p) => p.sessionId === activeSessionId);
+  }, [pendingPermissions, activeSessionId]);
+
+  const handleSelectSession = (sessionId: string) => {
+    navigateToHash(`#/session/${encodeURIComponent(sessionId)}`);
+    setActiveSessionId(sessionId);
+  };
+
+  const handleBackToInbox = () => {
+    navigateToHash("#/");
+    setActiveSessionId(null);
+  };
+
+  const handleLogout = async () => {
+    await logoutAuth();
+    setAuthenticated(false);
+    setAuthRequired(true);
+    setActiveSessionId(null);
+    navigateToHash("#/");
+  };
+
+  const handleMarkNewSessionSubmitting = useCallback((active: boolean) => {
+    awaitingNewSessionRef.current = active;
+  }, []);
+
+  if (booting) {
+    return (
+      <div className="app-shell">
+        <div className="center-screen">
+          <img className="pin-logo" src="/favicon.svg" alt={appInfo.name} />
+          <p className="pin-subtitle" style={{ marginTop: 12 }}>
+            Đang kết nối {appInfo.name}...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (authRequired && !authenticated) {
+    return (
+      <div className="app-shell">
+        <PinGate
+          appName={appInfo.name}
+          appVersion={appInfo.version}
+          initialError={authError}
+          onAuthenticated={() => {
+            setAuthError(null);
+            void loadState();
+          }}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div className="app-shell">
+      {activeSession ? (
+        <SessionDetail
+          session={activeSession}
+          pendingPermissions={activeSessionPermissions}
+          streamingTurn={streamingTurns[activeSession.id] ?? null}
+          availableModels={availableModels}
+          defaultModelId={defaultModelId}
+          sessionError={sessionErrors[activeSession.id] ?? null}
+          refreshSignal={sessionRefreshMap[activeSession.id] ?? 0}
+          onBack={handleBackToInbox}
+          onClearSessionError={() => {
+            setSessionErrors((prev) => {
+              if (!(activeSession.id in prev)) return prev;
+              const next = { ...prev };
+              delete next[activeSession.id];
+              return next;
+            });
+          }}
+        />
+      ) : (
+        <SessionInbox
+          appName={appInfo.name}
+          wsStatus={wsStatus}
+          sessions={sessions}
+          projects={projects}
+          pendingPermissions={pendingPermissions}
+          streamingTurns={streamingTurns}
+          loading={loadingState}
+          error={globalError}
+          onDismissError={() => setGlobalError(null)}
+          onRefresh={() => void loadState()}
+          onSelectSession={handleSelectSession}
+          onOpenNewSession={() => {
+            setPendingCreateError(null);
+            setNewSessionOpen(true);
+          }}
+          onOpenSettings={() => setSettingsOpen(true)}
+        />
+      )}
+
+      <NewSessionSheet
+        open={newSessionOpen}
+        projects={projects}
+        availableModels={availableModels}
+        defaultModelId={defaultModelId}
+        pendingCreateError={pendingCreateError}
+        onClearPendingCreateError={() => setPendingCreateError(null)}
+        onMarkSubmitting={handleMarkNewSessionSubmitting}
+        onClose={() => {
+          awaitingNewSessionRef.current = false;
+          setNewSessionOpen(false);
+        }}
+      />
+
+      <SettingsSheet
+        open={settingsOpen}
+        appInfo={appInfo}
+        wsStatus={wsStatus}
+        keepAwake={keepAwake}
+        accessUrls={accessUrls}
+        authRequired={authRequired}
+        onKeepAwakeUpdated={setKeepAwake}
+        onLogout={handleLogout}
+        onClose={() => setSettingsOpen(false)}
+      />
+    </div>
+  );
+}

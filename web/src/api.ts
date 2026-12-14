@@ -1,0 +1,313 @@
+import type {
+  AcceptedResponse,
+  HealthResponse,
+  KeepAwakeResponse,
+  MessagesResponse,
+  OkResponse,
+  SessionDiffSummary,
+  SessionFileDiff,
+  SkillsResponse,
+  StateResponse,
+  WsConnectionStatus,
+  WsServerMessage,
+} from "./types";
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  const res = await fetch(path, {
+    ...init,
+    credentials: "same-origin",
+    headers,
+  });
+
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    try {
+      const parsed = (await res.json()) as { error?: unknown };
+      if (typeof parsed.error === "string" && parsed.error.trim().length > 0) {
+        message = parsed.error.trim();
+      }
+    } catch {
+      // Ignore non-JSON error bodies.
+    }
+    throw new ApiError(res.status, message);
+  }
+
+  return (await res.json()) as T;
+}
+
+export function getHealth(): Promise<HealthResponse> {
+  return requestJson<HealthResponse>("/api/health");
+}
+
+export function verifyAuth(token: string): Promise<OkResponse> {
+  return requestJson<OkResponse>("/api/auth/verify", {
+    method: "POST",
+    body: JSON.stringify({ token }),
+  });
+}
+
+export function logoutAuth(): Promise<OkResponse> {
+  return requestJson<OkResponse>("/api/auth/logout", {
+    method: "POST",
+  });
+}
+
+export function getState(): Promise<StateResponse> {
+  return requestJson<StateResponse>("/api/state");
+}
+
+export function getSkills(workspacePath?: string): Promise<SkillsResponse> {
+  const params = new URLSearchParams();
+  if (workspacePath && workspacePath.trim().length > 0) {
+    params.set("workspacePath", workspacePath.trim());
+  }
+  const qs = params.toString();
+  return requestJson<SkillsResponse>(qs ? `/api/skills?${qs}` : "/api/skills");
+}
+
+export function createSession(params: {
+  workspacePath: string;
+  prompt: string;
+  model?: string;
+}): Promise<AcceptedResponse> {
+  return requestJson<AcceptedResponse>("/api/sessions", {
+    method: "POST",
+    body: JSON.stringify({
+      workspacePath: params.workspacePath,
+      prompt: params.prompt,
+      model: params.model && params.model.trim().length > 0 ? params.model.trim() : undefined,
+    }),
+  });
+}
+
+export function getSessionMessages(
+  sessionId: string,
+  opts?: { limit?: number; beforeStep?: number }
+): Promise<MessagesResponse> {
+  const params = new URLSearchParams();
+  if (opts?.limit !== undefined) {
+    params.set("limit", String(opts.limit));
+  }
+  if (opts?.beforeStep !== undefined) {
+    params.set("beforeStep", String(opts.beforeStep));
+  }
+  const qs = params.toString();
+  const base = `/api/sessions/${encodeURIComponent(sessionId)}/messages`;
+  return requestJson<MessagesResponse>(qs ? `${base}?${qs}` : base);
+}
+
+export function sendSessionPrompt(
+  sessionId: string,
+  params: { prompt: string; model?: string }
+): Promise<AcceptedResponse> {
+  return requestJson<AcceptedResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/prompt`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        prompt: params.prompt,
+        model: params.model && params.model.trim().length > 0 ? params.model.trim() : undefined,
+      }),
+    }
+  );
+}
+
+export function stopSession(sessionId: string): Promise<OkResponse> {
+  return requestJson<OkResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/stop`,
+    { method: "POST" }
+  );
+}
+
+export function getSessionDiff(sessionId: string): Promise<SessionDiffSummary> {
+  return requestJson<SessionDiffSummary>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/diff`
+  );
+}
+
+export function getSessionFileDiff(
+  sessionId: string,
+  path: string
+): Promise<SessionFileDiff> {
+  const params = new URLSearchParams({ path });
+  return requestJson<SessionFileDiff>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/diff/file?${params.toString()}`
+  );
+}
+
+export function decidePermission(
+  permId: string,
+  allow: boolean
+): Promise<OkResponse> {
+  return requestJson<OkResponse>(
+    `/api/permissions/${encodeURIComponent(permId)}/decide`,
+    {
+      method: "POST",
+      body: JSON.stringify({ allow }),
+    }
+  );
+}
+
+export function setKeepAwake(enabled: boolean): Promise<KeepAwakeResponse> {
+  return requestJson<KeepAwakeResponse>("/api/settings/keep-awake", {
+    method: "POST",
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export interface WsConnectionHandle {
+  close: () => void;
+}
+
+export interface ConnectWebSocketOptions {
+  onMessage: (message: WsServerMessage) => void;
+  onStatusChange: (status: WsConnectionStatus) => void;
+}
+
+const INITIAL_BACKOFF_MS = 1000;
+const MAX_BACKOFF_MS = 10000;
+
+export function connectWebSocket(
+  options: ConnectWebSocketOptions
+): WsConnectionHandle {
+  let closed = false;
+  let ws: WebSocket | null = null;
+  let retryTimer: number | null = null;
+  let backoffMs = INITIAL_BACKOFF_MS;
+  let hasConnectedOnce = false;
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const buildWsUrl = () => {
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    return `${protocol}//${window.location.host}/ws`;
+  };
+
+  const scheduleReconnect = () => {
+    if (closed) return;
+    clearRetryTimer();
+    options.onStatusChange(hasConnectedOnce ? "reconnecting" : "connecting");
+    const delay = backoffMs;
+    backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null;
+      openSocket();
+    }, delay);
+  };
+
+  const openSocket = () => {
+    if (closed) return;
+    clearRetryTimer();
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
+    options.onStatusChange(hasConnectedOnce ? "reconnecting" : "connecting");
+
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(buildWsUrl());
+    } catch {
+      scheduleReconnect();
+      return;
+    }
+    ws = socket;
+
+    socket.onopen = () => {
+      if (closed || ws !== socket) return;
+      hasConnectedOnce = true;
+      backoffMs = INITIAL_BACKOFF_MS;
+      options.onStatusChange("connected");
+    };
+
+    socket.onmessage = (event) => {
+      if (closed || ws !== socket) return;
+      if (typeof event.data !== "string") return;
+      try {
+        const parsed = JSON.parse(event.data) as WsServerMessage;
+        if (parsed && typeof parsed.type === "string") {
+          options.onMessage(parsed);
+        }
+      } catch {
+        // Ignore malformed server frames.
+      }
+    };
+
+    socket.onerror = () => {
+      // Let onclose handle backoff scheduling.
+    };
+
+    socket.onclose = () => {
+      if (ws === socket) {
+        ws = null;
+      }
+      if (closed) {
+        options.onStatusChange("disconnected");
+        return;
+      }
+      scheduleReconnect();
+    };
+  };
+
+  const reconnectNowIfNeeded = () => {
+    if (closed) return;
+    if (document.visibilityState === "hidden") return;
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      backoffMs = INITIAL_BACKOFF_MS;
+      openSocket();
+    }
+  };
+
+  const handleVisibilityChange = () => {
+    if (document.visibilityState === "visible") {
+      reconnectNowIfNeeded();
+    }
+  };
+
+  const handleOnline = () => {
+    reconnectNowIfNeeded();
+  };
+
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+  window.addEventListener("online", handleOnline);
+
+  openSocket();
+
+  return {
+    close: () => {
+      closed = true;
+      clearRetryTimer();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("online", handleOnline);
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+          // Ignore close errors.
+        }
+        ws = null;
+      }
+      options.onStatusChange("disconnected");
+    },
+  };
+}
