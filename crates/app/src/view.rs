@@ -157,6 +157,20 @@ fn should_reset_chat_after_reload(
     prev_selected_id != current_selected_id || prev_chat_rows != next_chat_rows
 }
 
+fn should_refresh_diff_after_acp_event(
+    chat_view_mode: ChatViewMode,
+    prev_selected_id: Option<&str>,
+    current_selected_id: Option<&str>,
+    completed_session_id: Option<&str>,
+) -> bool {
+    if chat_view_mode != ChatViewMode::Diff {
+        return false;
+    }
+    let active_turn_completed =
+        completed_session_id.is_some() && completed_session_id == current_selected_id;
+    active_turn_completed || prev_selected_id != current_selected_id
+}
+
 fn truncate_chars(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -520,7 +534,7 @@ impl AgentDeskView {
         self.sync_inbox_list(true);
         self.sync_chat_list_reset();
         if self.state.chat_view_mode == ChatViewMode::Diff {
-            self.sync_diff_list_reset();
+            self.sync_diff_list(true);
             if self.state.new_session_draft.is_none()
                 && let Some(active_id) = self.state.selected_session_id.clone()
             {
@@ -572,11 +586,13 @@ impl AgentDeskView {
         self.chat_list.reset(count);
     }
 
-    fn sync_diff_list_reset(&mut self) {
+    fn sync_diff_list(&mut self, force_reset: bool) {
         let next_rows = self.state.build_diff_rows();
-        let count = next_rows.len();
-        self.diff_rows = next_rows;
-        self.diff_list.reset(count);
+        if force_reset || next_rows != self.diff_rows {
+            let count = next_rows.len();
+            self.diff_rows = next_rows;
+            self.diff_list.reset(count);
+        }
     }
 
     fn request_diff_summary_load(
@@ -589,7 +605,9 @@ impl AgentDeskView {
             && let Some(diff) = self.state.diff_by_session.get(&session_id)
             && (diff.summary.is_some() || diff.loading)
         {
-            self.sync_diff_list_reset();
+            if self.state.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                self.sync_diff_list(false);
+            }
             return;
         }
 
@@ -608,14 +626,16 @@ impl AgentDeskView {
                 generation,
                 Err("Phiên này chưa có đường dẫn workspace hợp lệ.".to_string()),
             );
-            self.sync_diff_list_reset();
-            cx.notify();
+            if self.state.selected_session_id.as_deref() == Some(session_id.as_str()) {
+                self.sync_diff_list(false);
+                cx.notify();
+            }
             return;
         };
 
         let generation = self.state.begin_diff_summary_load(&session_id);
         if self.state.selected_session_id.as_deref() == Some(session_id.as_str()) {
-            self.sync_diff_list_reset();
+            self.sync_diff_list(false);
             cx.notify();
         }
 
@@ -668,7 +688,7 @@ impl AgentDeskView {
                         view.request_diff_file_load(session_id.clone(), path, cx);
                     }
                     if view.state.selected_session_id.as_deref() == Some(session_id.as_str()) {
-                        view.sync_diff_list_reset();
+                        view.sync_diff_list(false);
                         cx.notify();
                     }
                 }
@@ -710,7 +730,7 @@ impl AgentDeskView {
 
         let generation = self.state.begin_diff_file_load(&session_id, &path);
         if self.state.selected_session_id.as_deref() == Some(session_id.as_str()) {
-            self.sync_diff_list_reset();
+            self.sync_diff_list(false);
             cx.notify();
         }
 
@@ -736,7 +756,7 @@ impl AgentDeskView {
                     .apply_diff_file_result(&session_id, &path, generation, result)
                     && view.state.selected_session_id.as_deref() == Some(session_id.as_str())
                 {
-                    view.sync_diff_list_reset();
+                    view.sync_diff_list(false);
                     cx.notify();
                 }
             });
@@ -755,7 +775,7 @@ impl AgentDeskView {
                 cx.notify();
             }
             ChatViewMode::Diff => {
-                self.sync_diff_list_reset();
+                self.sync_diff_list(true);
                 if self.state.new_session_draft.is_none()
                     && let Some(active_id) = self.state.selected_session_id.clone()
                 {
@@ -768,7 +788,7 @@ impl AgentDeskView {
 
     fn handle_set_diff_filter(&mut self, filter: DiffFilter, cx: &mut Context<Self>) {
         if self.state.set_diff_filter(filter) {
-            self.sync_diff_list_reset();
+            self.sync_diff_list(true);
             cx.notify();
         }
     }
@@ -784,7 +804,7 @@ impl AgentDeskView {
         if needs_load {
             self.request_diff_file_load(session_id, path, cx);
         } else {
-            self.sync_diff_list_reset();
+            self.sync_diff_list(false);
             cx.notify();
         }
     }
@@ -810,7 +830,10 @@ impl AgentDeskView {
     }
 
     fn handle_acp_event(&mut self, event: AcpEvent, cx: &mut Context<Self>) {
-        let is_turn_completed = matches!(&event, AcpEvent::TurnCompleted { .. });
+        let completed_session_id = match &event {
+            AcpEvent::TurnCompleted { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        };
         match &event {
             AcpEvent::PermissionResolved { perm_id, .. } => {
                 self.expanded_perm_args.remove(perm_id);
@@ -823,6 +846,7 @@ impl AgentDeskView {
 
         let now_ms = now_epoch_ms();
         let prev_load_error = self.state.load_error.clone();
+        let prev_selected_id_before_event = self.state.selected_session_id.clone();
         let effect = self.state.apply_acp_event(event, now_ms);
         let new_acp_load_error = if self.state.load_error != prev_load_error {
             self.state.load_error.clone()
@@ -933,12 +957,14 @@ impl AgentDeskView {
             self.sync_inbox_list(false);
         }
 
-        if self.state.chat_view_mode == ChatViewMode::Diff
-            && (is_turn_completed
-                || effect.reload_workspace
-                || prev_selected_id != self.state.selected_session_id)
-        {
-            self.sync_diff_list_reset();
+        if should_refresh_diff_after_acp_event(
+            self.state.chat_view_mode,
+            prev_selected_id_before_event.as_deref(),
+            self.state.selected_session_id.as_deref(),
+            completed_session_id.as_deref(),
+        ) {
+            let selection_changed = prev_selected_id_before_event != self.state.selected_session_id;
+            self.sync_diff_list(selection_changed);
             if self.state.new_session_draft.is_none()
                 && let Some(active_id) = self.state.selected_session_id.clone()
             {
@@ -1141,7 +1167,9 @@ impl AgentDeskView {
             self.sync_chat_list_reset();
         }
         if self.state.chat_view_mode == ChatViewMode::Diff {
-            self.sync_diff_list_reset();
+            let selection_changed = self.state.selected_session_id != prev_session_id
+                || was_draft != self.state.new_session_draft.is_some();
+            self.sync_diff_list(selection_changed);
             if self.state.new_session_draft.is_none()
                 && let Some(active_id) = self.state.selected_session_id.clone()
             {
@@ -4163,5 +4191,68 @@ mod tests {
         assert_eq!(split_diff_path("Cargo.toml"), ("", "Cargo.toml"));
         assert_eq!(split_diff_path("a/b"), ("a/", "b"));
         assert_eq!(split_diff_path(""), ("", ""));
+    }
+
+    #[test]
+    fn should_refresh_diff_after_acp_event_ignores_inactive_sessions_and_chat_mode() {
+        // Never refresh when in Chat mode.
+        assert!(!should_refresh_diff_after_acp_event(
+            ChatViewMode::Chat,
+            Some("s1"),
+            Some("s1"),
+            Some("s1"),
+        ));
+        assert!(!should_refresh_diff_after_acp_event(
+            ChatViewMode::Chat,
+            Some("s1"),
+            Some("s2"),
+            None,
+        ));
+
+        // Inactive session TurnCompleted while viewing s1 -> false (preserves scroll).
+        assert!(!should_refresh_diff_after_acp_event(
+            ChatViewMode::Diff,
+            Some("s1"),
+            Some("s1"),
+            Some("s2"),
+        ));
+
+        // ProcessExited / background reload without selection change -> false (preserves scroll).
+        assert!(!should_refresh_diff_after_acp_event(
+            ChatViewMode::Diff,
+            Some("s1"),
+            Some("s1"),
+            None,
+        ));
+
+        // Neither selected nor changed -> false.
+        assert!(!should_refresh_diff_after_acp_event(
+            ChatViewMode::Diff,
+            None,
+            None,
+            None,
+        ));
+
+        // Active session TurnCompleted -> true.
+        assert!(should_refresh_diff_after_acp_event(
+            ChatViewMode::Diff,
+            Some("s1"),
+            Some("s1"),
+            Some("s1"),
+        ));
+
+        // Active selection changed (e.g. SessionCreated or snapshot reconciliation) -> true.
+        assert!(should_refresh_diff_after_acp_event(
+            ChatViewMode::Diff,
+            Some("s1"),
+            Some("s2"),
+            None,
+        ));
+        assert!(should_refresh_diff_after_acp_event(
+            ChatViewMode::Diff,
+            Some("s1"),
+            None,
+            None,
+        ));
     }
 }
