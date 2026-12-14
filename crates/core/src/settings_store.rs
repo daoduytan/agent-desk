@@ -1,0 +1,282 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::models::CoreError;
+
+/// Default directory under `$HOME` where `agent-desk` persists its own writable state.
+pub const DEFAULT_STATE_DIR_NAME: &str = ".agent-desk";
+
+/// Default SQLite database filename for `agent-desk` writable settings and metadata.
+pub const DEFAULT_STATE_DB_NAME: &str = "state.db";
+
+const SETTING_BUCKET: &str = "setting";
+const KEEP_AWAKE_KEY: &str = "keep_awake";
+
+const INIT_SCHEMA_SQL: &str = "
+    PRAGMA journal_mode = WAL;
+    PRAGMA busy_timeout = 2000;
+    CREATE TABLE IF NOT EXISTS kv_records (
+        bucket TEXT NOT NULL,
+        id TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (bucket, id)
+    );
+";
+
+/// Returns the default writable state DB path (`<home_dir>/.agent-desk/state.db`).
+pub fn default_state_db_path(home_dir: &Path) -> PathBuf {
+    home_dir
+        .join(DEFAULT_STATE_DIR_NAME)
+        .join(DEFAULT_STATE_DB_NAME)
+}
+
+/// Thread-safe SQLite KV store for `agent-desk` settings (`~/.agent-desk/state.db`).
+///
+/// Keeps `~/.agent-manager/hub.db` strictly read-only by storing all writable
+/// application settings in a dedicated SQLite database.
+#[derive(Debug)]
+pub struct SettingsStore {
+    conn: Mutex<Connection>,
+}
+
+impl SettingsStore {
+    /// Opens (or creates) the SQLite settings database at `db_path`, enabling WAL mode.
+    pub fn open(db_path: PathBuf) -> Result<Self, CoreError> {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let conn = Connection::open(&db_path).map_err(sqlite_err)?;
+        conn.execute_batch(INIT_SCHEMA_SQL).map_err(sqlite_err)?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// Reads the raw payload stored under `(bucket, id)`.
+    pub fn get_kv(&self, bucket: &str, id: &str) -> Result<Option<String>, CoreError> {
+        let conn = self.lock_conn();
+        conn.query_row(
+            "SELECT payload FROM kv_records WHERE bucket = ?1 AND id = ?2",
+            params![bucket, id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(sqlite_err)
+    }
+
+    /// Inserts or updates `(bucket, id)` with `payload` and the current epoch millisecond timestamp.
+    pub fn set_kv(&self, bucket: &str, id: &str, payload: &str) -> Result<(), CoreError> {
+        let conn = self.lock_conn();
+        let updated_at = now_epoch_ms_string();
+        conn.execute(
+            "INSERT INTO kv_records (bucket, id, payload, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(bucket, id) DO UPDATE SET
+                 payload = excluded.payload,
+                 updated_at = excluded.updated_at",
+            params![bucket, id, payload, updated_at],
+        )
+        .map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    /// Deletes the entry at `(bucket, id)` if present.
+    pub fn delete_kv(&self, bucket: &str, id: &str) -> Result<(), CoreError> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "DELETE FROM kv_records WHERE bucket = ?1 AND id = ?2",
+            params![bucket, id],
+        )
+        .map_err(sqlite_err)?;
+        Ok(())
+    }
+
+    /// Lists all `(id, payload)` entries in `bucket`, ordered by `id ASC`.
+    pub fn list_bucket(&self, bucket: &str) -> Result<Vec<(String, String)>, CoreError> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare("SELECT id, payload FROM kv_records WHERE bucket = ?1 ORDER BY id ASC")
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(params![bucket], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(sqlite_err)?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row.map_err(sqlite_err)?);
+        }
+        Ok(items)
+    }
+
+    /// Reads the persisted Keep-Awake flag (`false` when not yet stored).
+    pub fn get_keep_awake(&self) -> Result<bool, CoreError> {
+        let Some(raw) = self.get_kv(SETTING_BUCKET, KEEP_AWAKE_KEY)? else {
+            return Ok(false);
+        };
+        serde_json::from_str::<bool>(raw.trim())
+            .map_err(|err| CoreError::Sqlite(format!("invalid keep_awake setting payload: {err}")))
+    }
+
+    /// Persists the Keep-Awake flag as a JSON boolean (`"true"` / `"false"`).
+    pub fn set_keep_awake(&self, enabled: bool) -> Result<(), CoreError> {
+        let payload = if enabled { "true" } else { "false" };
+        self.set_kv(SETTING_BUCKET, KEEP_AWAKE_KEY, payload)
+    }
+
+    fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+fn sqlite_err(err: rusqlite::Error) -> CoreError {
+    CoreError::Sqlite(err.to_string())
+}
+
+fn now_epoch_ms_string() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "agent-desk-settings-test-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self { path: dir }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn default_state_db_path_joins_agent_desk_dir_and_db_name() {
+        assert_eq!(
+            default_state_db_path(Path::new("/Users/dev")),
+            PathBuf::from("/Users/dev/.agent-desk/state.db")
+        );
+        assert_eq!(
+            default_state_db_path(Path::new("/Users/dev/")),
+            PathBuf::from("/Users/dev/.agent-desk/state.db")
+        );
+    }
+
+    #[test]
+    fn open_creates_missing_parent_dirs_and_supports_kv_crud_and_listing() {
+        let dir = TempDir::new("kv-crud");
+        let db_path = dir.path().join("nested").join("dir").join("state.db");
+        assert!(!db_path.exists());
+
+        let store = SettingsStore::open(db_path.clone()).unwrap();
+        assert!(db_path.exists());
+
+        assert_eq!(store.get_kv("push", "sub-1").unwrap(), None);
+
+        store.set_kv("push", "sub-b", r#"{"b":2}"#).unwrap();
+        store.set_kv("push", "sub-a", r#"{"a":1}"#).unwrap();
+        store.set_kv("other", "key-1", r#"{"x":9}"#).unwrap();
+
+        assert_eq!(
+            store.get_kv("push", "sub-a").unwrap().as_deref(),
+            Some(r#"{"a":1}"#)
+        );
+
+        // Upsert overwrites existing payload cleanly.
+        store.set_kv("push", "sub-a", r#"{"a":42}"#).unwrap();
+        assert_eq!(
+            store.get_kv("push", "sub-a").unwrap().as_deref(),
+            Some(r#"{"a":42}"#)
+        );
+
+        // list_bucket returns entries ordered by id ASC for the requested bucket only.
+        assert_eq!(
+            store.list_bucket("push").unwrap(),
+            vec![
+                ("sub-a".to_string(), r#"{"a":42}"#.to_string()),
+                ("sub-b".to_string(), r#"{"b":2}"#.to_string()),
+            ]
+        );
+
+        // Delete removes only the targeted entry.
+        store.delete_kv("push", "sub-a").unwrap();
+        assert_eq!(store.get_kv("push", "sub-a").unwrap(), None);
+        assert_eq!(
+            store.list_bucket("push").unwrap(),
+            vec![("sub-b".to_string(), r#"{"b":2}"#.to_string())]
+        );
+    }
+
+    #[test]
+    fn keep_awake_defaults_false_and_persists_across_reopen() {
+        let dir = TempDir::new("keep-awake-persist");
+        let db_path = dir.path().join("state.db");
+
+        {
+            let store = SettingsStore::open(db_path.clone()).unwrap();
+            assert!(!store.get_keep_awake().unwrap());
+
+            store.set_keep_awake(true).unwrap();
+            assert!(store.get_keep_awake().unwrap());
+            assert_eq!(
+                store.get_kv("setting", "keep_awake").unwrap().as_deref(),
+                Some("true")
+            );
+        }
+
+        // Re-open the same database and verify persistence.
+        {
+            let store = SettingsStore::open(db_path.clone()).unwrap();
+            assert!(store.get_keep_awake().unwrap());
+
+            store.set_keep_awake(false).unwrap();
+            assert!(!store.get_keep_awake().unwrap());
+            assert_eq!(
+                store.get_kv("setting", "keep_awake").unwrap().as_deref(),
+                Some("false")
+            );
+        }
+
+        // Malformed payload should return an explicit SQLite error.
+        {
+            let store = SettingsStore::open(db_path).unwrap();
+            store.set_kv("setting", "keep_awake", "not-a-bool").unwrap();
+            assert!(store.get_keep_awake().is_err());
+        }
+    }
+}
