@@ -435,7 +435,8 @@ impl WorkspaceState {
         }
     }
 
-    /// Preserves the active selection if still visible; otherwise selects the top partitioned item.
+    /// Preserves the active selection if still visible; otherwise selects the top partitioned item
+    /// and closes any open composer pickers when the selected session changes.
     pub fn select_default_session(&mut self) {
         if let Some(current_id) = self.selected_session_id.as_deref()
             && self
@@ -446,6 +447,7 @@ impl WorkspaceState {
             return;
         }
 
+        let prev = self.selected_session_id.clone();
         let next_id = {
             let partitioned = self.partitioned_sessions();
             partitioned
@@ -456,9 +458,10 @@ impl WorkspaceState {
                 .map(|session| session.id.clone())
         };
 
-        if self.selected_session_id != next_id {
+        if prev != next_id {
             self.selected_session_id = next_id;
             self.visible_message_limit = DEFAULT_VISIBLE_MESSAGES;
+            self.close_composer_pickers();
         }
     }
 
@@ -5106,5 +5109,83 @@ mod tests {
         );
         assert_eq!(state.installed_skills.len(), 3);
         assert!(state.skill_picker_open);
+    }
+
+    #[test]
+    fn indirect_session_switch_closes_composer_pickers_while_same_session_preserves_them() {
+        let mut s1 = make_session("s1");
+        s1.project_name = "Alpha".into();
+        s1.status = SessionStatus::Idle;
+        s1.updated_at_ms = 100;
+        s1.agent_type = AgentType::Antigravity;
+        s1.workspace_path = "/tmp/ws-alpha".into();
+
+        let mut s2 = make_session("s2");
+        s2.project_name = "Beta".into();
+        s2.status = SessionStatus::Running;
+        s2.updated_at_ms = 200;
+        s2.agent_type = AgentType::Antigravity;
+        s2.workspace_path = "/tmp/ws-beta".into();
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s1.clone(), s2.clone()],
+            ..Default::default()
+        });
+        state.select_session("s1".into());
+
+        // 1. select_project that keeps current session preserves open picker.
+        state.toggle_model_picker();
+        assert!(state.model_picker_open);
+        state.select_project(Some("Alpha".into()));
+        assert_eq!(state.selected_session_id.as_deref(), Some("s1"));
+        assert!(state.model_picker_open);
+
+        // 2. select_project that switches to another session closes open model picker.
+        state.select_project(Some("Beta".into()));
+        assert_eq!(state.selected_session_id.as_deref(), Some("s2"));
+        assert!(!state.model_picker_open);
+        assert!(!state.skill_picker_open);
+
+        // Reset project filter and verify toggle_only_active.
+        state.clear_filters();
+        state.select_session("s2".into());
+
+        // 3. toggle_only_active keeping current running session preserves open skill picker.
+        state.toggle_skill_picker();
+        assert!(state.skill_picker_open);
+        state.toggle_only_active();
+        assert_eq!(state.selected_session_id.as_deref(), Some("s2"));
+        assert!(state.skill_picker_open);
+
+        // 4. toggle_only_active switching away from an idle session closes open skill picker.
+        state.toggle_only_active(); // back to all
+        state.select_session("s1".into()); // s1 is Idle
+        state.toggle_skill_picker();
+        assert!(state.skill_picker_open);
+        state.toggle_only_active(); // filters to Running -> switches to s2
+        assert_eq!(state.selected_session_id.as_deref(), Some("s2"));
+        assert!(!state.skill_picker_open);
+        assert!(!state.model_picker_open);
+
+        // 5. replace_snapshot keeping current session preserves open picker.
+        state.clear_filters();
+        state.select_session("s2".into());
+        state.toggle_model_picker();
+        assert!(state.model_picker_open);
+        state.replace_snapshot(WorkspaceSnapshot {
+            sessions: vec![s1.clone(), s2.clone()],
+            ..Default::default()
+        });
+        assert_eq!(state.selected_session_id.as_deref(), Some("s2"));
+        assert!(state.model_picker_open);
+
+        // 6. replace_snapshot removing active session switches selection and closes open picker.
+        state.replace_snapshot(WorkspaceSnapshot {
+            sessions: vec![s1],
+            ..Default::default()
+        });
+        assert_eq!(state.selected_session_id.as_deref(), Some("s1"));
+        assert!(!state.model_picker_open);
+        assert!(!state.skill_picker_open);
     }
 }
