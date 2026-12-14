@@ -10,6 +10,13 @@ use std::path::PathBuf;
 
 use agent_desk_core::AppInfo;
 
+pub use hook_bridge::{
+    DEFAULT_HOOK_DECISION_TIMEOUT, HOOK_PERM_ID_PREFIX, HookBridge, HookDecision,
+};
+pub use push::{
+    DEFAULT_VAPID_SUBJECT, PushPayload, PushSendReport, PushService, PushSubscription,
+    PushSubscriptionKeys, VapidKeyPair,
+};
 pub use routes::{AppServerState, ServerUiEvent, build_router};
 pub use runtime::{
     EmbeddedServerHandle, start_embedded_server, start_embedded_server_on_ephemeral_port,

@@ -36,12 +36,16 @@ pub enum WsServerMessage {
         default_model_id: Option<String>,
         session_errors: HashMap<String, String>,
         keep_awake: bool,
+        remote_intercept: bool,
     },
     AcpEvent {
         event: AcpEvent,
     },
     KeepAwakeChanged {
         keep_awake: bool,
+    },
+    RemoteInterceptChanged {
+        remote_intercept: bool,
     },
     Resync,
 }
@@ -189,7 +193,11 @@ impl ServerLiveState {
                 }
             }
             AcpEvent::ProcessExited { reason } => {
-                if !self.streaming_turns.is_empty() || !self.pending_permissions.is_empty() {
+                let has_acp_permissions = self
+                    .pending_permissions
+                    .keys()
+                    .any(|id| !id.starts_with(crate::hook_bridge::HOOK_PERM_ID_PREFIX));
+                if !self.streaming_turns.is_empty() || has_acp_permissions {
                     let interrupted_ids: Vec<String> =
                         self.streaming_turns.keys().cloned().collect();
                     for sid in &interrupted_ids {
@@ -197,7 +205,8 @@ impl ServerLiveState {
                         self.update_synthetic_session_status(sid, SessionStatus::Error, now_ms);
                     }
                     self.streaming_turns.clear();
-                    self.pending_permissions.clear();
+                    self.pending_permissions
+                        .retain(|id, _| id.starts_with(crate::hook_bridge::HOOK_PERM_ID_PREFIX));
                 }
             }
         }
@@ -277,7 +286,12 @@ impl ServerLiveState {
     }
 
     /// Builds the initial WebSocket `hello` snapshot message for a newly connected client.
-    pub fn hello_message(&self, app_info: &AppInfo, keep_awake: bool) -> WsServerMessage {
+    pub fn hello_message(
+        &self,
+        app_info: &AppInfo,
+        keep_awake: bool,
+        remote_intercept: bool,
+    ) -> WsServerMessage {
         WsServerMessage::Hello {
             app: app_info.clone(),
             pending_permissions: self.sorted_pending_permissions(),
@@ -286,6 +300,7 @@ impl ServerLiveState {
             default_model_id: self.default_model_id.clone(),
             session_errors: self.session_errors.clone(),
             keep_awake,
+            remote_intercept,
         }
     }
 
@@ -640,10 +655,15 @@ mod tests {
         assert_eq!(live.available_models.len(), 2);
         assert_eq!(live.default_model_id.as_deref(), Some("m-1"));
 
-        // 9. ProcessExited records error for interrupted streaming turns and clears live state.
+        // 9. ProcessExited records error for interrupted streaming turns and clears ACP permissions,
+        //    while preserving HTTP hook permissions (`hook-perm-*`).
         live.apply_acp_event(
             &AcpEvent::PermissionRequested(make_perm("p-live", "s-blank", 1_960)),
             1_960,
+        );
+        live.apply_acp_event(
+            &AcpEvent::PermissionRequested(make_perm("hook-perm-1", "s-hook", 1_965)),
+            1_965,
         );
         live.apply_acp_event(
             &AcpEvent::ProcessExited {
@@ -652,7 +672,9 @@ mod tests {
             2_000,
         );
         assert!(live.streaming_turns.is_empty());
-        assert!(live.pending_permissions.is_empty());
+        assert!(!live.pending_permissions.contains_key("p-live"));
+        assert!(live.pending_permissions.contains_key("hook-perm-1"));
+        assert_eq!(live.pending_permissions.len(), 1);
         assert_eq!(
             live.session_errors.get("s-blank").map(String::as_str),
             Some("acp exited with status 1")
@@ -668,7 +690,7 @@ mod tests {
         assert_eq!(live.synthetic_sessions["s-blank"].updated_at_ms, 2_000);
         assert_eq!(live.synthetic_sessions["s-new"].status, SessionStatus::Idle);
 
-        // Subsequent ProcessExited while idle is a clean no-op.
+        // Subsequent ProcessExited while idle (with only hook-perm-* remaining) is a clean no-op.
         live.apply_acp_event(
             &AcpEvent::ProcessExited {
                 reason: "idle exit".to_string(),
@@ -677,6 +699,7 @@ mod tests {
         );
         assert!(!live.session_errors.contains_key("s-new"));
         assert_eq!(live.synthetic_sessions["s-new"].status, SessionStatus::Idle);
+        assert!(live.pending_permissions.contains_key("hook-perm-1"));
     }
 
     #[test]
@@ -821,7 +844,7 @@ mod tests {
         live.pending_permissions
             .insert("perm-1".to_string(), make_perm("perm-1", "s-1", 12346));
 
-        let hello = live.hello_message(&AppInfo::default(), true);
+        let hello = live.hello_message(&AppInfo::default(), true, true);
         let hello_json: Value = serde_json::to_value(&hello).expect("hello should serialize");
         assert_eq!(hello_json["type"], "hello");
         assert_eq!(hello_json["app"]["name"], "Agent Desk");
@@ -834,6 +857,7 @@ mod tests {
         assert_eq!(hello_json["pendingPermissions"][0]["createdAt"], 12346);
         assert_eq!(hello_json["sessionErrors"]["s-err"], "boom");
         assert_eq!(hello_json["keepAwake"], true);
+        assert_eq!(hello_json["remoteIntercept"], true);
 
         let keep_awake_json: Value =
             serde_json::to_value(&WsServerMessage::KeepAwakeChanged { keep_awake: false })
@@ -841,6 +865,16 @@ mod tests {
         assert_eq!(
             keep_awake_json,
             serde_json::json!({ "type": "keepAwakeChanged", "keepAwake": false })
+        );
+
+        let remote_intercept_json: Value =
+            serde_json::to_value(&WsServerMessage::RemoteInterceptChanged {
+                remote_intercept: true,
+            })
+            .expect("remoteInterceptChanged should serialize");
+        assert_eq!(
+            remote_intercept_json,
+            serde_json::json!({ "type": "remoteInterceptChanged", "remoteIntercept": true })
         );
 
         let perm_msg = WsServerMessage::AcpEvent {

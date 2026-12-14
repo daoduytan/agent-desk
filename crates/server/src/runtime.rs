@@ -4,17 +4,19 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use agent_desk_core::AppInfo;
-use agent_desk_core::acp::AcpManager;
+use agent_desk_core::acp::{AcpEvent, AcpManager};
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::network::{AccessEndpoint, AccessUrlKind, discover_access_endpoints};
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::workspace::WorkspacePaths;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc as tokio_mpsc, watch};
 
+use crate::hook_bridge::HookBridge;
 use crate::live::{ServerLiveState, WsServerMessage};
+use crate::push::{DEFAULT_VAPID_SUBJECT, PushPayload, PushService};
 use crate::routes::{
-    AppServerState, ServerUiEvent, build_router, emit_ui_event_to, now_epoch_ms, read_unpoisoned,
-    write_unpoisoned,
+    AppServerState, ServerUiEvent, build_permission_push_payload, build_router, emit_ui_event_to,
+    now_epoch_ms, read_unpoisoned, wait_for_shutdown, write_unpoisoned,
 };
 use crate::{ServerConfig, ServerRuntimeStatus};
 
@@ -189,6 +191,31 @@ fn start_inner(
     let ui_event_tx: Arc<Mutex<Vec<mpsc::Sender<ServerUiEvent>>>> =
         Arc::new(Mutex::new(Vec::new()));
 
+    let allow_loopback_push = allow_ephemeral_port;
+    let vapid_subject = std::env::var("AGENT_DESK_VAPID_SUBJECT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_VAPID_SUBJECT.to_string());
+    let push = settings_store
+        .as_ref()
+        .and_then(|store| {
+            PushService::new(Arc::clone(store), vapid_subject, allow_loopback_push).ok()
+        })
+        .map(Arc::new);
+    let initial_remote_intercept = settings_store
+        .as_ref()
+        .and_then(|store| store.get_remote_intercept().ok())
+        .unwrap_or(false);
+    let hook_bridge = Arc::new(HookBridge::new(initial_remote_intercept));
+
+    let (push_tx, push_rx_opt) = if push.is_some() {
+        let (tx, rx) = tokio_mpsc::unbounded_channel::<PushPayload>();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+
     let state = Arc::new(AppServerState {
         config,
         paths,
@@ -201,11 +228,15 @@ fn start_inner(
         settings_store,
         access_urls: Arc::clone(&access_urls),
         ui_event_tx: Arc::clone(&ui_event_tx),
+        push: push.clone(),
+        push_tx: push_tx.clone(),
+        hook_bridge,
     });
 
     let bridge_live = Arc::clone(&live);
     let bridge_ws_tx = ws_tx.clone();
     let bridge_shutdown_rx = shutdown_rx.clone();
+    let bridge_push_tx = push_tx;
     thread::Builder::new()
         .name("agent-desk-acp-bridge".to_string())
         .spawn(move || {
@@ -213,15 +244,22 @@ fn start_inner(
                 if *bridge_shutdown_rx.borrow() {
                     break;
                 }
-                let mut guard = write_unpoisoned(&bridge_live);
-                guard.apply_acp_event(&event, now_epoch_ms());
-                let _ = bridge_ws_tx.send(WsServerMessage::AcpEvent { event });
+                let maybe_push = push_payload_for_acp_event(&event);
+                {
+                    let mut guard = write_unpoisoned(&bridge_live);
+                    guard.apply_acp_event(&event, now_epoch_ms());
+                    let _ = bridge_ws_tx.send(WsServerMessage::AcpEvent { event });
+                }
+                if let (Some(tx), Some(payload)) = (&bridge_push_tx, maybe_push) {
+                    let _ = tx.send(payload);
+                }
             }
         })
         .map_err(|err| format!("failed to spawn agent-desk-acp-bridge thread: {err}"))?;
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
     let mut serve_shutdown_rx = shutdown_rx.clone();
+    let mut push_shutdown_rx = shutdown_rx.clone();
     let http_thread = match thread::Builder::new()
         .name("agent-desk-http".to_string())
         .spawn(move || {
@@ -248,21 +286,44 @@ fn start_inner(
                     }
                 };
 
+                let push_worker =
+                    if let (Some(push_service), Some(mut push_rx)) = (push, push_rx_opt) {
+                        Some(tokio::spawn(async move {
+                            loop {
+                                let next_payload = tokio::select! {
+                                    biased;
+                                    _ = wait_for_shutdown(&mut push_shutdown_rx) => break,
+                                    maybe_payload = push_rx.recv() => maybe_payload,
+                                };
+                                let Some(payload) = next_payload else {
+                                    break;
+                                };
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_for_shutdown(&mut push_shutdown_rx) => break,
+                                    _ = push_service.send_all(payload, false) => {}
+                                }
+                            }
+                        }))
+                    } else {
+                        None
+                    };
+
                 let router = build_router(state);
                 let _ = ready_tx.send(Ok(()));
 
-                let _ = axum::serve(tokio_listener, router)
-                    .with_graceful_shutdown(async move {
-                        if *serve_shutdown_rx.borrow() {
-                            return;
-                        }
-                        while serve_shutdown_rx.changed().await.is_ok() {
-                            if *serve_shutdown_rx.borrow() {
-                                break;
-                            }
-                        }
-                    })
-                    .await;
+                let _ = axum::serve(
+                    tokio_listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    wait_for_shutdown(&mut serve_shutdown_rx).await;
+                })
+                .await;
+
+                if let Some(worker) = push_worker {
+                    worker.abort();
+                }
             });
         }) {
         Ok(handle) => handle,
@@ -317,5 +378,34 @@ fn start_inner(
             let _ = http_thread.join();
             Err("embedded HTTP server thread exited before becoming ready".to_string())
         }
+    }
+}
+
+fn push_payload_for_acp_event(event: &AcpEvent) -> Option<PushPayload> {
+    match event {
+        AcpEvent::PermissionRequested(info) => Some(build_permission_push_payload(info)),
+        AcpEvent::TurnCompleted {
+            session_id,
+            cancelled: false,
+            error,
+        } => match error {
+            Some(err) => Some(PushPayload {
+                title: "❌ Agent gặp lỗi".to_string(),
+                body: err.clone(),
+                tag: format!("err-{session_id}"),
+                url: format!("/#/session/{session_id}"),
+                kind: "error".to_string(),
+                session_id: session_id.clone(),
+            }),
+            None => Some(PushPayload {
+                title: "✅ Agent đã hoàn tất".to_string(),
+                body: "Phiên làm việc đã trả lời xong.".to_string(),
+                tag: format!("done-{session_id}"),
+                url: format!("/#/session/{session_id}"),
+                kind: "done".to_string(),
+                session_id: session_id.clone(),
+            }),
+        },
+        _ => None,
     }
 }

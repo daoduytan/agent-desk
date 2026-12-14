@@ -1,12 +1,16 @@
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::AppInfo;
-use agent_desk_core::acp::{AcpManager, AgentModelInfo, PendingPermissionInfo};
+use agent_desk_core::acp::{AcpEvent, AcpManager, AgentModelInfo, PendingPermissionInfo};
 use agent_desk_core::gitdiff::{
     collect_session_diff_scope, compute_workspace_diff_summary, compute_workspace_file_diff,
+};
+use agent_desk_core::hooks::{
+    HookEventPayload, fallback_hook_response, should_intercept_pre_tool_use,
 };
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::models::{AgentType, ChatMessage, CoreError, Project, Session};
@@ -15,23 +19,25 @@ use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::{SkillInfo, discover_installed_skills, skills_for_workspace};
 use agent_desk_core::workspace::{WorkspacePaths, load_session_messages, load_workspace_snapshot};
 use axum::body::Bytes;
-use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::rejection::{ExtensionRejection, JsonRejection, QueryRejection};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use tokio::sync::{broadcast, watch};
+use serde_json::{Value, json};
+use tokio::sync::{broadcast, mpsc as tokio_mpsc, watch};
 
 use crate::ServerConfig;
 use crate::auth::{
     build_auth_cookie_header, build_clear_auth_cookie_header, constant_time_eq, is_authorized,
 };
+use crate::hook_bridge::{HookBridge, HookDecision};
 use crate::live::{ServerLiveState, ServerStreamingTurn, WsServerMessage};
+use crate::push::{PushPayload, PushService, PushSubscription};
 use crate::static_ui;
 
 const DEFAULT_MESSAGES_LIMIT: usize = 30;
@@ -59,6 +65,9 @@ pub struct AppServerState {
     pub settings_store: Option<Arc<SettingsStore>>,
     pub access_urls: Arc<RwLock<Vec<AccessEndpoint>>>,
     pub ui_event_tx: Arc<Mutex<Vec<mpsc::Sender<ServerUiEvent>>>>,
+    pub push: Option<Arc<PushService>>,
+    pub push_tx: Option<tokio_mpsc::UnboundedSender<PushPayload>>,
+    pub hook_bridge: Arc<HookBridge>,
 }
 
 impl AppServerState {
@@ -85,6 +94,12 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         .route("/api/state", get(get_state))
         .route("/api/skills", get(get_skills))
         .route("/api/settings/keep-awake", post(set_keep_awake))
+        .route("/api/settings/remote-intercept", post(set_remote_intercept))
+        .route("/api/push/vapid-public-key", get(get_push_vapid_public_key))
+        .route("/api/push/subscribe", post(subscribe_push))
+        .route("/api/push/unsubscribe", post(unsubscribe_push))
+        .route("/api/push/test", post(test_push))
+        .route("/api/push/presence", post(report_push_presence))
         .route("/api/sessions", post(create_session))
         .route(
             "/api/sessions/{id}/messages",
@@ -105,6 +120,10 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         .route("/api/health", get(get_health))
         .route("/api/auth/verify", post(verify_auth))
         .route("/api/auth/logout", post(logout_auth))
+        .route(
+            "/hook/{event}",
+            post(handle_hook).fallback(static_ui::serve_static_asset),
+        )
         .merge(protected)
         .fallback(static_ui::serve_static_asset)
         .with_state(state)
@@ -268,6 +287,182 @@ async fn set_keep_awake(
     }))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetRemoteInterceptRequest {
+    enabled: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteInterceptResponse {
+    remote_intercept: bool,
+}
+
+async fn set_remote_intercept(
+    State(state): State<Arc<AppServerState>>,
+    payload: Result<Json<SetRemoteInterceptRequest>, JsonRejection>,
+) -> Result<Json<RemoteInterceptResponse>, ApiError> {
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let hook_bridge = Arc::clone(&state.hook_bridge);
+    let settings_store = state.settings_store.clone();
+
+    let enabled = tokio::task::spawn_blocking(move || {
+        hook_bridge.set_remote_intercept_persisted(body.enabled, settings_store.as_deref())
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("remote-intercept task failed: {err}")))?
+    .map_err(ApiError::internal)?;
+
+    let _ = state.ws_tx.send(WsServerMessage::RemoteInterceptChanged {
+        remote_intercept: enabled,
+    });
+
+    Ok(Json(RemoteInterceptResponse {
+        remote_intercept: enabled,
+    }))
+}
+
+async fn get_push_vapid_public_key(
+    State(state): State<Arc<AppServerState>>,
+) -> Result<Json<Value>, ApiError> {
+    let push = state
+        .push
+        .as_ref()
+        .ok_or_else(|| ApiError::service_unavailable("web push is unavailable"))?;
+    Ok(Json(json!({ "publicKey": push.public_key() })))
+}
+
+async fn subscribe_push(
+    State(state): State<Arc<AppServerState>>,
+    headers: HeaderMap,
+    payload: Result<Json<PushSubscription>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let push = state
+        .push
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| ApiError::service_unavailable("web push is unavailable"))?;
+    let Json(mut sub) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+
+    if sub.user_agent.trim().is_empty()
+        && let Some(ua) = headers
+            .get(header::USER_AGENT)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|ua| !ua.is_empty())
+    {
+        sub.user_agent = ua.to_string();
+    }
+    if sub.created_at.trim().is_empty() {
+        sub.created_at = now_epoch_ms().to_string();
+    }
+
+    tokio::task::spawn_blocking(move || push.subscribe(sub))
+        .await
+        .map_err(|err| ApiError::internal(format!("push subscribe task failed: {err}")))?
+        .map_err(|err| {
+            if err.starts_with("failed to persist") || err.starts_with("failed to serialize") {
+                ApiError::internal(err)
+            } else {
+                ApiError::bad_request(err)
+            }
+        })?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UnsubscribePushRequest {
+    #[serde(default)]
+    endpoint: String,
+}
+
+async fn unsubscribe_push(
+    State(state): State<Arc<AppServerState>>,
+    payload: Result<Json<UnsubscribePushRequest>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let push = state
+        .push
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| ApiError::service_unavailable("web push is unavailable"))?;
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let endpoint = body.endpoint.trim().to_string();
+    if endpoint.is_empty() {
+        return Err(ApiError::bad_request("endpoint must not be empty"));
+    }
+
+    tokio::task::spawn_blocking(move || push.unsubscribe(&endpoint))
+        .await
+        .map_err(|err| ApiError::internal(format!("push unsubscribe task failed: {err}")))?
+        .map_err(|err| {
+            if err.starts_with("push endpoint must not be empty") {
+                ApiError::bad_request(err)
+            } else {
+                ApiError::internal(err)
+            }
+        })?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PushTestResponse {
+    ok: bool,
+    sent: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+async fn test_push(
+    State(state): State<Arc<AppServerState>>,
+) -> Result<Json<PushTestResponse>, ApiError> {
+    let push = state
+        .push
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| ApiError::service_unavailable("web push is unavailable"))?;
+
+    let payload = PushPayload {
+        title: "Agent Desk".to_string(),
+        body: "Thông báo đẩy hoạt động bình thường!".to_string(),
+        tag: "agent-desk-test".to_string(),
+        url: "/#/".to_string(),
+        kind: "test".to_string(),
+        session_id: String::new(),
+    };
+    let report = push.send_all(payload, true).await;
+
+    Ok(Json(PushTestResponse {
+        ok: true,
+        sent: report.sent,
+        error: report.last_error,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PushPresenceRequest {
+    #[serde(default)]
+    endpoint: String,
+    #[serde(default)]
+    visible: bool,
+}
+
+async fn report_push_presence(
+    State(state): State<Arc<AppServerState>>,
+    payload: Result<Json<PushPresenceRequest>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    if let Some(push) = &state.push {
+        push.set_client_visibility(&body.endpoint, body.visible);
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StateResponse {
@@ -281,12 +476,30 @@ struct StateResponse {
     session_errors: HashMap<String, String>,
     warnings: Vec<String>,
     keep_awake: bool,
+    remote_intercept: bool,
+    push_supported: bool,
     access_urls: Vec<AccessEndpoint>,
 }
 
 async fn get_state(
     State(state): State<Arc<AppServerState>>,
+    headers: HeaderMap,
 ) -> Result<Json<StateResponse>, ApiError> {
+    if let Some(push) = &state.push
+        && headers
+            .get("x-app-visible")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            == Some("1")
+        && let Some(endpoint) = headers
+            .get("x-push-endpoint")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|ep| !ep.is_empty())
+    {
+        push.set_client_visibility(endpoint, true);
+    }
+
     let paths = state.paths.clone();
     let now_ms = now_epoch_ms();
     let snapshot = tokio::task::spawn_blocking(move || load_workspace_snapshot(&paths, now_ms))
@@ -327,6 +540,8 @@ async fn get_state(
     };
 
     let keep_awake = state.keep_awake.is_enabled();
+    let remote_intercept = state.hook_bridge.is_remote_intercept();
+    let push_supported = state.push.is_some();
     let access_urls = read_unpoisoned(&state.access_urls).clone();
 
     Ok(Json(StateResponse {
@@ -340,6 +555,8 @@ async fn get_state(
         session_errors,
         warnings: snapshot.warnings,
         keep_awake,
+        remote_intercept,
+        push_supported,
         access_urls,
     }))
 }
@@ -666,13 +883,246 @@ async fn decide_permission(
     State(state): State<Arc<AppServerState>>,
     AxumPath(perm_id): AxumPath<String>,
     payload: Result<Json<DecidePermissionRequest>, JsonRejection>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    if let Some(info) = state.hook_bridge.decide(&perm_id, body.allow) {
+        let mut live = write_unpoisoned(&state.live);
+        live.pending_permissions.remove(&perm_id);
+        let _ = state.ws_tx.send(WsServerMessage::AcpEvent {
+            event: AcpEvent::PermissionResolved {
+                perm_id,
+                session_id: info.session_id,
+            },
+        });
+        return Ok(Json(json!({ "ok": true })));
+    }
+
     state
         .acp
         .decide_permission(&perm_id, body.allow)
         .map_err(map_acp_error)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+struct PendingHookGuard {
+    perm_id: String,
+    hook_bridge: Arc<HookBridge>,
+    live: Arc<RwLock<ServerLiveState>>,
+    ws_tx: broadcast::Sender<WsServerMessage>,
+}
+
+impl Drop for PendingHookGuard {
+    fn drop(&mut self) {
+        if let Some(info) = self.hook_bridge.cancel_pending(&self.perm_id) {
+            let mut live = write_unpoisoned(&self.live);
+            live.pending_permissions.remove(&self.perm_id);
+            let _ = self.ws_tx.send(WsServerMessage::AcpEvent {
+                event: AcpEvent::PermissionResolved {
+                    perm_id: self.perm_id.clone(),
+                    session_id: info.session_id,
+                },
+            });
+        }
+    }
+}
+
+async fn handle_hook(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(event): AxumPath<String>,
+    connect_info: Result<ConnectInfo<SocketAddr>, ExtensionRejection>,
+    body: Bytes,
+) -> Response {
+    let is_loopback = connect_info
+        .ok()
+        .is_some_and(|ConnectInfo(addr)| is_loopback_ip(addr.ip()));
+    if !is_loopback {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "hook endpoint is loopback-only" })),
+        )
+            .into_response();
+    }
+
+    if body.is_empty() {
+        return raw_json_ok(fallback_hook_response(&event));
+    }
+
+    let Ok(payload) = serde_json::from_slice::<HookEventPayload>(&body) else {
+        return raw_json_ok(fallback_hook_response(&event));
+    };
+
+    match event.as_str() {
+        "PreToolUse" => handle_pre_tool_use_hook(state, payload).await,
+        "Stop" => raw_json_ok(r#"{"decision":"allow"}"#),
+        "PostToolUse" | "PostInvocation" | "SessionStart" => raw_json_ok("{}"),
+        _ => raw_json_ok("{}"),
+    }
+}
+
+async fn handle_pre_tool_use_hook(
+    state: Arc<AppServerState>,
+    payload: HookEventPayload,
+) -> Response {
+    if !should_intercept_pre_tool_use(&payload) {
+        return raw_json_ok(r#"{"decision":"allow"}"#);
+    }
+
+    let session_id = payload.conversation_id.trim();
+    if session_id.is_empty() {
+        return raw_json_ok(r#"{"decision":"ask"}"#);
+    }
+
+    let Some(tool_call) = payload.tool_call.as_ref() else {
+        return raw_json_ok(r#"{"decision":"allow"}"#);
+    };
+    let tool_name = tool_call.name.trim();
+    let is_ask = tool_name == "ask_question";
+    let is_acp = read_unpoisoned(&state.live)
+        .streaming_turns
+        .contains_key(session_id);
+    if (!is_acp && !state.hook_bridge.is_remote_intercept()) || (is_acp && !is_ask) {
+        return raw_json_ok(r#"{"decision":"ask"}"#);
+    }
+
+    let mut shutdown_rx = state.shutdown_rx.clone();
+    if *shutdown_rx.borrow() {
+        return raw_json_ok(r#"{"decision":"ask"}"#);
+    }
+
+    let summary = build_hook_permission_summary(tool_name, &tool_call.args);
+    let args_json = serde_json::to_string(&tool_call.args).unwrap_or_else(|_| "{}".to_string());
+    let (info, decision_rx) = state.hook_bridge.register_permission(
+        session_id.to_string(),
+        tool_name.to_string(),
+        summary,
+        args_json,
+        now_epoch_ms(),
+    );
+
+    {
+        let mut live = write_unpoisoned(&state.live);
+        live.pending_permissions
+            .insert(info.id.clone(), info.clone());
+        let _ = state.ws_tx.send(WsServerMessage::AcpEvent {
+            event: AcpEvent::PermissionRequested(info.clone()),
+        });
+    }
+
+    let _guard = PendingHookGuard {
+        perm_id: info.id.clone(),
+        hook_bridge: Arc::clone(&state.hook_bridge),
+        live: Arc::clone(&state.live),
+        ws_tx: state.ws_tx.clone(),
+    };
+
+    if *shutdown_rx.borrow() {
+        return raw_json_ok(r#"{"decision":"ask"}"#);
+    }
+
+    if let Some(push_tx) = &state.push_tx {
+        let _ = push_tx.send(build_permission_push_payload(&info));
+    }
+
+    tokio::select! {
+        res = decision_rx => match res {
+            Ok(HookDecision { allow: true }) => (
+                StatusCode::OK,
+                Json(json!({
+                    "decision": "allow",
+                    "reason": "Approved via Agent Desk"
+                })),
+            )
+                .into_response(),
+            Ok(HookDecision { allow: false }) => (
+                StatusCode::OK,
+                Json(json!({
+                    "decision": "deny",
+                    "reason": "Denied via Agent Desk"
+                })),
+            )
+                .into_response(),
+            Err(_) => raw_json_ok(r#"{"decision":"ask"}"#),
+        },
+        _ = tokio::time::sleep(state.hook_bridge.decision_timeout()) => {
+            raw_json_ok(r#"{"decision":"ask"}"#)
+        }
+        _ = wait_for_shutdown(&mut shutdown_rx) => {
+            raw_json_ok(r#"{"decision":"ask"}"#)
+        }
+    }
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+fn build_hook_permission_summary(tool_name: &str, args: &Value) -> String {
+    if tool_name == "run_command"
+        && let Some(cmd) = args
+            .get("CommandLine")
+            .or_else(|| args.get("command"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|cmd| !cmd.is_empty())
+    {
+        return cmd.to_string();
+    }
+    if tool_name == "ask_question"
+        && let Some(question) = args
+            .get("questions")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|q| q.get("question"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+    {
+        return question.to_string();
+    }
+    if tool_name.is_empty() {
+        "tool".to_string()
+    } else {
+        tool_name.to_string()
+    }
+}
+
+fn raw_json_ok(body: &'static str) -> Response {
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        body,
+    )
+        .into_response()
+}
+
+pub(crate) fn build_permission_push_payload(info: &PendingPermissionInfo) -> PushPayload {
+    PushPayload {
+        title: "⚡ Cần duyệt lệnh".to_string(),
+        body: info.summary.clone(),
+        tag: format!("perm-{}", info.id),
+        url: format!("/#/session/{}", info.session_id),
+        kind: "warn".to_string(),
+        session_id: info.session_id.clone(),
+    }
+}
+
+pub(crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
 }
 
 async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<Arc<AppServerState>>) -> Response {
@@ -689,12 +1139,13 @@ async fn handle_ws_socket(mut socket: WebSocket, state: Arc<AppServerState>) {
 
     // Take the `hello` snapshot and subscribe to `ws_tx` under the same `live` read lock
     // (matching the bridge thread's `live -> ws_tx` lock order), subscribing before reading
-    // `keep_awake.is_enabled()` so clients get zero missed ACP or KeepAwakeChanged events.
+    // `keep_awake.is_enabled()` and `hook_bridge.is_remote_intercept()` so clients get zero missed events.
     let (hello, mut ws_rx) = {
         let live = read_unpoisoned(&state.live);
         let ws_rx = state.ws_tx.subscribe();
         let keep_awake = state.keep_awake.is_enabled();
-        let hello = live.hello_message(&state.app_info, keep_awake);
+        let remote_intercept = state.hook_bridge.is_remote_intercept();
+        let hello = live.hello_message(&state.app_info, keep_awake, remote_intercept);
         (hello, ws_rx)
     };
     if send_ws_json(&mut socket, &hello).await.is_err() {
@@ -1051,5 +1502,52 @@ mod tests {
         assert_eq!(parse_before_step_param(Some("42")).unwrap(), Some(42));
         assert!(parse_before_step_param(Some("")).is_err());
         assert!(parse_before_step_param(Some("nope")).is_err());
+    }
+
+    #[test]
+    fn is_loopback_ip_handles_ipv4_ipv6_and_ipv4_mapped_ipv6() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        assert!(is_loopback_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(is_loopback_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 42))));
+        assert!(is_loopback_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(is_loopback_ip(IpAddr::V6(
+            Ipv4Addr::LOCALHOST.to_ipv6_mapped()
+        )));
+
+        assert!(!is_loopback_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))));
+        assert!(!is_loopback_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(!is_loopback_ip(IpAddr::V6(
+            Ipv4Addr::new(192, 168, 1, 10).to_ipv6_mapped()
+        )));
+        assert!(!is_loopback_ip(IpAddr::V6(
+            "fe80::1".parse::<Ipv6Addr>().unwrap()
+        )));
+    }
+
+    #[test]
+    fn build_hook_permission_summary_extracts_command_or_question_with_fallbacks() {
+        assert_eq!(
+            build_hook_permission_summary(
+                "run_command",
+                &json!({ "CommandLine": "  git status  " })
+            ),
+            "git status"
+        );
+        assert_eq!(
+            build_hook_permission_summary("run_command", &json!({})),
+            "run_command"
+        );
+        assert_eq!(
+            build_hook_permission_summary(
+                "ask_question",
+                &json!({ "questions": [{ "question": "Proceed?" }] })
+            ),
+            "Proceed?"
+        );
+        assert_eq!(
+            build_hook_permission_summary("ask_question", &json!({})),
+            "ask_question"
+        );
     }
 }

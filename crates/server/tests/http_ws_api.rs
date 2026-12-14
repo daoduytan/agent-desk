@@ -4,22 +4,38 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes128Gcm, Nonce};
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpConfig, AcpManager, AcpStarter, AcpTransport};
 use agent_desk_core::keepawake::{KeepAwakeManager, SleepInhibitor};
 use agent_desk_core::models::CoreError;
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::workspace::WorkspacePaths;
+use agent_desk_server::live::{ServerLiveState, WsServerMessage};
+use agent_desk_server::push::{PUSH_RECORD_SIZE, PUSH_SUB_BUCKET};
 use agent_desk_server::{
-    ServerConfig, ServerRuntimeStatus, ServerUiEvent, start_embedded_server,
-    start_embedded_server_on_ephemeral_port,
+    AppServerState, HookBridge, ServerConfig, ServerRuntimeStatus, ServerUiEvent, build_router,
+    start_embedded_server, start_embedded_server_on_ephemeral_port,
 };
+use axum::Router;
+use axum::body::Bytes;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hkdf::Hkdf;
+use p256::elliptic_curve::sec1::ToEncodedPoint as _;
+use rand::RngCore as _;
+use rand::rngs::OsRng;
 use serde_json::{Value, json};
+use sha2::Sha256;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{broadcast, watch};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1394,5 +1410,639 @@ async fn keep_awake_endpoint_persists_broadcasts_ws_and_delivers_ui_events() {
     ));
 
     drop(ws);
+    acp.shutdown();
+}
+
+fn make_test_ua_keys() -> (p256::SecretKey, Vec<u8>, [u8; 16], String, String) {
+    let ua_secret = p256::SecretKey::random(&mut OsRng);
+    let ua_pub_bytes = ua_secret
+        .public_key()
+        .to_encoded_point(false)
+        .as_bytes()
+        .to_vec();
+    let mut ua_auth = [0u8; 16];
+    OsRng.fill_bytes(&mut ua_auth);
+    let p256dh = URL_SAFE_NO_PAD.encode(&ua_pub_bytes);
+    let auth = URL_SAFE_NO_PAD.encode(ua_auth);
+    (ua_secret, ua_pub_bytes, ua_auth, p256dh, auth)
+}
+
+fn decrypt_aes128gcm_for_test(
+    ua_secret: &p256::SecretKey,
+    ua_pub_bytes: &[u8],
+    ua_auth: &[u8],
+    encrypted: &[u8],
+) -> Vec<u8> {
+    assert!(encrypted.len() > 86, "encrypted payload too short");
+    let salt = &encrypted[0..16];
+    let rs = u32::from_be_bytes([encrypted[16], encrypted[17], encrypted[18], encrypted[19]]);
+    assert_eq!(rs, PUSH_RECORD_SIZE);
+    assert_eq!(encrypted[20], 65);
+    let as_pub_bytes = &encrypted[21..86];
+    let ciphertext = &encrypted[86..];
+
+    let as_pub = p256::PublicKey::from_sec1_bytes(as_pub_bytes).expect("valid as_pub");
+    let shared = p256::ecdh::diffie_hellman(ua_secret.to_nonzero_scalar(), as_pub.as_affine());
+
+    let mut key_info = Vec::with_capacity(14 + ua_pub_bytes.len() + as_pub_bytes.len());
+    key_info.extend_from_slice(b"WebPush: info\0");
+    key_info.extend_from_slice(ua_pub_bytes);
+    key_info.extend_from_slice(as_pub_bytes);
+
+    let hkdf_key = Hkdf::<Sha256>::new(Some(ua_auth), shared.raw_secret_bytes().as_slice());
+    let mut ikm = [0u8; 32];
+    hkdf_key.expand(&key_info, &mut ikm).expect("expand ikm");
+
+    let hkdf_cek = Hkdf::<Sha256>::new(Some(salt), &ikm);
+    let mut cek = [0u8; 16];
+    hkdf_cek
+        .expand(b"Content-Encoding: aes128gcm\0", &mut cek)
+        .expect("expand cek");
+    let mut nonce = [0u8; 12];
+    hkdf_cek
+        .expand(b"Content-Encoding: nonce\0", &mut nonce)
+        .expect("expand nonce");
+
+    let cipher = Aes128Gcm::new_from_slice(&cek).expect("aes128gcm");
+    let mut padded = cipher
+        .decrypt(Nonce::from_slice(&nonce), ciphertext)
+        .expect("gcm decrypt");
+    assert_eq!(padded.pop(), Some(0x02));
+    padded
+}
+
+#[derive(Debug, Clone)]
+struct CapturedPushDelivery {
+    authorization: String,
+    content_encoding: String,
+    ttl: String,
+    urgency: String,
+    body: Vec<u8>,
+}
+
+#[tokio::test]
+async fn web_push_endpoints_encrypt_deliver_to_mock_gateway_and_prune_410_gone() {
+    let temp = TempDir::new("web-push-api");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let acp = make_fake_acp("s-push", "done");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+
+    let captured_ok: Arc<Mutex<Vec<CapturedPushDelivery>>> = Arc::new(Mutex::new(Vec::new()));
+    let gone_hits = Arc::new(AtomicUsize::new(0));
+
+    let gw_ok_capture = Arc::clone(&captured_ok);
+    let gw_gone_hits = Arc::clone(&gone_hits);
+    let gateway_router = Router::new()
+        .route(
+            "/push/ok",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let capture = Arc::clone(&gw_ok_capture);
+                async move {
+                    let header_str = |name: &str| {
+                        headers
+                            .get(name)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    capture.lock().unwrap().push(CapturedPushDelivery {
+                        authorization: header_str("authorization"),
+                        content_encoding: header_str("content-encoding"),
+                        ttl: header_str("ttl"),
+                        urgency: header_str("urgency"),
+                        body: body.to_vec(),
+                    });
+                    StatusCode::CREATED
+                }
+            }),
+        )
+        .route(
+            "/push/gone",
+            post(move || {
+                let hits = Arc::clone(&gw_gone_hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::GONE
+                }
+            }),
+        );
+
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_task = tokio::spawn(async move {
+        let _ = axum::serve(gw_listener, gateway_router).await;
+    });
+
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("push-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer push-pin");
+
+    // 1. GET /api/state exposes pushSupported=true and remoteIntercept=false
+    let state_resp = send_http(addr, "GET", "/api/state", &[auth_header], None).await;
+    assert_eq!(state_resp.status, 200);
+    let state_json = state_resp.json();
+    assert_eq!(state_json["pushSupported"], true);
+    assert_eq!(state_json["remoteIntercept"], false);
+
+    // 2. GET /api/push/vapid-public-key returns non-empty VAPID public key
+    let vapid_resp = send_http(
+        addr,
+        "GET",
+        "/api/push/vapid-public-key",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(vapid_resp.status, 200);
+    let public_key = vapid_resp.json()["publicKey"]
+        .as_str()
+        .expect("publicKey string")
+        .to_string();
+    assert!(!public_key.is_empty());
+
+    // 3. Subscribe both /push/ok and /push/gone endpoints
+    let (ok_secret, ok_pub, ok_auth, ok_p256dh, ok_auth_b64) = make_test_ua_keys();
+    let (_gone_secret, _gone_pub, _gone_auth, gone_p256dh, gone_auth_b64) = make_test_ua_keys();
+    let ok_endpoint = format!("http://{gw_addr}/push/ok");
+    let gone_endpoint = format!("http://{gw_addr}/push/gone");
+
+    let bad_sub = send_http(
+        addr,
+        "POST",
+        "/api/push/subscribe",
+        &[auth_header, ("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "endpoint": "not-a-valid-url",
+                "keys": { "p256dh": ok_p256dh, "auth": ok_auth_b64 }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(bad_sub.status, 400);
+
+    for (endpoint, p256dh, auth_b64) in [
+        (&ok_endpoint, &ok_p256dh, &ok_auth_b64),
+        (&gone_endpoint, &gone_p256dh, &gone_auth_b64),
+    ] {
+        let sub_resp = send_http(
+            addr,
+            "POST",
+            "/api/push/subscribe",
+            &[
+                auth_header,
+                ("Content-Type", "application/json"),
+                ("User-Agent", "AgentDeskTestUA/1.0"),
+            ],
+            Some(
+                &json!({
+                    "endpoint": endpoint,
+                    "keys": { "p256dh": p256dh, "auth": auth_b64 }
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(sub_resp.status, 200);
+        assert_eq!(sub_resp.json()["ok"], true);
+    }
+    assert_eq!(store.list_bucket(PUSH_SUB_BUCKET).unwrap().len(), 2);
+
+    // 4. Mark /push/ok endpoint visible via /api/push/presence and via GET /api/state headers
+    let pres_resp = send_http(
+        addr,
+        "POST",
+        "/api/push/presence",
+        &[auth_header, ("Content-Type", "application/json")],
+        Some(&json!({ "endpoint": ok_endpoint, "visible": true }).to_string()),
+    )
+    .await;
+    assert_eq!(pres_resp.status, 200);
+    assert_eq!(pres_resp.json()["ok"], true);
+
+    let state_with_presence = send_http(
+        addr,
+        "GET",
+        "/api/state",
+        &[
+            auth_header,
+            ("X-App-Visible", "1"),
+            ("X-Push-Endpoint", &ok_endpoint),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(state_with_presence.status, 200);
+
+    // 5. POST /api/push/test with EMPTY body and NO Content-Type header bypasses presence,
+    //    delivers encrypted RFC 8291 payload to /push/ok, and prunes 410 /push/gone!
+    let test_resp = send_http(addr, "POST", "/api/push/test", &[auth_header], None).await;
+    assert_eq!(test_resp.status, 200, "body={}", test_resp.body);
+    let test_json = test_resp.json();
+    assert_eq!(test_json["ok"], true);
+    assert_eq!(test_json["sent"], 1);
+    assert!(test_json["error"].as_str().is_some());
+    assert_eq!(gone_hits.load(Ordering::SeqCst), 1);
+
+    // Verify captured delivery headers and decrypt the aes128gcm ciphertext
+    let deliveries = captured_ok.lock().unwrap().clone();
+    assert_eq!(deliveries.len(), 1);
+    let delivery = &deliveries[0];
+    assert!(delivery.authorization.starts_with("vapid t="));
+    assert!(
+        delivery
+            .authorization
+            .ends_with(&format!(", k={public_key}")),
+        "unexpected Authorization header: {}",
+        delivery.authorization
+    );
+    assert_eq!(delivery.content_encoding, "aes128gcm");
+    assert_eq!(delivery.ttl, "86400");
+    assert_eq!(delivery.urgency, "high");
+
+    let decrypted = decrypt_aes128gcm_for_test(&ok_secret, &ok_pub, &ok_auth, &delivery.body);
+    let decrypted_json: Value =
+        serde_json::from_slice(&decrypted).expect("decrypted push body must be JSON");
+    assert_eq!(decrypted_json["kind"], "test");
+    assert_eq!(decrypted_json["title"], "Agent Desk");
+    assert_eq!(decrypted_json["url"], "/#/");
+
+    // 410 Gone endpoint must have been pruned from SettingsStore
+    let remaining_subs = store.list_bucket(PUSH_SUB_BUCKET).unwrap();
+    assert_eq!(remaining_subs.len(), 1);
+    assert!(remaining_subs[0].1.contains("/push/ok"));
+
+    // 6. Second POST /api/push/test (empty body) succeeds with no `error` field now that 410 was pruned
+    let test_resp_2 = send_http(addr, "POST", "/api/push/test", &[auth_header], None).await;
+    assert_eq!(test_resp_2.status, 200);
+    let test_json_2 = test_resp_2.json();
+    assert_eq!(test_json_2["ok"], true);
+    assert_eq!(test_json_2["sent"], 1);
+    assert!(test_json_2.get("error").is_none());
+
+    // 7. POST /api/push/unsubscribe rejects blank endpoint and removes /push/ok
+    let bad_unsub = send_http(
+        addr,
+        "POST",
+        "/api/push/unsubscribe",
+        &[auth_header, ("Content-Type", "application/json")],
+        Some(r#"{"endpoint":"   "}"#),
+    )
+    .await;
+    assert_eq!(bad_unsub.status, 400);
+
+    let unsub = send_http(
+        addr,
+        "POST",
+        "/api/push/unsubscribe",
+        &[auth_header, ("Content-Type", "application/json")],
+        Some(&json!({ "endpoint": ok_endpoint }).to_string()),
+    )
+    .await;
+    assert_eq!(unsub.status, 200);
+    assert_eq!(unsub.json()["ok"], true);
+    assert!(store.list_bucket(PUSH_SUB_BUCKET).unwrap().is_empty());
+
+    gw_task.abort();
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconnect() {
+    let temp = TempDir::new("hook-bridge-api");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let acp = make_fake_acp("s-hook", "noop");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("hook-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg.clone(),
+        paths.clone(),
+        Arc::clone(&acp),
+        AppInfo::default(),
+        Arc::clone(&keep_awake),
+        Some(Arc::clone(&store)),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer hook-pin");
+
+    // 1. Connect WS and verify initial hello has remoteIntercept: false
+    let mut ws = RawWsClient::connect(addr, "/ws?token=hook-pin")
+        .await
+        .expect("ws handshake should succeed");
+    let hello_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for hello");
+    let hello: Value = serde_json::from_str(&hello_raw).unwrap();
+    assert_eq!(hello["type"], "hello");
+    assert_eq!(hello["remoteIntercept"], false);
+
+    // 2. While remoteIntercept is false, PreToolUse returns {"decision":"ask"} immediately
+    let pre_tool_payload = json!({
+        "conversationId": "conv-hook-1",
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "run_command",
+            "args": {
+                "BypassSandbox": true,
+                "CommandLine": "git push origin main"
+            }
+        }
+    })
+    .to_string();
+
+    let ask_resp = send_http(
+        addr,
+        "POST",
+        "/hook/PreToolUse",
+        &[("Content-Type", "application/json")],
+        Some(&pre_tool_payload),
+    )
+    .await;
+    assert_eq!(ask_resp.status, 200);
+    assert_eq!(ask_resp.json()["decision"], "ask");
+
+    // Non-intercepted tool (BypassSandbox: false) returns {"decision":"allow"}
+    let allow_sandboxed = send_http(
+        addr,
+        "POST",
+        "/hook/PreToolUse",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "conversationId": "conv-hook-1",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": { "BypassSandbox": false, "CommandLine": "ls" }
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(allow_sandboxed.status, 200);
+    assert_eq!(allow_sandboxed.json()["decision"], "allow");
+
+    // Stop and PostToolUse responses
+    let stop_resp = send_http(addr, "POST", "/hook/Stop", &[], Some("{}")).await;
+    assert_eq!(stop_resp.status, 200);
+    assert_eq!(stop_resp.json()["decision"], "allow");
+
+    let post_tool_resp = send_http(addr, "POST", "/hook/PostToolUse", &[], Some("{}")).await;
+    assert_eq!(post_tool_resp.status, 200);
+    assert_eq!(post_tool_resp.json(), json!({}));
+
+    // 3. Enable Remote Intercept via POST /api/settings/remote-intercept
+    let toggle_resp = send_http(
+        addr,
+        "POST",
+        "/api/settings/remote-intercept",
+        &[auth_header, ("Content-Type", "application/json")],
+        Some(r#"{"enabled":true}"#),
+    )
+    .await;
+    assert_eq!(toggle_resp.status, 200);
+    assert_eq!(toggle_resp.json()["remoteIntercept"], true);
+    assert!(store.get_remote_intercept().unwrap());
+
+    let ws_toggle_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for remoteInterceptChanged");
+    let ws_toggle: Value = serde_json::from_str(&ws_toggle_raw).unwrap();
+    assert_eq!(ws_toggle["type"], "remoteInterceptChanged");
+    assert_eq!(ws_toggle["remoteIntercept"], true);
+
+    // 4. Send POST /hook/PreToolUse concurrently, observe hook-perm-* on WS, and approve via /api/permissions/{id}/decide
+    let hook_payload_clone = pre_tool_payload.clone();
+    let hook_task = tokio::spawn(async move {
+        send_http(
+            addr,
+            "POST",
+            "/hook/PreToolUse",
+            &[("Content-Type", "application/json")],
+            Some(&hook_payload_clone),
+        )
+        .await
+    });
+
+    let perm_req_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for hook permissionRequested");
+    let perm_req: Value = serde_json::from_str(&perm_req_raw).unwrap();
+    assert_eq!(perm_req["type"], "acpEvent");
+    assert_eq!(perm_req["event"]["kind"], "permissionRequested");
+    let perm_id = perm_req["event"]["data"]["id"]
+        .as_str()
+        .expect("perm id")
+        .to_string();
+    assert!(
+        perm_id.starts_with("hook-perm-"),
+        "unexpected perm id: {perm_id}"
+    );
+    assert_eq!(perm_req["event"]["data"]["sessionId"], "conv-hook-1");
+    assert_eq!(perm_req["event"]["data"]["toolName"], "run_command");
+    assert_eq!(perm_req["event"]["data"]["summary"], "git push origin main");
+
+    let decide_resp = send_http(
+        addr,
+        "POST",
+        &format!("/api/permissions/{perm_id}/decide"),
+        &[auth_header, ("Content-Type", "application/json")],
+        Some(r#"{"allow":true}"#),
+    )
+    .await;
+    assert_eq!(decide_resp.status, 200);
+    assert_eq!(decide_resp.json()["ok"], true);
+
+    let hook_http_resp = tokio::time::timeout(Duration::from_secs(2), hook_task)
+        .await
+        .expect("hook HTTP response timed out")
+        .unwrap();
+    assert_eq!(hook_http_resp.status, 200);
+    let hook_json = hook_http_resp.json();
+    assert_eq!(hook_json["decision"], "allow");
+    assert_eq!(hook_json["reason"], "Approved via Agent Desk");
+
+    let perm_resolved_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for permissionResolved");
+    let perm_resolved: Value = serde_json::from_str(&perm_resolved_raw).unwrap();
+    assert_eq!(perm_resolved["type"], "acpEvent");
+    assert_eq!(perm_resolved["event"]["kind"], "permissionResolved");
+    assert_eq!(perm_resolved["event"]["data"]["permId"], perm_id);
+    assert_eq!(perm_resolved["event"]["data"]["sessionId"], "conv-hook-1");
+
+    // 5. Abrupt TCP disconnect before deciding triggers RAII PendingHookGuard cleanup!
+    let drop_payload = json!({
+        "conversationId": "conv-hook-drop",
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "run_command",
+            "args": {
+                "BypassSandbox": true,
+                "CommandLine": "rm -rf /tmp/demo"
+            }
+        }
+    })
+    .to_string();
+    let mut raw_stream = TcpStream::connect(addr).await.unwrap();
+    let raw_req = format!(
+        "POST /hook/PreToolUse HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        drop_payload.len(),
+        drop_payload
+    );
+    raw_stream.write_all(raw_req.as_bytes()).await.unwrap();
+    raw_stream.flush().await.unwrap();
+
+    let drop_perm_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for second hook permissionRequested");
+    let drop_perm: Value = serde_json::from_str(&drop_perm_raw).unwrap();
+    assert_eq!(drop_perm["event"]["kind"], "permissionRequested");
+    let drop_perm_id = drop_perm["event"]["data"]["id"]
+        .as_str()
+        .expect("second perm id")
+        .to_string();
+    assert!(drop_perm_id.starts_with("hook-perm-"));
+    assert_eq!(drop_perm["event"]["data"]["sessionId"], "conv-hook-drop");
+
+    // Abruptly close the TCP connection without waiting for a response.
+    drop(raw_stream);
+
+    // RAII PendingHookGuard must emit permissionResolved and remove the permission from /api/state.
+    let drop_resolved_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for disconnect permissionResolved");
+    let drop_resolved: Value = serde_json::from_str(&drop_resolved_raw).unwrap();
+    assert_eq!(drop_resolved["type"], "acpEvent");
+    assert_eq!(drop_resolved["event"]["kind"], "permissionResolved");
+    assert_eq!(drop_resolved["event"]["data"]["permId"], drop_perm_id);
+    assert_eq!(
+        drop_resolved["event"]["data"]["sessionId"],
+        "conv-hook-drop"
+    );
+
+    let state_after_drop = send_http(addr, "GET", "/api/state", &[auth_header], None).await;
+    assert_eq!(state_after_drop.status, 200);
+    assert!(
+        state_after_drop.json()["pendingPermissions"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "pendingPermissions should be empty after hook client disconnect"
+    );
+
+    // 6. GET /hook/unknown must STILL return 404 JSON (NOT 405 Method Not Allowed!)
+    let get_hook = send_http(addr, "GET", "/hook/unknown", &[], None).await;
+    assert_eq!(get_hook.status, 404);
+    assert!(
+        get_hook
+            .header_values("content-type")
+            .iter()
+            .any(|v| v.contains("application/json"))
+    );
+    assert_eq!(get_hook.json()["error"], "not found");
+
+    // Invalid / empty JSON on POST /hook/PreToolUse returns safe fallback 200 {"decision":"ask"}
+    let bad_hook_json = send_http(
+        addr,
+        "POST",
+        "/hook/PreToolUse",
+        &[("Content-Type", "application/json")],
+        Some("{not-valid-json"),
+    )
+    .await;
+    assert_eq!(bad_hook_json.status, 200);
+    assert_eq!(bad_hook_json.json()["decision"], "ask");
+
+    // 7. Calling build_router directly without ConnectInfo fails closed with 403 Forbidden
+    //    and push endpoints return 503 when PushService is None.
+    let (ws_tx, _) = broadcast::channel::<WsServerMessage>(16);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let bare_state = Arc::new(AppServerState {
+        config: cfg,
+        paths,
+        acp: Arc::clone(&acp),
+        app_info: AppInfo::default(),
+        live: Arc::new(RwLock::new(ServerLiveState::default())),
+        ws_tx,
+        shutdown_rx,
+        keep_awake: Arc::clone(&keep_awake),
+        settings_store: None,
+        access_urls: Arc::new(RwLock::new(Vec::new())),
+        ui_event_tx: Arc::new(Mutex::new(Vec::new())),
+        push: None,
+        push_tx: None,
+        hook_bridge: Arc::new(HookBridge::new(true)),
+    });
+    let bare_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bare_addr = bare_listener.local_addr().unwrap();
+    let bare_router = build_router(bare_state);
+    let bare_task = tokio::spawn(async move {
+        let _ = axum::serve(bare_listener, bare_router).await;
+    });
+
+    let forbidden = send_http(
+        bare_addr,
+        "POST",
+        "/hook/PreToolUse",
+        &[("Content-Type", "application/json")],
+        Some(&pre_tool_payload),
+    )
+    .await;
+    assert_eq!(forbidden.status, 403);
+    assert_eq!(forbidden.json()["error"], "hook endpoint is loopback-only");
+
+    let push_unavail_key = send_http(
+        bare_addr,
+        "GET",
+        "/api/push/vapid-public-key",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(push_unavail_key.status, 503);
+
+    let push_unavail_test =
+        send_http(bare_addr, "POST", "/api/push/test", &[auth_header], None).await;
+    assert_eq!(push_unavail_test.status, 503);
+
+    bare_task.abort();
+    drop(ws);
+    handle.shutdown();
     acp.shutdown();
 }
