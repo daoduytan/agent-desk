@@ -14,6 +14,7 @@ use agent_desk_core::models::{
 };
 use agent_desk_core::skills::discover_installed_skills;
 use agent_desk_core::workspace::{WorkspacePaths, load_session_messages, load_workspace_snapshot};
+use agent_desk_server::ServerRuntimeStatus;
 use gpui::{
     AnyElement, Context, Div, ElementId, Entity, FocusHandle, FontWeight, IntoElement,
     ListAlignment, ListState, Render, Rgba, ScrollHandle, SharedString, Stateful, Task, Window,
@@ -33,8 +34,43 @@ gpui::actions!(
 
 const TOOL_SUMMARY_MAX_CHARS: usize = 80;
 const THINKING_PREVIEW_MAX_CHARS: usize = 96;
+const SERVER_ERROR_MAX_CHARS: usize = 48;
 const MAX_DISPLAYED_WARNINGS: usize = 3;
 const MSG_LOAD_ERR_PREFIX: &str = "Không thể tải tin nhắn:";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ServerStatusBadgeModel {
+    is_running: bool,
+    primary_text: String,
+    badge_text: String,
+}
+
+fn server_status_badge_model(status: &ServerRuntimeStatus) -> ServerStatusBadgeModel {
+    match status {
+        ServerRuntimeStatus::Running {
+            local_url,
+            auth_enabled,
+            ..
+        } => ServerStatusBadgeModel {
+            is_running: true,
+            primary_text: local_url.clone(),
+            badge_text: if *auth_enabled { "PIN" } else { "Mở" }.to_string(),
+        },
+        ServerRuntimeStatus::Failed(msg) => {
+            let compact = truncate_chars(msg, SERVER_ERROR_MAX_CHARS);
+            let primary_text = if compact.is_empty() {
+                "Server tắt".to_string()
+            } else {
+                format!("Server tắt · {compact}")
+            };
+            ServerStatusBadgeModel {
+                is_running: false,
+                primary_text,
+                badge_text: "Lỗi".to_string(),
+            }
+        }
+    }
+}
 
 /// Maps a label color name (`ValidLabelColors`) to a 24-bit RGB hex color.
 pub fn label_color_rgb(color: &str) -> u32 {
@@ -483,6 +519,7 @@ pub struct AgentDeskView {
     paths: WorkspacePaths,
     state: WorkspaceState,
     acp: Arc<AcpManager>,
+    server_status: ServerRuntimeStatus,
     composer: Entity<ComposerView>,
     expanded_perm_args: HashSet<String>,
     _acp_pump_task: Task<()>,
@@ -505,6 +542,7 @@ impl AgentDeskView {
         paths: WorkspacePaths,
         acp: Arc<AcpManager>,
         acp_rx: mpsc::Receiver<AcpEvent>,
+        server_status: ServerRuntimeStatus,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -553,6 +591,7 @@ impl AgentDeskView {
             paths,
             state,
             acp,
+            server_status,
             composer,
             expanded_perm_args: HashSet::new(),
             _acp_pump_task: acp_pump_task,
@@ -1525,6 +1564,84 @@ impl AgentDeskView {
             .flex_col()
             .child(self.render_sidebar_header(cx))
             .child(scroll_body)
+            .child(self.render_sidebar_server_status())
+    }
+
+    fn render_sidebar_server_status(&self) -> Div {
+        let model = server_status_badge_model(&self.server_status);
+        let dot_color = if model.is_running { 0x22c55e } else { 0xf59e0b };
+        let primary_text_color = if model.is_running { 0xd4d4d8 } else { 0xfcd34d };
+
+        let (badge_border, badge_bg, badge_text_color) = match &self.server_status {
+            ServerRuntimeStatus::Running {
+                auth_enabled: true, ..
+            } => (
+                rgb_alpha(0x22c55e, 0x55),
+                rgb_alpha(0x22c55e, 0x22),
+                rgb(0x4ade80),
+            ),
+            ServerRuntimeStatus::Running {
+                auth_enabled: false,
+                ..
+            } => (rgb(0x3f3f46), rgb(0x27272a), rgb(0xa1a1aa)),
+            ServerRuntimeStatus::Failed(_) => (
+                rgb_alpha(0xf59e0b, 0x66),
+                rgb_alpha(0xf59e0b, 0x24),
+                rgb(0xfbbf24),
+            ),
+        };
+
+        let left = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(7.0))
+                    .h(px(7.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(rgb(dot_color)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(primary_text_color))
+                    .child(model.primary_text),
+            );
+
+        let badge = div()
+            .flex_shrink_0()
+            .px(px(6.0))
+            .py(px(1.0))
+            .rounded(px(999.0))
+            .border_1()
+            .border_color(badge_border)
+            .bg(badge_bg)
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(badge_text_color)
+            .child(model.badge_text);
+
+        div()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(rgb(0x1f2430))
+            .px_3()
+            .py_2()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(left)
+            .child(badge)
     }
 
     fn render_sidebar_header(&self, cx: &mut Context<Self>) -> Div {
@@ -5537,5 +5654,67 @@ mod tests {
             None,
             None,
         ));
+    }
+
+    #[test]
+    fn server_status_badge_model_formats_running_with_pin_and_open_modes() {
+        let with_pin = server_status_badge_model(&ServerRuntimeStatus::Running {
+            local_url: "http://localhost:7420".to_string(),
+            bind_addr: "0.0.0.0:7420".to_string(),
+            auth_enabled: true,
+        });
+        assert_eq!(
+            with_pin,
+            ServerStatusBadgeModel {
+                is_running: true,
+                primary_text: "http://localhost:7420".to_string(),
+                badge_text: "PIN".to_string(),
+            }
+        );
+
+        let open_mode = server_status_badge_model(&ServerRuntimeStatus::Running {
+            local_url: "http://127.0.0.1:8899".to_string(),
+            bind_addr: "127.0.0.1:8899".to_string(),
+            auth_enabled: false,
+        });
+        assert_eq!(
+            open_mode,
+            ServerStatusBadgeModel {
+                is_running: true,
+                primary_text: "http://127.0.0.1:8899".to_string(),
+                badge_text: "Mở".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn server_status_badge_model_truncates_multibyte_error_safely_and_handles_blank() {
+        let long_vn_error = "Không thể mở cổng 7420 vì địa chỉ đã được sử dụng\nbởi một tiến trình khác trên máy cục bộ";
+        let failed =
+            server_status_badge_model(&ServerRuntimeStatus::Failed(long_vn_error.to_string()));
+        assert!(!failed.is_running);
+        assert_eq!(failed.badge_text, "Lỗi");
+        assert!(failed.primary_text.starts_with("Server tắt · "));
+        assert!(failed.primary_text.ends_with('…'));
+        assert!(!failed.primary_text.contains('\n'));
+        assert!(!failed.primary_text.contains('\r'));
+        let detail = failed
+            .primary_text
+            .strip_prefix("Server tắt · ")
+            .expect("prefix present");
+        assert_eq!(detail.chars().count(), SERVER_ERROR_MAX_CHARS + 1);
+
+        for blank in ["", "   \n\t  "] {
+            let empty_failed =
+                server_status_badge_model(&ServerRuntimeStatus::Failed(blank.to_string()));
+            assert_eq!(
+                empty_failed,
+                ServerStatusBadgeModel {
+                    is_running: false,
+                    primary_text: "Server tắt".to_string(),
+                    badge_text: "Lỗi".to_string(),
+                }
+            );
+        }
     }
 }
