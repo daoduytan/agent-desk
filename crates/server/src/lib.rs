@@ -1,9 +1,16 @@
 pub mod auth;
 pub mod live;
+pub mod routes;
+pub mod runtime;
 
 use std::path::PathBuf;
 
 use agent_desk_core::AppInfo;
+
+pub use routes::{AppServerState, build_router};
+pub use runtime::{
+    EmbeddedServerHandle, start_embedded_server, start_embedded_server_on_ephemeral_port,
+};
 
 pub const DEFAULT_HOST: &str = "0.0.0.0";
 pub const DEFAULT_PORT: u16 = 7420;
