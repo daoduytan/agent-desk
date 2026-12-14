@@ -2053,6 +2053,9 @@ mod tests {
         manager.shutdown();
         manager.shutdown();
 
+        // Join server thread before reading its atomic flag so buffered stdin lines are fully drained.
+        starter.join_servers();
+
         let post_shut = recv_until(&rx, Duration::from_secs(3), |ev| {
             matches!(ev, AcpEvent::TurnCompleted { .. })
         });
@@ -2072,8 +2075,6 @@ mod tests {
             manager.send_prompt("s".to_string(), "/ws/repo".to_string(), "after".to_string()),
             Err(CoreError::Acp(_))
         ));
-
-        starter.join_servers();
     }
 
     #[test]
