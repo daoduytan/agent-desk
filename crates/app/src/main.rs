@@ -1,3 +1,5 @@
+#[allow(dead_code)]
+mod composer;
 mod state;
 mod view;
 
