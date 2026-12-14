@@ -353,22 +353,39 @@ struct RawContentBlock {
     text: String,
 }
 
-fn extract_content_text(content: Option<&Value>) -> Option<String> {
+fn extract_content_text(content: Option<&Value>, preserve_whitespace: bool) -> Option<String> {
     let value = content?;
     if let Ok(single) = serde_json::from_value::<RawContentBlock>(value.clone()) {
-        let txt = single.text.trim();
-        if !txt.is_empty() {
-            return Some(txt.to_string());
+        if preserve_whitespace {
+            if !single.text.is_empty() {
+                return Some(single.text);
+            }
+        } else {
+            let txt = single.text.trim();
+            if !txt.is_empty() {
+                return Some(txt.to_string());
+            }
         }
     }
     if let Ok(blocks) = serde_json::from_value::<Vec<RawContentBlock>>(value.clone()) {
-        let parts: Vec<&str> = blocks
-            .iter()
-            .map(|b| b.text.trim())
-            .filter(|t| !t.is_empty())
-            .collect();
-        if !parts.is_empty() {
-            return Some(parts.join(" "));
+        if preserve_whitespace {
+            let combined: String = blocks
+                .iter()
+                .filter(|b| !b.text.is_empty())
+                .map(|b| b.text.as_str())
+                .collect();
+            if !combined.is_empty() {
+                return Some(combined);
+            }
+        } else {
+            let parts: Vec<&str> = blocks
+                .iter()
+                .map(|b| b.text.trim())
+                .filter(|t| !t.is_empty())
+                .collect();
+            if !parts.is_empty() {
+                return Some(parts.join(" "));
+            }
         }
     }
     None
@@ -397,16 +414,21 @@ pub fn parse_session_update(params: &Value) -> Option<ParsedSessionUpdate> {
         .unwrap_or("")
         .trim();
 
-    let content_text = extract_content_text(update.get("content"));
+    let is_message_chunk =
+        session_update == "agent_message_chunk" || session_update.contains("message");
+    let is_thought_chunk = !is_message_chunk
+        && (session_update == "agent_thought_chunk"
+            || session_update.contains("thought")
+            || session_update.contains("thinking"));
+    let preserve_whitespace = is_message_chunk || is_thought_chunk;
+
+    let content_text = extract_content_text(update.get("content"), preserve_whitespace);
     let has_content_text = content_text.is_some();
     let text = content_text.or_else(|| (!title.is_empty()).then(|| title.to_string()))?;
 
-    let kind = if session_update == "agent_message_chunk" || session_update.contains("message") {
+    let kind = if is_message_chunk {
         AcpUpdateKind::AgentMessageChunk
-    } else if session_update == "agent_thought_chunk"
-        || session_update.contains("thought")
-        || session_update.contains("thinking")
-    {
+    } else if is_thought_chunk {
         AcpUpdateKind::AgentThoughtChunk
     } else if session_update == "tool_call"
         || session_update == "tool_call_update"
@@ -808,10 +830,121 @@ mod tests {
         assert!(
             parse_session_update(&json!({
                 "sessionId": "sess-1",
-                "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "   " } }
+                "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "" } }
             }))
             .is_none()
         );
+        assert!(
+            parse_session_update(&json!({
+                "sessionId": "sess-1",
+                "update": { "sessionUpdate": "status_summary", "content": { "type": "text", "text": "   " } }
+            }))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_session_update_preserves_whitespace_and_newlines_for_stream_chunks_only() {
+        // Message stream deltas must preserve leading/trailing spaces, indentation, and newline-only chunks.
+        let message_deltas = ["Hello", " world", "\n\n", "  code"];
+        let mut combined_message = String::new();
+        for chunk in message_deltas {
+            let parsed = parse_session_update(&json!({
+                "sessionId": "sess-stream",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": chunk }
+                }
+            }))
+            .unwrap_or_else(|| panic!("expected message chunk {chunk:?} to parse"));
+            assert_eq!(parsed.kind, AcpUpdateKind::AgentMessageChunk);
+            assert_eq!(parsed.text, chunk);
+            combined_message.push_str(&parsed.text);
+        }
+        assert_eq!(combined_message, "Hello world\n\n  code");
+
+        // Whitespace-only single space delta must also be preserved for message chunks.
+        let space_only = parse_session_update(&json!({
+            "sessionId": "sess-stream",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "   " }
+            }
+        }))
+        .expect("whitespace-only message chunk must be preserved");
+        assert_eq!(space_only.kind, AcpUpdateKind::AgentMessageChunk);
+        assert_eq!(space_only.text, "   ");
+
+        // Thought stream deltas must also preserve whitespace and newlines verbatim.
+        let thought_deltas = ["Thinking", " hard", "\n", "  step 2"];
+        let mut combined_thought = String::new();
+        for chunk in thought_deltas {
+            let parsed = parse_session_update(&json!({
+                "sessionId": "sess-stream",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": { "type": "text", "text": chunk }
+                }
+            }))
+            .unwrap_or_else(|| panic!("expected thought chunk {chunk:?} to parse"));
+            assert_eq!(parsed.kind, AcpUpdateKind::AgentThoughtChunk);
+            assert_eq!(parsed.text, chunk);
+            combined_thought.push_str(&parsed.text);
+        }
+        assert_eq!(combined_thought, "Thinking hard\n  step 2");
+
+        // Array content in stream chunks concatenates non-empty blocks verbatim without trimming or extra spaces.
+        let array_msg = parse_session_update(&json!({
+            "sessionId": "sess-stream",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": [
+                    { "type": "text", "text": "  fn " },
+                    { "type": "text", "text": "" },
+                    { "type": "text", "text": "main()\n" }
+                ]
+            }
+        }))
+        .expect("array message chunk should parse verbatim");
+        assert_eq!(array_msg.kind, AcpUpdateKind::AgentMessageChunk);
+        assert_eq!(array_msg.text, "  fn main()\n");
+
+        // Stream chunk with empty content still falls back to trimmed title.
+        let fallback_title = parse_session_update(&json!({
+            "sessionId": "sess-stream",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "" },
+                "title": "  Fallback summary  "
+            }
+        }))
+        .expect("empty content should fall back to trimmed title");
+        assert_eq!(fallback_title.kind, AcpUpdateKind::AgentMessageChunk);
+        assert_eq!(fallback_title.text, "Fallback summary");
+
+        // Non-stream summaries (ToolActivity / OtherSummary) continue to trim and reject whitespace-only content.
+        let tool_trimmed = parse_session_update(&json!({
+            "sessionId": "sess-stream",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "content": { "type": "text", "text": "  cargo clippy  " }
+            }
+        }))
+        .expect("tool activity content should trim");
+        assert_eq!(tool_trimmed.kind, AcpUpdateKind::ToolActivity);
+        assert_eq!(tool_trimmed.text, "cargo clippy");
+
+        let tool_ws_fallback = parse_session_update(&json!({
+            "sessionId": "sess-stream",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "content": { "type": "text", "text": "   \n  " },
+                "title": "  Running tests  "
+            }
+        }))
+        .expect("whitespace-only tool content should fall back to trimmed title");
+        assert_eq!(tool_ws_fallback.kind, AcpUpdateKind::ToolActivity);
+        assert_eq!(tool_ws_fallback.text, "Running tests");
     }
 
     #[test]

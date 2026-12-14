@@ -2155,8 +2155,7 @@ impl AgentDeskView {
     }
 
     fn render_external_running_notice(&self, active_session: Option<&Session>) -> Option<Div> {
-        let sess = active_session?;
-        if !self.state.has_external_running_status(sess) {
+        if !should_show_external_running_notice(&self.state, active_session) {
             return None;
         }
         Some(
@@ -2556,6 +2555,16 @@ impl Render for AgentDeskView {
     }
 }
 
+fn should_show_external_running_notice(
+    state: &WorkspaceState,
+    active_session: Option<&Session>,
+) -> bool {
+    active_session.is_some_and(|sess| {
+        state.composer_eligibility() == ComposerEligibility::Enabled
+            && state.has_external_running_status(sess)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2880,6 +2889,82 @@ mod tests {
             Some("s-b"),
             &rows_a,
             &rows_b
+        ));
+    }
+
+    #[test]
+    fn external_running_notice_only_shows_when_composer_is_enabled() {
+        use agent_desk_core::models::{AgentType, WorkspaceSnapshot};
+
+        let make_running =
+            |id: &str, agent_type: AgentType, is_multi_agent: bool, ws: &str| Session {
+                id: id.into(),
+                agent_type,
+                status: SessionStatus::Running,
+                is_multi_agent,
+                workspace_path: ws.into(),
+                ..Default::default()
+            };
+
+        // Eligible Antigravity externally running session -> show notice.
+        let eligible = make_running("s-agy", AgentType::Antigravity, false, "/tmp/repo");
+        let state_eligible = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![eligible],
+            ..Default::default()
+        });
+        assert!(should_show_external_running_notice(
+            &state_eligible,
+            state_eligible.active_session()
+        ));
+
+        // Externally running non-Antigravity session (DisabledNonAntigravity) -> hide notice.
+        let non_agy = make_running("s-cur", AgentType::Cursor, false, "/tmp/repo");
+        let state_non_agy = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![non_agy],
+            ..Default::default()
+        });
+        assert!(!should_show_external_running_notice(
+            &state_non_agy,
+            state_non_agy.active_session()
+        ));
+
+        // Externally running multi-agent Antigravity session (DisabledMultiAgent) -> hide notice.
+        let multi = make_running("s-multi", AgentType::Antigravity, true, "/tmp/repo");
+        let state_multi = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![multi],
+            ..Default::default()
+        });
+        assert!(!should_show_external_running_notice(
+            &state_multi,
+            state_multi.active_session()
+        ));
+
+        // Externally running session without workspace path (DisabledNoWorkspacePath) -> hide notice.
+        let no_ws = make_running("s-nows", AgentType::Antigravity, false, "");
+        let state_no_ws = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![no_ws],
+            ..Default::default()
+        });
+        assert!(!should_show_external_running_notice(
+            &state_no_ws,
+            state_no_ws.active_session()
+        ));
+
+        // Idle eligible session -> hide notice.
+        let idle = Session {
+            id: "s-idle".into(),
+            agent_type: AgentType::Antigravity,
+            status: SessionStatus::Idle,
+            workspace_path: "/tmp/repo".into(),
+            ..Default::default()
+        };
+        let state_idle = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![idle],
+            ..Default::default()
+        });
+        assert!(!should_show_external_running_notice(
+            &state_idle,
+            state_idle.active_session()
         ));
     }
 }

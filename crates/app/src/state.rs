@@ -2483,10 +2483,10 @@ mod tests {
                     );
                     saw_perm_srv.store(true, Ordering::Release);
 
-                    // Stream final chunk and finish the turn.
+                    // Stream final chunk with a leading space and finish the turn.
                     write_raw_line(
                         &mut writer,
-                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-e2e-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hoàn tất!"}}}}"#,
+                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-e2e-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" Hoàn tất!"}}}}"#,
                     );
                     write_raw_line(
                         &mut writer,
@@ -2652,7 +2652,7 @@ mod tests {
                         let turn = state
                             .active_streaming_turn()
                             .expect("streaming turn still active on final chunk");
-                        assert_eq!(turn.assistant_text, "Đang kiểm tra...Hoàn tất!");
+                        assert_eq!(turn.assistant_text, "Đang kiểm tra... Hoàn tất!");
                         saw_final_chunk = true;
                     }
                     AcpEvent::TurnCompleted {
