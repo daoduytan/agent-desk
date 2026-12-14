@@ -168,6 +168,7 @@ export function SessionDetail({
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const loadGenRef = useRef(0);
 
   const canSendPrompt =
     session.agentType === "antigravity" &&
@@ -177,18 +178,23 @@ export function SessionDetail({
   const isRunning = Boolean(streamingTurn) || session.status === "running";
 
   const loadLatestMessages = useCallback(async () => {
+    const gen = ++loadGenRef.current;
     setLoadingMessages(true);
     try {
       const res = await getSessionMessages(session.id, { limit: 30 });
+      if (gen !== loadGenRef.current) return;
       setMessages(res.messages);
       setHasMore(res.hasMore);
       setNextBeforeStep(res.nextBeforeStep);
     } catch (err) {
+      if (gen !== loadGenRef.current) return;
       setLocalError(
         err instanceof Error ? err.message : "Không thể tải lịch sử tin nhắn."
       );
     } finally {
-      setLoadingMessages(false);
+      if (gen === loadGenRef.current) {
+        setLoadingMessages(false);
+      }
     }
   }, [session.id]);
 
@@ -200,6 +206,9 @@ export function SessionDetail({
     setTab("chat");
     setSelectedModel(session.model || "");
     void loadLatestMessages();
+    return () => {
+      loadGenRef.current += 1;
+    };
   }, [session.id, loadLatestMessages]);
 
   useEffect(() => {
@@ -228,6 +237,7 @@ export function SessionDetail({
 
   const handleLoadOlder = async () => {
     if (!hasMore || nextBeforeStep === null || loadingOlder) return;
+    const gen = loadGenRef.current;
     setLoadingOlder(true);
     setLocalError(null);
     try {
@@ -235,15 +245,19 @@ export function SessionDetail({
         limit: 30,
         beforeStep: nextBeforeStep,
       });
+      if (gen !== loadGenRef.current) return;
       setMessages((prev) => mergeMessages(res.messages, prev));
       setHasMore(res.hasMore);
       setNextBeforeStep(res.nextBeforeStep);
     } catch (err) {
+      if (gen !== loadGenRef.current) return;
       setLocalError(
         err instanceof Error ? err.message : "Không thể tải tin nhắn cũ."
       );
     } finally {
-      setLoadingOlder(false);
+      if (gen === loadGenRef.current) {
+        setLoadingOlder(false);
+      }
     }
   };
 
