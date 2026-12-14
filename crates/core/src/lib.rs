@@ -1,6 +1,7 @@
 pub mod acp;
 pub mod antigravity;
 pub mod gitdiff;
+pub mod hooks;
 pub mod hub_reader;
 pub mod keepawake;
 pub mod models;

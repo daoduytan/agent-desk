@@ -12,6 +12,7 @@ pub enum CoreError {
     Sqlite(String),
     Acp(String),
     Git(String),
+    Parse(String),
 }
 
 impl fmt::Display for CoreError {
@@ -21,6 +22,7 @@ impl fmt::Display for CoreError {
             Self::Sqlite(msg) => write!(f, "SQLite error: {msg}"),
             Self::Acp(msg) => write!(f, "{msg}"),
             Self::Git(msg) => write!(f, "Git error: {msg}"),
+            Self::Parse(msg) => write!(f, "Parse error: {msg}"),
         }
     }
 }
@@ -29,7 +31,7 @@ impl std::error::Error for CoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::Sqlite(_) | Self::Acp(_) | Self::Git(_) => None,
+            Self::Sqlite(_) | Self::Acp(_) | Self::Git(_) | Self::Parse(_) => None,
         }
     }
 }
@@ -606,5 +608,9 @@ mod tests {
         let git_err = CoreError::Git("rev-parse failed".to_string());
         assert!(git_err.to_string().contains("rev-parse failed"));
         assert!(git_err.source().is_none());
+
+        let parse_err = CoreError::Parse("invalid hooks.json".to_string());
+        assert!(parse_err.to_string().contains("invalid hooks.json"));
+        assert!(parse_err.source().is_none());
     }
 }
