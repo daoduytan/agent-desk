@@ -14,6 +14,7 @@ pub const DEFAULT_STATE_DB_NAME: &str = "state.db";
 
 const SETTING_BUCKET: &str = "setting";
 const KEEP_AWAKE_KEY: &str = "keep_awake";
+const REMOTE_INTERCEPT_KEY: &str = "remote_intercept";
 
 const INIT_SCHEMA_SQL: &str = "
     PRAGMA journal_mode = WAL;
@@ -131,6 +132,22 @@ impl SettingsStore {
     pub fn set_keep_awake(&self, enabled: bool) -> Result<(), CoreError> {
         let payload = if enabled { "true" } else { "false" };
         self.set_kv(SETTING_BUCKET, KEEP_AWAKE_KEY, payload)
+    }
+
+    /// Reads the persisted Remote-Intercept flag (`false` when not yet stored).
+    pub fn get_remote_intercept(&self) -> Result<bool, CoreError> {
+        let Some(raw) = self.get_kv(SETTING_BUCKET, REMOTE_INTERCEPT_KEY)? else {
+            return Ok(false);
+        };
+        serde_json::from_str::<bool>(raw.trim()).map_err(|err| {
+            CoreError::Sqlite(format!("invalid remote_intercept setting payload: {err}"))
+        })
+    }
+
+    /// Persists the Remote-Intercept flag as a JSON boolean (`"true"` / `"false"`).
+    pub fn set_remote_intercept(&self, enabled: bool) -> Result<(), CoreError> {
+        let payload = if enabled { "true" } else { "false" };
+        self.set_kv(SETTING_BUCKET, REMOTE_INTERCEPT_KEY, payload)
     }
 
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
@@ -277,6 +294,52 @@ mod tests {
             let store = SettingsStore::open(db_path).unwrap();
             store.set_kv("setting", "keep_awake", "not-a-bool").unwrap();
             assert!(store.get_keep_awake().is_err());
+        }
+    }
+
+    #[test]
+    fn remote_intercept_defaults_false_and_persists_across_reopen() {
+        let dir = TempDir::new("remote-intercept-persist");
+        let db_path = dir.path().join("state.db");
+
+        {
+            let store = SettingsStore::open(db_path.clone()).unwrap();
+            assert!(!store.get_remote_intercept().unwrap());
+
+            store.set_remote_intercept(true).unwrap();
+            assert!(store.get_remote_intercept().unwrap());
+            assert_eq!(
+                store
+                    .get_kv("setting", "remote_intercept")
+                    .unwrap()
+                    .as_deref(),
+                Some("true")
+            );
+        }
+
+        // Re-open the same database and verify persistence.
+        {
+            let store = SettingsStore::open(db_path.clone()).unwrap();
+            assert!(store.get_remote_intercept().unwrap());
+
+            store.set_remote_intercept(false).unwrap();
+            assert!(!store.get_remote_intercept().unwrap());
+            assert_eq!(
+                store
+                    .get_kv("setting", "remote_intercept")
+                    .unwrap()
+                    .as_deref(),
+                Some("false")
+            );
+        }
+
+        // Malformed payload should return an explicit SQLite error.
+        {
+            let store = SettingsStore::open(db_path).unwrap();
+            store
+                .set_kv("setting", "remote_intercept", "not-a-bool")
+                .unwrap();
+            assert!(store.get_remote_intercept().is_err());
         }
     }
 }
