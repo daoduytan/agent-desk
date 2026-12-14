@@ -8,6 +8,7 @@ use std::sync::Arc;
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpConfig, AcpManager};
 use agent_desk_core::workspace::WorkspacePaths;
+use agent_desk_server::{ServerConfig, ServerRuntimeStatus, start_embedded_server};
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
     WindowBounds, WindowOptions, px, size,
@@ -58,9 +59,29 @@ fn main() {
             AcpManager::new(AcpConfig::default_antigravity(Some(&home_dir)));
         let acp_manager = Arc::new(acp_manager);
 
+        let mut server_config = ServerConfig::from_env();
+        if server_config.home_dir.is_none() {
+            server_config.home_dir = Some(home_dir.clone());
+        }
+        let (server_handle, server_status) = match start_embedded_server(
+            server_config,
+            paths.clone(),
+            Arc::clone(&acp_manager),
+            app_info.clone(),
+        ) {
+            Ok(handle) => {
+                let status = handle.status();
+                (Some(Arc::new(handle)), status)
+            }
+            Err(err) => (None, ServerRuntimeStatus::Failed(err)),
+        };
+
         cx.on_app_quit({
             let acp = Arc::clone(&acp_manager);
             move |_| {
+                if let Some(handle) = &server_handle {
+                    handle.shutdown();
+                }
                 acp.shutdown();
                 async {}
             }
@@ -79,7 +100,16 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
-                cx.new(|cx| AgentDeskView::new(paths, Arc::clone(&acp_manager), acp_rx, window, cx))
+                cx.new(|cx| {
+                    AgentDeskView::new(
+                        paths,
+                        Arc::clone(&acp_manager),
+                        acp_rx,
+                        server_status,
+                        window,
+                        cx,
+                    )
+                })
             },
         )
         .expect("failed to open Agent Desk window");
