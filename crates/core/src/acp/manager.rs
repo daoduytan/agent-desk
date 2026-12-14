@@ -12,10 +12,11 @@ use crate::acp::client::{
     AcpProcess, AcpStarter, AcpTransport, DefaultAcpStarter, build_acp_args, resolve_agy_binary,
 };
 use crate::acp::wire::{
-    AcpUpdateKind, PendingPermissionInfo, build_initialize_params,
+    AcpUpdateKind, AgentModelInfo, ParsedAcpModels, PendingPermissionInfo, build_initialize_params,
     build_permission_cancelled_result, build_permission_selected_result,
     build_session_cancel_params, build_session_load_params, build_session_new_params,
-    build_session_prompt_params, parse_permission_request, parse_session_update,
+    build_session_prompt_params, build_session_set_model_params, parse_acp_models,
+    parse_permission_request, parse_session_update,
 };
 use crate::models::CoreError;
 
@@ -90,6 +91,11 @@ pub enum AcpEvent {
         cancelled: bool,
         error: Option<String>,
     },
+    ModelsDiscovered {
+        session_id: Option<String>,
+        models: Vec<AgentModelInfo>,
+        current_model_id: Option<String>,
+    },
     ProcessExited {
         reason: String,
     },
@@ -121,6 +127,7 @@ struct ManagerState {
     proc: Option<ManagedProcess>,
     initializing_proc: Option<ManagedProcess>,
     loaded_sessions: HashSet<String>,
+    session_models: HashMap<String, String>,
     active_turns: HashMap<String, ActiveTurn>,
     startup_cancels: HashMap<u64, Arc<AtomicBool>>,
     pending_permissions: HashMap<String, PendingPermission>,
@@ -174,6 +181,18 @@ impl AcpManager {
     /// Validates `workspace_path` and `prompt` synchronously, then spawns a worker thread
     /// to initialize `agy acp`, create a new session via `session/new`, and run `session/prompt`.
     pub fn start_session(&self, workspace_path: String, prompt: String) -> Result<(), CoreError> {
+        self.start_session_with_model(workspace_path, prompt, None)
+    }
+
+    /// Validates `workspace_path` and `prompt` synchronously, then spawns a worker thread
+    /// to initialize `agy acp`, create a new session via `session/new`, apply `model` when
+    /// requested via `session/set_model`, and run `session/prompt`.
+    pub fn start_session_with_model(
+        &self,
+        workspace_path: String,
+        prompt: String,
+        model: Option<String>,
+    ) -> Result<(), CoreError> {
         let trimmed_ws = workspace_path.trim().to_string();
         if trimmed_ws.is_empty() {
             return Err(CoreError::Acp(
@@ -208,6 +227,7 @@ impl AcpManager {
                 startup_id,
                 ws_for_worker,
                 prompt_for_worker,
+                model,
                 cancel_for_worker,
             );
         });
@@ -226,6 +246,20 @@ impl AcpManager {
         session_id: String,
         workspace_path: String,
         prompt: String,
+    ) -> Result<(), CoreError> {
+        self.send_prompt_with_model(session_id, workspace_path, prompt, None)
+    }
+
+    /// Validates `session_id` and `prompt`, rejects concurrent active turns for the same
+    /// session, emits [`AcpEvent::TurnStarted`], and dispatches `session/load` (when needed),
+    /// `session/set_model` (when `model` differs from the tracked session model), and
+    /// `session/prompt` on a background worker thread.
+    pub fn send_prompt_with_model(
+        &self,
+        session_id: String,
+        workspace_path: String,
+        prompt: String,
+        model: Option<String>,
     ) -> Result<(), CoreError> {
         let sid = session_id.trim().to_string();
         if sid.is_empty() {
@@ -274,6 +308,7 @@ impl AcpManager {
                 sid_for_worker,
                 trimmed_ws,
                 prompt,
+                model,
                 turn_id,
                 cancel_for_worker,
             );
@@ -378,6 +413,7 @@ impl AcpManager {
                 turn.cancel_flag.store(true, Ordering::Release);
             }
             state.loaded_sessions.clear();
+            state.session_models.clear();
             let proc = state.proc.take().map(|mp| mp.proc);
             let init_proc = state.initializing_proc.take().map(|mp| mp.proc);
             let pending_perms: Vec<(String, PendingPermission)> =
@@ -436,10 +472,11 @@ fn run_start_session_worker(
     startup_id: u64,
     workspace_path: String,
     prompt: String,
+    model: Option<String>,
     cancel_flag: Arc<AtomicBool>,
 ) {
     let created = create_session_and_register(&inner, startup_id, &workspace_path, &cancel_flag);
-    let (managed, session_id, turn_id) = match created {
+    let (managed, session_id, turn_id, parsed_models) = match created {
         Ok(tuple) => tuple,
         Err(err) => {
             {
@@ -464,6 +501,23 @@ fn run_start_session_worker(
         project_name,
         prompt: prompt.clone(),
     });
+    emit_models_discovered(&inner, Some(session_id.clone()), parsed_models);
+
+    if let Err(err) = ensure_session_model(
+        &inner,
+        &managed,
+        &session_id,
+        model.as_deref(),
+        &cancel_flag,
+    ) {
+        let (cancelled, error) = if cancel_flag.load(Ordering::Acquire) {
+            (true, None)
+        } else {
+            (false, Some(err.to_string()))
+        };
+        finish_turn(&inner, &session_id, turn_id, cancelled, error);
+        return;
+    }
 
     execute_prompt_turn(
         &inner,
@@ -480,7 +534,7 @@ fn create_session_and_register(
     startup_id: u64,
     workspace_path: &str,
     cancel_flag: &Arc<AtomicBool>,
-) -> Result<(ManagedProcess, String, u64), CoreError> {
+) -> Result<(ManagedProcess, String, u64, ParsedAcpModels), CoreError> {
     let managed = ensure_process(inner, cancel_flag)?;
     let new_res = managed.proc.call_with_cancel(
         "session/new",
@@ -500,6 +554,7 @@ fn create_session_and_register(
             ))
         })?
         .to_string();
+    let parsed_models = parse_acp_models(&new_res);
 
     let turn_id = inner.next_seq.fetch_add(1, Ordering::Relaxed);
     let mut state = lock_unpoisoned(&inner.state);
@@ -525,6 +580,11 @@ fn create_session_and_register(
     // Register the active turn BEFORE emitting SessionCreated so an immediate
     // cancel_session(&session_id) triggered by SessionCreated finds `cancel_flag`.
     state.loaded_sessions.insert(session_id.clone());
+    if let Some(current_model_id) = &parsed_models.current_model_id {
+        state
+            .session_models
+            .insert(session_id.clone(), current_model_id.clone());
+    }
     state.active_turns.insert(
         session_id.clone(),
         ActiveTurn {
@@ -532,7 +592,7 @@ fn create_session_and_register(
             cancel_flag: Arc::clone(cancel_flag),
         },
     );
-    Ok((managed, session_id, turn_id))
+    Ok((managed, session_id, turn_id, parsed_models))
 }
 
 fn run_send_prompt_worker(
@@ -540,6 +600,7 @@ fn run_send_prompt_worker(
     session_id: String,
     workspace_path: String,
     prompt: String,
+    model: Option<String>,
     turn_id: u64,
     cancel_flag: Arc<AtomicBool>,
 ) {
@@ -556,6 +617,22 @@ fn run_send_prompt_worker(
                 return;
             }
         };
+
+    if let Err(err) = ensure_session_model(
+        &inner,
+        &managed,
+        &session_id,
+        model.as_deref(),
+        &cancel_flag,
+    ) {
+        let (cancelled, error) = if cancel_flag.load(Ordering::Acquire) {
+            (true, None)
+        } else {
+            (false, Some(err.to_string()))
+        };
+        finish_turn(&inner, &session_id, turn_id, cancelled, error);
+        return;
+    }
 
     execute_prompt_turn(
         &inner,
@@ -586,7 +663,7 @@ fn prepare_session_for_prompt(
     };
 
     if !already_loaded {
-        managed
+        let load_res = managed
             .proc
             .call_with_cancel(
                 "session/load",
@@ -595,20 +672,90 @@ fn prepare_session_for_prompt(
                 ACP_HANDSHAKE_TIMEOUT,
             )
             .map_err(|err| CoreError::Acp(format!("acp session/load: {err}")))?;
+        let parsed_models = parse_acp_models(&load_res);
 
-        let mut state = lock_unpoisoned(&inner.state);
-        if state.closed || inner.shutting_down.load(Ordering::Acquire) {
-            return Err(CoreError::Acp("acp manager closed".to_string()));
+        {
+            let mut state = lock_unpoisoned(&inner.state);
+            if state.closed || inner.shutting_down.load(Ordering::Acquire) {
+                return Err(CoreError::Acp("acp manager closed".to_string()));
+            }
+            if managed.proc.is_closed() || state.proc.as_ref().is_none_or(|p| p.seq != managed.seq)
+            {
+                return Err(CoreError::Acp(
+                    "acp subprocess exited during session/load".to_string(),
+                ));
+            }
+            state.loaded_sessions.insert(session_id.to_string());
+            if let Some(current_model_id) = &parsed_models.current_model_id {
+                state
+                    .session_models
+                    .insert(session_id.to_string(), current_model_id.clone());
+            }
         }
-        if managed.proc.is_closed() || state.proc.as_ref().is_none_or(|p| p.seq != managed.seq) {
-            return Err(CoreError::Acp(
-                "acp subprocess exited during session/load".to_string(),
-            ));
-        }
-        state.loaded_sessions.insert(session_id.to_string());
+        emit_models_discovered(inner, Some(session_id.to_string()), parsed_models);
     }
 
     Ok(managed)
+}
+
+fn emit_models_discovered(
+    inner: &Arc<ManagerInner>,
+    session_id: Option<String>,
+    parsed: ParsedAcpModels,
+) {
+    if parsed.models.is_empty() && parsed.current_model_id.is_none() {
+        return;
+    }
+    let _ = inner.event_tx.send(AcpEvent::ModelsDiscovered {
+        session_id,
+        models: parsed.models,
+        current_model_id: parsed.current_model_id,
+    });
+}
+
+fn ensure_session_model(
+    inner: &Arc<ManagerInner>,
+    managed: &ManagedProcess,
+    session_id: &str,
+    model: Option<&str>,
+    cancel_flag: &AtomicBool,
+) -> Result<(), CoreError> {
+    let Some(target) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+
+    {
+        let state = lock_unpoisoned(&inner.state);
+        if state.closed || inner.shutting_down.load(Ordering::Acquire) {
+            return Err(CoreError::Acp("acp manager closed".to_string()));
+        }
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(CoreError::Acp(
+                "acp session/set_model cancelled".to_string(),
+            ));
+        }
+        if state.session_models.get(session_id).map(String::as_str) == Some(target) {
+            return Ok(());
+        }
+    }
+
+    managed
+        .proc
+        .call_with_cancel(
+            "session/set_model",
+            build_session_set_model_params(session_id, target),
+            cancel_flag,
+            ACP_HANDSHAKE_TIMEOUT,
+        )
+        .map_err(|err| CoreError::Acp(format!("acp session/set_model: {err}")))?;
+
+    let mut state = lock_unpoisoned(&inner.state);
+    if state.proc.as_ref().is_some_and(|p| p.seq == managed.seq) {
+        state
+            .session_models
+            .insert(session_id.to_string(), target.to_string());
+    }
+    Ok(())
 }
 
 fn execute_prompt_turn(
@@ -759,8 +906,9 @@ fn ensure_process(
                 "acp subprocess exited during initialize".to_string(),
             ))
         } else {
-            // Fresh process knows nothing about prior session/load calls.
+            // Fresh process knows nothing about prior session/load or session/set_model calls.
             state.loaded_sessions.clear();
+            state.session_models.clear();
             let managed = ManagedProcess {
                 seq: proc_seq,
                 proc: Arc::clone(&proc),
@@ -947,6 +1095,7 @@ fn handle_process_exit(inner: &Arc<ManagerInner>, proc_seq: u64, reason: String)
         if state.proc.as_ref().is_some_and(|p| p.seq == proc_seq) {
             state.proc = None;
             state.loaded_sessions.clear();
+            state.session_models.clear();
         }
         if state
             .initializing_proc
@@ -2772,6 +2921,420 @@ mod tests {
                     cancelled: false,
                     error: None,
                 },
+            ]
+        );
+
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn start_session_and_send_prompt_discover_models_and_call_set_model_only_when_changed() {
+        let seen_methods: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_server = Arc::clone(&seen_methods);
+
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let seen = Arc::clone(&seen_for_server);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                while let Some(req) = read_json_line(&mut reader) {
+                    let method = req["method"].as_str().unwrap_or("").to_string();
+                    let params = req["params"].clone();
+                    seen.lock()
+                        .expect("seen lock")
+                        .push((method.clone(), params));
+
+                    match method.as_str() {
+                        "initialize" => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": { "protocolVersion": 1 }
+                            }),
+                        ),
+                        "session/new" => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {
+                                    "sessionId": "sess-1",
+                                    "models": {
+                                        "currentModelId": "claude-sonnet",
+                                        "availableModels": [
+                                            { "modelId": "claude-sonnet", "name": "Claude Sonnet" },
+                                            { "modelId": "gemini-pro", "name": "Gemini Pro" }
+                                        ]
+                                    }
+                                }
+                            }),
+                        ),
+                        "session/load" => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {
+                                    "models": {
+                                        "currentModelId": "claude-sonnet",
+                                        "availableModels": [
+                                            { "modelId": "claude-sonnet", "name": "Claude Sonnet" },
+                                            { "modelId": "gemini-pro", "name": "Gemini Pro" }
+                                        ]
+                                    }
+                                }
+                            }),
+                        ),
+                        "session/set_model" => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {}
+                            }),
+                        ),
+                        "session/prompt" => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": { "stopReason": "end_turn" }
+                            }),
+                        ),
+                        other => panic!("unexpected RPC method: {other}"),
+                    }
+                }
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        let expected_models = vec![
+            AgentModelInfo {
+                id: "claude-sonnet".to_string(),
+                name: "Claude Sonnet".to_string(),
+                is_default: true,
+            },
+            AgentModelInfo {
+                id: "gemini-pro".to_string(),
+                name: "Gemini Pro".to_string(),
+                is_default: false,
+            },
+        ];
+
+        // 1. start_session_with_model requests a non-default model -> discovers models and calls session/set_model.
+        manager
+            .start_session_with_model(
+                "/ws/repo".to_string(),
+                "turn 1".to_string(),
+                Some("gemini-pro".to_string()),
+            )
+            .expect("start_session_with_model succeeds");
+
+        let ev1 = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(ev1.contains(&AcpEvent::ModelsDiscovered {
+            session_id: Some("sess-1".to_string()),
+            models: expected_models.clone(),
+            current_model_id: Some("claude-sonnet".to_string()),
+        }));
+        assert!(ev1.contains(&AcpEvent::TurnCompleted {
+            session_id: "sess-1".to_string(),
+            cancelled: false,
+            error: None,
+        }));
+
+        // 2. Follow-up send_prompt_with_model with the same model skips session/set_model.
+        manager
+            .send_prompt_with_model(
+                "sess-1".to_string(),
+                "/ws/repo".to_string(),
+                "turn 2 same model".to_string(),
+                Some("  gemini-pro  ".to_string()),
+            )
+            .expect("send_prompt_with_model same model succeeds");
+        let ev2 = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(ev2.contains(&AcpEvent::TurnCompleted {
+            session_id: "sess-1".to_string(),
+            cancelled: false,
+            error: None,
+        }));
+
+        // 3. Switching back to claude-sonnet calls session/set_model again.
+        manager
+            .send_prompt_with_model(
+                "sess-1".to_string(),
+                "/ws/repo".to_string(),
+                "turn 3 switch model".to_string(),
+                Some("claude-sonnet".to_string()),
+            )
+            .expect("send_prompt_with_model switch succeeds");
+        let ev3 = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(ev3.contains(&AcpEvent::TurnCompleted {
+            session_id: "sess-1".to_string(),
+            cancelled: false,
+            error: None,
+        }));
+
+        // 4. Unloaded session calls session/load, emits ModelsDiscovered, and skips set_model when matching currentModelId.
+        manager
+            .send_prompt_with_model(
+                "sess-2".to_string(),
+                "/ws/repo".to_string(),
+                "turn 4 loaded default".to_string(),
+                Some("claude-sonnet".to_string()),
+            )
+            .expect("send_prompt_with_model on sess-2 succeeds");
+        let ev4 = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(ev4.contains(&AcpEvent::ModelsDiscovered {
+            session_id: Some("sess-2".to_string()),
+            models: expected_models,
+            current_model_id: Some("claude-sonnet".to_string()),
+        }));
+        assert!(ev4.contains(&AcpEvent::TurnCompleted {
+            session_id: "sess-2".to_string(),
+            cancelled: false,
+            error: None,
+        }));
+
+        let recorded = seen_methods.lock().expect("seen lock").clone();
+        let method_names: Vec<&str> = recorded.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(
+            method_names,
+            vec![
+                "initialize",
+                "session/new",
+                "session/set_model",
+                "session/prompt",
+                "session/prompt",
+                "session/set_model",
+                "session/prompt",
+                "session/load",
+                "session/prompt",
+            ]
+        );
+        assert_eq!(
+            recorded[2].1,
+            json!({ "sessionId": "sess-1", "modelId": "gemini-pro" })
+        );
+        assert_eq!(
+            recorded[5].1,
+            json!({ "sessionId": "sess-1", "modelId": "claude-sonnet" })
+        );
+
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn set_model_error_finishes_turn_and_process_restart_clears_session_models() {
+        let seen_by_proc: Arc<Mutex<Vec<(usize, String, Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_for_server = Arc::clone(&seen_by_proc);
+
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let seen = Arc::clone(&seen_for_server);
+            Ok(Box::new(move |proc_idx, mut reader, mut writer| {
+                while let Some(req) = read_json_line(&mut reader) {
+                    let method = req["method"].as_str().unwrap_or("").to_string();
+                    let params = req["params"].clone();
+                    seen.lock().expect("seen lock").push((
+                        proc_idx,
+                        method.clone(),
+                        params.clone(),
+                    ));
+
+                    match method.as_str() {
+                        "initialize" => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": { "protocolVersion": 1 }
+                            }),
+                        ),
+                        "session/new" => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {
+                                    "sessionId": "sess-err",
+                                    "models": {
+                                        "currentModelId": "claude-sonnet",
+                                        "availableModels": [
+                                            { "modelId": "claude-sonnet", "name": "Claude Sonnet" },
+                                            { "modelId": "gemini-pro", "name": "Gemini Pro" }
+                                        ]
+                                    }
+                                }
+                            }),
+                        ),
+                        "session/load" => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {
+                                    "models": {
+                                        "currentModelId": "claude-sonnet",
+                                        "availableModels": [
+                                            { "modelId": "claude-sonnet", "name": "Claude Sonnet" },
+                                            { "modelId": "gemini-pro", "name": "Gemini Pro" }
+                                        ]
+                                    }
+                                }
+                            }),
+                        ),
+                        "session/set_model" => {
+                            if params["modelId"] == "bad-model" {
+                                write_json_line(
+                                    &mut writer,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "error": { "code": -32602, "message": "unknown model" }
+                                    }),
+                                );
+                            } else {
+                                write_json_line(
+                                    &mut writer,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "result": {}
+                                    }),
+                                );
+                            }
+                        }
+                        "session/prompt" => {
+                            if proc_idx == 0 && params["prompt"][0]["text"] == "crash now" {
+                                // Simulate unexpected process crash before answering prompt.
+                                drop(writer);
+                                return;
+                            }
+                            write_json_line(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req["id"],
+                                    "result": { "stopReason": "end_turn" }
+                                }),
+                            );
+                        }
+                        other => panic!("unexpected RPC method: {other}"),
+                    }
+                }
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        // 1. start_session_with_model fails at session/set_model -> finishes turn cleanly without session/prompt.
+        manager
+            .start_session_with_model(
+                "/ws/repo".to_string(),
+                "bad model turn".to_string(),
+                Some("bad-model".to_string()),
+            )
+            .expect("start_session_with_model enqueues worker");
+        let ev1 = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(ev1.iter().any(|ev| matches!(
+            ev,
+            AcpEvent::TurnCompleted {
+                session_id,
+                cancelled: false,
+                error: Some(err),
+            } if session_id == "sess-err" && err.contains("unknown model")
+        )));
+
+        // 2. Subsequent turn switches to gemini-pro and crashes the subprocess.
+        manager
+            .send_prompt_with_model(
+                "sess-err".to_string(),
+                "/ws/repo".to_string(),
+                "crash now".to_string(),
+                Some("gemini-pro".to_string()),
+            )
+            .expect("send_prompt_with_model crash turn succeeds");
+        let mut saw_completed = false;
+        let mut saw_exited = false;
+        let _ = recv_until(&rx, Duration::from_secs(3), |ev| {
+            if matches!(ev, AcpEvent::TurnCompleted { .. }) {
+                saw_completed = true;
+            }
+            if matches!(ev, AcpEvent::ProcessExited { .. }) {
+                saw_exited = true;
+            }
+            saw_completed && saw_exited
+        });
+
+        // 3. After subprocess exit & restart, session_models was cleared so requesting gemini-pro calls set_model again.
+        manager
+            .send_prompt_with_model(
+                "sess-err".to_string(),
+                "/ws/repo".to_string(),
+                "after restart".to_string(),
+                Some("gemini-pro".to_string()),
+            )
+            .expect("send_prompt_with_model after restart succeeds");
+        let ev3 = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(ev3.contains(&AcpEvent::TurnCompleted {
+            session_id: "sess-err".to_string(),
+            cancelled: false,
+            error: None,
+        }));
+
+        assert_eq!(starter.start_count(), 2);
+        let recorded = seen_by_proc.lock().expect("seen lock").clone();
+        let proc0_methods: Vec<&str> = recorded
+            .iter()
+            .filter(|(idx, _, _)| *idx == 0)
+            .map(|(_, m, _)| m.as_str())
+            .collect();
+        assert_eq!(
+            proc0_methods,
+            vec![
+                "initialize",
+                "session/new",
+                "session/set_model",
+                "session/set_model",
+                "session/prompt",
+            ]
+        );
+        let proc1_methods: Vec<&str> = recorded
+            .iter()
+            .filter(|(idx, _, _)| *idx == 1)
+            .map(|(_, m, _)| m.as_str())
+            .collect();
+        assert_eq!(
+            proc1_methods,
+            vec![
+                "initialize",
+                "session/load",
+                "session/set_model",
+                "session/prompt",
             ]
         );
 

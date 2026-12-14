@@ -914,6 +914,7 @@ impl WorkspaceState {
                     effect.chat_reset = true;
                 }
             }
+            AcpEvent::ModelsDiscovered { .. } => {}
             AcpEvent::ProcessExited { reason } => {
                 if !self.streaming_turns.is_empty() || !self.pending_permissions.is_empty() {
                     let interrupted_ids: Vec<String> =
