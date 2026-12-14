@@ -1,0 +1,858 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use agent_desk_core::AppInfo;
+use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
+use agent_desk_core::models::{AgentType, Session, SessionLifecycleState, SessionStatus};
+use serde::Serialize;
+
+const SYNTHETIC_TITLE_MAX_CHARS: usize = 60;
+
+/// Live ACP turn currently streaming on the embedded server before disk refresh.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerStreamingTurn {
+    pub session_id: String,
+    pub user_prompt: String,
+    pub assistant_text: String,
+    pub thought_text: String,
+    #[serde(rename = "startedAt")]
+    pub started_at_ms: i64,
+}
+
+/// Outbound JSON message sent from the embedded server over `/ws`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum WsServerMessage {
+    Hello {
+        app: AppInfo,
+        pending_permissions: Vec<PendingPermissionInfo>,
+        streaming_turns: Vec<ServerStreamingTurn>,
+        available_models: Vec<AgentModelInfo>,
+        default_model_id: Option<String>,
+        session_errors: HashMap<String, String>,
+    },
+    AcpEvent {
+        event: AcpEvent,
+    },
+    Resync,
+}
+
+/// Pure in-memory live ACP overlay shared by REST handlers and WebSocket subscribers.
+#[derive(Debug, Default, Clone)]
+pub struct ServerLiveState {
+    pub synthetic_sessions: HashMap<String, Session>,
+    pub streaming_turns: HashMap<String, ServerStreamingTurn>,
+    pub pending_permissions: HashMap<String, PendingPermissionInfo>,
+    pub available_models: Vec<AgentModelInfo>,
+    pub default_model_id: Option<String>,
+    pub session_errors: HashMap<String, String>,
+}
+
+impl ServerLiveState {
+    /// Applies one [`AcpEvent`] from `AcpManager` into the in-memory overlay.
+    pub fn apply_acp_event(&mut self, event: &AcpEvent, now_ms: i64) {
+        match event {
+            AcpEvent::SessionCreated {
+                session_id,
+                workspace_path,
+                project_name,
+                prompt,
+            } => {
+                let resolved_project = {
+                    let trimmed = project_name.trim();
+                    if trimmed.is_empty() {
+                        project_name_from_path(workspace_path)
+                    } else {
+                        trimmed.to_string()
+                    }
+                };
+                let synthetic = Session {
+                    id: session_id.clone(),
+                    agent_type: AgentType::Antigravity,
+                    workspace_path: workspace_path.clone(),
+                    project_name: resolved_project,
+                    title: title_from_prompt(prompt),
+                    status: SessionStatus::Running,
+                    lifecycle_state: SessionLifecycleState::Active,
+                    is_multi_agent: false,
+                    updated_at_ms: now_ms,
+                    ..Session::default()
+                };
+                self.synthetic_sessions
+                    .insert(session_id.clone(), synthetic);
+                self.session_errors.remove(session_id);
+                self.streaming_turns.insert(
+                    session_id.clone(),
+                    ServerStreamingTurn {
+                        session_id: session_id.clone(),
+                        user_prompt: prompt.clone(),
+                        assistant_text: String::new(),
+                        thought_text: String::new(),
+                        started_at_ms: now_ms,
+                    },
+                );
+            }
+            AcpEvent::SessionCreateFailed { .. } => {
+                // No session_id to attach; event is still broadcast over `/ws`.
+            }
+            AcpEvent::TurnStarted { session_id, prompt } => {
+                self.session_errors.remove(session_id);
+                self.streaming_turns.insert(
+                    session_id.clone(),
+                    ServerStreamingTurn {
+                        session_id: session_id.clone(),
+                        user_prompt: prompt.clone(),
+                        assistant_text: String::new(),
+                        thought_text: String::new(),
+                        started_at_ms: now_ms,
+                    },
+                );
+                self.update_synthetic_session_status(session_id, SessionStatus::Running, now_ms);
+            }
+            AcpEvent::Update {
+                session_id,
+                kind,
+                text,
+            } => {
+                if let Some(synth) = self.synthetic_sessions.get_mut(session_id) {
+                    synth.updated_at_ms = now_ms;
+                }
+                match kind {
+                    AcpUpdateKind::AgentMessageChunk => {
+                        let turn = self.streaming_turn_or_minimal(session_id, now_ms);
+                        turn.assistant_text.push_str(text);
+                    }
+                    AcpUpdateKind::AgentThoughtChunk => {
+                        let turn = self.streaming_turn_or_minimal(session_id, now_ms);
+                        turn.thought_text.push_str(text);
+                    }
+                    AcpUpdateKind::ToolActivity | AcpUpdateKind::OtherSummary => {}
+                }
+            }
+            AcpEvent::PermissionRequested(info) => {
+                self.pending_permissions
+                    .insert(info.id.clone(), info.clone());
+                if let Some(synth) = self.synthetic_sessions.get_mut(&info.session_id) {
+                    synth.updated_at_ms = now_ms;
+                }
+            }
+            AcpEvent::PermissionResolved { perm_id, .. } => {
+                self.pending_permissions.remove(perm_id);
+            }
+            AcpEvent::TurnCompleted {
+                session_id,
+                cancelled: _,
+                error,
+            } => {
+                self.streaming_turns.remove(session_id);
+                self.pending_permissions
+                    .retain(|_, perm| perm.session_id != *session_id);
+
+                if let Some(err) = error {
+                    self.session_errors.insert(session_id.clone(), err.clone());
+                    self.update_synthetic_session_status(session_id, SessionStatus::Error, now_ms);
+                } else {
+                    self.update_synthetic_session_status(session_id, SessionStatus::Idle, now_ms);
+                }
+            }
+            AcpEvent::ModelsDiscovered {
+                session_id: _,
+                models,
+                current_model_id,
+            } => {
+                if !models.is_empty() {
+                    self.available_models = models.clone();
+                }
+                let normalized_current = current_model_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string);
+                if let Some(cur) = normalized_current {
+                    self.default_model_id = Some(cur);
+                } else if let Some(default_id) = self
+                    .available_models
+                    .iter()
+                    .find(|model| model.is_default)
+                    .map(|model| model.id.clone())
+                {
+                    self.default_model_id = Some(default_id);
+                }
+            }
+            AcpEvent::ProcessExited { reason } => {
+                if !self.streaming_turns.is_empty() || !self.pending_permissions.is_empty() {
+                    let interrupted_ids: Vec<String> =
+                        self.streaming_turns.keys().cloned().collect();
+                    for sid in &interrupted_ids {
+                        self.session_errors.insert(sid.clone(), reason.clone());
+                        self.update_synthetic_session_status(sid, SessionStatus::Error, now_ms);
+                    }
+                    self.streaming_turns.clear();
+                    self.pending_permissions.clear();
+                }
+            }
+        }
+    }
+
+    /// Computes live display status with priority:
+    /// `WaitingPermission` > `Running` > `Error` > existing session status.
+    pub fn effective_status(&self, session: &Session) -> SessionStatus {
+        if self
+            .pending_permissions
+            .values()
+            .any(|perm| perm.session_id == session.id)
+        {
+            SessionStatus::WaitingPermission
+        } else if self.streaming_turns.contains_key(&session.id) {
+            SessionStatus::Running
+        } else if self.session_errors.contains_key(&session.id) {
+            SessionStatus::Error
+        } else {
+            session.status
+        }
+    }
+
+    /// Merges undiscovered synthetic sessions with disk sessions, computes effective status,
+    /// and sorts descending by `updated_at_ms` (tie-breaking by `id` ascending).
+    pub fn merge_sessions(&self, mut disk_sessions: Vec<Session>) -> Vec<Session> {
+        let disk_ids: HashSet<String> = disk_sessions
+            .iter()
+            .map(|session| session.id.clone())
+            .collect();
+
+        for (id, synth) in &self.synthetic_sessions {
+            if !disk_ids.contains(id) {
+                disk_sessions.push(synth.clone());
+            }
+        }
+
+        for session in &mut disk_sessions {
+            session.status = self.effective_status(session);
+        }
+
+        disk_sessions.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        disk_sessions
+    }
+
+    /// Drops synthetic sessions whose IDs have already appeared on disk.
+    pub fn prune_known_sessions(&mut self, disk_ids: &HashSet<String>) {
+        self.synthetic_sessions
+            .retain(|id, _| !disk_ids.contains(id));
+    }
+
+    /// Returns pending permissions sorted deterministically by `(created_at_ms, id)`.
+    pub fn sorted_pending_permissions(&self) -> Vec<PendingPermissionInfo> {
+        let mut perms: Vec<PendingPermissionInfo> =
+            self.pending_permissions.values().cloned().collect();
+        perms.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        perms
+    }
+
+    /// Returns active streaming turns sorted deterministically by `(started_at_ms, session_id)`.
+    pub fn sorted_streaming_turns(&self) -> Vec<ServerStreamingTurn> {
+        let mut turns: Vec<ServerStreamingTurn> = self.streaming_turns.values().cloned().collect();
+        turns.sort_by(|a, b| {
+            a.started_at_ms
+                .cmp(&b.started_at_ms)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        turns
+    }
+
+    /// Builds the initial WebSocket `hello` snapshot message for a newly connected client.
+    pub fn hello_message(&self, app_info: &AppInfo) -> WsServerMessage {
+        WsServerMessage::Hello {
+            app: app_info.clone(),
+            pending_permissions: self.sorted_pending_permissions(),
+            streaming_turns: self.sorted_streaming_turns(),
+            available_models: self.available_models.clone(),
+            default_model_id: self.default_model_id.clone(),
+            session_errors: self.session_errors.clone(),
+        }
+    }
+
+    fn streaming_turn_or_minimal(
+        &mut self,
+        session_id: &str,
+        now_ms: i64,
+    ) -> &mut ServerStreamingTurn {
+        self.streaming_turns
+            .entry(session_id.to_string())
+            .or_insert_with(|| ServerStreamingTurn {
+                session_id: session_id.to_string(),
+                user_prompt: String::new(),
+                assistant_text: String::new(),
+                thought_text: String::new(),
+                started_at_ms: now_ms,
+            })
+    }
+
+    fn update_synthetic_session_status(
+        &mut self,
+        session_id: &str,
+        status: SessionStatus,
+        now_ms: i64,
+    ) {
+        if let Some(synth) = self.synthetic_sessions.get_mut(session_id) {
+            synth.status = status;
+            synth.updated_at_ms = now_ms;
+        }
+    }
+}
+
+fn title_from_prompt(prompt: &str) -> String {
+    let first_line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if first_line.is_empty() {
+        return "Phiên mới".to_string();
+    }
+    let mut chars = first_line.chars();
+    let mut out: String = chars.by_ref().take(SYNTHETIC_TITLE_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+fn project_name_from_path(path: &str) -> String {
+    Path::new(path.trim())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Workspace")
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_desk_core::acp::AcpUpdateKind;
+    use agent_desk_core::models::{AgentType, SessionLifecycleState, SessionStatus};
+    use serde_json::Value;
+
+    fn make_perm(id: &str, session_id: &str, created_at_ms: i64) -> PendingPermissionInfo {
+        PendingPermissionInfo {
+            id: id.to_string(),
+            session_id: session_id.to_string(),
+            tool_name: "run_command".to_string(),
+            summary: format!("Run tool for {id}"),
+            args_json: r#"{"cmd":"cargo test"}"#.to_string(),
+            created_at_ms,
+        }
+    }
+
+    fn make_disk_session(id: &str, status: SessionStatus, updated_at_ms: i64) -> Session {
+        Session {
+            id: id.to_string(),
+            agent_type: AgentType::Antigravity,
+            workspace_path: "/tmp/repo".to_string(),
+            project_name: "repo".to_string(),
+            title: format!("Session {id}"),
+            status,
+            lifecycle_state: SessionLifecycleState::Active,
+            updated_at_ms,
+            ..Session::default()
+        }
+    }
+
+    #[test]
+    fn apply_acp_event_tracks_synthetic_session_streaming_permissions_and_completion() {
+        let mut live = ServerLiveState::default();
+
+        // 1. SessionCreated with multiline Vietnamese UTF-8 prompt > 60 chars and blank project_name fallback.
+        let long_vn_prompt = "\n   \n  Hãy giúp tôi kiểm tra toàn bộ luồng đồng bộ hóa tiếng Việt rất dài vượt quá sáu mươi ký tự nhé!  \nDòng thứ hai";
+        live.apply_acp_event(
+            &AcpEvent::SessionCreated {
+                session_id: "s-new".to_string(),
+                workspace_path: "/Users/dev/my-workspace".to_string(),
+                project_name: "   ".to_string(),
+                prompt: long_vn_prompt.to_string(),
+            },
+            1_000,
+        );
+
+        let synth = live
+            .synthetic_sessions
+            .get("s-new")
+            .expect("synthetic session should be inserted");
+        assert_eq!(synth.id, "s-new");
+        assert_eq!(synth.agent_type, AgentType::Antigravity);
+        assert_eq!(synth.workspace_path, "/Users/dev/my-workspace");
+        assert_eq!(synth.project_name, "my-workspace");
+        assert_eq!(synth.status, SessionStatus::Running);
+        assert_eq!(synth.lifecycle_state, SessionLifecycleState::Active);
+        assert!(!synth.is_multi_agent);
+        assert_eq!(synth.updated_at_ms, 1_000);
+        assert!(synth.title.ends_with('…'));
+        assert_eq!(synth.title.chars().count(), 61);
+        assert!(synth.title.starts_with("Hãy giúp tôi kiểm tra"));
+
+        // Exact 60-character Vietnamese title is not truncated.
+        let exact_60: String = "ă".repeat(60);
+        assert_eq!(title_from_prompt(&exact_60), exact_60);
+        assert_eq!(
+            title_from_prompt(&format!("{exact_60}b")),
+            format!("{exact_60}…")
+        );
+
+        // Blank prompt falls back to "Phiên mới".
+        live.apply_acp_event(
+            &AcpEvent::SessionCreated {
+                session_id: "s-blank".to_string(),
+                workspace_path: "/Users/dev/other".to_string(),
+                project_name: "CustomName".to_string(),
+                prompt: "   \n\t  ".to_string(),
+            },
+            1_050,
+        );
+        let blank_synth = live.synthetic_sessions.get("s-blank").unwrap();
+        assert_eq!(blank_synth.title, "Phiên mới");
+        assert_eq!(blank_synth.project_name, "CustomName");
+
+        // 2. Streaming updates preserve whitespace & newlines verbatim and non-text updates only bump updated_at_ms.
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-new".to_string(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "Hello ".to_string(),
+            },
+            1_100,
+        );
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-new".to_string(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: " world\n".to_string(),
+            },
+            1_150,
+        );
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-new".to_string(),
+                kind: AcpUpdateKind::AgentThoughtChunk,
+                text: "  step 1\n".to_string(),
+            },
+            1_200,
+        );
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-new".to_string(),
+                kind: AcpUpdateKind::AgentThoughtChunk,
+                text: "step 2 ".to_string(),
+            },
+            1_250,
+        );
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-new".to_string(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "Running cargo test".to_string(),
+            },
+            1_300,
+        );
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-new".to_string(),
+                kind: AcpUpdateKind::OtherSummary,
+                text: "Plan updated".to_string(),
+            },
+            1_350,
+        );
+
+        let turn = live.streaming_turns.get("s-new").unwrap();
+        assert_eq!(turn.user_prompt, long_vn_prompt);
+        assert_eq!(turn.assistant_text, "Hello  world\n");
+        assert_eq!(turn.thought_text, "  step 1\nstep 2 ");
+        assert_eq!(turn.started_at_ms, 1_000);
+        assert_eq!(live.synthetic_sessions["s-new"].updated_at_ms, 1_350);
+
+        // Update for a session without an existing streaming turn creates a minimal turn.
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-orphan".to_string(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: " delta ".to_string(),
+            },
+            1_400,
+        );
+        let orphan_turn = live.streaming_turns.get("s-orphan").unwrap();
+        assert_eq!(orphan_turn.user_prompt, "");
+        assert_eq!(orphan_turn.assistant_text, " delta ");
+        assert_eq!(orphan_turn.started_at_ms, 1_400);
+
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-thought-orphan".to_string(),
+                kind: AcpUpdateKind::AgentThoughtChunk,
+                text: "\nponder ".to_string(),
+            },
+            1_410,
+        );
+        let thought_orphan = live.streaming_turns.get("s-thought-orphan").unwrap();
+        assert_eq!(thought_orphan.thought_text, "\nponder ");
+        assert_eq!(thought_orphan.started_at_ms, 1_410);
+        live.streaming_turns.remove("s-thought-orphan");
+
+        // 3. Permissions requested & resolved.
+        live.apply_acp_event(
+            &AcpEvent::PermissionRequested(make_perm("p-1", "s-new", 1_500)),
+            1_500,
+        );
+        live.apply_acp_event(
+            &AcpEvent::PermissionRequested(make_perm("p-2", "s-new", 1_510)),
+            1_510,
+        );
+        live.apply_acp_event(
+            &AcpEvent::PermissionRequested(make_perm("p-other", "s-blank", 1_520)),
+            1_520,
+        );
+        assert_eq!(live.pending_permissions.len(), 3);
+        assert_eq!(live.synthetic_sessions["s-new"].updated_at_ms, 1_510);
+
+        live.apply_acp_event(
+            &AcpEvent::PermissionResolved {
+                perm_id: "p-1".to_string(),
+                session_id: "s-new".to_string(),
+            },
+            1_550,
+        );
+        assert!(!live.pending_permissions.contains_key("p-1"));
+        assert!(live.pending_permissions.contains_key("p-2"));
+
+        // 4. TurnCompleted clears turn and remaining permissions for that session only.
+        live.apply_acp_event(
+            &AcpEvent::TurnCompleted {
+                session_id: "s-new".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            1_600,
+        );
+        assert!(!live.streaming_turns.contains_key("s-new"));
+        assert!(!live.pending_permissions.contains_key("p-2"));
+        assert!(live.pending_permissions.contains_key("p-other"));
+        assert_eq!(live.synthetic_sessions["s-new"].status, SessionStatus::Idle);
+        assert_eq!(live.synthetic_sessions["s-new"].updated_at_ms, 1_600);
+        assert!(!live.session_errors.contains_key("s-new"));
+
+        // 5. TurnCompleted with error records session error & marks synthetic session Error.
+        live.apply_acp_event(
+            &AcpEvent::TurnCompleted {
+                session_id: "s-blank".to_string(),
+                cancelled: false,
+                error: Some("model timeout".to_string()),
+            },
+            1_700,
+        );
+        assert_eq!(
+            live.session_errors.get("s-blank").map(String::as_str),
+            Some("model timeout")
+        );
+        assert_eq!(
+            live.synthetic_sessions["s-blank"].status,
+            SessionStatus::Error
+        );
+        assert!(!live.pending_permissions.contains_key("p-other"));
+
+        // 6. TurnStarted clears prior error and restarts streaming turn.
+        live.apply_acp_event(
+            &AcpEvent::TurnStarted {
+                session_id: "s-blank".to_string(),
+                prompt: "Retry prompt".to_string(),
+            },
+            1_800,
+        );
+        assert!(!live.session_errors.contains_key("s-blank"));
+        assert_eq!(
+            live.synthetic_sessions["s-blank"].status,
+            SessionStatus::Running
+        );
+        assert_eq!(live.synthetic_sessions["s-blank"].updated_at_ms, 1_800);
+        assert_eq!(live.streaming_turns["s-blank"].user_prompt, "Retry prompt");
+
+        // 7. SessionCreateFailed leaves existing state untouched.
+        let synth_count_before = live.synthetic_sessions.len();
+        let err_count_before = live.session_errors.len();
+        live.apply_acp_event(
+            &AcpEvent::SessionCreateFailed {
+                workspace_path: "/tmp/bad".to_string(),
+                prompt: "hello".to_string(),
+                error: "spawn failed".to_string(),
+            },
+            1_850,
+        );
+        assert_eq!(live.synthetic_sessions.len(), synth_count_before);
+        assert_eq!(live.session_errors.len(), err_count_before);
+
+        // 8. ModelsDiscovered updates models and default_model_id.
+        live.apply_acp_event(
+            &AcpEvent::ModelsDiscovered {
+                session_id: Some("s-blank".to_string()),
+                models: vec![
+                    AgentModelInfo {
+                        id: "m-1".to_string(),
+                        name: "Model One".to_string(),
+                        is_default: false,
+                    },
+                    AgentModelInfo {
+                        id: "m-2".to_string(),
+                        name: "Model Two".to_string(),
+                        is_default: true,
+                    },
+                ],
+                current_model_id: None,
+            },
+            1_900,
+        );
+        assert_eq!(live.available_models.len(), 2);
+        assert_eq!(live.default_model_id.as_deref(), Some("m-2"));
+
+        live.apply_acp_event(
+            &AcpEvent::ModelsDiscovered {
+                session_id: None,
+                models: vec![],
+                current_model_id: Some(" m-1 ".to_string()),
+            },
+            1_950,
+        );
+        assert_eq!(live.available_models.len(), 2);
+        assert_eq!(live.default_model_id.as_deref(), Some("m-1"));
+
+        // 9. ProcessExited records error for interrupted streaming turns and clears live state.
+        live.apply_acp_event(
+            &AcpEvent::PermissionRequested(make_perm("p-live", "s-blank", 1_960)),
+            1_960,
+        );
+        live.apply_acp_event(
+            &AcpEvent::ProcessExited {
+                reason: "acp exited with status 1".to_string(),
+            },
+            2_000,
+        );
+        assert!(live.streaming_turns.is_empty());
+        assert!(live.pending_permissions.is_empty());
+        assert_eq!(
+            live.session_errors.get("s-blank").map(String::as_str),
+            Some("acp exited with status 1")
+        );
+        assert_eq!(
+            live.session_errors.get("s-orphan").map(String::as_str),
+            Some("acp exited with status 1")
+        );
+        assert_eq!(
+            live.synthetic_sessions["s-blank"].status,
+            SessionStatus::Error
+        );
+        assert_eq!(live.synthetic_sessions["s-blank"].updated_at_ms, 2_000);
+        assert_eq!(live.synthetic_sessions["s-new"].status, SessionStatus::Idle);
+
+        // Subsequent ProcessExited while idle is a clean no-op.
+        live.apply_acp_event(
+            &AcpEvent::ProcessExited {
+                reason: "idle exit".to_string(),
+            },
+            2_100,
+        );
+        assert!(!live.session_errors.contains_key("s-new"));
+        assert_eq!(live.synthetic_sessions["s-new"].status, SessionStatus::Idle);
+    }
+
+    #[test]
+    fn merge_sessions_applies_effective_status_priority_and_prunes_disk_duplicates() {
+        let mut live = ServerLiveState::default();
+
+        // Synthetic sessions: one will also exist on disk, one will stay synthetic-only.
+        live.apply_acp_event(
+            &AcpEvent::SessionCreated {
+                session_id: "s-disk-dup".to_string(),
+                workspace_path: "/tmp/repo".to_string(),
+                project_name: "repo".to_string(),
+                prompt: "Synthetic dup".to_string(),
+            },
+            300,
+        );
+        live.apply_acp_event(
+            &AcpEvent::SessionCreated {
+                session_id: "s-synth-only".to_string(),
+                workspace_path: "/tmp/repo".to_string(),
+                project_name: "repo".to_string(),
+                prompt: "Brand new".to_string(),
+            },
+            500,
+        );
+
+        // Priority setup:
+        // - s-wait has pending permission + streaming turn + error => WaitingPermission
+        live.session_errors
+            .insert("s-wait".to_string(), "old error".to_string());
+        live.streaming_turns.insert(
+            "s-wait".to_string(),
+            ServerStreamingTurn {
+                session_id: "s-wait".to_string(),
+                user_prompt: "hi".to_string(),
+                assistant_text: String::new(),
+                thought_text: String::new(),
+                started_at_ms: 400,
+            },
+        );
+        live.pending_permissions
+            .insert("perm-b".to_string(), make_perm("perm-b", "s-wait", 200));
+        live.pending_permissions
+            .insert("perm-a".to_string(), make_perm("perm-a", "s-wait", 200));
+
+        // - s-run has streaming turn + error => Running
+        live.session_errors
+            .insert("s-run".to_string(), "stale error".to_string());
+        live.streaming_turns.insert(
+            "s-run".to_string(),
+            ServerStreamingTurn {
+                session_id: "s-run".to_string(),
+                user_prompt: "go".to_string(),
+                assistant_text: String::new(),
+                thought_text: String::new(),
+                started_at_ms: 350,
+            },
+        );
+
+        // - s-err has error only => Error
+        live.session_errors
+            .insert("s-err".to_string(), "failed".to_string());
+
+        let disk = vec![
+            make_disk_session("s-wait", SessionStatus::Idle, 400),
+            make_disk_session("s-run", SessionStatus::Idle, 400),
+            make_disk_session("s-err", SessionStatus::Idle, 250),
+            make_disk_session("s-idle", SessionStatus::Idle, 100),
+            make_disk_session("s-disk-dup", SessionStatus::Idle, 350),
+        ];
+
+        let merged = live.merge_sessions(disk);
+
+        // 5 disk + 1 non-duplicate synthetic = 6 sessions, sorted by updated_at_ms DESC then id ASC.
+        let ids: Vec<&str> = merged.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "s-synth-only", // 500
+                "s-run",        // 400 (tie-broken before s-wait by id ASC)
+                "s-wait",       // 400
+                "s-disk-dup",   // 350 (disk version kept, no duplicate)
+                "s-err",        // 250
+                "s-idle",       // 100
+            ]
+        );
+
+        let status_by_id: HashMap<&str, SessionStatus> =
+            merged.iter().map(|s| (s.id.as_str(), s.status)).collect();
+        assert_eq!(status_by_id["s-wait"], SessionStatus::WaitingPermission);
+        assert_eq!(status_by_id["s-run"], SessionStatus::Running);
+        assert_eq!(status_by_id["s-disk-dup"], SessionStatus::Running);
+        assert_eq!(status_by_id["s-synth-only"], SessionStatus::Running);
+        assert_eq!(status_by_id["s-err"], SessionStatus::Error);
+        assert_eq!(status_by_id["s-idle"], SessionStatus::Idle);
+
+        // Deterministic helper sorts.
+        let perms = live.sorted_pending_permissions();
+        assert_eq!(
+            perms.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["perm-a", "perm-b"]
+        );
+        let turns = live.sorted_streaming_turns();
+        assert_eq!(
+            turns
+                .iter()
+                .map(|t| t.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-disk-dup", "s-run", "s-wait", "s-synth-only"]
+        );
+
+        // Prune known disk sessions from synthetic_sessions.
+        let disk_ids: HashSet<String> = ["s-disk-dup".to_string(), "s-idle".to_string()]
+            .into_iter()
+            .collect();
+        live.prune_known_sessions(&disk_ids);
+        assert!(!live.synthetic_sessions.contains_key("s-disk-dup"));
+        assert!(live.synthetic_sessions.contains_key("s-synth-only"));
+    }
+
+    #[test]
+    fn ws_server_message_serializes_hello_acp_event_and_resync_without_tag_collision() {
+        let mut live = ServerLiveState::default();
+        live.available_models.push(AgentModelInfo {
+            id: "claude-sonnet".to_string(),
+            name: "Claude Sonnet".to_string(),
+            is_default: true,
+        });
+        live.default_model_id = Some("claude-sonnet".to_string());
+        live.session_errors
+            .insert("s-err".to_string(), "boom".to_string());
+        live.streaming_turns.insert(
+            "s-1".to_string(),
+            ServerStreamingTurn {
+                session_id: "s-1".to_string(),
+                user_prompt: "hello".to_string(),
+                assistant_text: "hi".to_string(),
+                thought_text: "thinking".to_string(),
+                started_at_ms: 12345,
+            },
+        );
+        live.pending_permissions
+            .insert("perm-1".to_string(), make_perm("perm-1", "s-1", 12346));
+
+        let hello = live.hello_message(&AppInfo::default());
+        let hello_json: Value = serde_json::to_value(&hello).expect("hello should serialize");
+        assert_eq!(hello_json["type"], "hello");
+        assert_eq!(hello_json["app"]["name"], "Agent Desk");
+        assert_eq!(hello_json["app"]["defaultDataDirName"], ".agent-manager");
+        assert_eq!(hello_json["defaultModelId"], "claude-sonnet");
+        assert_eq!(hello_json["availableModels"][0]["isDefault"], true);
+        assert_eq!(hello_json["streamingTurns"][0]["sessionId"], "s-1");
+        assert_eq!(hello_json["streamingTurns"][0]["startedAt"], 12345);
+        assert_eq!(hello_json["pendingPermissions"][0]["id"], "perm-1");
+        assert_eq!(hello_json["pendingPermissions"][0]["createdAt"], 12346);
+        assert_eq!(hello_json["sessionErrors"]["s-err"], "boom");
+
+        let perm_msg = WsServerMessage::AcpEvent {
+            event: AcpEvent::PermissionRequested(make_perm("perm-9", "s-9", 999)),
+        };
+        let perm_json: Value = serde_json::to_value(&perm_msg).expect("acpEvent should serialize");
+        assert_eq!(perm_json["type"], "acpEvent");
+        assert_eq!(perm_json["event"]["kind"], "permissionRequested");
+        assert_eq!(perm_json["event"]["data"]["id"], "perm-9");
+        assert_eq!(perm_json["event"]["data"]["createdAt"], 999);
+
+        let turn_msg = WsServerMessage::AcpEvent {
+            event: AcpEvent::TurnStarted {
+                session_id: "s-2".to_string(),
+                prompt: "hi".to_string(),
+            },
+        };
+        let turn_json: Value =
+            serde_json::to_value(&turn_msg).expect("turnStarted should serialize");
+        assert_eq!(turn_json["type"], "acpEvent");
+        assert_eq!(turn_json["event"]["kind"], "turnStarted");
+        assert_eq!(turn_json["event"]["data"]["sessionId"], "s-2");
+        assert_eq!(turn_json["event"]["data"]["prompt"], "hi");
+
+        let resync_json: Value =
+            serde_json::to_value(&WsServerMessage::Resync).expect("resync should serialize");
+        assert_eq!(resync_json, serde_json::json!({ "type": "resync" }));
+    }
+}
