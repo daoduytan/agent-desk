@@ -56,12 +56,10 @@ pub enum ChatRow {
 pub enum ChatViewMode {
     #[default]
     Chat,
-    #[allow(dead_code)]
     Diff,
 }
 
 /// File scope filter for the session Git diff viewer.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DiffFilter {
     #[default]
@@ -70,7 +68,6 @@ pub enum DiffFilter {
 }
 
 /// Per-session cached Git diff summary, lazy file patches, expansion state, and generation guards.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct SessionDiffState {
     pub summary: Option<SessionDiffSummary>,
@@ -86,7 +83,6 @@ pub struct SessionDiffState {
 }
 
 /// Flattened virtualized row entry for the Git Diff Viewer `gpui::list`.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffRow {
     SummaryBar,
@@ -184,7 +180,6 @@ pub struct WorkspaceState {
     pub synthetic_sessions: HashMap<String, Session>,
     pub session_errors: HashMap<String, String>,
     pub new_session_draft: Option<NewSessionDraft>,
-    #[allow(dead_code)]
     pub chat_view_mode: ChatViewMode,
     pub diff_by_session: HashMap<String, SessionDiffState>,
 }
@@ -1038,13 +1033,11 @@ impl WorkspaceState {
 
 impl WorkspaceState {
     /// Switches Column 3 between Chat stream and Git diff viewer modes.
-    #[allow(dead_code)]
     pub fn set_chat_view_mode(&mut self, mode: ChatViewMode) {
         self.chat_view_mode = mode;
     }
 
     /// Returns the cached Git diff state for the active session, or `None` when in draft mode or unselected.
-    #[allow(dead_code)]
     pub fn active_diff_state(&self) -> Option<&SessionDiffState> {
         if self.new_session_draft.is_some() {
             return None;
@@ -1054,14 +1047,12 @@ impl WorkspaceState {
     }
 
     /// Returns `Some(total_files)` for the active session when its cached diff summary is a Git repo.
-    #[allow(dead_code)]
     pub fn active_diff_file_count(&self) -> Option<usize> {
         let summary = self.active_diff_state()?.summary.as_ref()?;
         summary.is_git_repo.then_some(summary.total_files)
     }
 
     /// Resolves the effective diff filter, falling back to `All` when no task scope is available.
-    #[allow(dead_code)]
     pub fn effective_diff_filter(
         summary: &SessionDiffSummary,
         requested: DiffFilter,
@@ -1074,7 +1065,6 @@ impl WorkspaceState {
     }
 
     /// Returns files from `summary` visible under the resolved diff filter.
-    #[allow(dead_code)]
     pub fn visible_diff_files(
         summary: &SessionDiffSummary,
         requested: DiffFilter,
@@ -1090,7 +1080,6 @@ impl WorkspaceState {
     }
 
     /// Updates the active session's requested diff filter, returning `true` if the value changed.
-    #[allow(dead_code)]
     pub fn set_diff_filter(&mut self, filter: DiffFilter) -> bool {
         if self.new_session_draft.is_some() {
             return false;
@@ -1107,7 +1096,6 @@ impl WorkspaceState {
     }
 
     /// Starts a summary load for `session_id`, bumping its generation and preserving any cached summary.
-    #[allow(dead_code)]
     pub fn begin_diff_summary_load(&mut self, session_id: &str) -> u64 {
         let diff = self
             .diff_by_session
@@ -1122,7 +1110,6 @@ impl WorkspaceState {
     }
 
     /// Applies an async diff summary result if `generation` still matches; returns `false` if stale.
-    #[allow(dead_code)]
     pub fn apply_diff_summary_result(
         &mut self,
         session_id: &str,
@@ -1162,7 +1149,6 @@ impl WorkspaceState {
     }
 
     /// Toggles file expansion for `path` and returns `true` only when a lazy file diff load is needed.
-    #[allow(dead_code)]
     pub fn toggle_diff_file(&mut self, session_id: &str, path: &str) -> bool {
         let diff = self
             .diff_by_session
@@ -1181,7 +1167,6 @@ impl WorkspaceState {
     }
 
     /// Starts a lazy file diff load for `path`, bumping its per-file generation and clearing prior errors.
-    #[allow(dead_code)]
     pub fn begin_diff_file_load(&mut self, session_id: &str, path: &str) -> u64 {
         let diff = self
             .diff_by_session
@@ -1196,7 +1181,6 @@ impl WorkspaceState {
     }
 
     /// Applies an async single-file diff result if `generation` still matches; returns `false` if stale.
-    #[allow(dead_code)]
     pub fn apply_diff_file_result(
         &mut self,
         session_id: &str,
@@ -1231,7 +1215,6 @@ impl WorkspaceState {
     }
 
     /// Invalidates cached diff data for every session and bumps generations to reject in-flight loads.
-    #[allow(dead_code)]
     pub fn invalidate_all_diffs(&mut self) {
         for diff in self.diff_by_session.values_mut() {
             reset_session_diff_cache(diff);
@@ -1239,7 +1222,6 @@ impl WorkspaceState {
     }
 
     /// Flattens the active session's Git diff state into virtualized rows for `gpui::list`.
-    #[allow(dead_code)]
     pub fn build_diff_rows(&self) -> Vec<DiffRow> {
         if self.new_session_draft.is_some() || self.selected_session_id.is_none() {
             return Vec::new();
