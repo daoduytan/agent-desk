@@ -1,13 +1,18 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::Path;
 
+use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, PendingPermissionInfo};
 use agent_desk_core::models::{
-    ChatMessage, Session, SessionLabel, SessionLifecycleState, SessionStatus, WorkspaceSnapshot,
+    AgentType, ChatMessage, Session, SessionLabel, SessionLifecycleState, SessionStatus,
+    WorkspaceSnapshot,
 };
 
 /// Default number of most recent messages displayed per session before pagination.
 pub const DEFAULT_VISIBLE_MESSAGES: usize = 30;
+#[allow(dead_code)] // Wired into AgentDeskView in Stage 2A Task 6.
+const SYNTHETIC_TITLE_MAX_CHARS: usize = 80;
 
 /// Sidebar project row with its total matching session count.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +48,51 @@ pub enum InboxRow {
 pub enum ChatRow {
     LoadMore { hidden_older: usize },
     Message { message_index: usize },
+    StreamingTurn,
+}
+
+/// Live local ACP turn being streamed before the disk transcript refreshes.
+#[allow(dead_code)] // Fields read by AgentDeskView in Stage 2A Task 6.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamingTurn {
+    pub user_prompt: String,
+    pub assistant_text: String,
+    pub thinking_text: String,
+    pub activity: String,
+    pub started_at_ms: i64,
+}
+
+/// Draft state for starting a brand-new Antigravity session in Column 3.
+#[allow(dead_code)] // Fields read by AgentDeskView in Stage 2A Task 6.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSessionDraft {
+    pub project_name: String,
+    pub workspace_path: String,
+    pub submitting: bool,
+}
+
+/// Composer input eligibility derived from draft mode, active session metadata, and local turns.
+#[allow(dead_code)] // Wired into AgentDeskView in Stage 2A Task 6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerEligibility {
+    Enabled,
+    DisabledNonAntigravity,
+    DisabledMultiAgent,
+    DisabledBusyLocalTurn,
+    DisabledNoWorkspacePath,
+    DisabledCreatingSession,
+}
+
+/// UI invalidation and follow-up effects produced by applying an [`AcpEvent`].
+#[allow(dead_code)] // Wired into AgentDeskView in Stage 2A Task 6.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcpUiEffect {
+    pub inbox_changed: bool,
+    pub chat_reset: bool,
+    pub chat_tail_updated: bool,
+    pub reload_workspace: bool,
+    pub reload_session_id: Option<String>,
+    pub restore_prompt: Option<String>,
 }
 
 /// Pure, GPU-free UI state for the 3-column desktop workspace.
@@ -61,6 +111,11 @@ pub struct WorkspaceState {
     pub expanded_thinking: HashSet<String>,
     pub expanded_tools: HashSet<String>,
     pub show_all_thinking: bool,
+    pub streaming_turns: HashMap<String, StreamingTurn>,
+    pub pending_permissions: HashMap<String, PendingPermissionInfo>,
+    pub synthetic_sessions: HashMap<String, Session>,
+    pub session_errors: HashMap<String, String>,
+    pub new_session_draft: Option<NewSessionDraft>,
 }
 
 impl WorkspaceState {
@@ -91,11 +146,32 @@ impl WorkspaceState {
             expanded_thinking: HashSet::new(),
             expanded_tools: HashSet::new(),
             show_all_thinking: false,
+            streaming_turns: HashMap::new(),
+            pending_permissions: HashMap::new(),
+            synthetic_sessions: HashMap::new(),
+            session_errors: HashMap::new(),
+            new_session_draft: None,
         }
     }
 
-    /// Replaces the snapshot, clears cached messages and errors, and reconciles selection.
-    pub fn replace_snapshot(&mut self, snapshot: WorkspaceSnapshot) {
+    /// Replaces the snapshot, preserves live ACP state and undiscovered synthetic sessions,
+    /// clears cached messages and load errors, and reconciles selection.
+    pub fn replace_snapshot(&mut self, mut snapshot: WorkspaceSnapshot) {
+        let disk_ids: HashSet<String> = snapshot
+            .sessions
+            .iter()
+            .map(|session| session.id.clone())
+            .collect();
+        self.synthetic_sessions
+            .retain(|id, _| !disk_ids.contains(id));
+
+        if !self.synthetic_sessions.is_empty() {
+            snapshot
+                .sessions
+                .extend(self.synthetic_sessions.values().cloned());
+            snapshot.sessions.sort_by(compare_updated_desc_then_id);
+        }
+
         self.snapshot = snapshot;
         self.messages_by_session.clear();
         self.load_error = None;
@@ -217,7 +293,7 @@ impl WorkspaceState {
                 {
                     return false;
                 }
-                if self.only_active && !is_session_active(session) {
+                if self.only_active && !is_status_active(self.effective_session_status(session)) {
                     return false;
                 }
                 true
@@ -234,7 +310,7 @@ impl WorkspaceState {
         for session in self.filtered_sessions() {
             if session.pinned_at_ms.is_some() {
                 pinned.push(session);
-            } else if is_session_active(session) {
+            } else if is_status_active(self.effective_session_status(session)) {
                 active.push(session);
             } else {
                 recent.push(session);
@@ -283,13 +359,40 @@ impl WorkspaceState {
         }
     }
 
-    /// Selects a session by ID and resets the message pagination limit when changing selection.
+    /// Selects a session by ID, exits any active draft, and resets pagination when changing selection.
     pub fn select_session(&mut self, session_id: String) {
+        self.new_session_draft = None;
         if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
             return;
         }
         self.selected_session_id = Some(session_id);
         self.visible_message_limit = DEFAULT_VISIBLE_MESSAGES;
+    }
+
+    /// Computes live display status with priority: `WaitingPermission` > local `Running` > `Error` > disk status.
+    pub fn effective_session_status(&self, session: &Session) -> SessionStatus {
+        if self
+            .pending_permissions
+            .values()
+            .any(|perm| perm.session_id == session.id)
+        {
+            SessionStatus::WaitingPermission
+        } else if self.streaming_turns.contains_key(&session.id) {
+            SessionStatus::Running
+        } else if self.session_errors.contains_key(&session.id) {
+            SessionStatus::Error
+        } else {
+            session.status
+        }
+    }
+
+    /// Returns the live streaming turn for the currently displayed session, if any.
+    pub fn active_streaming_turn(&self) -> Option<&StreamingTurn> {
+        if self.new_session_draft.is_some() {
+            return None;
+        }
+        let session_id = self.selected_session_id.as_deref()?;
+        self.streaming_turns.get(session_id)
     }
 
     /// Returns the currently selected session from the snapshot, if any.
@@ -443,13 +546,16 @@ impl WorkspaceState {
         rows
     }
 
-    /// Flattens visible messages (plus optional `LoadMore` header) for virtualized `gpui::list`.
+    /// Flattens visible messages (plus optional `LoadMore` header and live `StreamingTurn`) for virtualized `gpui::list`.
     pub fn build_chat_rows(&self) -> Vec<ChatRow> {
         let (visible, hidden_older) = self.visible_messages();
-        if visible.is_empty() {
+        let has_streaming = self.active_streaming_turn().is_some();
+        if visible.is_empty() && !has_streaming {
             return Vec::new();
         }
-        let mut rows = Vec::with_capacity(visible.len() + usize::from(hidden_older > 0));
+        let mut rows = Vec::with_capacity(
+            visible.len() + usize::from(hidden_older > 0) + usize::from(has_streaming),
+        );
         if hidden_older > 0 {
             rows.push(ChatRow::LoadMore { hidden_older });
         }
@@ -457,6 +563,9 @@ impl WorkspaceState {
             rows.push(ChatRow::Message {
                 message_index: hidden_older + offset,
             });
+        }
+        if has_streaming {
+            rows.push(ChatRow::StreamingTurn);
         }
         rows
     }
@@ -468,6 +577,376 @@ impl WorkspaceState {
                 .as_ref()
                 .is_none_or(|key| normalize_project_key(&session.project_name) == *key)
         })
+    }
+}
+
+#[allow(dead_code)] // Wired into AgentDeskView in Stage 2A Task 6.
+impl WorkspaceState {
+    /// Opens a new-session draft while preserving `selected_session_id` so cancelling returns cleanly.
+    pub fn begin_new_session_draft(&mut self) -> Result<(), String> {
+        let resolved = self
+            .resolve_selected_project_workspace()
+            .or_else(|| self.resolve_active_session_workspace())
+            .or_else(|| self.resolve_first_project_workspace());
+
+        let Some((project_name, workspace_path)) = resolved else {
+            return Err("Không tìm thấy workspace path hợp lệ để tạo phiên mới.".to_string());
+        };
+
+        self.new_session_draft = Some(NewSessionDraft {
+            project_name,
+            workspace_path,
+            submitting: false,
+        });
+        Ok(())
+    }
+
+    /// Cancels the active new-session draft and returns Column 3 to the previously selected session.
+    pub fn cancel_new_session_draft(&mut self) {
+        self.new_session_draft = None;
+    }
+
+    /// Marks the active new-session draft as currently submitting to `AcpManager`.
+    pub fn mark_draft_submitting(&mut self) {
+        if let Some(draft) = &mut self.new_session_draft {
+            draft.submitting = true;
+        }
+    }
+
+    /// Returns `true` when this local `AgentDesk` instance currently owns an active ACP turn for `session_id`.
+    pub fn is_local_turn_active(&self, session_id: &str) -> bool {
+        self.streaming_turns.contains_key(session_id)
+    }
+
+    /// Returns `true` when disk state reports `Running` without a local ACP turn active in this app.
+    pub fn has_external_running_status(&self, session: &Session) -> bool {
+        !self.is_local_turn_active(&session.id) && session.status == SessionStatus::Running
+    }
+
+    /// Evaluates whether the Composer can currently submit a prompt.
+    pub fn composer_eligibility(&self) -> ComposerEligibility {
+        if let Some(draft) = &self.new_session_draft {
+            if draft.submitting {
+                ComposerEligibility::DisabledCreatingSession
+            } else if draft.workspace_path.trim().is_empty() {
+                ComposerEligibility::DisabledNoWorkspacePath
+            } else {
+                ComposerEligibility::Enabled
+            }
+        } else if let Some(session) = self.active_session() {
+            if session.agent_type != AgentType::Antigravity {
+                ComposerEligibility::DisabledNonAntigravity
+            } else if session.is_multi_agent {
+                ComposerEligibility::DisabledMultiAgent
+            } else if self.is_local_turn_active(&session.id) {
+                ComposerEligibility::DisabledBusyLocalTurn
+            } else if session.workspace_path.trim().is_empty() {
+                ComposerEligibility::DisabledNoWorkspacePath
+            } else {
+                ComposerEligibility::Enabled
+            }
+        } else {
+            ComposerEligibility::DisabledNoWorkspacePath
+        }
+    }
+
+    /// Returns pending permission requests for the active session, sorted by `created_at_ms` ASC then `id` ASC.
+    pub fn pending_permissions_for_active(&self) -> Vec<&PendingPermissionInfo> {
+        if self.new_session_draft.is_some() {
+            return Vec::new();
+        }
+        let Some(session_id) = self.selected_session_id.as_deref() else {
+            return Vec::new();
+        };
+        let mut perms: Vec<&PendingPermissionInfo> = self
+            .pending_permissions
+            .values()
+            .filter(|perm| perm.session_id == session_id)
+            .collect();
+        perms.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        perms
+    }
+
+    /// Returns the latest ACP error recorded for the currently displayed session, if any.
+    pub fn active_session_error(&self) -> Option<&str> {
+        if self.new_session_draft.is_some() {
+            return None;
+        }
+        let session_id = self.selected_session_id.as_deref()?;
+        self.session_errors.get(session_id).map(String::as_str)
+    }
+
+    /// Applies an [`AcpEvent`] from `AcpManager` and returns which UI surfaces need updating.
+    pub fn apply_acp_event(&mut self, event: AcpEvent, now_ms: i64) -> AcpUiEffect {
+        let mut effect = AcpUiEffect::default();
+
+        match event {
+            AcpEvent::SessionCreated {
+                session_id,
+                workspace_path,
+                project_name,
+                prompt,
+            } => {
+                let resolved_project = {
+                    let trimmed = project_name.trim();
+                    if trimmed.is_empty() {
+                        project_name_from_path(&workspace_path)
+                    } else {
+                        trimmed.to_string()
+                    }
+                };
+                let synthetic = Session {
+                    id: session_id.clone(),
+                    agent_type: AgentType::Antigravity,
+                    workspace_path,
+                    project_name: resolved_project,
+                    title: title_from_prompt(&prompt),
+                    status: SessionStatus::Running,
+                    lifecycle_state: SessionLifecycleState::Active,
+                    updated_at_ms: now_ms,
+                    ..Session::default()
+                };
+
+                self.synthetic_sessions
+                    .insert(session_id.clone(), synthetic.clone());
+                if !self
+                    .snapshot
+                    .sessions
+                    .iter()
+                    .any(|session| session.id == session_id)
+                {
+                    self.snapshot.sessions.push(synthetic);
+                    self.snapshot.sessions.sort_by(compare_updated_desc_then_id);
+                }
+
+                self.session_errors.remove(&session_id);
+                self.streaming_turns.insert(
+                    session_id.clone(),
+                    StreamingTurn {
+                        user_prompt: prompt,
+                        assistant_text: String::new(),
+                        thinking_text: String::new(),
+                        activity: String::new(),
+                        started_at_ms: now_ms,
+                    },
+                );
+
+                if self.new_session_draft.is_some() {
+                    self.new_session_draft = None;
+                    self.selected_session_id = Some(session_id);
+                    self.visible_message_limit = DEFAULT_VISIBLE_MESSAGES;
+                    effect.chat_reset = true;
+                } else if self.is_active_chat_session(&session_id) {
+                    effect.chat_reset = true;
+                }
+                effect.inbox_changed = true;
+            }
+            AcpEvent::SessionCreateFailed {
+                workspace_path: _,
+                prompt,
+                error,
+            } => {
+                if let Some(draft) = &mut self.new_session_draft {
+                    draft.submitting = false;
+                }
+                self.load_error = Some(error);
+                effect.restore_prompt = Some(prompt);
+            }
+            AcpEvent::TurnStarted { session_id, prompt } => {
+                self.session_errors.remove(&session_id);
+                self.update_synthetic_session_status(&session_id, SessionStatus::Running, now_ms);
+                self.streaming_turns.insert(
+                    session_id.clone(),
+                    StreamingTurn {
+                        user_prompt: prompt,
+                        assistant_text: String::new(),
+                        thinking_text: String::new(),
+                        activity: String::new(),
+                        started_at_ms: now_ms,
+                    },
+                );
+                effect.inbox_changed = true;
+                if self.is_active_chat_session(&session_id) {
+                    effect.chat_reset = true;
+                }
+            }
+            AcpEvent::Update {
+                session_id,
+                kind,
+                text,
+            } => {
+                if let Some(turn) = self.streaming_turns.get_mut(&session_id) {
+                    match kind {
+                        AcpUpdateKind::AgentMessageChunk => turn.assistant_text.push_str(&text),
+                        AcpUpdateKind::AgentThoughtChunk => turn.thinking_text.push_str(&text),
+                        AcpUpdateKind::ToolActivity => turn.activity = text,
+                        AcpUpdateKind::OtherSummary => {
+                            if !text.is_empty() {
+                                turn.activity = text;
+                            }
+                        }
+                    }
+                    if self.is_active_chat_session(&session_id) {
+                        effect.chat_tail_updated = true;
+                    }
+                }
+            }
+            AcpEvent::PermissionRequested(info) => {
+                self.pending_permissions.insert(info.id.clone(), info);
+                effect.inbox_changed = true;
+            }
+            AcpEvent::PermissionResolved {
+                perm_id,
+                session_id: _,
+            } => {
+                self.pending_permissions.remove(&perm_id);
+                effect.inbox_changed = true;
+            }
+            AcpEvent::TurnCompleted {
+                session_id,
+                cancelled: _,
+                error,
+            } => {
+                self.streaming_turns.remove(&session_id);
+                self.pending_permissions
+                    .retain(|_, perm| perm.session_id != session_id);
+
+                let final_synth_status = if error.is_some() {
+                    SessionStatus::Error
+                } else {
+                    SessionStatus::Idle
+                };
+                self.update_synthetic_session_status(&session_id, final_synth_status, now_ms);
+
+                if let Some(err) = error {
+                    self.session_errors.insert(session_id.clone(), err);
+                }
+
+                effect.inbox_changed = true;
+                effect.reload_workspace = true;
+                effect.reload_session_id = Some(session_id.clone());
+                if self.is_active_chat_session(&session_id) {
+                    effect.chat_reset = true;
+                }
+            }
+            AcpEvent::ProcessExited { reason } => {
+                if !self.streaming_turns.is_empty() || !self.pending_permissions.is_empty() {
+                    let interrupted_ids: Vec<String> =
+                        self.streaming_turns.keys().cloned().collect();
+                    for sid in &interrupted_ids {
+                        self.session_errors.insert(sid.clone(), reason.clone());
+                        self.update_synthetic_session_status(sid, SessionStatus::Error, now_ms);
+                    }
+                    self.load_error = Some(reason);
+                    self.streaming_turns.clear();
+                    self.pending_permissions.clear();
+                    effect.inbox_changed = true;
+                    effect.chat_reset = true;
+                    effect.reload_workspace = true;
+                }
+            }
+        }
+
+        effect
+    }
+
+    fn is_active_chat_session(&self, session_id: &str) -> bool {
+        self.new_session_draft.is_none() && self.selected_session_id.as_deref() == Some(session_id)
+    }
+
+    fn update_synthetic_session_status(
+        &mut self,
+        session_id: &str,
+        status: SessionStatus,
+        now_ms: i64,
+    ) {
+        if let Some(synth) = self.synthetic_sessions.get_mut(session_id) {
+            synth.status = status;
+            synth.updated_at_ms = now_ms;
+            if let Some(snap_session) = self
+                .snapshot
+                .sessions
+                .iter_mut()
+                .find(|session| session.id == session_id)
+            {
+                snap_session.status = status;
+                snap_session.updated_at_ms = now_ms;
+            }
+        }
+    }
+
+    fn resolve_selected_project_workspace(&self) -> Option<(String, String)> {
+        let selected_name = self.selected_project.as_deref()?;
+        let selected_key = normalize_project_key(selected_name);
+        if selected_key.is_empty() {
+            return None;
+        }
+        if let Some(project) = self.snapshot.projects.iter().find(|project| {
+            normalize_project_key(&project.name) == selected_key && !project.path.trim().is_empty()
+        }) {
+            return Some((
+                project.name.trim().to_string(),
+                project.path.trim().to_string(),
+            ));
+        }
+        self.snapshot
+            .sessions
+            .iter()
+            .find(|session| {
+                normalize_project_key(&session.project_name) == selected_key
+                    && !session.workspace_path.trim().is_empty()
+            })
+            .map(|session| {
+                let name = session.project_name.trim();
+                let display = if name.is_empty() {
+                    selected_name.trim()
+                } else {
+                    name
+                };
+                (
+                    display.to_string(),
+                    session.workspace_path.trim().to_string(),
+                )
+            })
+    }
+
+    fn resolve_active_session_workspace(&self) -> Option<(String, String)> {
+        let session = self.active_session()?;
+        let workspace_path = session.workspace_path.trim();
+        if workspace_path.is_empty() {
+            return None;
+        }
+        let project_name = {
+            let trimmed = session.project_name.trim();
+            if trimmed.is_empty() {
+                project_name_from_path(workspace_path)
+            } else {
+                trimmed.to_string()
+            }
+        };
+        Some((project_name, workspace_path.to_string()))
+    }
+
+    fn resolve_first_project_workspace(&self) -> Option<(String, String)> {
+        let project = self
+            .snapshot
+            .projects
+            .iter()
+            .find(|project| !project.path.trim().is_empty())?;
+        let workspace_path = project.path.trim();
+        let project_name = {
+            let trimmed = project.name.trim();
+            if trimmed.is_empty() {
+                project_name_from_path(workspace_path)
+            } else {
+                trimmed.to_string()
+            }
+        };
+        Some((project_name, workspace_path.to_string()))
     }
 }
 
@@ -502,11 +981,40 @@ fn normalize_project_key(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
-fn is_session_active(session: &Session) -> bool {
+fn is_status_active(status: SessionStatus) -> bool {
     matches!(
-        session.status,
+        status,
         SessionStatus::Running | SessionStatus::WaitingPermission
     )
+}
+
+#[allow(dead_code)] // Wired into AgentDeskView in Stage 2A Task 6.
+fn title_from_prompt(prompt: &str) -> String {
+    let first_line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if first_line.is_empty() {
+        return "Phiên mới".to_string();
+    }
+    let mut chars = first_line.chars();
+    let mut out: String = chars.by_ref().take(SYNTHETIC_TITLE_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+#[allow(dead_code)] // Wired into AgentDeskView in Stage 2A Task 6.
+fn project_name_from_path(path: &str) -> String {
+    Path::new(path.trim())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Workspace")
+        .to_string()
 }
 
 fn compare_updated_desc_then_id(a: &Session, b: &Session) -> Ordering {
@@ -1017,5 +1525,601 @@ mod tests {
         assert_eq!(chat_load_more_splice(31, 40), Some((0..1, 10)));
         assert_eq!(chat_load_more_splice(31, 61), Some((0..1, 31)));
         assert_eq!(chat_load_more_splice(10, 10), None);
+    }
+
+    #[test]
+    fn effective_status_and_composer_eligibility_handle_local_external_and_multi_agent() {
+        let mut s_ext_run = make_session("s-ext-run");
+        s_ext_run.agent_type = AgentType::Antigravity;
+        s_ext_run.workspace_path = "/tmp/alpha".into();
+        s_ext_run.project_name = "Alpha".into();
+        s_ext_run.status = SessionStatus::Running;
+        s_ext_run.updated_at_ms = 500;
+
+        let mut s_idle = make_session("s-idle");
+        s_idle.agent_type = AgentType::Antigravity;
+        s_idle.workspace_path = "/tmp/alpha".into();
+        s_idle.project_name = "Alpha".into();
+        s_idle.status = SessionStatus::Idle;
+        s_idle.updated_at_ms = 400;
+
+        let mut s_multi = make_session("s-multi");
+        s_multi.agent_type = AgentType::Antigravity;
+        s_multi.workspace_path = "/tmp/alpha".into();
+        s_multi.project_name = "Alpha".into();
+        s_multi.is_multi_agent = true;
+        s_multi.updated_at_ms = 300;
+
+        let mut s_opencode = make_session("s-opencode");
+        s_opencode.agent_type = AgentType::OpenCode;
+        s_opencode.workspace_path = "/tmp/beta".into();
+        s_opencode.project_name = "Beta".into();
+        s_opencode.updated_at_ms = 200;
+
+        let mut s_no_ws = make_session("s-no-ws");
+        s_no_ws.agent_type = AgentType::Antigravity;
+        s_no_ws.workspace_path = "   ".into();
+        s_no_ws.project_name = "Alpha".into();
+        s_no_ws.updated_at_ms = 100;
+
+        let snapshot = WorkspaceSnapshot {
+            projects: vec![
+                Project {
+                    id: "p-alpha".into(),
+                    name: "Alpha".into(),
+                    path: "/tmp/alpha".into(),
+                    ..Project::default()
+                },
+                Project {
+                    id: "p-beta".into(),
+                    name: "Beta".into(),
+                    path: "/tmp/beta".into(),
+                    ..Project::default()
+                },
+            ],
+            sessions: vec![
+                s_ext_run.clone(),
+                s_idle.clone(),
+                s_multi.clone(),
+                s_opencode.clone(),
+                s_no_ws.clone(),
+            ],
+            ..WorkspaceSnapshot::default()
+        };
+
+        let mut state = WorkspaceState::new(snapshot);
+
+        // External Running session: not local, does not lock Composer.
+        state.select_session("s-ext-run".into());
+        assert!(!state.is_local_turn_active("s-ext-run"));
+        assert!(state.has_external_running_status(&s_ext_run));
+        assert_eq!(
+            state.effective_session_status(&s_ext_run),
+            SessionStatus::Running
+        );
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+
+        // Non-Antigravity, multi-agent, and missing workspace path lock Composer.
+        state.select_session("s-opencode".into());
+        assert_eq!(
+            state.composer_eligibility(),
+            ComposerEligibility::DisabledNonAntigravity
+        );
+
+        state.select_session("s-multi".into());
+        assert_eq!(
+            state.composer_eligibility(),
+            ComposerEligibility::DisabledMultiAgent
+        );
+
+        state.select_session("s-no-ws".into());
+        assert_eq!(
+            state.composer_eligibility(),
+            ComposerEligibility::DisabledNoWorkspacePath
+        );
+
+        // Effective status priority: WaitingPermission > Running (local) > Error > base status.
+        state.select_session("s-idle".into());
+        assert_eq!(state.effective_session_status(&s_idle), SessionStatus::Idle);
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+
+        state.session_errors.insert("s-idle".into(), "boom".into());
+        assert_eq!(
+            state.effective_session_status(&s_idle),
+            SessionStatus::Error
+        );
+        assert_eq!(state.active_session_error(), Some("boom"));
+
+        state.streaming_turns.insert(
+            "s-idle".into(),
+            StreamingTurn {
+                user_prompt: "hi".into(),
+                assistant_text: String::new(),
+                thinking_text: String::new(),
+                activity: String::new(),
+                started_at_ms: 1000,
+            },
+        );
+        assert!(state.is_local_turn_active("s-idle"));
+        assert!(!state.has_external_running_status(&s_idle));
+        assert_eq!(
+            state.effective_session_status(&s_idle),
+            SessionStatus::Running
+        );
+        assert_eq!(
+            state.composer_eligibility(),
+            ComposerEligibility::DisabledBusyLocalTurn
+        );
+
+        // Live local turn promotes Idle session into Đang hoạt động & only_active filter.
+        state.toggle_only_active();
+        let active_ids: Vec<&str> = state
+            .partitioned_sessions()
+            .active
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(active_ids, vec!["s-ext-run", "s-idle"]);
+        state.toggle_only_active();
+
+        state.pending_permissions.insert(
+            "perm-1".into(),
+            PendingPermissionInfo {
+                id: "perm-1".into(),
+                session_id: "s-idle".into(),
+                tool_name: "run_command".into(),
+                summary: "cargo test".into(),
+                args_json: "{}".into(),
+                created_at_ms: 1100,
+            },
+        );
+        assert_eq!(
+            state.effective_session_status(&s_idle),
+            SessionStatus::WaitingPermission
+        );
+
+        // Draft mode takes display precedence, preserves selected_session_id, and locks while submitting.
+        state.select_project(Some("Beta".into()));
+        assert!(state.begin_new_session_draft().is_ok());
+        assert_eq!(
+            state.new_session_draft,
+            Some(NewSessionDraft {
+                project_name: "Beta".into(),
+                workspace_path: "/tmp/beta".into(),
+                submitting: false,
+            })
+        );
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+        assert!(state.active_streaming_turn().is_none());
+        assert!(state.pending_permissions_for_active().is_empty());
+
+        state.mark_draft_submitting();
+        assert_eq!(
+            state.composer_eligibility(),
+            ComposerEligibility::DisabledCreatingSession
+        );
+
+        // Clicking even the already-selected session cancels the draft.
+        let prev_selected = state.selected_session_id.clone().unwrap();
+        state.select_session(prev_selected.clone());
+        assert!(state.new_session_draft.is_none());
+        assert_eq!(
+            state.selected_session_id.as_deref(),
+            Some(prev_selected.as_str())
+        );
+
+        // Draft with cancel returns smoothly and empty workspace fails begin_new_session_draft.
+        state.clear_filters();
+        state.select_session("s-idle".into());
+        assert!(state.begin_new_session_draft().is_ok());
+        assert_eq!(
+            state
+                .new_session_draft
+                .as_ref()
+                .map(|d| d.workspace_path.as_str()),
+            Some("/tmp/alpha")
+        );
+        state.cancel_new_session_draft();
+        assert!(state.new_session_draft.is_none());
+        assert_eq!(state.selected_session_id.as_deref(), Some("s-idle"));
+
+        let mut empty_state = WorkspaceState::new(WorkspaceSnapshot::default());
+        assert_eq!(
+            empty_state.composer_eligibility(),
+            ComposerEligibility::DisabledNoWorkspacePath
+        );
+        assert!(empty_state.begin_new_session_draft().is_err());
+    }
+
+    #[test]
+    fn acp_event_lifecycle_handles_session_created_updates_permissions_and_completion() {
+        let mut s_old = make_session("s-old");
+        s_old.agent_type = AgentType::Antigravity;
+        s_old.workspace_path = "/tmp/alpha".into();
+        s_old.project_name = "Alpha".into();
+        s_old.updated_at_ms = 1000;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![Project {
+                id: "p-alpha".into(),
+                name: "Alpha".into(),
+                path: "/tmp/alpha".into(),
+                ..Project::default()
+            }],
+            sessions: vec![s_old],
+            ..WorkspaceSnapshot::default()
+        });
+
+        state.begin_new_session_draft().expect("draft should start");
+        state.mark_draft_submitting();
+
+        // 1. SessionCreated clears draft, selects new synthetic session, and starts StreamingTurn.
+        let created_effect = state.apply_acp_event(
+            AcpEvent::SessionCreated {
+                session_id: "s-live".into(),
+                workspace_path: "/tmp/alpha".into(),
+                project_name: "Alpha".into(),
+                prompt: "\nKiểm tra lỗi biên dịch Rust\nChi tiết dòng 2".into(),
+            },
+            2000,
+        );
+        assert_eq!(
+            created_effect,
+            AcpUiEffect {
+                inbox_changed: true,
+                chat_reset: true,
+                chat_tail_updated: false,
+                reload_workspace: false,
+                reload_session_id: None,
+                restore_prompt: None,
+            }
+        );
+        assert!(state.new_session_draft.is_none());
+        assert_eq!(state.selected_session_id.as_deref(), Some("s-live"));
+        assert!(state.synthetic_sessions.contains_key("s-live"));
+        assert_eq!(
+            state.active_session().map(|s| s.title.as_str()),
+            Some("Kiểm tra lỗi biên dịch Rust")
+        );
+        assert_eq!(state.build_chat_rows(), vec![ChatRow::StreamingTurn]);
+
+        // 2. Streaming updates accumulate assistant text, thinking, and activity.
+        let eff_msg = state.apply_acp_event(
+            AcpEvent::Update {
+                session_id: "s-live".into(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "Đang ".into(),
+            },
+            2100,
+        );
+        assert!(eff_msg.chat_tail_updated);
+        assert!(!eff_msg.chat_reset);
+        let _ = state.apply_acp_event(
+            AcpEvent::Update {
+                session_id: "s-live".into(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "xử lý".into(),
+            },
+            2150,
+        );
+        let _ = state.apply_acp_event(
+            AcpEvent::Update {
+                session_id: "s-live".into(),
+                kind: AcpUpdateKind::AgentThoughtChunk,
+                text: "Phân tích ".into(),
+            },
+            2200,
+        );
+        let _ = state.apply_acp_event(
+            AcpEvent::Update {
+                session_id: "s-live".into(),
+                kind: AcpUpdateKind::AgentThoughtChunk,
+                text: "Cargo.toml".into(),
+            },
+            2210,
+        );
+        let _ = state.apply_acp_event(
+            AcpEvent::Update {
+                session_id: "s-live".into(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "cargo check".into(),
+            },
+            2250,
+        );
+        let _ = state.apply_acp_event(
+            AcpEvent::Update {
+                session_id: "s-live".into(),
+                kind: AcpUpdateKind::OtherSummary,
+                text: String::new(),
+            },
+            2260,
+        );
+
+        let turn = state
+            .active_streaming_turn()
+            .expect("streaming turn should be active");
+        assert_eq!(turn.assistant_text, "Đang xử lý");
+        assert_eq!(turn.thinking_text, "Phân tích Cargo.toml");
+        assert_eq!(turn.activity, "cargo check");
+
+        // 3. Permissions are sorted ASC by created_at_ms then id and only for active session.
+        let perm_b = PendingPermissionInfo {
+            id: "perm-b".into(),
+            session_id: "s-live".into(),
+            tool_name: "edit".into(),
+            summary: "Edit file B".into(),
+            args_json: "{}".into(),
+            created_at_ms: 2300,
+        };
+        let perm_a = PendingPermissionInfo {
+            id: "perm-a".into(),
+            session_id: "s-live".into(),
+            tool_name: "bash".into(),
+            summary: "Run test A".into(),
+            args_json: "{}".into(),
+            created_at_ms: 2300,
+        };
+        let perm_early = PendingPermissionInfo {
+            id: "perm-z".into(),
+            session_id: "s-live".into(),
+            tool_name: "read".into(),
+            summary: "Read file".into(),
+            args_json: "{}".into(),
+            created_at_ms: 2290,
+        };
+        let perm_other = PendingPermissionInfo {
+            id: "perm-other".into(),
+            session_id: "s-old".into(),
+            tool_name: "bash".into(),
+            summary: "Other".into(),
+            args_json: "{}".into(),
+            created_at_ms: 2200,
+        };
+
+        for perm in [perm_b, perm_a, perm_early, perm_other] {
+            let eff = state.apply_acp_event(AcpEvent::PermissionRequested(perm), 2300);
+            assert!(eff.inbox_changed);
+        }
+
+        let ordered_ids: Vec<&str> = state
+            .pending_permissions_for_active()
+            .into_iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(ordered_ids, vec!["perm-z", "perm-a", "perm-b"]);
+
+        let eff_res = state.apply_acp_event(
+            AcpEvent::PermissionResolved {
+                perm_id: "perm-a".into(),
+                session_id: "s-live".into(),
+            },
+            2350,
+        );
+        assert!(eff_res.inbox_changed);
+        let ordered_after: Vec<&str> = state
+            .pending_permissions_for_active()
+            .into_iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(ordered_after, vec!["perm-z", "perm-b"]);
+
+        // 4. TurnCompleted with error removes streaming turn & session permissions, records error, triggers reload.
+        let eff_done_err = state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s-live".into(),
+                cancelled: false,
+                error: Some("rpc timeout".into()),
+            },
+            2400,
+        );
+        assert_eq!(
+            eff_done_err,
+            AcpUiEffect {
+                inbox_changed: true,
+                chat_reset: true,
+                chat_tail_updated: false,
+                reload_workspace: true,
+                reload_session_id: Some("s-live".into()),
+                restore_prompt: None,
+            }
+        );
+        assert!(state.active_streaming_turn().is_none());
+        assert!(state.pending_permissions_for_active().is_empty());
+        assert!(state.pending_permissions.contains_key("perm-other"));
+        assert_eq!(state.active_session_error(), Some("rpc timeout"));
+        assert_eq!(
+            state.effective_session_status(state.active_session().unwrap()),
+            SessionStatus::Error
+        );
+
+        // 5. Next TurnStarted clears previous error and appends StreamingTurn after cached messages.
+        state.set_messages("s-live".into(), vec![make_message("m1", "s-live", 1)]);
+        let eff_start = state.apply_acp_event(
+            AcpEvent::TurnStarted {
+                session_id: "s-live".into(),
+                prompt: "Thử lại".into(),
+            },
+            2500,
+        );
+        assert!(eff_start.inbox_changed);
+        assert!(eff_start.chat_reset);
+        assert!(state.active_session_error().is_none());
+        assert_eq!(
+            state.build_chat_rows(),
+            vec![
+                ChatRow::Message { message_index: 0 },
+                ChatRow::StreamingTurn,
+            ]
+        );
+
+        // 6. Clean TurnCompleted resets synthetic session to Idle (no false external Running).
+        let _ = state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s-live".into(),
+                cancelled: false,
+                error: None,
+            },
+            2600,
+        );
+        let live_sess = state.active_session().unwrap();
+        assert_eq!(
+            state.effective_session_status(live_sess),
+            SessionStatus::Idle
+        );
+        assert!(!state.has_external_running_status(live_sess));
+
+        // 7. ProcessExited while idle is a silent no-op (after clearing other permission).
+        let _ = state.apply_acp_event(
+            AcpEvent::PermissionResolved {
+                perm_id: "perm-other".into(),
+                session_id: "s-old".into(),
+            },
+            2650,
+        );
+        let eff_idle_exit = state.apply_acp_event(
+            AcpEvent::ProcessExited {
+                reason: "idle shutdown".into(),
+            },
+            2700,
+        );
+        assert_eq!(eff_idle_exit, AcpUiEffect::default());
+        assert!(state.load_error.is_none());
+
+        // 8. ProcessExited while a turn is active records error and clears live state.
+        let _ = state.apply_acp_event(
+            AcpEvent::TurnStarted {
+                session_id: "s-live".into(),
+                prompt: "Chạy tiếp".into(),
+            },
+            2800,
+        );
+        let eff_crash = state.apply_acp_event(
+            AcpEvent::ProcessExited {
+                reason: "agy exited with code 1".into(),
+            },
+            2900,
+        );
+        assert!(eff_crash.inbox_changed);
+        assert!(eff_crash.chat_reset);
+        assert!(eff_crash.reload_workspace);
+        assert!(state.streaming_turns.is_empty());
+        assert!(state.pending_permissions.is_empty());
+        assert_eq!(state.load_error.as_deref(), Some("agy exited with code 1"));
+        assert_eq!(state.active_session_error(), Some("agy exited with code 1"));
+    }
+
+    #[test]
+    fn session_create_failed_restores_prompt_and_synthetic_session_survives_replace_snapshot() {
+        let mut s_disk = make_session("s-disk");
+        s_disk.agent_type = AgentType::Antigravity;
+        s_disk.workspace_path = "/tmp/alpha".into();
+        s_disk.project_name = "Alpha".into();
+        s_disk.updated_at_ms = 1000;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![Project {
+                id: "p-alpha".into(),
+                name: "Alpha".into(),
+                path: "/tmp/alpha".into(),
+                ..Project::default()
+            }],
+            sessions: vec![s_disk.clone()],
+            ..WorkspaceSnapshot::default()
+        });
+
+        state.begin_new_session_draft().expect("draft should start");
+        state.mark_draft_submitting();
+
+        // SessionCreateFailed unlocks draft, records error, and returns prompt for restoration.
+        let fail_effect = state.apply_acp_event(
+            AcpEvent::SessionCreateFailed {
+                workspace_path: "/tmp/alpha".into(),
+                prompt: "Prompt cần giữ nguyên".into(),
+                error: "agy binary not found".into(),
+            },
+            1500,
+        );
+        assert_eq!(
+            fail_effect.restore_prompt.as_deref(),
+            Some("Prompt cần giữ nguyên")
+        );
+        assert_eq!(state.load_error.as_deref(), Some("agy binary not found"));
+        assert_eq!(
+            state.new_session_draft.as_ref().map(|d| d.submitting),
+            Some(false)
+        );
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+
+        // Retry succeeds: synthetic session is created and live state populated.
+        state.mark_draft_submitting();
+        let _ = state.apply_acp_event(
+            AcpEvent::SessionCreated {
+                session_id: "s-synth".into(),
+                workspace_path: "/tmp/alpha".into(),
+                project_name: "Alpha".into(),
+                prompt: "Prompt cần giữ nguyên".into(),
+            },
+            5000,
+        );
+        let _ = state.apply_acp_event(
+            AcpEvent::PermissionRequested(PendingPermissionInfo {
+                id: "perm-keep".into(),
+                session_id: "s-synth".into(),
+                tool_name: "bash".into(),
+                summary: "ls".into(),
+                args_json: "{}".into(),
+                created_at_ms: 5100,
+            }),
+            5100,
+        );
+        state
+            .session_errors
+            .insert("s-disk".into(), "old error".into());
+
+        // Reload snapshot BEFORE disk discovers s-synth -> synthetic session survives & stays top.
+        let mut s_newer_disk = make_session("s-newer");
+        s_newer_disk.updated_at_ms = 3000;
+        state.replace_snapshot(WorkspaceSnapshot {
+            sessions: vec![s_newer_disk.clone(), s_disk.clone()],
+            ..WorkspaceSnapshot::default()
+        });
+
+        let ids_after_first_reload: Vec<&str> = state
+            .snapshot
+            .sessions
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(ids_after_first_reload, vec!["s-synth", "s-newer", "s-disk"]);
+        assert!(state.synthetic_sessions.contains_key("s-synth"));
+        assert_eq!(state.selected_session_id.as_deref(), Some("s-synth"));
+        assert!(state.streaming_turns.contains_key("s-synth"));
+        assert!(state.pending_permissions.contains_key("perm-keep"));
+        assert_eq!(
+            state.session_errors.get("s-disk").map(String::as_str),
+            Some("old error")
+        );
+
+        // Reload snapshot AFTER disk discovers s-synth -> pruned from synthetic_sessions, no duplicate.
+        let mut s_synth_disk = make_session("s-synth");
+        s_synth_disk.title = "Disk title".into();
+        s_synth_disk.updated_at_ms = 6000;
+        state.replace_snapshot(WorkspaceSnapshot {
+            sessions: vec![s_synth_disk, s_newer_disk, s_disk],
+            ..WorkspaceSnapshot::default()
+        });
+
+        assert!(!state.synthetic_sessions.contains_key("s-synth"));
+        let synth_count = state
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|s| s.id == "s-synth")
+            .count();
+        assert_eq!(synth_count, 1);
+        assert_eq!(
+            state.active_session().map(|s| s.title.as_str()),
+            Some("Disk title")
+        );
     }
 }

@@ -1079,6 +1079,7 @@ impl AgentDeskView {
                             .child(view.render_message_item(ix, msg, now_ms, view_entity.clone()))
                             .into_any_element()
                     }
+                    ChatRow::StreamingTurn => div().into_any_element(),
                 }
             })
             .flex_1()
