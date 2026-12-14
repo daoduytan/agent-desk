@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 
@@ -214,6 +215,21 @@ pub struct PendingPermissionInfo {
     pub created_at_ms: i64,
 }
 
+/// Model metadata advertised by an ACP server in `session/new` or `session/load`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentModelInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Parsed model catalog and active model ID extracted from an ACP session response.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedAcpModels {
+    pub models: Vec<AgentModelInfo>,
+    pub current_model_id: Option<String>,
+}
+
 /// Builds `initialize` params (`protocolVersion: 1`, `clientCapabilities: {}`).
 pub fn build_initialize_params() -> Value {
     json!({
@@ -255,6 +271,81 @@ pub fn build_session_cancel_params(session_id: &str) -> Value {
     json!({
         "sessionId": session_id,
     })
+}
+
+/// Builds `session/set_model` params (`sessionId`, `modelId`).
+pub fn build_session_set_model_params(session_id: &str, model_id: &str) -> Value {
+    json!({
+        "sessionId": session_id,
+        "modelId": model_id,
+    })
+}
+
+/// Parses an ACP `session/new` or `session/load` result's `models` catalog.
+pub fn parse_acp_models(result: &Value) -> ParsedAcpModels {
+    let payload = match result.get("models") {
+        Some(Value::Object(obj)) => obj,
+        Some(_) => return ParsedAcpModels::default(),
+        None => match result.as_object() {
+            Some(obj)
+                if obj.contains_key("availableModels") || obj.contains_key("currentModelId") =>
+            {
+                obj
+            }
+            _ => return ParsedAcpModels::default(),
+        },
+    };
+
+    let current_model_id = payload
+        .get("currentModelId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let Some(available) = payload.get("availableModels").and_then(Value::as_array) else {
+        return ParsedAcpModels {
+            models: Vec::new(),
+            current_model_id,
+        };
+    };
+
+    let mut seen = HashSet::with_capacity(available.len());
+    let mut models = Vec::with_capacity(available.len());
+    for item in available {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = obj
+            .get("modelId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let is_default = current_model_id.as_deref() == Some(id);
+        models.push(AgentModelInfo {
+            id: id.to_string(),
+            name,
+            is_default,
+        });
+    }
+
+    ParsedAcpModels {
+        models,
+        current_model_id,
+    }
 }
 
 /// Builds a `session/request_permission` response result selecting `option_id`.
@@ -1107,6 +1198,84 @@ mod tests {
                 "jsonrpc": "2.0",
                 "id": 9,
                 "error": { "code": -32601, "message": "unsupported client method" }
+            })
+        );
+    }
+
+    #[test]
+    fn parse_acp_models_dedupes_sets_default_and_builds_set_model_params() {
+        let parsed = parse_acp_models(&json!({
+            "sessionId": "sess-1",
+            "models": {
+                "currentModelId": "  claude-sonnet-4  ",
+                "availableModels": [
+                    { "modelId": "   ", "name": "Ignored Blank" },
+                    { "modelId": "claude-sonnet-4", "name": "  Claude Sonnet 4  " },
+                    { "modelId": "claude-sonnet-4", "name": "Duplicate Should Skip" },
+                    { "modelId": "gemini-2.5-pro", "name": "   " },
+                    { "modelId": "gpt-5" }
+                ]
+            }
+        }));
+        assert_eq!(
+            parsed,
+            ParsedAcpModels {
+                current_model_id: Some("claude-sonnet-4".to_string()),
+                models: vec![
+                    AgentModelInfo {
+                        id: "claude-sonnet-4".to_string(),
+                        name: "Claude Sonnet 4".to_string(),
+                        is_default: true,
+                    },
+                    AgentModelInfo {
+                        id: "gemini-2.5-pro".to_string(),
+                        name: "gemini-2.5-pro".to_string(),
+                        is_default: false,
+                    },
+                    AgentModelInfo {
+                        id: "gpt-5".to_string(),
+                        name: "gpt-5".to_string(),
+                        is_default: false,
+                    },
+                ],
+            }
+        );
+
+        // Missing or null models object yields empty default.
+        assert_eq!(
+            parse_acp_models(&json!({ "sessionId": "sess-1" })),
+            ParsedAcpModels {
+                models: Vec::new(),
+                current_model_id: None,
+            }
+        );
+        assert_eq!(
+            parse_acp_models(&json!({ "sessionId": "sess-1", "models": null })),
+            ParsedAcpModels {
+                models: Vec::new(),
+                current_model_id: None,
+            }
+        );
+
+        // currentModelId without availableModels still preserves current_model_id.
+        assert_eq!(
+            parse_acp_models(&json!({
+                "models": {
+                    "currentModelId": "claude-sonnet-4",
+                    "availableModels": []
+                }
+            })),
+            ParsedAcpModels {
+                models: Vec::new(),
+                current_model_id: Some("claude-sonnet-4".to_string()),
+            }
+        );
+
+        assert_eq!(
+            build_session_set_model_params("sess-1", "gemini-2.5-pro"),
+            json!({
+                "sessionId": "sess-1",
+                "modelId": "gemini-2.5-pro"
             })
         );
     }
