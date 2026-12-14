@@ -606,8 +606,6 @@ async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<Arc<AppServerState
 }
 
 async fn handle_ws_socket(mut socket: WebSocket, state: Arc<AppServerState>) {
-    // Subscribe BEFORE reading the live snapshot so no events between snapshot and loop are lost.
-    let mut ws_rx = state.ws_tx.subscribe();
     let mut shutdown_rx = state.shutdown_rx.clone();
 
     if *shutdown_rx.borrow() {
@@ -615,9 +613,14 @@ async fn handle_ws_socket(mut socket: WebSocket, state: Arc<AppServerState>) {
         return;
     }
 
-    let hello = {
+    // Take the `hello` snapshot and subscribe to `ws_tx` under the same `live` read lock
+    // (matching the bridge thread's `live -> ws_tx` lock order) so clients get zero missed
+    // events and zero duplicate boundary events.
+    let (hello, mut ws_rx) = {
         let live = read_unpoisoned(&state.live);
-        live.hello_message(&state.app_info)
+        let hello = live.hello_message(&state.app_info);
+        let ws_rx = state.ws_tx.subscribe();
+        (hello, ws_rx)
     };
     if send_ws_json(&mut socket, &hello).await.is_err() {
         return;

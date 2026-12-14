@@ -1632,7 +1632,7 @@ impl AgentDeskView {
         div()
             .flex_shrink_0()
             .border_t_1()
-            .border_color(rgb(0x1f2430))
+            .border_color(rgb(0x27272a))
             .px_3()
             .py_2()
             .flex()

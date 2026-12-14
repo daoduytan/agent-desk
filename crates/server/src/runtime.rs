@@ -108,7 +108,7 @@ fn start_inner(
     };
 
     let acp_rx = acp.subscribe();
-    let (ws_tx, _ws_rx_keepalive) = broadcast::channel::<WsServerMessage>(WS_BROADCAST_CAPACITY);
+    let (ws_tx, _) = broadcast::channel::<WsServerMessage>(WS_BROADCAST_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let live = Arc::new(RwLock::new(ServerLiveState::default()));
 
@@ -132,10 +132,8 @@ fn start_inner(
                 if *bridge_shutdown_rx.borrow() {
                     break;
                 }
-                {
-                    let mut guard = write_unpoisoned(&bridge_live);
-                    guard.apply_acp_event(&event, now_epoch_ms());
-                }
+                let mut guard = write_unpoisoned(&bridge_live);
+                guard.apply_acp_event(&event, now_epoch_ms());
                 let _ = bridge_ws_tx.send(WsServerMessage::AcpEvent { event });
             }
         })
