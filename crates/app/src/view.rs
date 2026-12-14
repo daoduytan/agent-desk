@@ -779,6 +779,9 @@ impl AgentDeskView {
                 self.access_urls = urls;
                 cx.notify();
             }
+            ServerUiEvent::AutoApproveChanged(_)
+            | ServerUiEvent::HookPermissionRequested(_)
+            | ServerUiEvent::HookPermissionResolved { .. } => {}
         }
     }
 

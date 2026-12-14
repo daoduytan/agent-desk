@@ -3,6 +3,7 @@ use std::path::Path;
 
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
+use agent_desk_core::auto_approve::AutoApproveConfig;
 use agent_desk_core::models::{AgentType, Session, SessionLifecycleState, SessionStatus};
 use serde::Serialize;
 
@@ -37,6 +38,7 @@ pub enum WsServerMessage {
         session_errors: HashMap<String, String>,
         keep_awake: bool,
         remote_intercept: bool,
+        auto_approve: AutoApproveConfig,
     },
     AcpEvent {
         event: AcpEvent,
@@ -46,6 +48,9 @@ pub enum WsServerMessage {
     },
     RemoteInterceptChanged {
         remote_intercept: bool,
+    },
+    AutoApproveChanged {
+        auto_approve: AutoApproveConfig,
     },
     Resync,
 }
@@ -158,8 +163,10 @@ impl ServerLiveState {
                 error,
             } => {
                 self.streaming_turns.remove(session_id);
-                self.pending_permissions
-                    .retain(|_, perm| perm.session_id != *session_id);
+                self.pending_permissions.retain(|id, perm| {
+                    id.starts_with(crate::hook_bridge::HOOK_PERM_ID_PREFIX)
+                        || perm.session_id != *session_id
+                });
 
                 if let Some(err) = error {
                     self.session_errors.insert(session_id.clone(), err.clone());
@@ -291,6 +298,7 @@ impl ServerLiveState {
         app_info: &AppInfo,
         keep_awake: bool,
         remote_intercept: bool,
+        auto_approve: AutoApproveConfig,
     ) -> WsServerMessage {
         WsServerMessage::Hello {
             app: app_info.clone(),
@@ -301,6 +309,7 @@ impl ServerLiveState {
             session_errors: self.session_errors.clone(),
             keep_awake,
             remote_intercept,
+            auto_approve,
         }
     }
 
@@ -544,8 +553,11 @@ mod tests {
             &AcpEvent::PermissionRequested(make_perm("p-other", "s-blank", 1_520)),
             1_520,
         );
-        assert_eq!(live.pending_permissions.len(), 3);
-        assert_eq!(live.synthetic_sessions["s-new"].updated_at_ms, 1_510);
+        live.apply_acp_event(
+            &AcpEvent::PermissionRequested(make_perm("hook-perm-turn", "s-new", 1_530)),
+            1_530,
+        );
+        assert_eq!(live.pending_permissions.len(), 4);
 
         live.apply_acp_event(
             &AcpEvent::PermissionResolved {
@@ -557,7 +569,7 @@ mod tests {
         assert!(!live.pending_permissions.contains_key("p-1"));
         assert!(live.pending_permissions.contains_key("p-2"));
 
-        // 4. TurnCompleted clears turn and remaining permissions for that session only.
+        // 4. TurnCompleted clears turn and ACP permissions for that session only, while retaining hook-perm-*.
         live.apply_acp_event(
             &AcpEvent::TurnCompleted {
                 session_id: "s-new".to_string(),
@@ -568,7 +580,9 @@ mod tests {
         );
         assert!(!live.streaming_turns.contains_key("s-new"));
         assert!(!live.pending_permissions.contains_key("p-2"));
+        assert!(live.pending_permissions.contains_key("hook-perm-turn"));
         assert!(live.pending_permissions.contains_key("p-other"));
+        live.pending_permissions.remove("hook-perm-turn");
         assert_eq!(live.synthetic_sessions["s-new"].status, SessionStatus::Idle);
         assert_eq!(live.synthetic_sessions["s-new"].updated_at_ms, 1_600);
         assert!(!live.session_errors.contains_key("s-new"));
@@ -845,7 +859,13 @@ mod tests {
         live.pending_permissions
             .insert("perm-1".to_string(), make_perm("perm-1", "s-1", 12346));
 
-        let hello = live.hello_message(&AppInfo::default(), true, true);
+        let mut auto_cfg = agent_desk_core::auto_approve::AutoApproveConfig {
+            global: true,
+            ..Default::default()
+        };
+        auto_cfg.projects.insert("agent-desk".to_string(), true);
+
+        let hello = live.hello_message(&AppInfo::default(), true, true, auto_cfg.clone());
         let hello_json: Value = serde_json::to_value(&hello).expect("hello should serialize");
         assert_eq!(hello_json["type"], "hello");
         assert_eq!(hello_json["app"]["name"], "Agent Desk");
@@ -859,6 +879,19 @@ mod tests {
         assert_eq!(hello_json["sessionErrors"]["s-err"], "boom");
         assert_eq!(hello_json["keepAwake"], true);
         assert_eq!(hello_json["remoteIntercept"], true);
+        assert_eq!(hello_json["autoApprove"]["global"], true);
+        assert_eq!(hello_json["autoApprove"]["projects"]["agent-desk"], true);
+
+        let auto_approve_json: Value = serde_json::to_value(&WsServerMessage::AutoApproveChanged {
+            auto_approve: auto_cfg.clone(),
+        })
+        .expect("autoApproveChanged should serialize");
+        assert_eq!(auto_approve_json["type"], "autoApproveChanged");
+        assert_eq!(auto_approve_json["autoApprove"]["global"], true);
+        assert_eq!(
+            auto_approve_json["autoApprove"]["projects"]["agent-desk"],
+            true
+        );
 
         let keep_awake_json: Value =
             serde_json::to_value(&WsServerMessage::KeepAwakeChanged { keep_awake: false })

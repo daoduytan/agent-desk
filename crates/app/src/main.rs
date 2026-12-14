@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpConfig, AcpManager};
+use agent_desk_core::auto_approve::AutoApproveManager;
 use agent_desk_core::hooks::{
     default_antigravity_hooks_path, hook_timeout_for_event, install_antigravity_hooks,
     resolve_hook_node_url, run_hook_cli, uninstall_antigravity_hooks,
@@ -259,6 +260,11 @@ fn run_gui_app() {
         {
             let _ = keep_awake.set_enabled(true);
         }
+        let auto_approve_cfg = settings_store
+            .as_deref()
+            .and_then(|store| store.get_auto_approve_config().ok())
+            .unwrap_or_default();
+        let auto_approve = Arc::new(AutoApproveManager::new(auto_approve_cfg));
         let (server_handle, server_status) = match start_embedded_server(
             server_config,
             paths.clone(),
@@ -266,6 +272,7 @@ fn run_gui_app() {
             app_info.clone(),
             Arc::clone(&keep_awake),
             settings_store.clone(),
+            auto_approve,
         ) {
             Ok(handle) => {
                 let status = handle.status();

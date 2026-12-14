@@ -6,6 +6,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpEvent, AcpManager, AgentModelInfo, PendingPermissionInfo};
+use agent_desk_core::auto_approve::{
+    AutoApproveConfig, AutoApproveManager, AutoApproveScope, AutoApproveVerdict,
+    evaluate_auto_approve,
+};
 use agent_desk_core::gitdiff::{
     collect_session_diff_scope, compute_workspace_diff_summary, compute_workspace_file_diff,
 };
@@ -15,6 +19,10 @@ use agent_desk_core::hooks::{
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::models::{AgentType, ChatMessage, CoreError, Project, Session};
 use agent_desk_core::network::AccessEndpoint;
+use agent_desk_core::questions::{
+    AskQuestionAnswer, AskQuestionItem, format_ask_question_hook_reason, is_ask_tool,
+    parse_ask_question_items,
+};
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::{SkillInfo, discover_installed_skills, skills_for_workspace};
 use agent_desk_core::workspace::{WorkspacePaths, load_session_messages, load_workspace_snapshot};
@@ -50,6 +58,9 @@ const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 pub enum ServerUiEvent {
     KeepAwakeChanged(bool),
     AccessUrlsUpdated(Vec<AccessEndpoint>),
+    AutoApproveChanged(AutoApproveConfig),
+    HookPermissionRequested(PendingPermissionInfo),
+    HookPermissionResolved { perm_id: String, session_id: String },
 }
 
 /// Shared state passed to every Axum HTTP and WebSocket route handler.
@@ -68,6 +79,7 @@ pub struct AppServerState {
     pub push: Option<Arc<PushService>>,
     pub push_tx: Option<tokio_mpsc::UnboundedSender<PushPayload>>,
     pub hook_bridge: Arc<HookBridge>,
+    pub auto_approve: Arc<AutoApproveManager>,
 }
 
 impl AppServerState {
@@ -95,6 +107,7 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         .route("/api/skills", get(get_skills))
         .route("/api/settings/keep-awake", post(set_keep_awake))
         .route("/api/settings/remote-intercept", post(set_remote_intercept))
+        .route("/api/settings/auto-approve", post(set_auto_approve))
         .route("/api/push/vapid-public-key", get(get_push_vapid_public_key))
         .route("/api/push/subscribe", post(subscribe_push))
         .route("/api/push/unsubscribe", post(unsubscribe_push))
@@ -323,6 +336,149 @@ async fn set_remote_intercept(
     }))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetAutoApproveRequest {
+    scope: AutoApproveScope,
+    #[serde(default)]
+    target: Option<String>,
+    enabled: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AutoApproveResponse {
+    auto_approve: AutoApproveConfig,
+}
+
+async fn set_auto_approve(
+    State(state): State<Arc<AppServerState>>,
+    payload: Result<Json<SetAutoApproveRequest>, JsonRejection>,
+) -> Result<Json<AutoApproveResponse>, ApiError> {
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let auto_approve = Arc::clone(&state.auto_approve);
+    let settings_store = state.settings_store.clone();
+
+    let next_cfg = tokio::task::spawn_blocking(move || {
+        auto_approve.set_scope_persisted(
+            body.scope,
+            body.target.as_deref(),
+            body.enabled,
+            settings_store.as_deref(),
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("auto-approve task failed: {err}")))?
+    .map_err(|err| {
+        if err.starts_with("failed to persist") {
+            ApiError::internal(err)
+        } else {
+            ApiError::bad_request(err)
+        }
+    })?;
+
+    if body.enabled {
+        let paths = state.paths.clone();
+        let now_ms = now_epoch_ms();
+        let mut session_projects =
+            tokio::task::spawn_blocking(move || match load_workspace_snapshot(&paths, now_ms) {
+                Ok(snapshot) => snapshot
+                    .sessions
+                    .into_iter()
+                    .filter_map(|sess| {
+                        let project = sess.project_name.trim().to_string();
+                        (!project.is_empty()).then_some((sess.id, project))
+                    })
+                    .collect::<HashMap<String, String>>(),
+                Err(_) => HashMap::new(),
+            })
+            .await
+            .unwrap_or_default();
+
+        {
+            let live = read_unpoisoned(&state.live);
+            for (sid, synth) in &live.synthetic_sessions {
+                let project = synth.project_name.trim();
+                if !project.is_empty() {
+                    session_projects
+                        .entry(sid.clone())
+                        .or_insert_with(|| project.to_string());
+                }
+            }
+        }
+
+        let _ = sweep_pending_permissions_for_auto_approve(
+            &state.acp,
+            &state.hook_bridge,
+            &state.live,
+            &state.ws_tx,
+            &state.ui_event_tx,
+            &next_cfg,
+            &session_projects,
+        );
+    }
+
+    let _ = state.ws_tx.send(WsServerMessage::AutoApproveChanged {
+        auto_approve: next_cfg.clone(),
+    });
+    state.emit_ui_event(ServerUiEvent::AutoApproveChanged(next_cfg.clone()));
+
+    Ok(Json(AutoApproveResponse {
+        auto_approve: next_cfg,
+    }))
+}
+
+pub(crate) fn resolve_hook_permission_in_live(
+    live: &mut ServerLiveState,
+    ws_tx: &broadcast::Sender<WsServerMessage>,
+    ui_event_tx: &Mutex<Vec<mpsc::Sender<ServerUiEvent>>>,
+    perm_id: &str,
+    session_id: String,
+) {
+    live.pending_permissions.remove(perm_id);
+    let _ = ws_tx.send(WsServerMessage::AcpEvent {
+        event: AcpEvent::PermissionResolved {
+            perm_id: perm_id.to_string(),
+            session_id: session_id.clone(),
+        },
+    });
+    emit_ui_event_to(
+        ui_event_tx,
+        ServerUiEvent::HookPermissionResolved {
+            perm_id: perm_id.to_string(),
+            session_id,
+        },
+    );
+}
+
+pub(crate) fn sweep_pending_permissions_for_auto_approve(
+    acp: &AcpManager,
+    hook_bridge: &HookBridge,
+    live: &RwLock<ServerLiveState>,
+    ws_tx: &broadcast::Sender<WsServerMessage>,
+    ui_event_tx: &Mutex<Vec<mpsc::Sender<ServerUiEvent>>>,
+    cfg: &AutoApproveConfig,
+    session_projects: &HashMap<String, String>,
+) -> usize {
+    let acp_count = acp.sweep_auto_approve_pending(cfg, session_projects);
+    let hook_count = {
+        let mut live_guard = write_unpoisoned(live);
+        let resolved_hooks = hook_bridge.sweep_auto_approve_pending(cfg, session_projects);
+        let count = resolved_hooks.len();
+        for info in resolved_hooks {
+            resolve_hook_permission_in_live(
+                &mut live_guard,
+                ws_tx,
+                ui_event_tx,
+                &info.id,
+                info.session_id,
+            );
+        }
+        count
+    };
+    acp_count.saturating_add(hook_count)
+}
+
 async fn get_push_vapid_public_key(
     State(state): State<Arc<AppServerState>>,
 ) -> Result<Json<Value>, ApiError> {
@@ -477,6 +633,7 @@ struct StateResponse {
     warnings: Vec<String>,
     keep_awake: bool,
     remote_intercept: bool,
+    auto_approve: AutoApproveConfig,
     push_supported: bool,
     access_urls: Vec<AccessEndpoint>,
 }
@@ -541,6 +698,7 @@ async fn get_state(
 
     let keep_awake = state.keep_awake.is_enabled();
     let remote_intercept = state.hook_bridge.is_remote_intercept();
+    let auto_approve = state.auto_approve.snapshot();
     let push_supported = state.push.is_some();
     let access_urls = read_unpoisoned(&state.access_urls).clone();
 
@@ -556,6 +714,7 @@ async fn get_state(
         warnings: snapshot.warnings,
         keep_awake,
         remote_intercept,
+        auto_approve,
         push_supported,
         access_urls,
     }))
@@ -877,6 +1036,10 @@ async fn get_session_diff_file(
 #[serde(rename_all = "camelCase")]
 struct DecidePermissionRequest {
     allow: bool,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    answers: Option<Vec<AskQuestionAnswer>>,
 }
 
 async fn decide_permission(
@@ -885,15 +1048,29 @@ async fn decide_permission(
     payload: Result<Json<DecidePermissionRequest>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    if let Some(info) = state.hook_bridge.decide(&perm_id, body.allow) {
+    let hook_resolved = {
         let mut live = write_unpoisoned(&state.live);
-        live.pending_permissions.remove(&perm_id);
-        let _ = state.ws_tx.send(WsServerMessage::AcpEvent {
-            event: AcpEvent::PermissionResolved {
-                perm_id,
-                session_id: info.session_id,
+        if let Some(info) = state.hook_bridge.decide_with_answers(
+            &perm_id,
+            HookDecision {
+                allow: body.allow,
+                reason: body.reason,
+                answers: body.answers,
             },
-        });
+        ) {
+            resolve_hook_permission_in_live(
+                &mut live,
+                &state.ws_tx,
+                &state.ui_event_tx,
+                &perm_id,
+                info.session_id,
+            );
+            true
+        } else {
+            false
+        }
+    };
+    if hook_resolved {
         return Ok(Json(json!({ "ok": true })));
     }
 
@@ -909,19 +1086,20 @@ struct PendingHookGuard {
     hook_bridge: Arc<HookBridge>,
     live: Arc<RwLock<ServerLiveState>>,
     ws_tx: broadcast::Sender<WsServerMessage>,
+    ui_event_tx: Arc<Mutex<Vec<mpsc::Sender<ServerUiEvent>>>>,
 }
 
 impl Drop for PendingHookGuard {
     fn drop(&mut self) {
+        let mut live = write_unpoisoned(&self.live);
         if let Some(info) = self.hook_bridge.cancel_pending(&self.perm_id) {
-            let mut live = write_unpoisoned(&self.live);
-            live.pending_permissions.remove(&self.perm_id);
-            let _ = self.ws_tx.send(WsServerMessage::AcpEvent {
-                event: AcpEvent::PermissionResolved {
-                    perm_id: self.perm_id.clone(),
-                    session_id: info.session_id,
-                },
-            });
+            resolve_hook_permission_in_live(
+                &mut live,
+                &self.ws_tx,
+                &self.ui_event_tx,
+                &self.perm_id,
+                info.session_id,
+            );
         }
     }
 }
@@ -976,12 +1154,75 @@ async fn handle_pre_tool_use_hook(
         return raw_json_ok(r#"{"decision":"allow"}"#);
     };
     let tool_name = tool_call.name.trim();
-    let is_ask = tool_name == "ask_question";
-    let is_acp = read_unpoisoned(&state.live)
-        .streaming_turns
-        .contains_key(session_id);
-    if (!is_acp && !state.hook_bridge.is_remote_intercept()) || (is_acp && !is_ask) {
+    let is_ask = is_ask_tool(tool_name);
+    let questions = if is_ask {
+        parse_ask_question_items(&tool_call.args)
+    } else {
+        Vec::new()
+    };
+
+    let path_project_name = payload
+        .workspace_paths
+        .iter()
+        .find_map(|path| extract_project_name_from_path(path))
+        .or_else(|| extract_project_name_from_path(&payload.cwd));
+    let auto_cfg = state.auto_approve.snapshot();
+    let (is_acp, synth_project_name) = {
+        let live = read_unpoisoned(&state.live);
+        let is_acp = live.streaming_turns.contains_key(session_id);
+        let synth_proj = if path_project_name.is_none() {
+            live.synthetic_sessions
+                .get(session_id)
+                .map(|s| s.project_name.trim().to_string())
+                .filter(|name| !name.is_empty())
+        } else {
+            None
+        };
+        (is_acp, synth_proj)
+    };
+    let project_name = path_project_name.or(synth_project_name);
+
+    if is_acp && !is_ask {
         return raw_json_ok(r#"{"decision":"ask"}"#);
+    }
+
+    match evaluate_auto_approve(
+        &auto_cfg,
+        session_id,
+        project_name.as_deref(),
+        tool_name,
+        &questions,
+    ) {
+        AutoApproveVerdict::ApproveTool => {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "decision": "allow",
+                    "reason": "Auto-approved by Agent Desk"
+                })),
+            )
+                .into_response();
+        }
+        AutoApproveVerdict::ApproveAskQuestions(answers) => {
+            let reason = format_ask_question_hook_reason(
+                true,
+                Some("Auto-approved (recommended)"),
+                Some(&answers),
+            );
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "decision": "deny",
+                    "reason": reason
+                })),
+            )
+                .into_response();
+        }
+        AutoApproveVerdict::Manual => {
+            if !is_acp && !state.hook_bridge.is_remote_intercept() {
+                return raw_json_ok(r#"{"decision":"ask"}"#);
+            }
+        }
     }
 
     let mut shutdown_rx = state.shutdown_rx.clone();
@@ -989,30 +1230,35 @@ async fn handle_pre_tool_use_hook(
         return raw_json_ok(r#"{"decision":"ask"}"#);
     }
 
-    let summary = build_hook_permission_summary(tool_name, &tool_call.args);
+    let summary =
+        build_hook_permission_summary_with_questions(tool_name, &tool_call.args, &questions);
     let args_json = serde_json::to_string(&tool_call.args).unwrap_or_else(|_| "{}".to_string());
-    let (info, decision_rx) = state.hook_bridge.register_permission(
-        session_id.to_string(),
-        tool_name.to_string(),
-        summary,
-        args_json,
-        now_epoch_ms(),
-    );
-
-    {
+    let (info, decision_rx) = {
         let mut live = write_unpoisoned(&state.live);
+        let (info, decision_rx) = state.hook_bridge.register_permission(
+            session_id.to_string(),
+            project_name,
+            tool_name.to_string(),
+            summary,
+            args_json,
+            questions,
+            now_epoch_ms(),
+        );
         live.pending_permissions
             .insert(info.id.clone(), info.clone());
         let _ = state.ws_tx.send(WsServerMessage::AcpEvent {
             event: AcpEvent::PermissionRequested(info.clone()),
         });
-    }
+        state.emit_ui_event(ServerUiEvent::HookPermissionRequested(info.clone()));
+        (info, decision_rx)
+    };
 
     let _guard = PendingHookGuard {
         perm_id: info.id.clone(),
         hook_bridge: Arc::clone(&state.hook_bridge),
         live: Arc::clone(&state.live),
         ws_tx: state.ws_tx.clone(),
+        ui_event_tx: Arc::clone(&state.ui_event_tx),
     };
 
     if *shutdown_rx.borrow() {
@@ -1025,22 +1271,55 @@ async fn handle_pre_tool_use_hook(
 
     tokio::select! {
         res = decision_rx => match res {
-            Ok(HookDecision { allow: true }) => (
-                StatusCode::OK,
-                Json(json!({
-                    "decision": "allow",
-                    "reason": "Approved via Agent Desk"
-                })),
-            )
-                .into_response(),
-            Ok(HookDecision { allow: false }) => (
-                StatusCode::OK,
-                Json(json!({
-                    "decision": "deny",
-                    "reason": "Denied via Agent Desk"
-                })),
-            )
-                .into_response(),
+            Ok(decision) => {
+                if is_ask {
+                    let reason = format_ask_question_hook_reason(
+                        decision.allow,
+                        decision.reason.as_deref(),
+                        decision.answers.as_deref(),
+                    );
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "decision": "deny",
+                            "reason": reason
+                        })),
+                    )
+                        .into_response()
+                } else if decision.allow {
+                    let reason = decision
+                        .reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or("Approved via Agent Desk")
+                        .to_string();
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "decision": "allow",
+                            "reason": reason
+                        })),
+                    )
+                        .into_response()
+                } else {
+                    let reason = decision
+                        .reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or("Denied via Agent Desk")
+                        .to_string();
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "decision": "deny",
+                            "reason": reason
+                        })),
+                    )
+                        .into_response()
+                }
+            }
             Err(_) => raw_json_ok(r#"{"decision":"ask"}"#),
         },
         _ = tokio::time::sleep(state.hook_bridge.decision_timeout()) => {
@@ -1061,8 +1340,25 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn build_hook_permission_summary(tool_name: &str, args: &Value) -> String {
-    if tool_name == "run_command"
+fn extract_project_name_from_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+fn build_hook_permission_summary_with_questions(
+    tool_name: &str,
+    args: &Value,
+    questions: &[AskQuestionItem],
+) -> String {
+    if tool_name.eq_ignore_ascii_case("run_command")
         && let Some(cmd) = args
             .get("CommandLine")
             .or_else(|| args.get("command"))
@@ -1072,23 +1368,28 @@ fn build_hook_permission_summary(tool_name: &str, args: &Value) -> String {
     {
         return cmd.to_string();
     }
-    if tool_name == "ask_question"
-        && let Some(question) = args
-            .get("questions")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(|q| q.get("question"))
-            .and_then(Value::as_str)
-            .map(str::trim)
+    if is_ask_tool(tool_name) {
+        if let Some(first) = questions
+            .first()
+            .map(|item| item.question.trim())
             .filter(|q| !q.is_empty())
-    {
-        return question.to_string();
+        {
+            return first.to_string();
+        }
+        if let Some(first) = parse_ask_question_items(args).into_iter().next() {
+            return first.question;
+        }
     }
     if tool_name.is_empty() {
         "tool".to_string()
     } else {
         tool_name.to_string()
     }
+}
+
+#[cfg(test)]
+fn build_hook_permission_summary(tool_name: &str, args: &Value) -> String {
+    build_hook_permission_summary_with_questions(tool_name, args, &[])
 }
 
 fn raw_json_ok(body: &'static str) -> Response {
@@ -1145,7 +1446,8 @@ async fn handle_ws_socket(mut socket: WebSocket, state: Arc<AppServerState>) {
         let ws_rx = state.ws_tx.subscribe();
         let keep_awake = state.keep_awake.is_enabled();
         let remote_intercept = state.hook_bridge.is_remote_intercept();
-        let hello = live.hello_message(&state.app_info, keep_awake, remote_intercept);
+        let auto_approve = state.auto_approve.snapshot();
+        let hello = live.hello_message(&state.app_info, keep_awake, remote_intercept, auto_approve);
         (hello, ws_rx)
     };
     if send_ws_json(&mut socket, &hello).await.is_err() {
@@ -1549,5 +1851,19 @@ mod tests {
             build_hook_permission_summary("ask_question", &json!({})),
             "ask_question"
         );
+        assert_eq!(
+            build_hook_permission_summary(
+                "user_question",
+                &json!({ "questions": [{ "question": "Confirm choice?" }] })
+            ),
+            "Confirm choice?"
+        );
+
+        assert_eq!(
+            extract_project_name_from_path("  /Users/dev/agent-desk/ "),
+            Some("agent-desk".to_string())
+        );
+        assert_eq!(extract_project_name_from_path("   "), None);
+        assert_eq!(extract_project_name_from_path("/"), None);
     }
 }

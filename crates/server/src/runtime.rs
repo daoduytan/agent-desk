@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock, mpsc};
@@ -5,18 +6,21 @@ use std::thread::{self, JoinHandle};
 
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpEvent, AcpManager};
+use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::network::{AccessEndpoint, AccessUrlKind, discover_access_endpoints};
+use agent_desk_core::questions::AskQuestionAnswer;
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::workspace::WorkspacePaths;
 use tokio::sync::{broadcast, mpsc as tokio_mpsc, watch};
 
-use crate::hook_bridge::HookBridge;
+use crate::hook_bridge::{HookBridge, HookDecision};
 use crate::live::{ServerLiveState, WsServerMessage};
 use crate::push::{DEFAULT_VAPID_SUBJECT, PushPayload, PushService};
 use crate::routes::{
     AppServerState, ServerUiEvent, build_permission_push_payload, build_router, emit_ui_event_to,
-    now_epoch_ms, read_unpoisoned, wait_for_shutdown, write_unpoisoned,
+    now_epoch_ms, read_unpoisoned, resolve_hook_permission_in_live,
+    sweep_pending_permissions_for_auto_approve, wait_for_shutdown, write_unpoisoned,
 };
 use crate::{ServerConfig, ServerRuntimeStatus};
 
@@ -30,6 +34,10 @@ pub struct EmbeddedServerHandle {
     ws_tx: broadcast::Sender<WsServerMessage>,
     access_urls: Arc<RwLock<Vec<AccessEndpoint>>>,
     ui_event_tx: Arc<Mutex<Vec<mpsc::Sender<ServerUiEvent>>>>,
+    acp: Arc<AcpManager>,
+    auto_approve: Arc<AutoApproveManager>,
+    hook_bridge: Arc<HookBridge>,
+    live: Arc<RwLock<ServerLiveState>>,
     http_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -80,6 +88,66 @@ impl EmbeddedServerHandle {
         });
     }
 
+    /// Returns the shared [`AutoApproveManager`] coordinator used by this server instance.
+    pub fn auto_approve(&self) -> &Arc<AutoApproveManager> {
+        &self.auto_approve
+    }
+
+    /// Resolves a pending hook permission from the desktop UI with optional reason and answers.
+    pub fn decide_hook_permission(
+        &self,
+        perm_id: &str,
+        allow: bool,
+        reason: Option<String>,
+        answers: Option<Vec<AskQuestionAnswer>>,
+    ) -> Result<(), String> {
+        let mut live = write_unpoisoned(&self.live);
+        let Some(info) = self.hook_bridge.decide_with_answers(
+            perm_id,
+            HookDecision {
+                allow,
+                reason,
+                answers,
+            },
+        ) else {
+            return Err(format!(
+                "hook permission '{perm_id}' not found or already resolved"
+            ));
+        };
+        resolve_hook_permission_in_live(
+            &mut live,
+            &self.ws_tx,
+            &self.ui_event_tx,
+            perm_id,
+            info.session_id,
+        );
+        Ok(())
+    }
+
+    /// Broadcasts a desktop-initiated Auto-Approve config update to all connected WebSocket clients.
+    pub fn broadcast_auto_approve(&self, cfg: AutoApproveConfig) {
+        let _ = self
+            .ws_tx
+            .send(WsServerMessage::AutoApproveChanged { auto_approve: cfg });
+    }
+
+    /// Evaluates queued ACP and hook permissions against `cfg` and immediately approves eligible ones.
+    pub fn sweep_auto_approve_pending(
+        &self,
+        cfg: &AutoApproveConfig,
+        session_projects: &HashMap<String, String>,
+    ) -> usize {
+        sweep_pending_permissions_for_auto_approve(
+            &self.acp,
+            &self.hook_bridge,
+            &self.live,
+            &self.ws_tx,
+            &self.ui_event_tx,
+            cfg,
+            session_projects,
+        )
+    }
+
     /// Idempotently signals graceful shutdown to Axum and all active WebSocket connections,
     /// closes UI event subscribers, and joins the HTTP runtime thread without blocking on the ACP bridge thread.
     pub fn shutdown(&self) {
@@ -115,6 +183,7 @@ pub fn start_embedded_server(
     app_info: AppInfo,
     keep_awake: Arc<KeepAwakeManager>,
     settings_store: Option<Arc<SettingsStore>>,
+    auto_approve: Arc<AutoApproveManager>,
 ) -> Result<EmbeddedServerHandle, String> {
     start_inner(
         config,
@@ -123,6 +192,7 @@ pub fn start_embedded_server(
         app_info,
         keep_awake,
         settings_store,
+        auto_approve,
         false,
         true,
     )
@@ -136,6 +206,7 @@ pub fn start_embedded_server_on_ephemeral_port(
     app_info: AppInfo,
     keep_awake: Arc<KeepAwakeManager>,
     settings_store: Option<Arc<SettingsStore>>,
+    auto_approve: Arc<AutoApproveManager>,
 ) -> Result<EmbeddedServerHandle, String> {
     start_inner(
         config,
@@ -144,6 +215,7 @@ pub fn start_embedded_server_on_ephemeral_port(
         app_info,
         keep_awake,
         settings_store,
+        auto_approve,
         true,
         false,
     )
@@ -157,6 +229,7 @@ fn start_inner(
     app_info: AppInfo,
     keep_awake: Arc<KeepAwakeManager>,
     settings_store: Option<Arc<SettingsStore>>,
+    auto_approve: Arc<AutoApproveManager>,
     allow_ephemeral_port: bool,
     discover_network: bool,
 ) -> Result<EmbeddedServerHandle, String> {
@@ -216,6 +289,11 @@ fn start_inner(
         (None, None)
     };
 
+    let handle_acp = Arc::clone(&acp);
+    let handle_auto_approve = Arc::clone(&auto_approve);
+    let handle_hook_bridge = Arc::clone(&hook_bridge);
+    let handle_live = Arc::clone(&live);
+
     let state = Arc::new(AppServerState {
         config,
         paths,
@@ -231,6 +309,7 @@ fn start_inner(
         push: push.clone(),
         push_tx: push_tx.clone(),
         hook_bridge,
+        auto_approve,
     });
 
     let bridge_live = Arc::clone(&live);
@@ -365,6 +444,10 @@ fn start_inner(
                 ws_tx,
                 access_urls,
                 ui_event_tx,
+                acp: handle_acp,
+                auto_approve: handle_auto_approve,
+                hook_bridge: handle_hook_bridge,
+                live: handle_live,
                 http_thread: Mutex::new(Some(http_thread)),
             })
         }
