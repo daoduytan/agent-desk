@@ -601,15 +601,17 @@ impl WorkspaceState {
         Ok(())
     }
 
-    /// Cancels the active new-session draft and returns Column 3 to the previously selected session.
+    /// Cancels the active new-session draft, clears any draft error, and returns Column 3 to the previously selected session.
     pub fn cancel_new_session_draft(&mut self) {
         self.new_session_draft = None;
+        self.load_error = None;
     }
 
-    /// Marks the active new-session draft as currently submitting to `AcpManager`.
+    /// Marks the active new-session draft as currently submitting to `AcpManager` and clears any prior error.
     pub fn mark_draft_submitting(&mut self) {
         if let Some(draft) = &mut self.new_session_draft {
             draft.submitting = true;
+            self.load_error = None;
         }
     }
 
@@ -737,6 +739,7 @@ impl WorkspaceState {
 
                 if self.new_session_draft.is_some() {
                     self.new_session_draft = None;
+                    self.load_error = None;
                     self.selected_session_id = Some(session_id);
                     self.visible_message_limit = DEFAULT_VISIBLE_MESSAGES;
                     effect.chat_reset = true;
@@ -2050,8 +2053,29 @@ mod tests {
         );
         assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
 
-        // Retry succeeds: synthetic session is created and live state populated.
+        // Cancelling the draft clears the stale creation failure error.
+        state.cancel_new_session_draft();
+        assert!(state.load_error.is_none());
+
+        // Starting a fresh draft, failing again, then retrying clears load_error on submit and creation.
+        state.begin_new_session_draft().expect("draft should start");
         state.mark_draft_submitting();
+        let _ = state.apply_acp_event(
+            AcpEvent::SessionCreateFailed {
+                workspace_path: "/tmp/alpha".into(),
+                prompt: "Prompt cần giữ nguyên".into(),
+                error: "agy binary not found".into(),
+            },
+            1600,
+        );
+        assert_eq!(state.load_error.as_deref(), Some("agy binary not found"));
+
+        // Retry submitting clears stale load_error immediately.
+        state.mark_draft_submitting();
+        assert!(state.load_error.is_none());
+
+        // Even if load_error was set prior to SessionCreated, completing creation clears it.
+        state.load_error = Some("stale banner".into());
         let _ = state.apply_acp_event(
             AcpEvent::SessionCreated {
                 session_id: "s-synth".into(),
@@ -2061,6 +2085,7 @@ mod tests {
             },
             5000,
         );
+        assert!(state.load_error.is_none());
         let _ = state.apply_acp_event(
             AcpEvent::PermissionRequested(PendingPermissionInfo {
                 id: "perm-keep".into(),
