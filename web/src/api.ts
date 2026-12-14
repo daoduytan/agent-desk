@@ -1,5 +1,8 @@
 import type {
   AcceptedResponse,
+  AskQuestionAnswer,
+  AutoApproveResponse,
+  AutoApproveScope,
   HealthResponse,
   KeepAwakeResponse,
   MessagesResponse,
@@ -168,13 +171,25 @@ export function getSessionFileDiff(
 
 export function decidePermission(
   permId: string,
-  allow: boolean
+  allow: boolean,
+  opts?: { reason?: string; answers?: AskQuestionAnswer[] }
 ): Promise<OkResponse> {
+  const payload: {
+    allow: boolean;
+    reason?: string;
+    answers?: AskQuestionAnswer[];
+  } = { allow };
+  if (opts?.reason !== undefined && opts.reason.trim().length > 0) {
+    payload.reason = opts.reason;
+  }
+  if (opts?.answers !== undefined) {
+    payload.answers = opts.answers;
+  }
   return requestJson<OkResponse>(
     `/api/permissions/${encodeURIComponent(permId)}/decide`,
     {
       method: "POST",
-      body: JSON.stringify({ allow }),
+      body: JSON.stringify(payload),
     }
   );
 }
@@ -196,6 +211,25 @@ export function setRemoteIntercept(
       body: JSON.stringify({ enabled }),
     }
   );
+}
+
+export function setAutoApprove(
+  scope: AutoApproveScope,
+  enabled: boolean,
+  target?: string
+): Promise<AutoApproveResponse> {
+  const payload: {
+    scope: AutoApproveScope;
+    enabled: boolean;
+    target?: string;
+  } = { scope, enabled };
+  if (target !== undefined) {
+    payload.target = target;
+  }
+  return requestJson<AutoApproveResponse>("/api/settings/auto-approve", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 export function getVapidPublicKey(): Promise<VapidPublicKeyResponse> {

@@ -1,8 +1,12 @@
-import { useState } from "react";
-import { setKeepAwake } from "../api";
+import { useMemo, useState } from "react";
+import { setAutoApprove, setKeepAwake } from "../api";
 import type {
   AccessEndpoint,
   AppInfo,
+  AutoApproveConfig,
+  AutoApproveScope,
+  Project,
+  Session,
   WsConnectionStatus,
 } from "../types";
 
@@ -12,6 +16,9 @@ interface SettingsSheetProps {
   wsStatus: WsConnectionStatus;
   keepAwake: boolean;
   remoteIntercept: boolean;
+  autoApprove: AutoApproveConfig;
+  projects: Project[];
+  sessions: Session[];
   pushSupported: boolean;
   pushSubscribed: boolean;
   pushBusy: boolean;
@@ -19,6 +26,7 @@ interface SettingsSheetProps {
   accessUrls: AccessEndpoint[];
   authRequired: boolean;
   onKeepAwakeUpdated: (enabled: boolean) => void;
+  onAutoApproveUpdated: (config: AutoApproveConfig) => void;
   onToggleRemoteIntercept: () => Promise<void>;
   onTogglePush: () => Promise<void>;
   onSendTestPush: () => Promise<void>;
@@ -96,6 +104,9 @@ export function SettingsSheet({
   wsStatus,
   keepAwake,
   remoteIntercept,
+  autoApprove,
+  projects,
+  sessions,
   pushSupported,
   pushSubscribed,
   pushBusy,
@@ -103,6 +114,7 @@ export function SettingsSheet({
   accessUrls,
   authRequired,
   onKeepAwakeUpdated,
+  onAutoApproveUpdated,
   onToggleRemoteIntercept,
   onTogglePush,
   onSendTestPush,
@@ -111,9 +123,36 @@ export function SettingsSheet({
 }: SettingsSheetProps) {
   const [toggling, setToggling] = useState(false);
   const [togglingIntercept, setTogglingIntercept] = useState(false);
+  const [togglingAutoApproveKey, setTogglingAutoApproveKey] = useState<
+    string | null
+  >(null);
   const [loggingOut, setLoggingOut] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+
+  const projectNames = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const proj of projects) {
+      const trimmed = proj.name.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, trimmed);
+      }
+    }
+    for (const sess of sessions) {
+      const trimmed = sess.projectName.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, trimmed);
+      }
+    }
+    return Array.from(map.values()).sort(
+      (a, b) =>
+        a.toLowerCase().localeCompare(b.toLowerCase()) || a.localeCompare(b)
+    );
+  }, [projects, sessions]);
 
   if (!open) return null;
 
@@ -154,6 +193,27 @@ export function SettingsSheet({
       );
     } finally {
       setTogglingIntercept(false);
+    }
+  };
+
+  const handleToggleAutoApprove = async (
+    scope: AutoApproveScope,
+    enabled: boolean,
+    target?: string
+  ) => {
+    if (togglingAutoApproveKey !== null) return;
+    const opKey = scope === "global" ? "__global__" : `${scope}:${target ?? ""}`;
+    setTogglingAutoApproveKey(opKey);
+    setError(null);
+    try {
+      const res = await setAutoApprove(scope, enabled, target);
+      onAutoApproveUpdated(res.autoApprove);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Không thể cập nhật Tự duyệt."
+      );
+    } finally {
+      setTogglingAutoApproveKey(null);
     }
   };
 
@@ -249,6 +309,91 @@ export function SettingsSheet({
             >
               <span className="toggle-knob" />
             </button>
+          </div>
+
+          <div className="setting-card setting-card--stack">
+            <div className="setting-card-head">
+              <div className="option-main">
+                <span className="option-name">Tự duyệt (Auto-Approve)</span>
+                <span className="option-desc">
+                  Tự động duyệt lệnh tool và chọn phương án (Recommended) cho
+                  ask_question.
+                </span>
+              </div>
+            </div>
+
+            <div className="setting-subrow">
+              <div className="option-main">
+                <span className="option-name">Toàn cục</span>
+                <span className="option-desc">
+                  Áp dụng cho mọi dự án và phiên làm việc.
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={autoApprove.global}
+                aria-label="Bật tắt Tự duyệt Toàn cục"
+                className={`toggle-switch ${
+                  autoApprove.global ? "toggle-switch--on" : ""
+                }`}
+                disabled={togglingAutoApproveKey !== null}
+                onClick={() =>
+                  void handleToggleAutoApprove("global", !autoApprove.global)
+                }
+              >
+                <span className="toggle-knob" />
+              </button>
+            </div>
+
+            <div className="setting-sublist">
+              <span className="field-label">Theo dự án</span>
+              {projectNames.length === 0 ? (
+                <p className="empty-state-desc">
+                  Chưa có dự án nào trong workspace.
+                </p>
+              ) : (
+                projectNames.map((name) => {
+                  const active = Boolean(
+                    autoApprove.projects[name.trim().toLowerCase()]
+                  );
+                  return (
+                    <div
+                      key={name.trim().toLowerCase()}
+                      className="setting-subrow"
+                    >
+                      <div className="option-main">
+                        <span className="option-name">{name}</span>
+                        {!active && autoApprove.global && (
+                          <span className="option-desc">
+                            Đang bật theo Toàn cục
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={active}
+                        aria-label={`Bật tắt Tự duyệt dự án ${name}`}
+                        className={`toggle-switch ${
+                          active ? "toggle-switch--on" : ""
+                        }`}
+                        disabled={togglingAutoApproveKey !== null}
+                        onClick={() =>
+                          void handleToggleAutoApprove(
+                            "project",
+                            !active,
+                            name
+                          )
+                        }
+                      >
+                        <span className="toggle-knob" />
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
           </div>
 
           <div className="setting-card setting-card--stack">

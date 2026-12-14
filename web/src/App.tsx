@@ -23,6 +23,7 @@ import type {
   AcpEvent,
   AgentModelInfo,
   AppInfo,
+  AutoApproveConfig,
   PendingPermissionInfo,
   Project,
   ServerStreamingTurn,
@@ -36,6 +37,22 @@ const DEFAULT_APP_INFO: AppInfo = {
   version: "0.1.0",
   defaultDataDirName: ".agent-manager",
 };
+
+const EMPTY_AUTO_APPROVE: AutoApproveConfig = {
+  global: false,
+  projects: {},
+  sessions: {},
+};
+
+function normalizeAutoApprove(
+  cfg?: AutoApproveConfig | null
+): AutoApproveConfig {
+  return {
+    global: Boolean(cfg?.global),
+    projects: cfg?.projects ? { ...cfg.projects } : {},
+    sessions: cfg?.sessions ? { ...cfg.sessions } : {},
+  };
+}
 
 function parseSessionIdFromHash(hash: string): string | null {
   const cleaned = hash.replace(/^#/, "");
@@ -113,6 +130,8 @@ export function App() {
   );
   const [keepAwake, setKeepAwake] = useState(false);
   const [remoteIntercept, setRemoteIntercept] = useState(false);
+  const [autoApprove, setAutoApprove] =
+    useState<AutoApproveConfig>(EMPTY_AUTO_APPROVE);
   const [pushSupported, setPushSupported] = useState(false);
   const [pushEndpoint, setPushEndpoint] = useState<string | null>(null);
   const [pushSubscribed, setPushSubscribed] = useState(false);
@@ -159,6 +178,7 @@ export function App() {
       setSessionErrors(state.sessionErrors);
       setKeepAwake(Boolean(state.keepAwake));
       setRemoteIntercept(Boolean(state.remoteIntercept));
+      setAutoApprove(normalizeAutoApprove(state.autoApprove));
       setPushSupported(Boolean(state.pushSupported));
       setAccessUrls(state.accessUrls ?? []);
       setAuthenticated(true);
@@ -444,7 +464,9 @@ export function App() {
             return next;
           });
           setPendingPermissions((prev) =>
-            prev.filter((p) => p.sessionId !== sessionId)
+            prev.filter(
+              (p) => p.id.startsWith("hook-perm-") || p.sessionId !== sessionId
+            )
           );
           if (error) {
             setSessionErrors((prev) => ({ ...prev, [sessionId]: error }));
@@ -515,6 +537,9 @@ export function App() {
             if (typeof msg.remoteIntercept === "boolean") {
               setRemoteIntercept(msg.remoteIntercept);
             }
+            if (msg.autoApprove) {
+              setAutoApprove(normalizeAutoApprove(msg.autoApprove));
+            }
             break;
           case "acpEvent":
             applyAcpEvent(msg.event);
@@ -524,6 +549,9 @@ export function App() {
             break;
           case "remoteInterceptChanged":
             setRemoteIntercept(msg.remoteIntercept);
+            break;
+          case "autoApproveChanged":
+            setAutoApprove(normalizeAutoApprove(msg.autoApprove));
             break;
           case "resync":
             void loadState();
@@ -801,6 +829,10 @@ export function App() {
           defaultModelId={defaultModelId}
           sessionError={sessionErrors[activeSession.id] ?? null}
           refreshSignal={sessionRefreshMap[activeSession.id] ?? 0}
+          autoApprove={autoApprove}
+          onAutoApproveUpdated={(next) =>
+            setAutoApprove(normalizeAutoApprove(next))
+          }
           onBack={handleBackToInbox}
           onClearSessionError={() => {
             setSessionErrors((prev) => {
@@ -852,6 +884,9 @@ export function App() {
         wsStatus={wsStatus}
         keepAwake={keepAwake}
         remoteIntercept={remoteIntercept}
+        autoApprove={autoApprove}
+        projects={projects}
+        sessions={sessions}
         pushSupported={pushSupported}
         pushSubscribed={pushSubscribed}
         pushBusy={pushBusy}
@@ -859,6 +894,9 @@ export function App() {
         accessUrls={accessUrls}
         authRequired={authRequired}
         onKeepAwakeUpdated={setKeepAwake}
+        onAutoApproveUpdated={(next) =>
+          setAutoApprove(normalizeAutoApprove(next))
+        }
         onToggleRemoteIntercept={handleToggleRemoteIntercept}
         onTogglePush={handleTogglePush}
         onSendTestPush={handleSendTestPush}

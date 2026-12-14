@@ -81,6 +81,27 @@ export interface ChatMessage {
   createdAt: number;
 }
 
+export interface AskQuestionItem {
+  question: string;
+  options: string[];
+  isMultiSelect: boolean;
+}
+
+export interface AskQuestionAnswer {
+  question: string;
+  selectedOptions: string[];
+  customText: string;
+  skipped: boolean;
+}
+
+export type AutoApproveScope = "global" | "project" | "session";
+
+export interface AutoApproveConfig {
+  global: boolean;
+  projects: Record<string, boolean>;
+  sessions: Record<string, boolean>;
+}
+
 export interface PendingPermissionInfo {
   id: string;
   sessionId: string;
@@ -88,6 +109,7 @@ export interface PendingPermissionInfo {
   summary: string;
   argsJson: string;
   createdAt: number;
+  questions?: AskQuestionItem[];
 }
 
 export interface AgentModelInfo {
@@ -269,6 +291,7 @@ export type WsServerMessage =
       sessionErrors: Record<string, string>;
       keepAwake?: boolean;
       remoteIntercept: boolean;
+      autoApprove: AutoApproveConfig;
     }
   | {
       type: "acpEvent";
@@ -281,6 +304,10 @@ export type WsServerMessage =
   | {
       type: "remoteInterceptChanged";
       remoteIntercept: boolean;
+    }
+  | {
+      type: "autoApproveChanged";
+      autoApprove: AutoApproveConfig;
     }
   | {
       type: "resync";
@@ -304,6 +331,7 @@ export interface StateResponse {
   warnings: string[];
   keepAwake: boolean;
   remoteIntercept: boolean;
+  autoApprove: AutoApproveConfig;
   pushSupported: boolean;
   accessUrls: AccessEndpoint[];
 }
@@ -325,6 +353,10 @@ export interface KeepAwakeResponse {
 
 export interface RemoteInterceptResponse {
   remoteIntercept: boolean;
+}
+
+export interface AutoApproveResponse {
+  autoApprove: AutoApproveConfig;
 }
 
 export interface VapidPublicKeyResponse {
