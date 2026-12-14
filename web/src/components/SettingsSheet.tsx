@@ -18,6 +18,19 @@ interface SettingsSheetProps {
   onClose: () => void;
 }
 
+function wsStatusLabel(status: WsConnectionStatus): string {
+  switch (status) {
+    case "connected":
+      return "Đã kết nối";
+    case "reconnecting":
+      return "Đang kết nối lại...";
+    case "connecting":
+      return "Đang kết nối...";
+    case "disconnected":
+      return "Mất kết nối";
+  }
+}
+
 async function copyText(text: string): Promise<boolean> {
   if (navigator.clipboard && navigator.clipboard.writeText) {
     try {
@@ -180,7 +193,7 @@ export function SettingsSheet({
                 {appInfo.name} v{appInfo.version}
               </span>
               <span className="option-desc">
-                WebSocket: {wsStatus}
+                WebSocket: {wsStatusLabel(wsStatus)}
               </span>
             </div>
             <span className={`ws-dot ws-dot--${wsStatus}`} />

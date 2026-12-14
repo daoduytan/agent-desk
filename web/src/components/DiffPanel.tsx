@@ -48,6 +48,7 @@ export function DiffPanel({ sessionId, refreshSignal }: DiffPanelProps) {
     try {
       const res = await getSessionDiff(sessionId);
       setSummary(res);
+      setExpandedPaths({});
       setFileDiffs({});
       if (res.hasTaskFilter && res.files.some((f) => f.touchedByTask)) {
         setScope("task");

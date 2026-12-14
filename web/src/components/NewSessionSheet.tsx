@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createSession } from "../api";
 import type { AgentModelInfo, Project } from "../types";
 
@@ -28,15 +28,20 @@ export function NewSessionSheet({
   const [prompt, setPrompt] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
 
   useEffect(() => {
-    if (!open) return;
-    setLocalError(null);
-    setSubmitting(false);
-    if (!workspacePath && projects.length > 0) {
-      setWorkspacePath(projects[0].path);
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (open && !wasOpen) {
+      setLocalError(null);
+      setSubmitting(false);
+      const defaultPath = projectsRef.current[0]?.path ?? "";
+      setWorkspacePath((prev) => (prev.trim().length > 0 ? prev : defaultPath));
     }
-  }, [open, projects, workspacePath]);
+  }, [open]);
 
   useEffect(() => {
     if (pendingCreateError) {

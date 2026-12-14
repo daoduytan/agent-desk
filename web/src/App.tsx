@@ -121,6 +121,7 @@ export function App() {
       setKeepAwake(Boolean(state.keepAwake));
       setAccessUrls(state.accessUrls ?? []);
       setAuthenticated(true);
+      setAuthError(null);
       setGlobalError(null);
       return true;
     } catch (err) {
@@ -503,6 +504,7 @@ export function App() {
 
   const handleLogout = async () => {
     await logoutAuth();
+    setAuthError(null);
     setAuthenticated(false);
     setAuthRequired(true);
     setActiveSessionId(null);
