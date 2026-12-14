@@ -1,0 +1,1240 @@
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui::{
+    App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, GlobalElementId, InspectorElementId, IntoElement,
+    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels, Point, Render,
+    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill,
+    point, prelude::*, px, relative, rgb, rgba, size,
+};
+
+type SubmitCallback = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
+
+fn clamp_char_boundary(text: &str, offset: usize) -> usize {
+    let mut idx = offset.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx = idx.saturating_sub(1);
+    }
+    idx
+}
+
+fn str_offset_from_utf16(text: &str, utf16_offset: usize) -> usize {
+    let mut utf16_count = 0usize;
+    let mut utf8_offset = 0usize;
+    for ch in text.chars() {
+        let ch_utf16 = ch.len_utf16();
+        if utf16_count.saturating_add(ch_utf16) > utf16_offset {
+            break;
+        }
+        utf16_count = utf16_count.saturating_add(ch_utf16);
+        utf8_offset = utf8_offset.saturating_add(ch.len_utf8());
+    }
+    utf8_offset
+}
+
+fn str_offset_to_utf16(text: &str, byte_offset: usize) -> usize {
+    let clamped = byte_offset.min(text.len());
+    let mut utf16_offset = 0usize;
+    let mut utf8_count = 0usize;
+    for ch in text.chars() {
+        if utf8_count >= clamped || utf8_count.saturating_add(ch.len_utf8()) > clamped {
+            break;
+        }
+        utf8_count = utf8_count.saturating_add(ch.len_utf8());
+        utf16_offset = utf16_offset.saturating_add(ch.len_utf16());
+    }
+    utf16_offset
+}
+
+fn str_range_from_utf16(text: &str, range: &Range<usize>) -> Range<usize> {
+    let start = str_offset_from_utf16(text, range.start);
+    let end = str_offset_from_utf16(text, range.end);
+    if start <= end { start..end } else { end..start }
+}
+
+fn str_range_to_utf16(text: &str, range: &Range<usize>) -> Range<usize> {
+    let start = str_offset_to_utf16(text, range.start);
+    let end = str_offset_to_utf16(text, range.end);
+    if start <= end { start..end } else { end..start }
+}
+
+fn line_byte_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if ch == '\n' {
+            ranges.push(start..idx);
+            start = idx.saturating_add(1);
+        }
+    }
+    ranges.push(start..text.len());
+    ranges
+}
+
+/// Pure, GPU-free prompt composer state with UTF-16 <-> UTF-8 IME safety.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComposerState {
+    content: String,
+    selected_range: Range<usize>,
+    marked_range: Option<Range<usize>>,
+}
+
+impl ComposerState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn content(&self) -> &str {
+        &self.content
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.content.is_empty()
+    }
+
+    pub fn is_composing_ime(&self) -> bool {
+        self.marked_range.is_some()
+    }
+
+    pub fn selected_range(&self) -> Range<usize> {
+        self.selected_range.clone()
+    }
+
+    pub fn marked_range(&self) -> Option<Range<usize>> {
+        self.marked_range.clone()
+    }
+
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        self.content = text.into();
+        let end = self.content.len();
+        self.selected_range = end..end;
+        self.marked_range = None;
+    }
+
+    pub fn take_trimmed_prompt(&mut self) -> Option<String> {
+        let trimmed = self.content.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let prompt = trimmed.to_owned();
+        self.content.clear();
+        self.selected_range = 0..0;
+        self.marked_range = None;
+        Some(prompt)
+    }
+
+    pub fn offset_from_utf16(&self, utf16_offset: usize) -> usize {
+        str_offset_from_utf16(&self.content, utf16_offset)
+    }
+
+    pub fn offset_to_utf16(&self, byte_offset: usize) -> usize {
+        str_offset_to_utf16(&self.content, byte_offset)
+    }
+
+    pub fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        str_range_from_utf16(&self.content, range)
+    }
+
+    pub fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        str_range_to_utf16(&self.content, range)
+    }
+
+    pub fn replace_text_in_range_utf16(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+    ) {
+        let range = range_utf16
+            .as_ref()
+            .map(|r| self.range_from_utf16(r))
+            .or_else(|| self.marked_range.clone())
+            .unwrap_or_else(|| self.selected_range.clone());
+        let start = clamp_char_boundary(&self.content, range.start);
+        let end = clamp_char_boundary(&self.content, range.end.max(start));
+
+        self.content.replace_range(start..end, new_text);
+        let cursor = start.saturating_add(new_text.len());
+        self.selected_range = cursor..cursor;
+        self.marked_range = None;
+    }
+
+    pub fn replace_and_mark_text_in_range_utf16(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+    ) {
+        let range = range_utf16
+            .as_ref()
+            .map(|r| self.range_from_utf16(r))
+            .or_else(|| self.marked_range.clone())
+            .unwrap_or_else(|| self.selected_range.clone());
+        let start = clamp_char_boundary(&self.content, range.start);
+        let end = clamp_char_boundary(&self.content, range.end.max(start));
+
+        self.content.replace_range(start..end, new_text);
+        if new_text.is_empty() {
+            self.marked_range = None;
+        } else {
+            self.marked_range = Some(start..start.saturating_add(new_text.len()));
+        }
+
+        // macOS NSTextInputClient supplies `new_selected_range_utf16` relative to `new_text`.
+        self.selected_range = if let Some(rel_utf16) = new_selected_range_utf16.as_ref() {
+            let rel_utf8 = str_range_from_utf16(new_text, rel_utf16);
+            start.saturating_add(rel_utf8.start)..start.saturating_add(rel_utf8.end)
+        } else {
+            let cursor = start.saturating_add(new_text.len());
+            cursor..cursor
+        };
+    }
+
+    pub fn unmark_text(&mut self) {
+        self.marked_range = None;
+    }
+
+    pub fn backspace(&mut self) {
+        if !self.selected_range.is_empty() {
+            let start = clamp_char_boundary(&self.content, self.selected_range.start);
+            let end = clamp_char_boundary(&self.content, self.selected_range.end.max(start));
+            self.content.replace_range(start..end, "");
+            self.selected_range = start..start;
+            self.marked_range = None;
+            return;
+        }
+
+        let cursor = clamp_char_boundary(&self.content, self.selected_range.start);
+        if cursor == 0 {
+            self.marked_range = None;
+            return;
+        }
+        let prev = self.previous_char_boundary(cursor);
+        self.content.replace_range(prev..cursor, "");
+        self.selected_range = prev..prev;
+        self.marked_range = None;
+    }
+
+    pub fn delete_forward(&mut self) {
+        if !self.selected_range.is_empty() {
+            let start = clamp_char_boundary(&self.content, self.selected_range.start);
+            let end = clamp_char_boundary(&self.content, self.selected_range.end.max(start));
+            self.content.replace_range(start..end, "");
+            self.selected_range = start..start;
+            self.marked_range = None;
+            return;
+        }
+
+        let cursor = clamp_char_boundary(&self.content, self.selected_range.end);
+        if cursor >= self.content.len() {
+            self.marked_range = None;
+            return;
+        }
+        let next = self.next_char_boundary(cursor);
+        self.content.replace_range(cursor..next, "");
+        self.selected_range = cursor..cursor;
+        self.marked_range = None;
+    }
+
+    pub fn move_left(&mut self) {
+        if !self.selected_range.is_empty() {
+            let start = clamp_char_boundary(&self.content, self.selected_range.start);
+            self.selected_range = start..start;
+        } else {
+            let prev = self.previous_char_boundary(self.selected_range.start);
+            self.selected_range = prev..prev;
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        if !self.selected_range.is_empty() {
+            let end = clamp_char_boundary(&self.content, self.selected_range.end);
+            self.selected_range = end..end;
+        } else {
+            let next = self.next_char_boundary(self.selected_range.end);
+            self.selected_range = next..next;
+        }
+    }
+
+    pub fn move_home(&mut self) {
+        self.selected_range = 0..0;
+    }
+
+    pub fn move_end(&mut self) {
+        let end = self.content.len();
+        self.selected_range = end..end;
+    }
+
+    pub fn select_all(&mut self) {
+        self.selected_range = 0..self.content.len();
+    }
+
+    pub fn selected_text(&self) -> &str {
+        let start = clamp_char_boundary(&self.content, self.selected_range.start);
+        let end = clamp_char_boundary(&self.content, self.selected_range.end.max(start));
+        &self.content[start..end]
+    }
+
+    pub fn insert_newline(&mut self) {
+        self.insert_text("\n");
+    }
+
+    pub fn insert_text(&mut self, text: &str) {
+        self.replace_text_in_range_utf16(None, text);
+    }
+
+    fn set_cursor_offset(&mut self, offset: usize) {
+        let clamped = clamp_char_boundary(&self.content, offset);
+        self.selected_range = clamped..clamped;
+        self.marked_range = None;
+    }
+
+    fn previous_char_boundary(&self, offset: usize) -> usize {
+        let clamped = clamp_char_boundary(&self.content, offset);
+        self.content[..clamped]
+            .char_indices()
+            .next_back()
+            .map(|(idx, _)| idx)
+            .unwrap_or(0)
+    }
+
+    fn next_char_boundary(&self, offset: usize) -> usize {
+        let clamped = clamp_char_boundary(&self.content, offset);
+        if clamped >= self.content.len() {
+            return self.content.len();
+        }
+        self.content[clamped..]
+            .chars()
+            .next()
+            .map(|ch| clamped.saturating_add(ch.len_utf8()))
+            .unwrap_or(self.content.len())
+    }
+}
+
+/// Returns `true` for app-global shortcuts (`Cmd+Q`, `Cmd+W`, `Cmd+R`, `Cmd+B`)
+/// that `ComposerView::on_key_down` must let propagate to GPUI's global keybindings.
+pub fn should_propagate_global_shortcut(
+    key: &str,
+    platform: bool,
+    shift: bool,
+    control: bool,
+    alt: bool,
+) -> bool {
+    platform
+        && !shift
+        && !control
+        && !alt
+        && matches!(key.to_ascii_lowercase().as_str(), "q" | "w" | "r" | "b")
+}
+
+struct LayoutLine {
+    range: Range<usize>,
+    shaped: ShapedLine,
+    top: Pixels,
+    height: Pixels,
+}
+
+/// GPUI multi-line text input view backed by `ComposerState` and macOS IME (`EntityInputHandler`).
+pub struct ComposerView {
+    state: ComposerState,
+    placeholder: SharedString,
+    disabled: bool,
+    focus_handle: FocusHandle,
+    on_submit: SubmitCallback,
+    last_lines: Vec<LayoutLine>,
+    last_bounds: Option<Bounds<Pixels>>,
+    last_line_height: Option<Pixels>,
+}
+
+impl ComposerView {
+    pub fn new(
+        placeholder: impl Into<SharedString>,
+        on_submit: impl Fn(String, &mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            state: ComposerState::new(),
+            placeholder: placeholder.into(),
+            disabled: false,
+            focus_handle: cx.focus_handle(),
+            on_submit: Rc::new(on_submit),
+            last_lines: Vec::new(),
+            last_bounds: None,
+            last_line_height: None,
+        }
+    }
+
+    pub fn set_disabled(
+        &mut self,
+        disabled: bool,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.disabled = disabled;
+        self.placeholder = placeholder.into();
+        if disabled {
+            self.state.unmark_text();
+        }
+        cx.notify();
+    }
+
+    pub fn restore_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.state.set_text(text);
+        cx.notify();
+    }
+
+    pub fn take_trimmed_prompt(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let prompt = self.state.take_trimmed_prompt();
+        if prompt.is_some() {
+            cx.notify();
+        }
+        prompt
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    fn byte_index_for_point(&self, target: Point<Pixels>) -> Option<usize> {
+        let bounds = self.last_bounds?;
+        if !bounds.contains(&target) {
+            return None;
+        }
+        if self.state.is_empty() || self.last_lines.is_empty() {
+            return Some(0);
+        }
+
+        let line = self
+            .last_lines
+            .iter()
+            .find(|line| target.y >= line.top && target.y < line.top + line.height)
+            .or_else(|| {
+                if target.y < bounds.top() {
+                    self.last_lines.first()
+                } else {
+                    self.last_lines.last()
+                }
+            })?;
+
+        let local_x = (target.x - bounds.left()).max(px(0.0));
+        let line_len = line.range.end.saturating_sub(line.range.start);
+        let local_utf8 = line.shaped.closest_index_for_x(local_x).min(line_len);
+        Some(clamp_char_boundary(
+            self.state.content(),
+            line.range.start.saturating_add(local_utf8),
+        ))
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle);
+        if !self.disabled
+            && let Some(idx) = self.byte_index_for_point(event.position)
+        {
+            self.state.set_cursor_offset(idx);
+            cx.notify();
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+
+        if should_propagate_global_shortcut(key, mods.platform, mods.shift, mods.control, mods.alt)
+        {
+            return;
+        }
+
+        if self.disabled {
+            return;
+        }
+
+        let no_cmd_ctrl_alt = !mods.platform && !mods.control && !mods.alt;
+        let cmd_only = mods.platform && !mods.shift && !mods.control && !mods.alt;
+        let not_composing = !self.state.is_composing_ime();
+
+        match key {
+            "enter" if no_cmd_ctrl_alt && mods.shift => {
+                self.state.insert_newline();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "enter" if no_cmd_ctrl_alt && not_composing => {
+                if let Some(prompt) = self.take_trimmed_prompt(cx) {
+                    let on_submit = self.on_submit.clone();
+                    window.defer(cx, move |window, cx| {
+                        on_submit(prompt, window, cx);
+                    });
+                }
+                cx.stop_propagation();
+            }
+            "backspace" if no_cmd_ctrl_alt && !mods.shift && not_composing => {
+                self.state.backspace();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "delete" if no_cmd_ctrl_alt && !mods.shift && not_composing => {
+                self.state.delete_forward();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "left" if !mods.shift && !mods.control && !mods.alt && not_composing => {
+                if mods.platform {
+                    self.state.move_home();
+                } else {
+                    self.state.move_left();
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "right" if !mods.shift && !mods.control && !mods.alt && not_composing => {
+                if mods.platform {
+                    self.state.move_end();
+                } else {
+                    self.state.move_right();
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "home" if no_cmd_ctrl_alt && !mods.shift && not_composing => {
+                self.state.move_home();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "end" if no_cmd_ctrl_alt && !mods.shift && not_composing => {
+                self.state.move_end();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "a" | "A" if cmd_only => {
+                self.state.select_all();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "c" | "C" if cmd_only => {
+                let selected = self.state.selected_text().to_owned();
+                if !selected.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                }
+                cx.stop_propagation();
+            }
+            "x" | "X" if cmd_only => {
+                let selected = self.state.selected_text().to_owned();
+                if !selected.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(selected));
+                    self.state.backspace();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "v" | "V" if cmd_only => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                    self.state.insert_text(&normalized);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            _ => {
+                // Leave printable keys unhandled so macOS NSTextInputClient routes them
+                // through EntityInputHandler (enabling full Vietnamese Telex/VNI IME).
+            }
+        }
+    }
+}
+
+impl EntityInputHandler for ComposerView {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let range = self.state.range_from_utf16(&range_utf16);
+        adjusted_range.replace(self.state.range_to_utf16(&range));
+        let start = clamp_char_boundary(self.state.content(), range.start);
+        let end = clamp_char_boundary(self.state.content(), range.end.max(start));
+        Some(self.state.content()[start..end].to_owned())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        if self.disabled && !ignore_disabled_input {
+            return None;
+        }
+        Some(UTF16Selection {
+            range: self.state.range_to_utf16(&self.state.selected_range()),
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        if self.disabled {
+            return None;
+        }
+        self.state
+            .marked_range()
+            .as_ref()
+            .map(|range| self.state.range_to_utf16(range))
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.unmark_text();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.disabled {
+            return;
+        }
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        self.state
+            .replace_text_in_range_utf16(range_utf16, &normalized);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.disabled {
+            return;
+        }
+        let normalized = new_text.replace("\r\n", "\n").replace('\r', "\n");
+        self.state.replace_and_mark_text_in_range_utf16(
+            range_utf16,
+            &normalized,
+            new_selected_range_utf16,
+        );
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let line_height = self.last_line_height.unwrap_or(px(20.0));
+        if self.state.is_empty() || self.last_lines.is_empty() {
+            return Some(Bounds::new(
+                element_bounds.origin,
+                size(px(2.0), line_height),
+            ));
+        }
+
+        let range = self.state.range_from_utf16(&range_utf16);
+        let line = self
+            .last_lines
+            .iter()
+            .find(|line| range.start >= line.range.start && range.start <= line.range.end)
+            .or_else(|| self.last_lines.last())?;
+
+        let local_start = clamp_char_boundary(
+            &line.shaped.text,
+            range.start.saturating_sub(line.range.start),
+        );
+        let local_end = clamp_char_boundary(
+            &line.shaped.text,
+            range
+                .end
+                .min(line.range.end)
+                .saturating_sub(line.range.start),
+        );
+
+        let x_start = element_bounds.left() + line.shaped.x_for_index(local_start);
+        let x_end = element_bounds.left() + line.shaped.x_for_index(local_end);
+        let right = x_end.max(x_start + px(2.0));
+
+        Some(Bounds::from_corners(
+            point(x_start, line.top),
+            point(right, line.top + line.height),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let utf8_idx = self.byte_index_for_point(point)?;
+        Some(self.state.offset_to_utf16(utf8_idx))
+    }
+}
+
+impl Render for ComposerView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_focused = self.focus_handle.is_focused(window);
+        let (bg, border, text_color) = if self.disabled {
+            (rgb(0x141416), rgb(0x27272a), rgb(0x71717a))
+        } else if is_focused {
+            (rgb(0x18181b), rgb(0x3b82f6), rgb(0xf4f4f5))
+        } else {
+            (rgb(0x18181b), rgb(0x3f3f46), rgb(0xe4e4e7))
+        };
+
+        div()
+            .w_full()
+            .min_h(px(40.0))
+            .max_h(px(160.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .text_sm()
+            .text_color(text_color)
+            .line_height(px(20.0))
+            .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .child(ComposerInputElement {
+                input: cx.entity().clone(),
+            })
+    }
+}
+
+struct ComposerInputElement {
+    input: Entity<ComposerView>,
+}
+
+struct ComposerPrepaintState {
+    lines: Vec<LayoutLine>,
+    placeholder_line: Option<(ShapedLine, Pixels, Pixels)>,
+    selections: Vec<PaintQuad>,
+    cursor: Option<PaintQuad>,
+    line_height: Pixels,
+}
+
+impl IntoElement for ComposerInputElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for ComposerInputElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ComposerPrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let line_count = {
+            let view = self.input.read(cx);
+            if view.state.is_empty() {
+                1usize
+            } else {
+                line_byte_ranges(view.state.content()).len().max(1)
+            }
+        };
+
+        let mut style = Style::default();
+        style.size.width = relative(1.0).into();
+        style.size.height = (window.line_height() * (line_count as f32)).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let (content, selected_range, marked_range, placeholder, disabled) = {
+            let view = self.input.read(cx);
+            (
+                view.state.content().to_owned(),
+                view.state.selected_range(),
+                view.state.marked_range(),
+                view.placeholder.clone(),
+                view.disabled,
+            )
+        };
+
+        let text_style = window.text_style();
+        let font_size = text_style.font_size.to_pixels(window.rem_size());
+        let line_height = window.line_height();
+        let font = text_style.font();
+        let text_color = text_style.color;
+
+        if content.is_empty() {
+            let clean_placeholder = placeholder.replace(['\r', '\n'], " ");
+            let placeholder_shared: SharedString = clean_placeholder.into();
+            let runs = if placeholder_shared.is_empty() {
+                Vec::new()
+            } else {
+                vec![TextRun {
+                    len: placeholder_shared.len(),
+                    font,
+                    color: rgb(0x71717a).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }]
+            };
+            let shaped =
+                window
+                    .text_system()
+                    .shape_line(placeholder_shared, font_size, &runs, None);
+            let cursor = if !disabled {
+                Some(fill(
+                    Bounds::new(bounds.origin, size(px(2.0), line_height)),
+                    rgb(0x60a5fa),
+                ))
+            } else {
+                None
+            };
+            return ComposerPrepaintState {
+                lines: Vec::new(),
+                placeholder_line: Some((shaped, bounds.top(), line_height)),
+                selections: Vec::new(),
+                cursor,
+                line_height,
+            };
+        }
+
+        let ranges = line_byte_ranges(&content);
+        let mut lines = Vec::with_capacity(ranges.len());
+        let mut selections = Vec::new();
+        let mut cursor = None;
+        let cursor_offset = selected_range.end;
+
+        for (idx, line_range) in ranges.into_iter().enumerate() {
+            let line_top = bounds.top() + line_height * (idx as f32);
+            let line_bottom = line_top + line_height;
+            let line_slice = &content[line_range.start..line_range.end];
+            let line_shared: SharedString = line_slice.to_owned().into();
+
+            let base_run = TextRun {
+                len: line_shared.len(),
+                font: font.clone(),
+                color: text_color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+
+            let runs: Vec<TextRun> = if line_shared.is_empty() {
+                Vec::new()
+            } else if let Some(marked) = marked_range.as_ref() {
+                let local_start = marked
+                    .start
+                    .max(line_range.start)
+                    .min(line_range.end)
+                    .saturating_sub(line_range.start);
+                let local_end = marked
+                    .end
+                    .min(line_range.end)
+                    .max(line_range.start)
+                    .saturating_sub(line_range.start);
+                if local_start < local_end {
+                    vec![
+                        TextRun {
+                            len: local_start,
+                            ..base_run.clone()
+                        },
+                        TextRun {
+                            len: local_end.saturating_sub(local_start),
+                            underline: Some(UnderlineStyle {
+                                color: Some(text_color),
+                                thickness: px(1.0),
+                                wavy: false,
+                            }),
+                            ..base_run.clone()
+                        },
+                        TextRun {
+                            len: line_shared.len().saturating_sub(local_end),
+                            ..base_run
+                        },
+                    ]
+                    .into_iter()
+                    .filter(|run| run.len > 0)
+                    .collect()
+                } else {
+                    vec![base_run]
+                }
+            } else {
+                vec![base_run]
+            };
+
+            let shaped = window
+                .text_system()
+                .shape_line(line_shared, font_size, &runs, None);
+
+            if !selected_range.is_empty() {
+                let local_start = selected_range
+                    .start
+                    .max(line_range.start)
+                    .min(line_range.end)
+                    .saturating_sub(line_range.start);
+                let local_end = selected_range
+                    .end
+                    .min(line_range.end)
+                    .max(line_range.start)
+                    .saturating_sub(line_range.start);
+
+                if local_start < local_end {
+                    let x_start = bounds.left() + shaped.x_for_index(local_start);
+                    let x_end = bounds.left() + shaped.x_for_index(local_end);
+                    selections.push(fill(
+                        Bounds::from_corners(point(x_start, line_top), point(x_end, line_bottom)),
+                        rgba(0x3b82f655),
+                    ));
+                } else if selected_range.start <= line_range.end
+                    && selected_range.end > line_range.end
+                {
+                    let x_start = bounds.left() + shaped.x_for_index(local_start);
+                    selections.push(fill(
+                        Bounds::from_corners(
+                            point(x_start, line_top),
+                            point(x_start + px(6.0), line_bottom),
+                        ),
+                        rgba(0x3b82f655),
+                    ));
+                }
+            } else if !disabled
+                && cursor.is_none()
+                && cursor_offset >= line_range.start
+                && cursor_offset <= line_range.end
+            {
+                let local_cursor = cursor_offset.saturating_sub(line_range.start);
+                let cursor_x = bounds.left() + shaped.x_for_index(local_cursor);
+                cursor = Some(fill(
+                    Bounds::new(point(cursor_x, line_top), size(px(2.0), line_height)),
+                    rgb(0x60a5fa),
+                ));
+            }
+
+            lines.push(LayoutLine {
+                range: line_range,
+                shaped,
+                top: line_top,
+                height: line_height,
+            });
+        }
+
+        ComposerPrepaintState {
+            lines,
+            placeholder_line: None,
+            selections,
+            cursor,
+            line_height,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (focus_handle, disabled) = {
+            let view = self.input.read(cx);
+            (view.focus_handle.clone(), view.disabled)
+        };
+
+        window.handle_input(
+            &focus_handle,
+            ElementInputHandler::new(bounds, self.input.clone()),
+            cx,
+        );
+
+        for selection in prepaint.selections.drain(..) {
+            window.paint_quad(selection);
+        }
+
+        if let Some((placeholder_line, top, height)) = prepaint.placeholder_line.take() {
+            let _ = placeholder_line.paint(point(bounds.left(), top), height, window, cx);
+        }
+
+        for line in &prepaint.lines {
+            let _ = line
+                .shaped
+                .paint(point(bounds.left(), line.top), line.height, window, cx);
+        }
+
+        if focus_handle.is_focused(window)
+            && !disabled
+            && let Some(cursor) = prepaint.cursor.take()
+        {
+            window.paint_quad(cursor);
+        }
+
+        let laid_out_lines = std::mem::take(&mut prepaint.lines);
+        let line_height = prepaint.line_height;
+        self.input.update(cx, |view, _cx| {
+            view.last_lines = laid_out_lines;
+            view.last_bounds = Some(bounds);
+            view.last_line_height = Some(line_height);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_utf8_roundtrip_handles_vietnamese_and_emoji_safely() {
+        let mut state = ComposerState::new();
+        let sample = "Xin chào 👋 thế giới";
+        state.set_text(sample);
+
+        assert_eq!(state.content(), sample);
+        assert!(!state.is_empty());
+        assert_eq!(state.selected_range(), sample.len()..sample.len());
+        assert_eq!(state.marked_range(), None);
+
+        // Round-trip at every valid UTF-8 char boundary (including end of string).
+        let mut boundaries: Vec<usize> = sample.char_indices().map(|(idx, _)| idx).collect();
+        boundaries.push(sample.len());
+
+        let mut expected_utf16 = 0usize;
+        for (i, &byte_idx) in boundaries.iter().enumerate() {
+            let utf16 = state.offset_to_utf16(byte_idx);
+            assert_eq!(
+                utf16, expected_utf16,
+                "utf16 offset mismatch at byte {byte_idx}"
+            );
+            let roundtrip = state.offset_from_utf16(utf16);
+            assert_eq!(
+                roundtrip, byte_idx,
+                "utf8 roundtrip mismatch for utf16 {utf16}"
+            );
+            assert!(sample.is_char_boundary(roundtrip));
+
+            if i + 1 < boundaries.len() {
+                let ch = sample[byte_idx..].chars().next().expect("char at boundary");
+                expected_utf16 += ch.len_utf16();
+            }
+        }
+
+        // Mid-surrogate UTF-16 offset (inside '👋') must snap to a valid UTF-8 boundary without panicking.
+        let emoji_byte_start = sample.find('👋').expect("emoji present");
+        let emoji_utf16_start = state.offset_to_utf16(emoji_byte_start);
+        let mid_surrogate_byte = state.offset_from_utf16(emoji_utf16_start + 1);
+        assert!(sample.is_char_boundary(mid_surrogate_byte));
+        assert_eq!(mid_surrogate_byte, emoji_byte_start);
+
+        // Out-of-bounds UTF-16 & UTF-8 offsets clamp safely to string end.
+        assert_eq!(state.offset_from_utf16(9_999), sample.len());
+        assert_eq!(state.offset_to_utf16(9_999), expected_utf16);
+
+        // Range conversions including inverted and out-of-bounds ranges stay valid.
+        let emoji_range_utf16 = emoji_utf16_start..(emoji_utf16_start + 2);
+        let emoji_range_utf8 = state.range_from_utf16(&emoji_range_utf16);
+        assert_eq!(&sample[emoji_range_utf8.clone()], "👋");
+        assert_eq!(state.range_to_utf16(&emoji_range_utf8), emoji_range_utf16);
+
+        let clamped = state.range_from_utf16(&(emoji_utf16_start..9_999));
+        assert_eq!(clamped, emoji_byte_start..sample.len());
+        let inverted = state.range_from_utf16(&((emoji_utf16_start + 2)..emoji_utf16_start));
+        assert_eq!(inverted, emoji_range_utf8);
+    }
+
+    #[test]
+    fn ime_composition_replaces_marked_range_for_vietnamese_telex() {
+        let mut state = ComposerState::new();
+        state.set_text("Xin ch");
+
+        // Start IME composition with "a" -> marked_range covers "a", selection relative to new_text (1..1).
+        state.replace_and_mark_text_in_range_utf16(None, "a", Some(1..1));
+        assert_eq!(state.content(), "Xin cha");
+        assert!(state.is_composing_ime());
+        assert_eq!(state.marked_range(), Some(6..7));
+        assert_eq!(state.selected_range(), 7..7);
+
+        // Telex second 'a' transforms marked "a" into multi-byte "â" (2 UTF-8 bytes, 1 UTF-16 unit).
+        state.replace_and_mark_text_in_range_utf16(None, "â", Some(1..1));
+        assert_eq!(state.content(), "Xin châ");
+        assert!(state.is_composing_ime());
+        assert_eq!(state.marked_range(), Some(6..8));
+        // new_selected_range_utf16 (1..1) is relative to "â" -> byte offset 6 + 2 = 8.
+        assert_eq!(state.selected_range(), 8..8);
+
+        // Commit composition via replace_text_in_range_utf16(None, "â") and unmark_text.
+        state.replace_text_in_range_utf16(None, "â");
+        assert_eq!(state.content(), "Xin châ");
+        assert!(!state.is_composing_ime());
+        assert_eq!(state.marked_range(), None);
+        assert_eq!(state.selected_range(), 8..8);
+
+        // Verify unmark_text explicitly clears an active marked_range without changing text.
+        state.replace_and_mark_text_in_range_utf16(None, "u", Some(1..1));
+        assert!(state.is_composing_ime());
+        state.unmark_text();
+        assert!(!state.is_composing_ime());
+        assert_eq!(state.marked_range(), None);
+        assert_eq!(state.content(), "Xin châu");
+
+        // Relative selection inside a surrogate-pair emoji marked_text converts against new_text.
+        let prefix_len = state.content().len();
+        state.replace_and_mark_text_in_range_utf16(None, "👋!", Some(2..3));
+        assert_eq!(state.content(), "Xin châu👋!");
+        assert_eq!(state.marked_range(), Some(prefix_len..(prefix_len + 5)));
+        assert_eq!(state.selected_range(), (prefix_len + 4)..(prefix_len + 5));
+        assert_eq!(state.selected_text(), "!");
+
+        // Replacing marked range with empty text cancels IME composition cleanly.
+        state.replace_and_mark_text_in_range_utf16(None, "", None);
+        assert_eq!(state.content(), "Xin châu");
+        assert!(!state.is_composing_ime());
+        assert_eq!(state.marked_range(), None);
+        assert_eq!(state.selected_range(), prefix_len..prefix_len);
+    }
+
+    #[test]
+    fn line_byte_ranges_splits_multiline_utf8_and_trailing_newline() {
+        assert_eq!(line_byte_ranges(""), vec![0..0]);
+        assert_eq!(line_byte_ranges("abc"), vec![0..3]);
+        assert_eq!(line_byte_ranges("abc\n"), vec![0..3, 4..4]);
+
+        let text = "Xin chào\n👋\nRust";
+        let ranges = line_byte_ranges(text);
+        let slices: Vec<&str> = ranges.into_iter().map(|r| &text[r]).collect();
+        assert_eq!(slices, vec!["Xin chào", "👋", "Rust"]);
+    }
+
+    #[test]
+    fn editing_navigation_selection_newline_and_take_prompt() {
+        let mut state = ComposerState::new();
+        assert!(state.is_empty());
+
+        // Whitespace-only prompt is rejected without clearing content.
+        state.set_text("   \n  ");
+        assert_eq!(state.take_trimmed_prompt(), None);
+        assert_eq!(state.content(), "   \n  ");
+
+        // Editing with Vietnamese & emoji characters.
+        state.set_text("Chào👋");
+        // Backspace removes full 4-byte emoji '👋'.
+        state.backspace();
+        assert_eq!(state.content(), "Chào");
+
+        // Move left across multi-byte 'à' and test delete_forward.
+        state.move_left(); // before 'o'
+        state.move_left(); // before 'à'
+        state.delete_forward(); // deletes 'à'
+        assert_eq!(state.content(), "Cho");
+
+        // Move home / right / end and insert_newline.
+        state.move_home();
+        assert_eq!(state.selected_range(), 0..0);
+        state.move_right();
+        assert_eq!(state.selected_range(), 1..1);
+        state.move_end();
+        assert_eq!(state.selected_range(), 3..3);
+
+        state.insert_newline();
+        state.insert_text("dòng 2");
+        assert_eq!(state.content(), "Cho\ndòng 2");
+
+        // Select all & replace selection.
+        state.select_all();
+        assert_eq!(state.selected_text(), "Cho\ndòng 2");
+        state.insert_text("  Xin chào Rust  ");
+        assert_eq!(state.content(), "  Xin chào Rust  ");
+        assert_eq!(state.selected_text(), "");
+
+        // take_trimmed_prompt trims and clears state.
+        let prompt = state.take_trimmed_prompt();
+        assert_eq!(prompt.as_deref(), Some("Xin chào Rust"));
+        assert!(state.is_empty());
+        assert_eq!(state.selected_range(), 0..0);
+        assert_eq!(state.marked_range(), None);
+    }
+
+    #[test]
+    fn global_shortcut_propagation_allows_cmd_q_w_r_b_and_keeps_edit_keys_local() {
+        for key in ["q", "Q", "w", "W", "r", "R", "b", "B"] {
+            assert!(
+                should_propagate_global_shortcut(key, true, false, false, false),
+                "expected cmd-{key} to propagate"
+            );
+        }
+
+        // Extra modifiers must not match global cmd-q/w/r/b shortcuts.
+        assert!(!should_propagate_global_shortcut(
+            "q", true, true, false, false
+        ));
+        assert!(!should_propagate_global_shortcut(
+            "w", true, false, true, false
+        ));
+        assert!(!should_propagate_global_shortcut(
+            "r", true, false, false, true
+        ));
+        assert!(!should_propagate_global_shortcut(
+            "b", false, false, false, false
+        ));
+
+        // Local editing & clipboard shortcuts stay local to ComposerView.
+        for key in ["a", "c", "x", "v", "z"] {
+            assert!(
+                !should_propagate_global_shortcut(key, true, false, false, false),
+                "expected cmd-{key} to stay local"
+            );
+        }
+        for key in [
+            "enter",
+            "backspace",
+            "delete",
+            "left",
+            "right",
+            "home",
+            "end",
+        ] {
+            assert!(
+                !should_propagate_global_shortcut(key, false, false, false, false),
+                "expected {key} to stay local"
+            );
+        }
+    }
+}
