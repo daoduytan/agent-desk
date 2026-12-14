@@ -159,7 +159,6 @@ pub enum ComposerEligibility {
 
 impl ComposerEligibility {
     /// Returns `true` when the user can type and submit (either immediately or into the queue).
-    #[allow(dead_code)]
     pub fn is_editable(&self) -> bool {
         matches!(self, Self::Enabled | Self::QueueWhileBusy)
     }
@@ -201,13 +200,11 @@ pub struct WorkspaceState {
     pub chat_view_mode: ChatViewMode,
     pub diff_by_session: HashMap<String, SessionDiffState>,
     pub queued_prompts: HashMap<String, VecDeque<QueuedPrompt>>,
-    #[allow(dead_code)]
     next_queue_id: u64,
     pub available_models: Vec<AgentModelInfo>,
     pub default_model_id: Option<String>,
     pub selected_model_by_session: HashMap<String, String>,
     pub draft_selected_model: Option<String>,
-    #[allow(dead_code)]
     pub installed_skills: Vec<SkillInfo>,
     pub model_picker_open: bool,
     pub skill_picker_open: bool,
@@ -1452,7 +1449,6 @@ impl WorkspaceState {
 
 impl WorkspaceState {
     /// Enqueues a follow-up prompt at the back of `session_id`'s queue with a monotonically increasing ID.
-    #[allow(dead_code)]
     pub fn enqueue_prompt(
         &mut self,
         session_id: &str,
@@ -1477,7 +1473,6 @@ impl WorkspaceState {
     }
 
     /// Re-inserts a previously popped prompt at the front of `session_id`'s queue (e.g. on dispatch failure).
-    #[allow(dead_code)]
     pub fn requeue_prompt_front(&mut self, session_id: &str, item: QueuedPrompt) {
         self.queued_prompts
             .entry(session_id.to_string())
@@ -1486,14 +1481,12 @@ impl WorkspaceState {
     }
 
     /// Removes the queued prompt matching `queue_id` from `session_id`, returning `true` if found.
-    #[allow(dead_code)]
     pub fn remove_queued_prompt(&mut self, session_id: &str, queue_id: u64) -> bool {
         self.take_queued_prompt_by_id(session_id, queue_id)
             .is_some()
     }
 
     /// Extracts and removes the queued prompt matching `queue_id` from `session_id`.
-    #[allow(dead_code)]
     pub fn take_queued_prompt_by_id(
         &mut self,
         session_id: &str,
@@ -1509,13 +1502,11 @@ impl WorkspaceState {
     }
 
     /// Clears all queued prompts for `session_id`.
-    #[allow(dead_code)]
     pub fn clear_queued_prompts(&mut self, session_id: &str) {
         self.queued_prompts.remove(session_id);
     }
 
     /// Returns queued prompts for the active session in FIFO order (empty in draft mode or when none selected).
-    #[allow(dead_code)]
     pub fn queued_prompts_for_active(&self) -> Vec<&QueuedPrompt> {
         if self.new_session_draft.is_some() {
             return Vec::new();
@@ -1530,7 +1521,6 @@ impl WorkspaceState {
     }
 
     /// Merges a queued prompt into existing Composer draft text without losing unsent input.
-    #[allow(dead_code)]
     pub fn merge_queued_prompt_into_draft(existing: &str, queued_prompt: &str) -> String {
         if existing.trim().is_empty() {
             queued_prompt.to_string()
@@ -1551,7 +1541,6 @@ impl WorkspaceState {
     }
 
     /// Resolves the effective model ID for the active draft or session.
-    #[allow(dead_code)]
     pub fn effective_model_for_active(&self) -> Option<String> {
         if self.new_session_draft.is_some() {
             return self
@@ -1580,7 +1569,6 @@ impl WorkspaceState {
     }
 
     /// Sets or clears the selected model for the active draft or session and closes the model picker.
-    #[allow(dead_code)]
     pub fn set_model_for_active(&mut self, model_id: Option<String>) {
         let normalized = model_id
             .map(|m| m.trim().to_string())
@@ -1598,7 +1586,6 @@ impl WorkspaceState {
     }
 
     /// Resolves a user-facing display label for `model_id` from discovered ACP models, falling back cleanly.
-    #[allow(dead_code)]
     pub fn model_display_label(&self, model_id: Option<&str>) -> String {
         let Some(id) = model_id.map(str::trim).filter(|s| !s.is_empty()) else {
             return "Mặc định (ACP)".to_string();
@@ -1613,13 +1600,11 @@ impl WorkspaceState {
     }
 
     /// Replaces the cached list of installed skills discovered in the background.
-    #[allow(dead_code)]
     pub fn set_installed_skills(&mut self, skills: Vec<SkillInfo>) {
         self.installed_skills = skills;
     }
 
     /// Returns global and workspace-scoped skills relevant to the active draft or session.
-    #[allow(dead_code)]
     pub fn active_skills(&self) -> Vec<&SkillInfo> {
         let workspace_path = if let Some(draft) = &self.new_session_draft {
             draft.workspace_path.as_str()
@@ -1632,7 +1617,6 @@ impl WorkspaceState {
     }
 
     /// Toggles the model picker popover, closing the skill picker when opening.
-    #[allow(dead_code)]
     pub fn toggle_model_picker(&mut self) {
         self.model_picker_open = !self.model_picker_open;
         if self.model_picker_open {
@@ -1641,7 +1625,6 @@ impl WorkspaceState {
     }
 
     /// Toggles the skill picker popover, closing the model picker when opening.
-    #[allow(dead_code)]
     pub fn toggle_skill_picker(&mut self) {
         self.skill_picker_open = !self.skill_picker_open;
         if self.skill_picker_open {

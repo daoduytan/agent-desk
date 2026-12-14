@@ -431,12 +431,10 @@ impl ComposerView {
         cx.notify();
     }
 
-    #[allow(dead_code)]
     pub fn content(&self) -> &str {
         self.state.content()
     }
 
-    #[allow(dead_code)]
     pub fn insert_skill_command(&mut self, skill_name: &str, cx: &mut Context<Self>) {
         self.state.insert_skill_command(skill_name);
         cx.notify();
