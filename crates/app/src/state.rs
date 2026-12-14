@@ -577,7 +577,16 @@ impl WorkspaceState {
 
 impl WorkspaceState {
     /// Opens a new-session draft while preserving `selected_session_id` so cancelling returns cleanly.
+    /// If a draft is already submitting, preserves it unchanged so Composer stays locked mid-flight.
     pub fn begin_new_session_draft(&mut self) -> Result<(), String> {
+        if self
+            .new_session_draft
+            .as_ref()
+            .is_some_and(|draft| draft.submitting)
+        {
+            return Ok(());
+        }
+
         let resolved = self
             .resolve_selected_project_workspace()
             .or_else(|| self.resolve_active_session_workspace())
@@ -2137,6 +2146,50 @@ mod tests {
         assert_eq!(
             state.active_session().map(|s| s.title.as_str()),
             Some("Disk title")
+        );
+    }
+
+    #[test]
+    fn begin_new_session_draft_preserves_in_flight_submitting_draft() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![
+                Project {
+                    id: "p1".into(),
+                    name: "Alpha".into(),
+                    path: "/ws/alpha".into(),
+                    ..Project::default()
+                },
+                Project {
+                    id: "p2".into(),
+                    name: "Beta".into(),
+                    path: "/ws/beta".into(),
+                    ..Project::default()
+                },
+            ],
+            ..WorkspaceSnapshot::default()
+        });
+
+        state.select_project(Some("Alpha".into()));
+        assert_eq!(state.begin_new_session_draft(), Ok(()));
+        state.mark_draft_submitting();
+        assert_eq!(
+            state.composer_eligibility(),
+            ComposerEligibility::DisabledCreatingSession
+        );
+
+        // Even if the user changes project filter or clicks "+ Mới" again mid-flight,
+        // the submitting draft must stay locked and keep its original workspace.
+        state.select_project(Some("Beta".into()));
+        assert_eq!(state.begin_new_session_draft(), Ok(()));
+        let draft = state
+            .new_session_draft
+            .as_ref()
+            .expect("draft should remain active");
+        assert!(draft.submitting, "submitting flag must not be reset");
+        assert_eq!(draft.workspace_path, "/ws/alpha");
+        assert_eq!(
+            state.composer_eligibility(),
+            ComposerEligibility::DisabledCreatingSession
         );
     }
 }
