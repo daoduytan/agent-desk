@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::AppInfo;
@@ -8,7 +8,10 @@ use agent_desk_core::acp::{AcpManager, AgentModelInfo, PendingPermissionInfo};
 use agent_desk_core::gitdiff::{
     collect_session_diff_scope, compute_workspace_diff_summary, compute_workspace_file_diff,
 };
+use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::models::{AgentType, ChatMessage, CoreError, Project, Session};
+use agent_desk_core::network::AccessEndpoint;
+use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::{SkillInfo, discover_installed_skills, skills_for_workspace};
 use agent_desk_core::workspace::{WorkspacePaths, load_session_messages, load_workspace_snapshot};
 use axum::body::Bytes;
@@ -17,7 +20,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -25,13 +28,23 @@ use serde_json::json;
 use tokio::sync::{broadcast, watch};
 
 use crate::ServerConfig;
-use crate::auth::{build_auth_cookie_header, constant_time_eq, is_authorized};
+use crate::auth::{
+    build_auth_cookie_header, build_clear_auth_cookie_header, constant_time_eq, is_authorized,
+};
 use crate::live::{ServerLiveState, ServerStreamingTurn, WsServerMessage};
+use crate::static_ui;
 
 const DEFAULT_MESSAGES_LIMIT: usize = 30;
 const MIN_MESSAGES_LIMIT: usize = 1;
 const MAX_MESSAGES_LIMIT: usize = 200;
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Out-of-band server events delivered to the desktop GPUI shell over `std::sync::mpsc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerUiEvent {
+    KeepAwakeChanged(bool),
+    AccessUrlsUpdated(Vec<AccessEndpoint>),
+}
 
 /// Shared state passed to every Axum HTTP and WebSocket route handler.
 pub struct AppServerState {
@@ -42,6 +55,28 @@ pub struct AppServerState {
     pub live: Arc<RwLock<ServerLiveState>>,
     pub ws_tx: broadcast::Sender<WsServerMessage>,
     pub shutdown_rx: watch::Receiver<bool>,
+    pub keep_awake: Arc<KeepAwakeManager>,
+    pub settings_store: Option<Arc<SettingsStore>>,
+    pub access_urls: Arc<RwLock<Vec<AccessEndpoint>>>,
+    pub ui_event_tx: Arc<Mutex<Vec<mpsc::Sender<ServerUiEvent>>>>,
+}
+
+impl AppServerState {
+    /// Pushes a [`ServerUiEvent`] to all live desktop UI subscribers, pruning closed channels.
+    pub fn emit_ui_event(&self, event: ServerUiEvent) {
+        emit_ui_event_to(&self.ui_event_tx, event);
+    }
+}
+
+pub(crate) fn emit_ui_event_to(
+    senders: &Mutex<Vec<mpsc::Sender<ServerUiEvent>>>,
+    event: ServerUiEvent,
+) {
+    let mut guard = match senders.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.retain(|tx| tx.send(event.clone()).is_ok());
 }
 
 /// Builds the complete Axum router with public and PIN-protected REST/WebSocket routes.
@@ -49,6 +84,7 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
     let protected = Router::new()
         .route("/api/state", get(get_state))
         .route("/api/skills", get(get_skills))
+        .route("/api/settings/keep-awake", post(set_keep_awake))
         .route("/api/sessions", post(create_session))
         .route(
             "/api/sessions/{id}/messages",
@@ -66,10 +102,11 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         ));
 
     Router::new()
-        .route("/", get(get_root_html))
         .route("/api/health", get(get_health))
         .route("/api/auth/verify", post(verify_auth))
+        .route("/api/auth/logout", post(logout_auth))
         .merge(protected)
+        .fallback(static_ui::serve_static_asset)
         .with_state(state)
 }
 
@@ -141,22 +178,6 @@ async fn require_auth(
     next.run(request).await
 }
 
-async fn get_root_html(State(state): State<Arc<AppServerState>>) -> Html<String> {
-    let name = html_escape(state.app_info.name);
-    let version = html_escape(state.app_info.version);
-    Html(format!(
-        "<!doctype html>\
-<html lang=\"en\">\
-<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{name}</title></head>\
-<body style=\"font-family:system-ui,-apple-system,sans-serif;max-width:600px;margin:3rem auto;padding:0 1rem;line-height:1.5\">\
-<h1>{name} <small>v{version}</small></h1>\
-<p>Embedded HTTP/WebSocket server is running.</p>\
-<p>Health check: <a href=\"/api/health\">/api/health</a></p>\
-<p>The mobile PWA interface arrives in Stage 3B.</p>\
-</body></html>"
-    ))
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HealthResponse {
@@ -201,6 +222,52 @@ async fn verify_auth(
     Ok((StatusCode::OK, headers, Json(json!({ "ok": true }))).into_response())
 }
 
+async fn logout_auth() -> Result<Response, ApiError> {
+    let mut headers = HeaderMap::new();
+    let cookie_str = build_clear_auth_cookie_header();
+    let cookie_val = HeaderValue::from_str(&cookie_str)
+        .map_err(|err| ApiError::internal(format!("failed to format clear cookie: {err}")))?;
+    headers.insert(header::SET_COOKIE, cookie_val);
+    Ok((StatusCode::OK, headers, Json(json!({ "ok": true }))).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetKeepAwakeRequest {
+    enabled: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KeepAwakeResponse {
+    keep_awake: bool,
+}
+
+async fn set_keep_awake(
+    State(state): State<Arc<AppServerState>>,
+    payload: Result<Json<SetKeepAwakeRequest>, JsonRejection>,
+) -> Result<Json<KeepAwakeResponse>, ApiError> {
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let keep_awake = Arc::clone(&state.keep_awake);
+    let settings_store = state.settings_store.clone();
+
+    let enabled = tokio::task::spawn_blocking(move || {
+        keep_awake.set_enabled_persisted(body.enabled, settings_store.as_deref())
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("keep-awake task failed: {err}")))?
+    .map_err(ApiError::internal)?;
+
+    let _ = state.ws_tx.send(WsServerMessage::KeepAwakeChanged {
+        keep_awake: enabled,
+    });
+    state.emit_ui_event(ServerUiEvent::KeepAwakeChanged(enabled));
+
+    Ok(Json(KeepAwakeResponse {
+        keep_awake: enabled,
+    }))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StateResponse {
@@ -213,6 +280,8 @@ struct StateResponse {
     default_model_id: Option<String>,
     session_errors: HashMap<String, String>,
     warnings: Vec<String>,
+    keep_awake: bool,
+    access_urls: Vec<AccessEndpoint>,
 }
 
 async fn get_state(
@@ -257,6 +326,9 @@ async fn get_state(
         )
     };
 
+    let keep_awake = state.keep_awake.is_enabled();
+    let access_urls = read_unpoisoned(&state.access_urls).clone();
+
     Ok(Json(StateResponse {
         app: state.app_info.clone(),
         sessions,
@@ -267,6 +339,8 @@ async fn get_state(
         default_model_id,
         session_errors,
         warnings: snapshot.warnings,
+        keep_awake,
+        access_urls,
     }))
 }
 
@@ -614,12 +688,13 @@ async fn handle_ws_socket(mut socket: WebSocket, state: Arc<AppServerState>) {
     }
 
     // Take the `hello` snapshot and subscribe to `ws_tx` under the same `live` read lock
-    // (matching the bridge thread's `live -> ws_tx` lock order) so clients get zero missed
-    // events and zero duplicate boundary events.
+    // (matching the bridge thread's `live -> ws_tx` lock order), subscribing before reading
+    // `keep_awake.is_enabled()` so clients get zero missed ACP or KeepAwakeChanged events.
     let (hello, mut ws_rx) = {
         let live = read_unpoisoned(&state.live);
-        let hello = live.hello_message(&state.app_info);
         let ws_rx = state.ws_tx.subscribe();
+        let keep_awake = state.keep_awake.is_enabled();
+        let hello = live.hello_message(&state.app_info, keep_awake);
         (hello, ws_rx)
     };
     if send_ws_json(&mut socket, &hello).await.is_err() {
@@ -891,14 +966,6 @@ fn map_git_error(err: CoreError) -> ApiError {
         }
         other => ApiError::internal(other.to_string()),
     }
-}
-
-fn html_escape(raw: &str) -> String {
-    raw.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
 }
 
 pub(crate) fn now_epoch_ms() -> i64 {

@@ -3,16 +3,18 @@ use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpConfig, AcpManager, AcpStarter, AcpTransport};
+use agent_desk_core::keepawake::{KeepAwakeManager, SleepInhibitor};
 use agent_desk_core::models::CoreError;
+use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::workspace::WorkspacePaths;
 use agent_desk_server::{
-    ServerConfig, ServerRuntimeStatus, start_embedded_server,
+    ServerConfig, ServerRuntimeStatus, ServerUiEvent, start_embedded_server,
     start_embedded_server_on_ephemeral_port,
 };
 use serde_json::{Value, json};
@@ -240,6 +242,58 @@ fn make_fake_acp(session_id: &str, reply_text: &str) -> Arc<AcpManager> {
     };
     let (mgr, _rx) = AcpManager::new(cfg);
     Arc::new(mgr)
+}
+
+struct FakeSleepInhibitor {
+    held: AtomicBool,
+    acquire_calls: AtomicUsize,
+    release_calls: AtomicUsize,
+}
+
+impl FakeSleepInhibitor {
+    fn new() -> Self {
+        Self {
+            held: AtomicBool::new(false),
+            acquire_calls: AtomicUsize::new(0),
+            release_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn is_held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
+    }
+
+    fn acquire_count(&self) -> usize {
+        self.acquire_calls.load(Ordering::SeqCst)
+    }
+
+    fn release_count(&self) -> usize {
+        self.release_calls.load(Ordering::SeqCst)
+    }
+}
+
+impl SleepInhibitor for FakeSleepInhibitor {
+    fn is_supported(&self) -> bool {
+        true
+    }
+
+    fn acquire(&self) -> Result<(), String> {
+        self.acquire_calls.fetch_add(1, Ordering::SeqCst);
+        self.held.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn release(&self) -> Result<(), String> {
+        self.release_calls.fetch_add(1, Ordering::SeqCst);
+        self.held.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+fn make_fake_keep_awake() -> (Arc<KeepAwakeManager>, Arc<FakeSleepInhibitor>) {
+    let inhibitor = Arc::new(FakeSleepInhibitor::new());
+    let mgr = Arc::new(KeepAwakeManager::with_inhibitor(inhibitor.clone()));
+    (mgr, inhibitor)
 }
 
 #[derive(Debug)]
@@ -481,9 +535,16 @@ async fn health_is_public_and_protected_routes_enforce_pin_bearer_query_and_cook
         ..Default::default()
     };
 
-    let handle =
-        start_embedded_server_on_ephemeral_port(cfg, paths, Arc::clone(&acp), AppInfo::default())
-            .expect("server should start on ephemeral port");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        None,
+    )
+    .expect("server should start on ephemeral port");
     let addr = handle.local_addr();
     assert!(matches!(
         handle.status(),
@@ -493,11 +554,16 @@ async fn health_is_public_and_protected_routes_enforce_pin_bearer_query_and_cook
         }
     ));
 
-    // Public root page
+    // Public root page serves embedded Mobile PWA index.html
     let root = send_http(addr, "GET", "/", &[], None).await;
     assert_eq!(root.status, 200);
-    assert!(root.body.contains("Agent Desk"));
-    assert!(root.body.contains("/api/health"));
+    assert!(
+        root.header_values("content-type")
+            .iter()
+            .any(|v| v.starts_with("text/html"))
+    );
+    assert_eq!(root.header_values("cache-control"), vec!["no-cache"]);
+    assert!(root.body.contains(r#"<div id="root">"#));
 
     // Public health endpoint
     let health = send_http(addr, "GET", "/api/health", &[], None).await;
@@ -564,6 +630,18 @@ async fn health_is_public_and_protected_routes_enforce_pin_bearer_query_and_cook
     // Percent-encoded query `?token=` auth works (`+` encoded as `%2B`, `=` as `%3D`)
     let by_query = send_http(addr, "GET", "/api/state?token=pin%2B1234%3Dok", &[], None).await;
     assert_eq!(by_query.status, 200);
+
+    // Public POST /api/auth/logout clears the auth cookie with Max-Age=0
+    let logout = send_http(addr, "POST", "/api/auth/logout", &[], None).await;
+    assert_eq!(logout.status, 200);
+    assert_eq!(logout.json()["ok"], true);
+    let clear_cookies = logout.header_values("set-cookie");
+    assert_eq!(clear_cookies.len(), 1);
+    assert!(clear_cookies[0].starts_with("agent_desk_token=;"));
+    assert!(clear_cookies[0].contains("HttpOnly"));
+    assert!(clear_cookies[0].contains("SameSite=Lax"));
+    assert!(clear_cookies[0].contains("Path=/"));
+    assert!(clear_cookies[0].contains("Max-Age=0"));
 
     handle.shutdown();
     acp.shutdown();
@@ -634,9 +712,16 @@ async fn state_messages_skills_and_diff_endpoints_serve_temp_workspace_and_rejec
         home_dir: Some(home_dir),
     };
 
-    let handle =
-        start_embedded_server_on_ephemeral_port(cfg, paths, Arc::clone(&acp), AppInfo::default())
-            .expect("server should start");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        None,
+    )
+    .expect("server should start");
     let addr = handle.local_addr();
 
     // Invalid POST /api/sessions payloads -> 400
@@ -956,9 +1041,16 @@ async fn websocket_sends_hello_streams_live_acp_event_and_unblocks_graceful_shut
         ..Default::default()
     };
 
-    let handle =
-        start_embedded_server_on_ephemeral_port(cfg, paths, Arc::clone(&acp), AppInfo::default())
-            .expect("server should start");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        None,
+    )
+    .expect("server should start");
     let addr = handle.local_addr();
 
     let mut ws = RawWsClient::connect(addr, "/ws?token=ws-secret")
@@ -1053,10 +1145,254 @@ fn bind_conflict_returns_err_without_panicking() {
         ..Default::default()
     };
 
-    let err = start_embedded_server(cfg, paths, Arc::clone(&acp), AppInfo::default())
-        .expect_err("binding an already-occupied port must return Err");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let err = start_embedded_server(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        None,
+    )
+    .expect_err("binding an already-occupied port must return Err");
     assert!(!err.is_empty(), "expected descriptive bind error message");
 
     drop(blocker);
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn embedded_pwa_serves_static_assets_spa_fallback_and_keeps_api_hook_404_json() {
+    let temp = TempDir::new("static-pwa");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let acp = make_fake_acp("s-pwa", "noop");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        None,
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+
+    // GET /manifest.json -> 200, no-cache, JSON
+    let manifest = send_http(addr, "GET", "/manifest.json", &[], None).await;
+    assert_eq!(manifest.status, 200);
+    assert_eq!(manifest.header_values("cache-control"), vec!["no-cache"]);
+    assert_eq!(manifest.json()["name"], "Agent Desk");
+
+    // GET /sw.js -> 200, no-cache
+    let sw = send_http(addr, "GET", "/sw.js", &[], None).await;
+    assert_eq!(sw.status, 200);
+    assert_eq!(sw.header_values("cache-control"), vec!["no-cache"]);
+    assert!(sw.body.contains("self.addEventListener"));
+
+    // GET /sessions/abc -> SPA fallback to index.html with no-cache
+    let spa = send_http(addr, "GET", "/sessions/abc", &[], None).await;
+    assert_eq!(spa.status, 200);
+    assert!(
+        spa.header_values("content-type")
+            .iter()
+            .any(|v| v.starts_with("text/html"))
+    );
+    assert_eq!(spa.header_values("cache-control"), vec!["no-cache"]);
+    assert!(spa.body.contains(r#"<div id="root">"#));
+
+    // Real hashed asset under /assets/ -> 200, immutable cache
+    let asset_start = spa
+        .body
+        .find("/assets/")
+        .expect("index.html should reference a /assets/ bundle");
+    let asset_rest = &spa.body[asset_start..];
+    let asset_end = asset_rest.find('"').unwrap();
+    let asset_path = &asset_rest[..asset_end];
+    let asset = send_http(addr, "GET", asset_path, &[], None).await;
+    assert_eq!(asset.status, 200);
+    assert_eq!(
+        asset.header_values("cache-control"),
+        vec!["public, max-age=31536000, immutable"]
+    );
+
+    // Reserved missing /api/* and /hook/* routes -> 404 JSON (NEVER HTML!)
+    for path in ["/api/nonexistent", "/hook/unknown"] {
+        let resp = send_http(addr, "GET", path, &[], None).await;
+        assert_eq!(resp.status, 404, "path={path}");
+        assert!(
+            resp.header_values("content-type")
+                .iter()
+                .any(|v| v.contains("application/json")),
+            "expected JSON 404 for {path}"
+        );
+        assert_eq!(resp.json()["error"], "not found");
+    }
+
+    // Missing static asset under /assets/ -> 404
+    let missing_js = send_http(addr, "GET", "/assets/missing.js", &[], None).await;
+    assert_eq!(missing_js.status, 404);
+
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn keep_awake_endpoint_persists_broadcasts_ws_and_delivers_ui_events() {
+    let temp = TempDir::new("keep-awake-api");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let acp = make_fake_acp("s-ka", "noop");
+    let (keep_awake, fake_inhibitor) = make_fake_keep_awake();
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("ka-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        Arc::clone(&keep_awake),
+        Some(Arc::clone(&store)),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let ui_rx = handle.subscribe_ui_events();
+
+    // Unauthenticated POST /api/settings/keep-awake -> 401
+    let unauth = send_http(
+        addr,
+        "POST",
+        "/api/settings/keep-awake",
+        &[("Content-Type", "application/json")],
+        Some(r#"{"enabled":true}"#),
+    )
+    .await;
+    assert_eq!(unauth.status, 401);
+
+    // Connect WS client and verify initial `hello` reports `keepAwake: false`.
+    let mut ws = RawWsClient::connect(addr, "/ws?token=ka-pin")
+        .await
+        .expect("ws handshake should succeed");
+    let hello_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for hello");
+    let hello: Value = serde_json::from_str(&hello_raw).unwrap();
+    assert_eq!(hello["type"], "hello");
+    assert_eq!(hello["keepAwake"], false);
+
+    // Enable Keep-Awake via HTTP API
+    let enable_resp = send_http(
+        addr,
+        "POST",
+        "/api/settings/keep-awake",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer ka-pin"),
+        ],
+        Some(r#"{"enabled":true}"#),
+    )
+    .await;
+    assert_eq!(enable_resp.status, 200);
+    assert_eq!(enable_resp.json()["keepAwake"], true);
+    assert!(fake_inhibitor.is_held());
+    assert_eq!(fake_inhibitor.acquire_count(), 1);
+    assert!(store.get_keep_awake().unwrap());
+
+    // GET /api/state reflects keepAwake=true and seeded local accessUrls
+    let state_resp = send_http(
+        addr,
+        "GET",
+        "/api/state",
+        &[("Authorization", "Bearer ka-pin")],
+        None,
+    )
+    .await;
+    assert_eq!(state_resp.status, 200);
+    let state_json = state_resp.json();
+    assert_eq!(state_json["keepAwake"], true);
+    let access_urls = state_json["accessUrls"].as_array().unwrap();
+    assert!(!access_urls.is_empty());
+    assert_eq!(access_urls[0]["kind"], "local");
+    assert_eq!(
+        access_urls[0]["url"],
+        format!("http://127.0.0.1:{}", addr.port())
+    );
+    assert_eq!(handle.access_urls().len(), 1);
+
+    // WS client receives `keepAwakeChanged`
+    let ws_frame = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for keepAwakeChanged over WS");
+    let ws_json: Value = serde_json::from_str(&ws_frame).unwrap();
+    assert_eq!(ws_json["type"], "keepAwakeChanged");
+    assert_eq!(ws_json["keepAwake"], true);
+
+    // Desktop UI channel receives `ServerUiEvent::KeepAwakeChanged(true)`
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::KeepAwakeChanged(true)
+    );
+
+    // Desktop-initiated broadcast pushes `keepAwakeChanged` to WS clients
+    handle.broadcast_keep_awake(false);
+    let desktop_ws_frame = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for desktop broadcast_keep_awake over WS");
+    let desktop_ws_json: Value = serde_json::from_str(&desktop_ws_frame).unwrap();
+    assert_eq!(desktop_ws_json["type"], "keepAwakeChanged");
+    assert_eq!(desktop_ws_json["keepAwake"], false);
+
+    // Disable Keep-Awake via HTTP API
+    let disable_resp = send_http(
+        addr,
+        "POST",
+        "/api/settings/keep-awake",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer ka-pin"),
+        ],
+        Some(r#"{"enabled":false}"#),
+    )
+    .await;
+    assert_eq!(disable_resp.status, 200);
+    assert_eq!(disable_resp.json()["keepAwake"], false);
+    assert!(!fake_inhibitor.is_held());
+    assert_eq!(fake_inhibitor.release_count(), 1);
+    assert!(!store.get_keep_awake().unwrap());
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::KeepAwakeChanged(false)
+    );
+
+    // Shutting down clears UI event senders so GPUI pump unblocks cleanly
+    handle.shutdown();
+    assert!(matches!(
+        ui_rx.recv_timeout(Duration::from_secs(1)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    let late_rx = handle.subscribe_ui_events();
+    assert!(matches!(
+        late_rx.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+
+    drop(ws);
     acp.shutdown();
 }

@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 agent-desk-core = { path = "../core" }
 axum.workspace = true
+mime_guess.workspace = true
+rust-embed.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpConfig, AcpManager};
+use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::workspace::WorkspacePaths;
 use agent_desk_server::{ServerConfig, ServerRuntimeStatus, start_embedded_server};
 use gpui::{
@@ -63,11 +64,14 @@ fn main() {
         if server_config.home_dir.is_none() {
             server_config.home_dir = Some(home_dir.clone());
         }
+        let keep_awake = Arc::new(KeepAwakeManager::new_default());
         let (server_handle, server_status) = match start_embedded_server(
             server_config,
             paths.clone(),
             Arc::clone(&acp_manager),
             app_info.clone(),
+            keep_awake,
+            None,
         ) {
             Ok(handle) => {
                 let status = handle.status();
