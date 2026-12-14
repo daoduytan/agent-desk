@@ -375,6 +375,7 @@ mod tests {
             summary: format!("Run tool for {id}"),
             args_json: r#"{"cmd":"cargo test"}"#.to_string(),
             created_at_ms,
+            questions: Vec::new(),
         }
     }
 
