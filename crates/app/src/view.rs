@@ -121,6 +121,15 @@ fn composer_placeholder(draft_mode: bool, eligibility: &ComposerEligibility) -> 
     }
 }
 
+fn should_reset_chat_after_reload(
+    prev_selected_id: Option<&str>,
+    current_selected_id: Option<&str>,
+    prev_chat_rows: &[ChatRow],
+    next_chat_rows: &[ChatRow],
+) -> bool {
+    prev_selected_id != current_selected_id || prev_chat_rows != next_chat_rows
+}
+
 fn truncate_chars(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -560,6 +569,7 @@ impl AgentDeskView {
         }
 
         let mut chat_was_reset = false;
+        let prev_selected_id = self.state.selected_session_id.clone();
 
         if effect.reload_workspace {
             let prev_reload_msgs = effect
@@ -628,6 +638,20 @@ impl AgentDeskView {
             chat_was_reset = true;
         }
 
+        if effect.reload_workspace && !chat_was_reset && !effect.chat_tail_updated {
+            let next_rows = self.state.build_chat_rows();
+            if should_reset_chat_after_reload(
+                prev_selected_id.as_deref(),
+                self.state.selected_session_id.as_deref(),
+                &self.chat_rows,
+                &next_rows,
+            ) {
+                self.chat_rows = next_rows;
+                self.chat_list.reset(self.chat_rows.len());
+                chat_was_reset = true;
+            }
+        }
+
         if effect.chat_tail_updated && !chat_was_reset {
             if matches!(self.chat_rows.last(), Some(ChatRow::StreamingTurn)) {
                 let last = self.chat_rows.len().saturating_sub(1);
@@ -649,6 +673,16 @@ impl AgentDeskView {
     }
 
     fn handle_begin_new_session_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .state
+            .new_session_draft
+            .as_ref()
+            .is_some_and(|draft| draft.submitting)
+        {
+            let focus_handle = self.composer.read(cx).focus_handle().clone();
+            window.focus(&focus_handle);
+            return;
+        }
         match self.state.begin_new_session_draft() {
             Ok(()) => {
                 self.state.load_error = None;
@@ -1914,29 +1948,37 @@ impl AgentDeskView {
             .child(div().w_full().flex().child(assistant_bubble))
     }
 
-    fn render_pending_permissions(&self, now_ms: i64, cx: &mut Context<Self>) -> Option<Div> {
+    fn render_pending_permissions(
+        &self,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
         let perms = self.state.pending_permissions_for_active();
         if perms.is_empty() {
             return None;
         }
 
-        let mut panel = div()
-            .w_full()
-            .flex_shrink_0()
-            .px(px(16.0))
-            .pt(px(10.0))
-            .pb(px(6.0))
-            .border_t_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x0b0b0e))
-            .flex()
-            .flex_col()
-            .gap(px(8.0));
-
+        let mut cards = div().w_full().flex().flex_col().gap(px(8.0));
         for perm in perms {
-            panel = panel.child(self.render_permission_card(perm, now_ms, cx));
+            cards = cards.child(self.render_permission_card(perm, now_ms, cx));
         }
-        Some(panel)
+
+        Some(
+            div()
+                .id("pending-perms-scroll")
+                .w_full()
+                .flex_shrink_0()
+                .max_h(px(280.0))
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .px(px(16.0))
+                .pt(px(10.0))
+                .pb(px(6.0))
+                .border_t_1()
+                .border_color(rgb(0x27272a))
+                .bg(rgb(0x0b0b0e))
+                .child(cards),
+        )
     }
 
     fn render_permission_card(
@@ -2050,8 +2092,12 @@ impl AgentDeskView {
             if expanded {
                 card = card.child(
                     div()
+                        .id(SharedString::from(format!("perm-args-scroll-{perm_id}")))
                         .w_full()
                         .min_w(px(0.0))
+                        .max_h(px(160.0))
+                        .overflow_y_scroll()
+                        .overflow_x_hidden()
                         .p(px(8.0))
                         .rounded(px(6.0))
                         .border_1()
@@ -2797,5 +2843,43 @@ mod tests {
             submitting: true,
         };
         assert_eq!(new_session_header_subtitle(&empty), "Antigravity");
+    }
+
+    #[test]
+    fn should_reset_chat_after_reload_detects_selection_and_row_changes() {
+        let rows_a = vec![
+            ChatRow::Message { message_index: 0 },
+            ChatRow::Message { message_index: 1 },
+        ];
+        let rows_b = vec![
+            ChatRow::Message { message_index: 0 },
+            ChatRow::Message { message_index: 1 },
+            ChatRow::Message { message_index: 2 },
+        ];
+
+        assert!(!should_reset_chat_after_reload(
+            Some("s-b"),
+            Some("s-b"),
+            &rows_a,
+            &rows_a
+        ));
+        assert!(should_reset_chat_after_reload(
+            Some("s-b"),
+            Some("s-c"),
+            &rows_a,
+            &rows_a
+        ));
+        assert!(should_reset_chat_after_reload(
+            Some("s-b"),
+            None,
+            &rows_a,
+            &[]
+        ));
+        assert!(should_reset_chat_after_reload(
+            Some("s-b"),
+            Some("s-b"),
+            &rows_a,
+            &rows_b
+        ));
     }
 }
