@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::acp::client::{
@@ -59,7 +60,13 @@ impl AcpConfig {
 }
 
 /// Asynchronous events emitted by [`AcpManager`] for UI and state synchronization.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    content = "data",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum AcpEvent {
     SessionCreated {
         session_id: String,
@@ -136,13 +143,21 @@ struct ManagerState {
 
 struct ManagerInner {
     cfg: AcpConfig,
-    event_tx: mpsc::Sender<AcpEvent>,
+    // Strict leaf lock: never acquire `state` or `init_mu` and never invoke callbacks while held.
+    subscribers: Mutex<Vec<mpsc::Sender<AcpEvent>>>,
     // Serializes subprocess spawning and `initialize` so concurrent turns share one `agy acp` child.
-    // Lock ordering: always acquire `init_mu` before `state`; never lock `init_mu` while holding `state`.
+    // Lock ordering: always acquire `init_mu` -> `state` -> `subscribers`.
     init_mu: Mutex<()>,
     shutting_down: AtomicBool,
     next_seq: AtomicU64,
     state: Mutex<ManagerState>,
+}
+
+impl ManagerInner {
+    fn emit_event(&self, event: AcpEvent) {
+        let mut subs = lock_unpoisoned(&self.subscribers);
+        subs.retain(|tx| tx.send(event.clone()).is_ok());
+    }
 }
 
 /// Lifecycle, session dispatch, and permission coordinator for a lazy `agy acp` subprocess.
@@ -169,13 +184,25 @@ impl AcpManager {
         let (event_tx, event_rx) = mpsc::channel();
         let inner = Arc::new(ManagerInner {
             cfg,
-            event_tx,
+            subscribers: Mutex::new(vec![event_tx]),
             init_mu: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
             next_seq: AtomicU64::new(1),
             state: Mutex::new(ManagerState::default()),
         });
         (Self { inner }, event_rx)
+    }
+
+    /// Subscribes an additional receiver to the [`AcpEvent`] stream.
+    ///
+    /// Returns an immediately closed receiver if the manager has already shut down.
+    pub fn subscribe(&self) -> mpsc::Receiver<AcpEvent> {
+        let mut subs = lock_unpoisoned(&self.inner.subscribers);
+        let (tx, rx) = mpsc::channel();
+        if !self.inner.shutting_down.load(Ordering::Acquire) {
+            subs.push(tx);
+        }
+        rx
     }
 
     /// Validates `workspace_path` and `prompt` synchronously, then spawns a worker thread
@@ -295,7 +322,7 @@ impl AcpManager {
             },
         );
         // Emit TurnStarted before spawning the worker so it always precedes TurnCompleted.
-        let _ = self.inner.event_tx.send(AcpEvent::TurnStarted {
+        self.inner.emit_event(AcpEvent::TurnStarted {
             session_id: sid.clone(),
             prompt: prompt.clone(),
         });
@@ -316,7 +343,7 @@ impl AcpManager {
         if let Err(err) = spawn_res {
             state.active_turns.remove(&sid);
             drop(state);
-            let _ = self.inner.event_tx.send(AcpEvent::TurnCompleted {
+            self.inner.emit_event(AcpEvent::TurnCompleted {
                 session_id: sid,
                 cancelled: false,
                 error: Some(err.to_string()),
@@ -389,7 +416,7 @@ impl AcpManager {
         };
 
         let write_res = perm.proc.respond_result(perm.req_id, payload);
-        let _ = self.inner.event_tx.send(AcpEvent::PermissionResolved {
+        self.inner.emit_event(AcpEvent::PermissionResolved {
             perm_id: pid.to_string(),
             session_id: perm.session_id,
         });
@@ -438,6 +465,8 @@ impl AcpManager {
                 let _ = handle.join();
             }
         }
+
+        lock_unpoisoned(&self.inner.subscribers).clear();
     }
 }
 
@@ -484,7 +513,7 @@ fn run_start_session_worker(
                 state.startup_cancels.remove(&startup_id);
             }
             if !inner.shutting_down.load(Ordering::Acquire) {
-                let _ = inner.event_tx.send(AcpEvent::SessionCreateFailed {
+                inner.emit_event(AcpEvent::SessionCreateFailed {
                     workspace_path,
                     prompt,
                     error: err.to_string(),
@@ -495,7 +524,7 @@ fn run_start_session_worker(
     };
 
     let project_name = project_name_from_workspace(&workspace_path);
-    let _ = inner.event_tx.send(AcpEvent::SessionCreated {
+    inner.emit_event(AcpEvent::SessionCreated {
         session_id: session_id.clone(),
         workspace_path,
         project_name,
@@ -706,7 +735,7 @@ fn emit_models_discovered(
     if parsed.models.is_empty() && parsed.current_model_id.is_none() {
         return;
     }
-    let _ = inner.event_tx.send(AcpEvent::ModelsDiscovered {
+    inner.emit_event(AcpEvent::ModelsDiscovered {
         session_id,
         models: parsed.models,
         current_model_id: parsed.current_model_id,
@@ -809,7 +838,7 @@ fn finish_turn(
     };
 
     cancel_and_emit_permissions(inner, remaining_perms);
-    let _ = inner.event_tx.send(AcpEvent::TurnCompleted {
+    inner.emit_event(AcpEvent::TurnCompleted {
         session_id: session_id.to_string(),
         cancelled,
         error,
@@ -1057,16 +1086,14 @@ fn handle_server_request(
             );
             // Emit while still holding `state` so PermissionRequested always precedes
             // any subsequent PermissionResolved / TurnCompleted for this request.
-            let _ = inner
-                .event_tx
-                .send(AcpEvent::PermissionRequested(PendingPermissionInfo {
-                    id: perm_id,
-                    session_id: parsed.session_id,
-                    tool_name: parsed.tool_name,
-                    summary: parsed.summary,
-                    args_json: parsed.args_json,
-                    created_at_ms,
-                }));
+            inner.emit_event(AcpEvent::PermissionRequested(PendingPermissionInfo {
+                id: perm_id,
+                session_id: parsed.session_id,
+                tool_name: parsed.tool_name,
+                summary: parsed.summary,
+                args_json: parsed.args_json,
+                created_at_ms,
+            }));
             false
         }
     };
@@ -1081,7 +1108,7 @@ fn handle_server_notification(inner: &Arc<ManagerInner>, method: &str, params: &
         return;
     }
     if let Some(parsed) = parse_session_update(params) {
-        let _ = inner.event_tx.send(AcpEvent::Update {
+        inner.emit_event(AcpEvent::Update {
             session_id: parsed.session_id,
             kind: parsed.kind,
             text: parsed.text,
@@ -1108,12 +1135,12 @@ fn handle_process_exit(inner: &Arc<ManagerInner>, proc_seq: u64, reason: String)
     };
 
     for (perm_id, perm) in orphaned_perms {
-        let _ = inner.event_tx.send(AcpEvent::PermissionResolved {
+        inner.emit_event(AcpEvent::PermissionResolved {
             perm_id,
             session_id: perm.session_id,
         });
     }
-    let _ = inner.event_tx.send(AcpEvent::ProcessExited { reason });
+    inner.emit_event(AcpEvent::ProcessExited { reason });
 }
 
 fn drain_session_permissions(
@@ -1152,7 +1179,7 @@ fn cancel_and_emit_permissions(inner: &Arc<ManagerInner>, perms: Vec<(String, Pe
                 .proc
                 .respond_result(perm.req_id, build_permission_cancelled_result());
         }
-        let _ = inner.event_tx.send(AcpEvent::PermissionResolved {
+        inner.emit_event(AcpEvent::PermissionResolved {
             perm_id,
             session_id: perm.session_id,
         });
@@ -3340,5 +3367,314 @@ mod tests {
 
         manager.shutdown();
         starter.join_servers();
+    }
+
+    #[test]
+    fn subscribe_fans_out_events_to_multiple_receivers_and_prunes_dropped_ones() {
+        let starter = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_proc_idx, mut reader, mut writer| {
+                while let Some(req) = read_json_line(&mut reader) {
+                    let method = req["method"].as_str().unwrap_or("");
+                    match method {
+                        "initialize" => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": { "protocolVersion": 1 }
+                            }),
+                        ),
+                        "session/new" => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": { "sessionId": "sess-fanout" }
+                            }),
+                        ),
+                        "session/prompt" => {
+                            write_json_line(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "sess-fanout",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": "hello fanout" }
+                                        }
+                                    }
+                                }),
+                            );
+                            write_json_line(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req["id"],
+                                    "result": { "stopReason": "end_turn" }
+                                }),
+                            );
+                        }
+                        other => panic!("unexpected RPC method: {other}"),
+                    }
+                }
+            }))
+        });
+
+        let (manager, primary_rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        let sub1 = manager.subscribe();
+        let sub2 = manager.subscribe();
+        drop(sub2);
+
+        manager
+            .start_session("/ws/demo".to_string(), "ping all".to_string())
+            .expect("start_session should succeed");
+
+        let primary_events = recv_until(&primary_rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        let sub1_events = recv_until(&sub1, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+
+        let expected = vec![
+            AcpEvent::SessionCreated {
+                session_id: "sess-fanout".to_string(),
+                workspace_path: "/ws/demo".to_string(),
+                project_name: "demo".to_string(),
+                prompt: "ping all".to_string(),
+            },
+            AcpEvent::Update {
+                session_id: "sess-fanout".to_string(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "hello fanout".to_string(),
+            },
+            AcpEvent::TurnCompleted {
+                session_id: "sess-fanout".to_string(),
+                cancelled: false,
+                error: None,
+            },
+        ];
+        assert_eq!(primary_events, expected);
+        assert_eq!(sub1_events, expected);
+        assert_eq!(
+            lock_unpoisoned(&manager.inner.subscribers).len(),
+            2,
+            "dropped subscriber should be pruned during emit"
+        );
+
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn shutdown_closes_all_subscribers_and_post_shutdown_subscribe_is_closed() {
+        let starter = ScriptedAcpStarter::new(|_| Ok(Box::new(|_, _, _| {})));
+        let (manager, primary_rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter,
+        });
+
+        let sub1 = manager.subscribe();
+        let sub2 = manager.subscribe();
+
+        manager.shutdown();
+
+        assert!(primary_rx.recv().is_err());
+        assert!(sub1.recv().is_err());
+        assert!(sub2.recv().is_err());
+
+        let post_shutdown_rx = manager.subscribe();
+        assert!(post_shutdown_rx.recv().is_err());
+    }
+
+    #[test]
+    fn acp_event_and_core_dtos_serialize_with_camel_case() {
+        let app_json =
+            serde_json::to_value(crate::AppInfo::default()).expect("AppInfo should serialize");
+        assert_eq!(
+            app_json,
+            json!({
+                "name": "Agent Desk",
+                "version": env!("CARGO_PKG_VERSION"),
+                "defaultDataDirName": ".agent-manager",
+            })
+        );
+
+        let skill_json = serde_json::to_value(crate::skills::SkillInfo {
+            name: "brainstorming".to_string(),
+            description: "Design before coding".to_string(),
+            source: "superpowers".to_string(),
+            path: "/home/.gemini/skills/brainstorming/SKILL.md".to_string(),
+            workspace_path: "/ws/repo".to_string(),
+        })
+        .expect("SkillInfo should serialize");
+        assert_eq!(
+            skill_json,
+            json!({
+                "name": "brainstorming",
+                "description": "Design before coding",
+                "source": "superpowers",
+                "path": "/home/.gemini/skills/brainstorming/SKILL.md",
+                "workspacePath": "/ws/repo",
+            })
+        );
+
+        let model_json = serde_json::to_value(AgentModelInfo {
+            id: "claude-sonnet".to_string(),
+            name: "Claude Sonnet".to_string(),
+            is_default: true,
+        })
+        .expect("AgentModelInfo should serialize");
+        assert_eq!(
+            model_json,
+            json!({
+                "id": "claude-sonnet",
+                "name": "Claude Sonnet",
+                "isDefault": true,
+            })
+        );
+
+        let perm = PendingPermissionInfo {
+            id: "perm-1".to_string(),
+            session_id: "sess-1".to_string(),
+            tool_name: "run_command".to_string(),
+            summary: "cargo test".to_string(),
+            args_json: r#"{"cmd":"cargo test"}"#.to_string(),
+            created_at_ms: 1_700_000_000_123,
+        };
+        let perm_json =
+            serde_json::to_value(&perm).expect("PendingPermissionInfo should serialize");
+        assert_eq!(
+            perm_json,
+            json!({
+                "id": "perm-1",
+                "sessionId": "sess-1",
+                "toolName": "run_command",
+                "summary": "cargo test",
+                "argsJson": r#"{"cmd":"cargo test"}"#,
+                "createdAt": 1_700_000_000_123_i64,
+            })
+        );
+
+        let perm_event_json = serde_json::to_value(AcpEvent::PermissionRequested(perm))
+            .expect("PermissionRequested should serialize");
+        assert_eq!(
+            perm_event_json,
+            json!({
+                "kind": "permissionRequested",
+                "data": {
+                    "id": "perm-1",
+                    "sessionId": "sess-1",
+                    "toolName": "run_command",
+                    "summary": "cargo test",
+                    "argsJson": r#"{"cmd":"cargo test"}"#,
+                    "createdAt": 1_700_000_000_123_i64,
+                }
+            })
+        );
+
+        let turn_started_json = serde_json::to_value(AcpEvent::TurnStarted {
+            session_id: "sess-1".to_string(),
+            prompt: "hello".to_string(),
+        })
+        .expect("TurnStarted should serialize");
+        assert_eq!(
+            turn_started_json,
+            json!({
+                "kind": "turnStarted",
+                "data": {
+                    "sessionId": "sess-1",
+                    "prompt": "hello",
+                }
+            })
+        );
+
+        let update_json = serde_json::to_value(AcpEvent::Update {
+            session_id: "sess-1".to_string(),
+            kind: AcpUpdateKind::AgentThoughtChunk,
+            text: "thinking".to_string(),
+        })
+        .expect("Update should serialize");
+        assert_eq!(
+            update_json,
+            json!({
+                "kind": "update",
+                "data": {
+                    "sessionId": "sess-1",
+                    "kind": "agentThoughtChunk",
+                    "text": "thinking",
+                }
+            })
+        );
+
+        let models_json = serde_json::to_value(AcpEvent::ModelsDiscovered {
+            session_id: Some("sess-1".to_string()),
+            models: vec![AgentModelInfo {
+                id: "m-1".to_string(),
+                name: "Model 1".to_string(),
+                is_default: false,
+            }],
+            current_model_id: Some("m-1".to_string()),
+        })
+        .expect("ModelsDiscovered should serialize");
+        assert_eq!(
+            models_json,
+            json!({
+                "kind": "modelsDiscovered",
+                "data": {
+                    "sessionId": "sess-1",
+                    "models": [{
+                        "id": "m-1",
+                        "name": "Model 1",
+                        "isDefault": false,
+                    }],
+                    "currentModelId": "m-1",
+                }
+            })
+        );
+
+        let resolved_json = serde_json::to_value(AcpEvent::PermissionResolved {
+            perm_id: "perm-1".to_string(),
+            session_id: "sess-1".to_string(),
+        })
+        .expect("PermissionResolved should serialize");
+        assert_eq!(
+            resolved_json,
+            json!({
+                "kind": "permissionResolved",
+                "data": {
+                    "permId": "perm-1",
+                    "sessionId": "sess-1",
+                }
+            })
+        );
+
+        let completed_json = serde_json::to_value(AcpEvent::TurnCompleted {
+            session_id: "sess-1".to_string(),
+            cancelled: true,
+            error: Some("stopped".to_string()),
+        })
+        .expect("TurnCompleted should serialize");
+        assert_eq!(
+            completed_json,
+            json!({
+                "kind": "turnCompleted",
+                "data": {
+                    "sessionId": "sess-1",
+                    "cancelled": true,
+                    "error": "stopped",
+                }
+            })
+        );
     }
 }

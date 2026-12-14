@@ -9,8 +9,11 @@ pub mod workspace;
 
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
+
 /// Basic application identity and storage path metadata shared across crates.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppInfo {
     pub name: &'static str,
     pub version: &'static str,

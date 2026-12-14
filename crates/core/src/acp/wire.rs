@@ -165,7 +165,8 @@ pub fn parse_rpc_line(line: &str) -> Result<RpcIncoming, String> {
 }
 
 /// Classification of an ACP `session/update` notification payload.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum AcpUpdateKind {
     AgentMessageChunk,
     AgentThoughtChunk,
@@ -205,18 +206,21 @@ pub struct ParsedPermissionRequest {
 }
 
 /// Public permission metadata tracked by `AcpManager` and displayed in the UI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PendingPermissionInfo {
     pub id: String,
     pub session_id: String,
     pub tool_name: String,
     pub summary: String,
     pub args_json: String,
+    #[serde(rename = "createdAt")]
     pub created_at_ms: i64,
 }
 
 /// Model metadata advertised by an ACP server in `session/new` or `session/load`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentModelInfo {
     pub id: String,
     pub name: String,

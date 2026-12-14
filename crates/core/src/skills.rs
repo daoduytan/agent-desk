@@ -2,11 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::Serialize;
+
 /// Maximum number of Unicode scalar characters retained in a parsed skill description.
 const MAX_SKILL_DESCRIPTION_CHARS: usize = 95;
 
 /// Metadata for an installed skill or built-in slash command discovered on disk.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SkillInfo {
     pub name: String,
     pub description: String,
@@ -654,5 +657,27 @@ mod tests {
         assert_eq!(globals_only.len(), 2);
         assert_eq!(globals_only[0].name, "Alpha");
         assert_eq!(globals_only[1].name, "zeta");
+    }
+
+    #[test]
+    fn skill_info_serializes_with_camel_case() {
+        let info = SkillInfo {
+            name: "tdd".to_string(),
+            description: "Write tests first".to_string(),
+            source: "global".to_string(),
+            path: "/home/.agents/skills/tdd/SKILL.md".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+        };
+        let value = serde_json::to_value(&info).expect("SkillInfo should serialize");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "name": "tdd",
+                "description": "Write tests first",
+                "source": "global",
+                "path": "/home/.agents/skills/tdd/SKILL.md",
+                "workspacePath": "/ws/demo",
+            })
+        );
     }
 }
