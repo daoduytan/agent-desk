@@ -268,6 +268,7 @@ export type WsServerMessage =
       defaultModelId: string | null;
       sessionErrors: Record<string, string>;
       keepAwake?: boolean;
+      remoteIntercept: boolean;
     }
   | {
       type: "acpEvent";
@@ -276,6 +277,10 @@ export type WsServerMessage =
   | {
       type: "keepAwakeChanged";
       keepAwake: boolean;
+    }
+  | {
+      type: "remoteInterceptChanged";
+      remoteIntercept: boolean;
     }
   | {
       type: "resync";
@@ -298,6 +303,8 @@ export interface StateResponse {
   sessionErrors: Record<string, string>;
   warnings: string[];
   keepAwake: boolean;
+  remoteIntercept: boolean;
+  pushSupported: boolean;
   accessUrls: AccessEndpoint[];
 }
 
@@ -314,6 +321,30 @@ export interface MessagesResponse {
 
 export interface KeepAwakeResponse {
   keepAwake: boolean;
+}
+
+export interface RemoteInterceptResponse {
+  remoteIntercept: boolean;
+}
+
+export interface VapidPublicKeyResponse {
+  publicKey: string;
+}
+
+export interface PushSubscriptionPayload {
+  endpoint: string;
+  keys: {
+    p256dh: string;
+    auth: string;
+  };
+  userAgent?: string;
+  createdAt?: string;
+}
+
+export interface PushTestResponse {
+  ok: boolean;
+  sent: number;
+  error?: string;
 }
 
 export interface AcceptedResponse {

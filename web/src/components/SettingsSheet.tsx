@@ -11,11 +11,45 @@ interface SettingsSheetProps {
   appInfo: AppInfo;
   wsStatus: WsConnectionStatus;
   keepAwake: boolean;
+  remoteIntercept: boolean;
+  pushSupported: boolean;
+  pushSubscribed: boolean;
+  pushBusy: boolean;
+  pushMessage: string | null;
   accessUrls: AccessEndpoint[];
   authRequired: boolean;
   onKeepAwakeUpdated: (enabled: boolean) => void;
+  onToggleRemoteIntercept: () => Promise<void>;
+  onTogglePush: () => Promise<void>;
+  onSendTestPush: () => Promise<void>;
   onLogout: () => Promise<void>;
   onClose: () => void;
+}
+
+function detectIosDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return (
+    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+}
+
+function detectStandalonePwa(): boolean {
+  if (typeof window === "undefined") return false;
+  const nav = navigator as Navigator & { standalone?: boolean };
+  return (
+    Boolean(nav.standalone) ||
+    Boolean(window.matchMedia?.("(display-mode: standalone)").matches)
+  );
+}
+
+function detectBrowserPushCapability(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    "serviceWorker" in navigator &&
+    "PushManager" in window &&
+    "Notification" in window
+  );
 }
 
 function wsStatusLabel(status: WsConnectionStatus): string {
@@ -61,18 +95,34 @@ export function SettingsSheet({
   appInfo,
   wsStatus,
   keepAwake,
+  remoteIntercept,
+  pushSupported,
+  pushSubscribed,
+  pushBusy,
+  pushMessage,
   accessUrls,
   authRequired,
   onKeepAwakeUpdated,
+  onToggleRemoteIntercept,
+  onTogglePush,
+  onSendTestPush,
   onLogout,
   onClose,
 }: SettingsSheetProps) {
   const [toggling, setToggling] = useState(false);
+  const [togglingIntercept, setTogglingIntercept] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
 
   if (!open) return null;
+
+  const isIos = detectIosDevice();
+  const isStandalone = detectStandalonePwa();
+  const browserPushCapable = detectBrowserPushCapability();
+  const isSecureContext =
+    typeof window !== "undefined" && window.isSecureContext;
+  const needsIosInstall = isIos && (!isStandalone || !browserPushCapable);
 
   const handleToggleKeepAwake = async () => {
     if (toggling) return;
@@ -87,6 +137,23 @@ export function SettingsSheet({
       );
     } finally {
       setToggling(false);
+    }
+  };
+
+  const handleToggleRemoteIntercept = async () => {
+    if (togglingIntercept) return;
+    setTogglingIntercept(true);
+    setError(null);
+    try {
+      await onToggleRemoteIntercept();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Không thể thay đổi Chặn duyệt từ xa."
+      );
+    } finally {
+      setTogglingIntercept(false);
     }
   };
 
@@ -160,6 +227,96 @@ export function SettingsSheet({
             >
               <span className="toggle-knob" />
             </button>
+          </div>
+
+          <div className="setting-card">
+            <div className="option-main">
+              <span className="option-name">
+                Chặn duyệt từ xa (Remote Intercept)
+              </span>
+              <span className="option-desc">
+                Chuyển lệnh cần duyệt từ Antigravity IDE sang điện thoại.
+              </span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={remoteIntercept}
+              aria-label="Bật tắt Chặn duyệt từ xa"
+              className={`toggle-switch ${remoteIntercept ? "toggle-switch--on" : ""}`}
+              disabled={togglingIntercept}
+              onClick={() => void handleToggleRemoteIntercept()}
+            >
+              <span className="toggle-knob" />
+            </button>
+          </div>
+
+          <div className="setting-card setting-card--stack">
+            <div className="setting-card-head">
+              <div className="option-main">
+                <span className="option-name">Thông báo đẩy (Web Push)</span>
+                <span className="option-desc">
+                  Nhận thông báo khi agent chờ duyệt lệnh, hoàn tất hoặc gặp lỗi
+                  ngay cả khi tắt màn hình.
+                </span>
+              </div>
+              <span
+                className={`status-pill ${
+                  pushSubscribed ? "status-pill--running" : "status-pill--idle"
+                }`}
+              >
+                <span className="status-dot" />
+                {pushSubscribed ? "Đang bật" : "Đang tắt"}
+              </span>
+            </div>
+
+            {!pushSupported ? (
+              <p className="setting-hint">
+                Máy chủ hiện chưa kích hoạt dịch vụ thông báo đẩy.
+              </p>
+            ) : needsIosInstall ? (
+              <p className="setting-hint setting-hint--warn">
+                Trên iPhone/iPad: chọn Chia sẻ → Thêm vào Màn hình chính để bật
+                thông báo đẩy.
+              </p>
+            ) : !browserPushCapable ? (
+              <p className="setting-hint setting-hint--warn">
+                {!isSecureContext
+                  ? "Trình duyệt cần kết nối HTTPS (hoặc localhost) để bật thông báo đẩy."
+                  : "Trình duyệt hiện tại không hỗ trợ Web Push API."}
+              </p>
+            ) : (
+              <div className="setting-actions">
+                <button
+                  type="button"
+                  className={`btn btn--sm ${pushSubscribed ? "" : "btn--primary"}`}
+                  disabled={pushBusy}
+                  onClick={() => void onTogglePush()}
+                >
+                  {pushBusy
+                    ? "Đang xử lý..."
+                    : pushSubscribed
+                      ? "Tắt thông báo đẩy"
+                      : "Bật thông báo đẩy"}
+                </button>
+                {pushSubscribed && (
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    disabled={pushBusy}
+                    onClick={() => void onSendTestPush()}
+                  >
+                    Gửi thử thông báo
+                  </button>
+                )}
+              </div>
+            )}
+
+            {pushMessage && (
+              <p className="setting-feedback" role="status">
+                {pushMessage}
+              </p>
+            )}
           </div>
 
           <div className="field-group">
