@@ -124,6 +124,32 @@ impl ComposerState {
         Some(prompt)
     }
 
+    /// Resolves the prompt text to submit on `Enter` given `allow_empty_submit` and `clear_on_submit`.
+    pub fn resolve_submit_prompt(
+        &mut self,
+        allow_empty_submit: bool,
+        clear_on_submit: bool,
+    ) -> Option<String> {
+        if clear_on_submit {
+            if allow_empty_submit {
+                let prompt = self.content.trim().to_owned();
+                self.content.clear();
+                self.selected_range = 0..0;
+                self.marked_range = None;
+                Some(prompt)
+            } else {
+                self.take_trimmed_prompt()
+            }
+        } else {
+            let prompt = self.content.trim().to_owned();
+            if allow_empty_submit || !prompt.is_empty() {
+                Some(prompt)
+            } else {
+                None
+            }
+        }
+    }
+
     pub fn offset_from_utf16(&self, utf16_offset: usize) -> usize {
         str_offset_from_utf16(&self.content, utf16_offset)
     }
@@ -387,6 +413,8 @@ pub struct ComposerView {
     state: ComposerState,
     placeholder: SharedString,
     disabled: bool,
+    allow_empty_submit: bool,
+    clear_on_submit: bool,
     focus_handle: FocusHandle,
     on_submit: SubmitCallback,
     last_lines: Vec<LayoutLine>,
@@ -404,12 +432,22 @@ impl ComposerView {
             state: ComposerState::new(),
             placeholder: placeholder.into(),
             disabled: false,
+            allow_empty_submit: false,
+            clear_on_submit: true,
             focus_handle: cx.focus_handle(),
             on_submit: Rc::new(on_submit),
             last_lines: Vec::new(),
             last_bounds: None,
             last_line_height: None,
         }
+    }
+
+    pub fn set_allow_empty_submit(&mut self, allow: bool) {
+        self.allow_empty_submit = allow;
+    }
+
+    pub fn set_clear_on_submit(&mut self, clear: bool) {
+        self.clear_on_submit = clear;
     }
 
     pub fn set_disabled(
@@ -521,7 +559,19 @@ impl ComposerView {
                 cx.stop_propagation();
             }
             "enter" if no_cmd_ctrl_alt && not_composing => {
-                if let Some(prompt) = self.take_trimmed_prompt(cx) {
+                let maybe_prompt = if self.clear_on_submit && !self.allow_empty_submit {
+                    self.take_trimmed_prompt(cx)
+                } else {
+                    let had_content = !self.state.is_empty();
+                    let prompt = self
+                        .state
+                        .resolve_submit_prompt(self.allow_empty_submit, self.clear_on_submit);
+                    if self.clear_on_submit && had_content {
+                        cx.notify();
+                    }
+                    prompt
+                };
+                if let Some(prompt) = maybe_prompt {
                     let on_submit = self.on_submit.clone();
                     window.defer(cx, move |window, cx| {
                         on_submit(prompt, window, cx);
@@ -1348,5 +1398,61 @@ mod tests {
         assert_eq!(state.marked_range(), None);
         let shifted = marked_cursor + prefix.len();
         assert_eq!(state.selected_range(), shifted..shifted);
+    }
+
+    #[test]
+    fn resolve_submit_prompt_respects_allow_empty_and_clear_on_submit() {
+        // Default composer behavior: (allow_empty_submit=false, clear_on_submit=true)
+        let mut state = ComposerState::new();
+        state.set_text("   \n\t ");
+        assert_eq!(state.resolve_submit_prompt(false, true), None);
+        assert_eq!(state.content(), "   \n\t ");
+
+        state.set_text("  Xin chào  ");
+        assert_eq!(
+            state.resolve_submit_prompt(false, true),
+            Some("Xin chào".to_string())
+        );
+        assert!(state.is_empty());
+
+        // Wizard behavior: (allow_empty_submit=true, clear_on_submit=false)
+        state.set_text("");
+        assert_eq!(
+            state.resolve_submit_prompt(true, false),
+            Some(String::new())
+        );
+        assert!(state.is_empty());
+
+        state.set_text("  ");
+        assert_eq!(
+            state.resolve_submit_prompt(true, false),
+            Some(String::new())
+        );
+        assert_eq!(state.content(), "  ");
+
+        state.set_text("  Trả lời tiếng Việt  ");
+        assert_eq!(
+            state.resolve_submit_prompt(true, false),
+            Some("Trả lời tiếng Việt".to_string())
+        );
+        // Content must NOT be wiped so cx.observe never races ahead of on_submit.
+        assert_eq!(state.content(), "  Trả lời tiếng Việt  ");
+
+        // (allow_empty_submit=true, clear_on_submit=true) accepts empty and clears text.
+        assert_eq!(
+            state.resolve_submit_prompt(true, true),
+            Some("Trả lời tiếng Việt".to_string())
+        );
+        assert!(state.is_empty());
+
+        // (allow_empty_submit=false, clear_on_submit=false) rejects empty, keeps text when non-empty.
+        state.set_text("   ");
+        assert_eq!(state.resolve_submit_prompt(false, false), None);
+        state.set_text("  giữ lại  ");
+        assert_eq!(
+            state.resolve_submit_prompt(false, false),
+            Some("giữ lại".to_string())
+        );
+        assert_eq!(state.content(), "  giữ lại  ");
     }
 }

@@ -241,17 +241,24 @@ fn run_gui_app() {
         let app_info = AppInfo::default();
         let home_dir = resolve_home_dir();
         let paths = WorkspacePaths::from_home(&home_dir);
-        let (acp_manager, acp_rx) =
-            AcpManager::new(AcpConfig::default_antigravity(Some(&home_dir)));
+        let settings_store = SettingsStore::open(default_state_db_path(&home_dir))
+            .ok()
+            .map(Arc::new);
+        let initial_auto_approve = settings_store
+            .as_deref()
+            .and_then(|store| store.get_auto_approve_config().ok())
+            .unwrap_or_default();
+        let auto_approve = Arc::new(AutoApproveManager::new(initial_auto_approve));
+        let (acp_manager, acp_rx) = AcpManager::with_auto_approve(
+            AcpConfig::default_antigravity(Some(&home_dir)),
+            Some(Arc::clone(&auto_approve)),
+        );
         let acp_manager = Arc::new(acp_manager);
 
         let mut server_config = ServerConfig::from_env();
         if server_config.home_dir.is_none() {
             server_config.home_dir = Some(home_dir.clone());
         }
-        let settings_store = SettingsStore::open(default_state_db_path(&home_dir))
-            .ok()
-            .map(Arc::new);
         let keep_awake = Arc::new(KeepAwakeManager::new_default());
         if settings_store
             .as_deref()
@@ -260,11 +267,6 @@ fn run_gui_app() {
         {
             let _ = keep_awake.set_enabled(true);
         }
-        let auto_approve_cfg = settings_store
-            .as_deref()
-            .and_then(|store| store.get_auto_approve_config().ok())
-            .unwrap_or_default();
-        let auto_approve = Arc::new(AutoApproveManager::new(auto_approve_cfg));
         let (server_handle, server_status) = match start_embedded_server(
             server_config,
             paths.clone(),
@@ -272,7 +274,7 @@ fn run_gui_app() {
             app_info.clone(),
             Arc::clone(&keep_awake),
             settings_store.clone(),
-            auto_approve,
+            Arc::clone(&auto_approve),
         ) {
             Ok(handle) => {
                 let status = handle.status();
@@ -317,6 +319,7 @@ fn run_gui_app() {
                         server_status,
                         Arc::clone(&keep_awake),
                         settings_store,
+                        Arc::clone(&auto_approve),
                         window,
                         cx,
                     )

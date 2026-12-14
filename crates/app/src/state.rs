@@ -4,12 +4,17 @@ use std::ops::Range;
 use std::path::Path;
 
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
+use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveScope};
 use agent_desk_core::gitdiff::{DiffFileSummary, SessionDiffSummary, SessionFileDiff};
 use agent_desk_core::models::{
     AgentType, ChatMessage, Session, SessionLabel, SessionLifecycleState, SessionStatus,
     WorkspaceSnapshot,
 };
+use agent_desk_core::questions::{
+    AskQuestionAnswer, AskQuestionItem, format_ask_question_answers_summary,
+};
 use agent_desk_core::skills::{SkillInfo, skills_for_workspace};
+use agent_desk_server::HOOK_PERM_ID_PREFIX;
 
 /// Default number of most recent messages displayed per session before pagination.
 pub const DEFAULT_VISIBLE_MESSAGES: usize = 30;
@@ -176,6 +181,14 @@ pub struct AcpUiEffect {
     pub dispatch_next_queued: Option<(String, QueuedPrompt)>,
 }
 
+/// Draft selections and custom text tracked per `ask_question` permission card.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuestionWizardDraft {
+    pub step_index: usize,
+    pub selected_options: HashMap<usize, Vec<String>>,
+    pub custom_texts: HashMap<usize, String>,
+}
+
 /// Pure, GPU-free UI state for the 3-column desktop workspace.
 #[derive(Debug, Clone)]
 pub struct WorkspaceState {
@@ -194,6 +207,8 @@ pub struct WorkspaceState {
     pub show_all_thinking: bool,
     pub streaming_turns: HashMap<String, StreamingTurn>,
     pub pending_permissions: HashMap<String, PendingPermissionInfo>,
+    pub question_drafts: HashMap<String, QuestionWizardDraft>,
+    pub auto_approve: AutoApproveConfig,
     pub synthetic_sessions: HashMap<String, Session>,
     pub session_errors: HashMap<String, String>,
     pub new_session_draft: Option<NewSessionDraft>,
@@ -240,6 +255,8 @@ impl WorkspaceState {
             show_all_thinking: false,
             streaming_turns: HashMap::new(),
             pending_permissions: HashMap::new(),
+            question_drafts: HashMap::new(),
+            auto_approve: AutoApproveConfig::default(),
             synthetic_sessions: HashMap::new(),
             session_errors: HashMap::new(),
             new_session_draft: None,
@@ -791,6 +808,129 @@ impl WorkspaceState {
         perms
     }
 
+    /// Toggles an option for `step_index` in the Question Wizard draft for `perm_id`.
+    pub fn toggle_question_option(
+        &mut self,
+        perm_id: &str,
+        step_index: usize,
+        option: &str,
+        is_multi_select: bool,
+    ) {
+        let draft = self.question_drafts.entry(perm_id.to_string()).or_default();
+        let selected = draft.selected_options.entry(step_index).or_default();
+        if is_multi_select {
+            if let Some(pos) = selected.iter().position(|item| item == option) {
+                selected.remove(pos);
+            } else {
+                selected.push(option.to_string());
+            }
+        } else if selected.iter().any(|item| item == option) {
+            selected.clear();
+        } else {
+            *selected = vec![option.to_string()];
+        }
+    }
+
+    /// Updates free-form custom answer text for `step_index` in the Question Wizard draft for `perm_id`.
+    pub fn set_question_custom_text(&mut self, perm_id: &str, step_index: usize, text: String) {
+        let draft = self.question_drafts.entry(perm_id.to_string()).or_default();
+        draft.custom_texts.insert(step_index, text);
+    }
+
+    /// Moves the Question Wizard step for `perm_id` by `delta`, clamped safely to `0..total_steps`.
+    pub fn step_question(&mut self, perm_id: &str, delta: isize, total_steps: usize) {
+        let max_step = total_steps.saturating_sub(1);
+        let draft = self.question_drafts.entry(perm_id.to_string()).or_default();
+        let current = draft.step_index.min(max_step);
+        let next = if delta >= 0 {
+            current.saturating_add(delta.unsigned_abs())
+        } else {
+            current.saturating_sub(delta.unsigned_abs())
+        };
+        draft.step_index = next.min(max_step);
+    }
+
+    /// Returns `true` when `step_index` has at least one selected option or non-whitespace custom text.
+    pub fn is_question_step_answered(&self, perm_id: &str, step_index: usize) -> bool {
+        let Some(draft) = self.question_drafts.get(perm_id) else {
+            return false;
+        };
+        let has_selected = draft
+            .selected_options
+            .get(&step_index)
+            .is_some_and(|opts| opts.iter().any(|opt| !opt.trim().is_empty()));
+        let has_custom = draft
+            .custom_texts
+            .get(&step_index)
+            .is_some_and(|text| !text.trim().is_empty());
+        has_selected || has_custom
+    }
+
+    /// Builds structured [`AskQuestionAnswer`] entries and a concise summary for `perm_id`.
+    pub fn build_question_submission(
+        &self,
+        perm_id: &str,
+        questions: &[AskQuestionItem],
+    ) -> (Vec<AskQuestionAnswer>, String) {
+        let draft = self.question_drafts.get(perm_id);
+        let answers: Vec<AskQuestionAnswer> = questions
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let selected_options: Vec<String> = draft
+                    .and_then(|d| d.selected_options.get(&idx))
+                    .map(|opts| {
+                        opts.iter()
+                            .filter(|opt| !opt.trim().is_empty())
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let custom_text = draft
+                    .and_then(|d| d.custom_texts.get(&idx))
+                    .map(|text| text.trim().to_string())
+                    .unwrap_or_default();
+                let skipped = selected_options.is_empty() && custom_text.is_empty();
+                AskQuestionAnswer {
+                    question: item.question.clone(),
+                    selected_options,
+                    custom_text,
+                    skipped,
+                }
+            })
+            .collect();
+        let summary = format_ask_question_answers_summary(&answers);
+        (answers, summary)
+    }
+
+    /// Inserts a hook permission request and returns `true` iff `info.session_id` is not yet in
+    /// `snapshot.sessions` or `synthetic_sessions`.
+    pub fn apply_hook_permission_requested(&mut self, info: PendingPermissionInfo) -> bool {
+        let session_known = self
+            .snapshot
+            .sessions
+            .iter()
+            .any(|sess| sess.id == info.session_id)
+            || self.synthetic_sessions.contains_key(&info.session_id);
+        self.pending_permissions.insert(info.id.clone(), info);
+        !session_known
+    }
+
+    /// Removes a resolved hook permission and its Question Wizard draft.
+    pub fn apply_hook_permission_resolved(&mut self, perm_id: &str) {
+        self.pending_permissions.remove(perm_id);
+        self.question_drafts.remove(perm_id);
+    }
+
+    /// Returns the most specific active Auto-Approve scope (`Session` > `Project` > `Global`) for a session.
+    pub fn effective_auto_approve_source(
+        &self,
+        session_id: &str,
+        project_name: Option<&str>,
+    ) -> Option<AutoApproveScope> {
+        self.auto_approve.active_source(session_id, project_name)
+    }
+
     /// Returns the latest ACP error recorded for the currently displayed session, if any.
     pub fn active_session_error(&self) -> Option<&str> {
         if self.new_session_draft.is_some() {
@@ -941,6 +1081,7 @@ impl WorkspaceState {
                 session_id: _,
             } => {
                 self.pending_permissions.remove(&perm_id);
+                self.question_drafts.remove(&perm_id);
                 effect.inbox_changed = true;
             }
             AcpEvent::TurnCompleted {
@@ -949,8 +1090,11 @@ impl WorkspaceState {
                 error,
             } => {
                 self.streaming_turns.remove(&session_id);
-                self.pending_permissions
-                    .retain(|_, perm| perm.session_id != session_id);
+                self.pending_permissions.retain(|id, perm| {
+                    id.starts_with(HOOK_PERM_ID_PREFIX) || perm.session_id != session_id
+                });
+                self.question_drafts
+                    .retain(|id, _| self.pending_permissions.contains_key(id));
                 self.invalidate_session_diff(&session_id);
 
                 let has_error = error.is_some();
@@ -1007,7 +1151,11 @@ impl WorkspaceState {
                 }
             }
             AcpEvent::ProcessExited { reason } => {
-                if !self.streaming_turns.is_empty() || !self.pending_permissions.is_empty() {
+                let has_acp_pending = self
+                    .pending_permissions
+                    .keys()
+                    .any(|id| !id.starts_with(HOOK_PERM_ID_PREFIX));
+                if !self.streaming_turns.is_empty() || has_acp_pending {
                     let interrupted_ids: Vec<String> =
                         self.streaming_turns.keys().cloned().collect();
                     for sid in &interrupted_ids {
@@ -1016,7 +1164,10 @@ impl WorkspaceState {
                     }
                     self.load_error = Some(reason);
                     self.streaming_turns.clear();
-                    self.pending_permissions.clear();
+                    self.pending_permissions
+                        .retain(|id, _| id.starts_with(HOOK_PERM_ID_PREFIX));
+                    self.question_drafts
+                        .retain(|id, _| self.pending_permissions.contains_key(id));
                     effect.inbox_changed = true;
                     effect.chat_reset = true;
                     effect.reload_workspace = true;
@@ -5644,5 +5795,246 @@ mod tests {
         assert_eq!(state.selected_session_id.as_deref(), Some("s1"));
         assert!(!state.model_picker_open);
         assert!(!state.skill_picker_open);
+    }
+
+    #[test]
+    fn question_wizard_draft_toggle_step_validation_and_submission() {
+        use agent_desk_core::questions::{AskQuestionAnswer, AskQuestionItem};
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        let questions = vec![
+            AskQuestionItem {
+                question: "Chọn framework?".to_string(),
+                options: vec!["(Recommended) GPUI".to_string(), "Tauri".to_string()],
+                is_multi_select: false,
+            },
+            AskQuestionItem {
+                question: "Chọn tính năng?".to_string(),
+                options: vec!["Push".to_string(), "Diff".to_string()],
+                is_multi_select: true,
+            },
+            AskQuestionItem {
+                question: "Ghi chú thêm?".to_string(),
+                options: Vec::new(),
+                is_multi_select: false,
+            },
+        ];
+
+        assert!(!state.is_question_step_answered("hook-perm-1", 0));
+
+        // Single-select switches between options and deselects when clicked twice.
+        state.toggle_question_option("hook-perm-1", 0, "(Recommended) GPUI", false);
+        assert!(state.is_question_step_answered("hook-perm-1", 0));
+        state.toggle_question_option("hook-perm-1", 0, "Tauri", false);
+        assert_eq!(
+            state
+                .question_drafts
+                .get("hook-perm-1")
+                .and_then(|d| d.selected_options.get(&0))
+                .cloned(),
+            Some(vec!["Tauri".to_string()])
+        );
+        state.toggle_question_option("hook-perm-1", 0, "Tauri", false);
+        assert!(!state.is_question_step_answered("hook-perm-1", 0));
+
+        // Re-select option on step 0, then step forward with clamping checks.
+        state.toggle_question_option("hook-perm-1", 0, "(Recommended) GPUI", false);
+        state.step_question("hook-perm-1", -1, questions.len());
+        assert_eq!(state.question_drafts["hook-perm-1"].step_index, 0);
+        state.step_question("hook-perm-1", isize::MIN, questions.len());
+        assert_eq!(state.question_drafts["hook-perm-1"].step_index, 0);
+        state.step_question("hook-perm-1", 1, questions.len());
+        assert_eq!(state.question_drafts["hook-perm-1"].step_index, 1);
+
+        // Multi-select toggles membership cleanly.
+        state.toggle_question_option("hook-perm-1", 1, "Push", true);
+        state.toggle_question_option("hook-perm-1", 1, "Diff", true);
+        state.toggle_question_option("hook-perm-1", 1, "Push", true);
+        assert_eq!(
+            state.question_drafts["hook-perm-1"].selected_options[&1],
+            vec!["Diff".to_string()]
+        );
+
+        // Step 2: whitespace custom text alone does not satisfy step answer,
+        // and clamping keeps step_index inside 0..questions.len().
+        state.step_question("hook-perm-1", 10, questions.len());
+        assert_eq!(state.question_drafts["hook-perm-1"].step_index, 2);
+        state.set_question_custom_text("hook-perm-1", 2, "   \n ".to_string());
+        assert!(!state.is_question_step_answered("hook-perm-1", 2));
+
+        let (answers, summary) = state.build_question_submission("hook-perm-1", &questions);
+        assert_eq!(
+            answers,
+            vec![
+                AskQuestionAnswer {
+                    question: "Chọn framework?".to_string(),
+                    selected_options: vec!["(Recommended) GPUI".to_string()],
+                    custom_text: String::new(),
+                    skipped: false,
+                },
+                AskQuestionAnswer {
+                    question: "Chọn tính năng?".to_string(),
+                    selected_options: vec!["Diff".to_string()],
+                    custom_text: String::new(),
+                    skipped: false,
+                },
+                AskQuestionAnswer {
+                    question: "Ghi chú thêm?".to_string(),
+                    selected_options: Vec::new(),
+                    custom_text: String::new(),
+                    skipped: true,
+                },
+            ]
+        );
+        assert_eq!(
+            summary,
+            "Chọn framework?: (Recommended) GPUI | Chọn tính năng?: Diff"
+        );
+
+        // Non-empty custom text marks step answered and trims in submission.
+        state.set_question_custom_text("hook-perm-1", 2, "  Ưu tiên tốc độ  ".to_string());
+        assert!(state.is_question_step_answered("hook-perm-1", 2));
+        let (answers2, _) = state.build_question_submission("hook-perm-1", &questions);
+        assert!(!answers2[2].skipped);
+        assert_eq!(answers2[2].custom_text, "Ưu tiên tốc độ");
+
+        // Zero total_steps clamps cleanly to 0 without panic.
+        state.step_question("hook-perm-1", 5, 0);
+        assert_eq!(state.question_drafts["hook-perm-1"].step_index, 0);
+    }
+
+    #[test]
+    fn hook_permissions_lifecycle_and_auto_approve_source() {
+        use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveScope};
+
+        let mut known = make_session("s-known");
+        known.project_name = "Alpha".to_string();
+        let mut synth = make_session("s-synth");
+        synth.project_name = "Beta".to_string();
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![known],
+            ..Default::default()
+        });
+        state.synthetic_sessions.insert("s-synth".into(), synth);
+
+        let make_perm = |id: &str, sid: &str| PendingPermissionInfo {
+            id: id.to_string(),
+            session_id: sid.to_string(),
+            tool_name: "ask_question".to_string(),
+            summary: "Hỏi?".to_string(),
+            args_json: "{}".to_string(),
+            created_at_ms: 1000,
+            questions: Vec::new(),
+        };
+
+        // Known snapshot and synthetic sessions do NOT trigger unknown-session reload.
+        assert!(!state.apply_hook_permission_requested(make_perm("hook-perm-1", "s-known")));
+        assert!(!state.apply_hook_permission_requested(make_perm("hook-perm-2", "s-synth")));
+        // Unknown session triggers reload signal (`true`).
+        assert!(state.apply_hook_permission_requested(make_perm("hook-perm-3", "s-ide-new")));
+
+        // Seed drafts and an ACP permission.
+        state.toggle_question_option("hook-perm-1", 0, "Opt A", false);
+        state.toggle_question_option("acp-perm-1", 0, "Opt B", false);
+        state
+            .pending_permissions
+            .insert("acp-perm-1".into(), make_perm("acp-perm-1", "s-known"));
+
+        // TurnCompleted clears ACP perm + draft for s-known, but preserves hook-perm-1 + draft.
+        let _ = state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s-known".into(),
+                cancelled: false,
+                error: None,
+            },
+            2000,
+        );
+        assert!(!state.pending_permissions.contains_key("acp-perm-1"));
+        assert!(!state.question_drafts.contains_key("acp-perm-1"));
+        assert!(state.pending_permissions.contains_key("hook-perm-1"));
+        assert!(state.question_drafts.contains_key("hook-perm-1"));
+
+        // ProcessExited with ONLY hook-perm-* pending (no streaming turn, no ACP perm) is a no-op.
+        let idle_exit = state.apply_acp_event(
+            AcpEvent::ProcessExited {
+                reason: "agy idle exit".into(),
+            },
+            2100,
+        );
+        assert_eq!(idle_exit, AcpUiEffect::default());
+        assert!(state.load_error.is_none());
+        assert!(state.pending_permissions.contains_key("hook-perm-1"));
+        assert!(state.question_drafts.contains_key("hook-perm-1"));
+
+        // ProcessExited DURING an active ACP turn still preserves hook-perm-* & its draft.
+        state.streaming_turns.insert(
+            "s-known".into(),
+            StreamingTurn {
+                user_prompt: "hi".into(),
+                assistant_text: String::new(),
+                thinking_text: String::new(),
+                activity: String::new(),
+                started_at_ms: 2150,
+            },
+        );
+        state
+            .pending_permissions
+            .insert("acp-perm-2".into(), make_perm("acp-perm-2", "s-known"));
+        state.toggle_question_option("acp-perm-2", 0, "Opt C", false);
+        let crash_exit = state.apply_acp_event(
+            AcpEvent::ProcessExited {
+                reason: "crashed".into(),
+            },
+            2200,
+        );
+        assert!(crash_exit.inbox_changed);
+        assert!(!state.pending_permissions.contains_key("acp-perm-2"));
+        assert!(!state.question_drafts.contains_key("acp-perm-2"));
+        assert!(state.pending_permissions.contains_key("hook-perm-1"));
+        assert!(state.question_drafts.contains_key("hook-perm-1"));
+
+        // HookPermissionResolved removes both pending_permission and draft.
+        state.apply_hook_permission_resolved("hook-perm-1");
+        assert!(!state.pending_permissions.contains_key("hook-perm-1"));
+        assert!(!state.question_drafts.contains_key("hook-perm-1"));
+
+        // PermissionResolved cleans up question_drafts too.
+        state
+            .pending_permissions
+            .insert("acp-perm-3".into(), make_perm("acp-perm-3", "s-known"));
+        state.toggle_question_option("acp-perm-3", 0, "Opt D", false);
+        let _ = state.apply_acp_event(
+            AcpEvent::PermissionResolved {
+                perm_id: "acp-perm-3".into(),
+                session_id: "s-known".into(),
+            },
+            2300,
+        );
+        assert!(!state.question_drafts.contains_key("acp-perm-3"));
+
+        // effective_auto_approve_source resolves Session > Project > Global > None.
+        state.auto_approve = AutoApproveConfig {
+            global: true,
+            projects: [("alpha".to_string(), true)].into_iter().collect(),
+            sessions: [("s-known".to_string(), true)].into_iter().collect(),
+        };
+        assert_eq!(
+            state.effective_auto_approve_source("s-known", Some("Alpha")),
+            Some(AutoApproveScope::Session)
+        );
+        assert_eq!(
+            state.effective_auto_approve_source("s-other", Some("Alpha")),
+            Some(AutoApproveScope::Project)
+        );
+        assert_eq!(
+            state.effective_auto_approve_source("s-other", Some("Gamma")),
+            Some(AutoApproveScope::Global)
+        );
+        state.auto_approve.global = false;
+        assert_eq!(
+            state.effective_auto_approve_source("s-other", Some("Gamma")),
+            None
+        );
     }
 }
