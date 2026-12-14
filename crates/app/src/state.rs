@@ -2192,4 +2192,648 @@ mod tests {
             ComposerEligibility::DisabledCreatingSession
         );
     }
+
+    mod e2e_acp_integration {
+        use std::collections::VecDeque;
+        use std::io::{self, BufRead, BufReader, Read, Write};
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Condvar, Mutex, mpsc};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use agent_desk_core::acp::{
+            AcpConfig, AcpEvent, AcpManager, AcpStarter, AcpTransport, RpcIncoming, parse_rpc_line,
+        };
+        use agent_desk_core::models::{
+            AgentType, CoreError, Project, SessionStatus, WorkspaceSnapshot,
+        };
+
+        use super::super::{AcpUiEffect, ChatRow, ComposerEligibility, WorkspaceState};
+        use super::make_session;
+
+        struct MemPipeState {
+            buf: VecDeque<u8>,
+            closed: bool,
+        }
+
+        #[derive(Clone)]
+        struct MemPipeControl {
+            shared: Arc<(Mutex<MemPipeState>, Condvar)>,
+        }
+
+        impl MemPipeControl {
+            fn force_close(&self) {
+                let (lock, cvar) = &*self.shared;
+                let mut state = lock.lock().expect("mempipe lock");
+                state.closed = true;
+                cvar.notify_all();
+            }
+        }
+
+        struct MemPipeReader {
+            shared: Arc<(Mutex<MemPipeState>, Condvar)>,
+        }
+
+        impl Read for MemPipeReader {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if out.is_empty() {
+                    return Ok(0);
+                }
+                let (lock, cvar) = &*self.shared;
+                let mut state = lock.lock().expect("mempipe lock");
+                while state.buf.is_empty() && !state.closed {
+                    state = cvar.wait(state).expect("mempipe wait");
+                }
+                if state.buf.is_empty() {
+                    return Ok(0);
+                }
+                let count = out.len().min(state.buf.len());
+                for byte in out.iter_mut().take(count) {
+                    *byte = state.buf.pop_front().expect("checked non-empty");
+                }
+                Ok(count)
+            }
+        }
+
+        struct MemPipeWriter {
+            shared: Arc<(Mutex<MemPipeState>, Condvar)>,
+        }
+
+        impl Write for MemPipeWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                let (lock, cvar) = &*self.shared;
+                let mut state = lock.lock().expect("mempipe lock");
+                if state.closed {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"));
+                }
+                state.buf.extend(data);
+                cvar.notify_all();
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Drop for MemPipeWriter {
+            fn drop(&mut self) {
+                let (lock, cvar) = &*self.shared;
+                let mut state = lock.lock().expect("mempipe lock");
+                state.closed = true;
+                cvar.notify_all();
+            }
+        }
+
+        fn mem_pipe() -> (MemPipeReader, MemPipeWriter, MemPipeControl) {
+            let shared = Arc::new((
+                Mutex::new(MemPipeState {
+                    buf: VecDeque::new(),
+                    closed: false,
+                }),
+                Condvar::new(),
+            ));
+            (
+                MemPipeReader {
+                    shared: Arc::clone(&shared),
+                },
+                MemPipeWriter {
+                    shared: Arc::clone(&shared),
+                },
+                MemPipeControl { shared },
+            )
+        }
+
+        fn write_raw_line(writer: &mut impl Write, line: &str) {
+            let _ = writer.write_all(line.as_bytes());
+            let _ = writer.write_all(b"\n");
+            let _ = writer.flush();
+        }
+
+        fn read_rpc_line(reader: &mut BufReader<MemPipeReader>) -> Option<RpcIncoming> {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => return None,
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        return Some(
+                            parse_rpc_line(trimmed).expect("valid JSON-RPC line from AcpManager"),
+                        );
+                    }
+                    Err(_) => return None,
+                }
+            }
+        }
+
+        type ServerFn = Box<dyn Fn(BufReader<MemPipeReader>, MemPipeWriter) + Send + Sync>;
+
+        struct ScriptedE2eStarter {
+            server_threads: Mutex<Vec<thread::JoinHandle<()>>>,
+            handler: Arc<dyn Fn() -> Result<ServerFn, CoreError> + Send + Sync>,
+        }
+
+        impl ScriptedE2eStarter {
+            fn new(
+                handler: impl Fn() -> Result<ServerFn, CoreError> + Send + Sync + 'static,
+            ) -> Arc<Self> {
+                Arc::new(Self {
+                    server_threads: Mutex::new(Vec::new()),
+                    handler: Arc::new(handler),
+                })
+            }
+
+            fn join_servers(&self) {
+                let handles =
+                    std::mem::take(&mut *self.server_threads.lock().expect("threads lock"));
+                for handle in handles {
+                    handle.join().expect("scripted ACP server thread panicked");
+                }
+            }
+        }
+
+        impl AcpStarter for ScriptedE2eStarter {
+            fn start(&self, _binary: &str, _args: &[String]) -> Result<AcpTransport, CoreError> {
+                let server_fn = (self.handler)()?;
+                let (stdin_r, stdin_w, stdin_ctrl) = mem_pipe();
+                let (stdout_r, stdout_w, stdout_ctrl) = mem_pipe();
+
+                let handle = thread::spawn(move || {
+                    server_fn(BufReader::new(stdin_r), stdout_w);
+                });
+                self.server_threads
+                    .lock()
+                    .expect("threads lock")
+                    .push(handle);
+
+                Ok(AcpTransport {
+                    stdin: Box::new(stdin_w),
+                    stdout: Box::new(stdout_r),
+                    stderr: None,
+                    shutdown: Box::new(move || {
+                        stdin_ctrl.force_close();
+                        stdout_ctrl.force_close();
+                    }),
+                })
+            }
+        }
+
+        fn recv_event(rx: &mpsc::Receiver<AcpEvent>, deadline: Instant) -> AcpEvent {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or(Duration::ZERO);
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for next AcpEvent from AcpManager"
+            );
+            rx.recv_timeout(remaining)
+                .expect("expected AcpEvent before timeout")
+        }
+
+        #[test]
+        fn end_to_end_acp_manager_to_workspace_state_happy_path() {
+            let saw_permission_allowed = Arc::new(AtomicBool::new(false));
+            let saw_perm_srv = Arc::clone(&saw_permission_allowed);
+
+            let starter = ScriptedE2eStarter::new(move || {
+                let saw_perm_srv = Arc::clone(&saw_perm_srv);
+                Ok(Box::new(move |mut reader, mut writer| {
+                    // 1. initialize
+                    let Some(RpcIncoming::Request { id, method, .. }) = read_rpc_line(&mut reader)
+                    else {
+                        panic!("expected initialize request");
+                    };
+                    assert_eq!(method, "initialize");
+                    write_raw_line(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1}}}}"#
+                        ),
+                    );
+
+                    // 2. session/new
+                    let Some(RpcIncoming::Request { id, method, params }) =
+                        read_rpc_line(&mut reader)
+                    else {
+                        panic!("expected session/new request");
+                    };
+                    assert_eq!(method, "session/new");
+                    assert!(
+                        params.to_string().contains("/tmp/alpha"),
+                        "unexpected session/new params: {params}"
+                    );
+                    write_raw_line(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"sessionId":"sess-e2e-1"}}}}"#
+                        ),
+                    );
+
+                    // 3. session/prompt
+                    let Some(RpcIncoming::Request {
+                        id: prompt_id,
+                        method,
+                        params,
+                    }) = read_rpc_line(&mut reader)
+                    else {
+                        panic!("expected session/prompt request");
+                    };
+                    assert_eq!(method, "session/prompt");
+                    let params_text = params.to_string();
+                    assert!(params_text.contains("sess-e2e-1"));
+                    assert!(params_text.contains("Kiểm tra tích hợp ACP"));
+
+                    // Emit thought, tool activity, and initial message chunk.
+                    write_raw_line(
+                        &mut writer,
+                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-e2e-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Đang đọc workspace..."}}}}"#,
+                    );
+                    write_raw_line(
+                        &mut writer,
+                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-e2e-1","update":{"sessionUpdate":"tool_call_update","title":"cargo test --workspace"}}}"#,
+                    );
+                    write_raw_line(
+                        &mut writer,
+                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-e2e-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Đang kiểm tra..."}}}}"#,
+                    );
+
+                    // Request permission and block until client approves.
+                    write_raw_line(
+                        &mut writer,
+                        r#"{"jsonrpc":"2.0","id":701,"method":"session/request_permission","params":{"sessionId":"sess-e2e-1","toolCall":{"toolCallId":"tc-e2e","kind":"run_command","title":"","rawInput":{"CommandLine":"cargo test"}},"options":[{"optionId":"allow-once-e2e","name":"Allow once","kind":"allow_once"},{"optionId":"reject-once-e2e","name":"Reject once","kind":"reject_once"}]}}"#,
+                    );
+
+                    let Some(RpcIncoming::Response { id, result, error }) =
+                        read_rpc_line(&mut reader)
+                    else {
+                        panic!("expected permission response");
+                    };
+                    assert_eq!(id.to_string(), "701");
+                    assert!(error.is_none());
+                    let result_json = result.expect("permission result payload").to_string();
+                    assert!(
+                        result_json.contains(r#""outcome":"selected""#)
+                            && result_json.contains(r#""optionId":"allow-once-e2e""#),
+                        "unexpected permission outcome: {result_json}"
+                    );
+                    saw_perm_srv.store(true, Ordering::Release);
+
+                    // Stream final chunk and finish the turn.
+                    write_raw_line(
+                        &mut writer,
+                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-e2e-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hoàn tất!"}}}}"#,
+                    );
+                    write_raw_line(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{prompt_id},"result":{{"stopReason":"end_turn"}}}}"#
+                        ),
+                    );
+
+                    while read_rpc_line(&mut reader).is_some() {}
+                }))
+            });
+
+            let mut s_old = make_session("s-old");
+            s_old.agent_type = AgentType::Antigravity;
+            s_old.workspace_path = "/tmp/alpha".into();
+            s_old.project_name = "Alpha".into();
+            s_old.updated_at_ms = 1_000;
+
+            let mut state = WorkspaceState::new(WorkspaceSnapshot {
+                projects: vec![Project {
+                    id: "p-alpha".into(),
+                    name: "Alpha".into(),
+                    path: "/tmp/alpha".into(),
+                    ..Project::default()
+                }],
+                sessions: vec![s_old],
+                ..WorkspaceSnapshot::default()
+            });
+
+            state.begin_new_session_draft().expect("draft should open");
+            state.mark_draft_submitting();
+            assert_eq!(
+                state.composer_eligibility(),
+                ComposerEligibility::DisabledCreatingSession
+            );
+
+            let (manager, rx) = AcpManager::new(AcpConfig {
+                binary_path: Some(PathBuf::from("/fake/agy")),
+                app_data_dir: "antigravity".to_string(),
+                disable_sandbox: false,
+                starter: starter.clone(),
+            });
+
+            let prompt = "Kiểm tra tích hợp ACP\nChi tiết bước 2".to_string();
+            manager
+                .start_session("/tmp/alpha".to_string(), prompt.clone())
+                .expect("start_session dispatches cleanly");
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut now_ms = 2_000_i64;
+
+            // Phase 1: SessionCreated -> synthetic session selected, StreamingTurn active.
+            let ev_created = recv_event(&rx, deadline);
+            assert!(
+                matches!(&ev_created, AcpEvent::SessionCreated { session_id, .. } if session_id == "sess-e2e-1"),
+                "expected SessionCreated first, got {ev_created:?}"
+            );
+            let eff_created = state.apply_acp_event(ev_created, now_ms);
+            assert_eq!(
+                eff_created,
+                AcpUiEffect {
+                    inbox_changed: true,
+                    chat_reset: true,
+                    chat_tail_updated: false,
+                    reload_workspace: false,
+                    reload_session_id: None,
+                    restore_prompt: None,
+                }
+            );
+            assert!(state.new_session_draft.is_none());
+            assert_eq!(state.selected_session_id.as_deref(), Some("sess-e2e-1"));
+            assert!(state.synthetic_sessions.contains_key("sess-e2e-1"));
+            assert_eq!(
+                state.active_session().map(|s| s.title.as_str()),
+                Some("Kiểm tra tích hợp ACP")
+            );
+            assert_eq!(
+                state.effective_session_status(state.active_session().expect("active session")),
+                SessionStatus::Running
+            );
+            assert_eq!(
+                state.composer_eligibility(),
+                ComposerEligibility::DisabledBusyLocalTurn
+            );
+            assert_eq!(state.build_chat_rows(), vec![ChatRow::StreamingTurn]);
+
+            // Phase 2: Streaming updates + PermissionRequested -> WaitingPermission badge & turn content.
+            let perm_id = loop {
+                now_ms += 50;
+                let ev = recv_event(&rx, deadline);
+                match &ev {
+                    AcpEvent::Update { .. } => {
+                        let eff = state.apply_acp_event(ev, now_ms);
+                        assert!(eff.chat_tail_updated);
+                        assert!(!eff.chat_reset);
+                    }
+                    AcpEvent::PermissionRequested(info) => {
+                        let pid = info.id.clone();
+                        let eff = state.apply_acp_event(ev, now_ms);
+                        assert!(eff.inbox_changed);
+                        break pid;
+                    }
+                    other => panic!("unexpected event before PermissionRequested: {other:?}"),
+                }
+            };
+
+            let mid_turn = state
+                .active_streaming_turn()
+                .expect("streaming turn must remain active while waiting for permission");
+            assert_eq!(mid_turn.user_prompt, prompt);
+            assert_eq!(mid_turn.thinking_text, "Đang đọc workspace...");
+            assert_eq!(mid_turn.activity, "cargo test --workspace");
+            assert_eq!(mid_turn.assistant_text, "Đang kiểm tra...");
+
+            let pending = state.pending_permissions_for_active();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, perm_id);
+            assert_eq!(pending[0].tool_name, "run_command");
+            assert_eq!(pending[0].summary, "cargo test");
+            assert_eq!(
+                state.effective_session_status(state.active_session().expect("active session")),
+                SessionStatus::WaitingPermission
+            );
+            assert!(
+                state
+                    .partitioned_sessions()
+                    .active
+                    .iter()
+                    .any(|s| s.id == "sess-e2e-1")
+            );
+
+            // Phase 3: Approve permission -> PermissionResolved -> final Update -> TurnCompleted.
+            manager
+                .decide_permission(&perm_id, true)
+                .expect("decide_permission(true) succeeds");
+
+            let mut saw_perm_resolved = false;
+            let mut saw_final_chunk = false;
+            let final_effect = loop {
+                now_ms += 50;
+                let ev = recv_event(&rx, deadline);
+                match &ev {
+                    AcpEvent::PermissionResolved {
+                        perm_id: resolved_id,
+                        session_id,
+                    } => {
+                        assert_eq!(resolved_id, &perm_id);
+                        assert_eq!(session_id, "sess-e2e-1");
+                        let eff = state.apply_acp_event(ev, now_ms);
+                        assert!(eff.inbox_changed);
+                        assert!(state.pending_permissions_for_active().is_empty());
+                        assert_eq!(
+                            state.effective_session_status(
+                                state.active_session().expect("active session")
+                            ),
+                            SessionStatus::Running
+                        );
+                        saw_perm_resolved = true;
+                    }
+                    AcpEvent::Update { .. } => {
+                        let eff = state.apply_acp_event(ev, now_ms);
+                        assert!(eff.chat_tail_updated);
+                        let turn = state
+                            .active_streaming_turn()
+                            .expect("streaming turn still active on final chunk");
+                        assert_eq!(turn.assistant_text, "Đang kiểm tra...Hoàn tất!");
+                        saw_final_chunk = true;
+                    }
+                    AcpEvent::TurnCompleted {
+                        session_id,
+                        cancelled,
+                        error,
+                    } => {
+                        assert_eq!(session_id, "sess-e2e-1");
+                        assert!(!cancelled);
+                        assert_eq!(*error, None);
+                        break state.apply_acp_event(ev, now_ms);
+                    }
+                    other => panic!("unexpected event after permission approval: {other:?}"),
+                }
+            };
+
+            assert!(saw_perm_resolved, "must observe PermissionResolved");
+            assert!(saw_final_chunk, "must observe post-permission Update chunk");
+            assert_eq!(
+                final_effect,
+                AcpUiEffect {
+                    inbox_changed: true,
+                    chat_reset: true,
+                    chat_tail_updated: false,
+                    reload_workspace: true,
+                    reload_session_id: Some("sess-e2e-1".to_string()),
+                    restore_prompt: None,
+                }
+            );
+            assert!(state.active_streaming_turn().is_none());
+            assert!(state.pending_permissions_for_active().is_empty());
+            assert!(state.active_session_error().is_none());
+            let final_session = state.active_session().expect("synthetic session remains");
+            assert_eq!(
+                state.effective_session_status(final_session),
+                SessionStatus::Idle
+            );
+            assert!(!state.has_external_running_status(final_session));
+            assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+
+            manager.shutdown();
+            starter.join_servers();
+            assert!(saw_permission_allowed.load(Ordering::Acquire));
+        }
+
+        #[test]
+        fn end_to_end_acp_manager_session_create_failed_restores_prompt_and_unlocks_draft() {
+            let mut state = WorkspaceState::new(WorkspaceSnapshot {
+                projects: vec![Project {
+                    id: "p-alpha".into(),
+                    name: "Alpha".into(),
+                    path: "/tmp/alpha".into(),
+                    ..Project::default()
+                }],
+                ..WorkspaceSnapshot::default()
+            });
+
+            // Case 1: AcpStarter::start returns a spawn error before session creation.
+            let spawn_fail_starter = ScriptedE2eStarter::new(|| {
+                Err(CoreError::Acp(
+                    "spawn failed: permission denied".to_string(),
+                ))
+            });
+            let (mgr_spawn_fail, rx_spawn_fail) = AcpManager::new(AcpConfig {
+                binary_path: Some(PathBuf::from("/fake/agy")),
+                app_data_dir: "antigravity".to_string(),
+                disable_sandbox: false,
+                starter: spawn_fail_starter.clone(),
+            });
+
+            state.begin_new_session_draft().expect("draft opens");
+            state.mark_draft_submitting();
+            assert_eq!(
+                state.composer_eligibility(),
+                ComposerEligibility::DisabledCreatingSession
+            );
+
+            let prompt_spawn = "  Giữ nguyên prompt khi lỗi spawn  ".to_string();
+            mgr_spawn_fail
+                .start_session("/tmp/alpha".to_string(), prompt_spawn.clone())
+                .expect("start_session queues async startup");
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let ev_spawn_fail = recv_event(&rx_spawn_fail, deadline);
+            assert!(matches!(
+                ev_spawn_fail,
+                AcpEvent::SessionCreateFailed { .. }
+            ));
+            let eff_spawn_fail = state.apply_acp_event(ev_spawn_fail, 1_500);
+            assert_eq!(eff_spawn_fail.restore_prompt, Some(prompt_spawn));
+            assert_eq!(
+                state.new_session_draft.as_ref().map(|d| d.submitting),
+                Some(false)
+            );
+            assert!(
+                state
+                    .load_error
+                    .as_deref()
+                    .is_some_and(|err| err.contains("spawn failed")),
+                "expected spawn error in load_error, got {:?}",
+                state.load_error
+            );
+            assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+            assert!(state.synthetic_sessions.is_empty());
+            assert!(state.streaming_turns.is_empty());
+
+            mgr_spawn_fail.shutdown();
+            spawn_fail_starter.join_servers();
+
+            // Case 2: session/new returns a JSON-RPC error -> unlocks draft & restores prompt.
+            let rpc_err_starter = ScriptedE2eStarter::new(|| {
+                Ok(Box::new(|mut reader, mut writer| {
+                    let Some(RpcIncoming::Request { id, method, .. }) = read_rpc_line(&mut reader)
+                    else {
+                        panic!("expected initialize request");
+                    };
+                    assert_eq!(method, "initialize");
+                    write_raw_line(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":1}}}}"#
+                        ),
+                    );
+
+                    let Some(RpcIncoming::Request { id, method, .. }) = read_rpc_line(&mut reader)
+                    else {
+                        panic!("expected session/new request");
+                    };
+                    assert_eq!(method, "session/new");
+                    write_raw_line(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32000,"message":"workspace unavailable"}}}}"#
+                        ),
+                    );
+
+                    while read_rpc_line(&mut reader).is_some() {}
+                }))
+            });
+            let (mgr_rpc_err, rx_rpc_err) = AcpManager::new(AcpConfig {
+                binary_path: Some(PathBuf::from("/fake/agy")),
+                app_data_dir: "antigravity".to_string(),
+                disable_sandbox: false,
+                starter: rpc_err_starter.clone(),
+            });
+
+            state.mark_draft_submitting();
+            assert!(state.load_error.is_none());
+            assert_eq!(
+                state.composer_eligibility(),
+                ComposerEligibility::DisabledCreatingSession
+            );
+
+            let prompt_rpc = "Prompt lỗi session/new".to_string();
+            mgr_rpc_err
+                .start_session("/tmp/alpha".to_string(), prompt_rpc.clone())
+                .expect("start_session queues async startup");
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let ev_rpc_fail = recv_event(&rx_rpc_err, deadline);
+            assert!(matches!(ev_rpc_fail, AcpEvent::SessionCreateFailed { .. }));
+            let eff_rpc_fail = state.apply_acp_event(ev_rpc_fail, 2_500);
+            assert_eq!(eff_rpc_fail.restore_prompt, Some(prompt_rpc));
+            assert_eq!(
+                state.new_session_draft.as_ref().map(|d| d.submitting),
+                Some(false)
+            );
+            assert!(
+                state
+                    .load_error
+                    .as_deref()
+                    .is_some_and(|err| err.contains("workspace unavailable")),
+                "expected RPC error in load_error, got {:?}",
+                state.load_error
+            );
+            assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+            assert!(state.synthetic_sessions.is_empty());
+            assert!(state.streaming_turns.is_empty());
+
+            mgr_rpc_err.shutdown();
+            rpc_err_starter.join_servers();
+        }
+    }
 }
