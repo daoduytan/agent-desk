@@ -1,0 +1,309 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { getSessionDiff, getSessionFileDiff } from "../api";
+import type {
+  DiffFileStatus,
+  SessionDiffSummary,
+  SessionFileDiff,
+} from "../types";
+
+interface DiffPanelProps {
+  sessionId: string;
+  refreshSignal: number;
+}
+
+type ScopeMode = "task" | "all";
+
+interface FileDiffState {
+  loading: boolean;
+  error: string | null;
+  data: SessionFileDiff | null;
+}
+
+function statusLetter(status: DiffFileStatus): string {
+  switch (status) {
+    case "modified":
+      return "M";
+    case "added":
+      return "A";
+    case "deleted":
+      return "D";
+    case "renamed":
+      return "R";
+    case "untracked":
+      return "?";
+  }
+}
+
+export function DiffPanel({ sessionId, refreshSignal }: DiffPanelProps) {
+  const [summary, setSummary] = useState<SessionDiffSummary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [scope, setScope] = useState<ScopeMode>("task");
+  const [expandedPaths, setExpandedPaths] = useState<Record<string, boolean>>({});
+  const [fileDiffs, setFileDiffs] = useState<Record<string, FileDiffState>>({});
+
+  const loadSummary = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await getSessionDiff(sessionId);
+      setSummary(res);
+      setFileDiffs({});
+      if (res.hasTaskFilter && res.files.some((f) => f.touchedByTask)) {
+        setScope("task");
+      } else {
+        setScope("all");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Không thể tải Git Diff.");
+    } finally {
+      setLoading(false);
+    }
+  }, [sessionId]);
+
+  useEffect(() => {
+    void loadSummary();
+  }, [loadSummary, refreshSignal]);
+
+  const visibleFiles = useMemo(() => {
+    if (!summary) return [];
+    if (summary.hasTaskFilter && scope === "task") {
+      return summary.files.filter((f) => f.touchedByTask);
+    }
+    return summary.files;
+  }, [summary, scope]);
+
+  const toggleFile = async (path: string) => {
+    const nextOpen = !expandedPaths[path];
+    setExpandedPaths((prev) => ({ ...prev, [path]: nextOpen }));
+
+    if (!nextOpen) return;
+    const existing = fileDiffs[path];
+    if (existing && (existing.loading || existing.data)) return;
+
+    setFileDiffs((prev) => ({
+      ...prev,
+      [path]: { loading: true, error: null, data: null },
+    }));
+
+    try {
+      const diff = await getSessionFileDiff(sessionId, path);
+      setFileDiffs((prev) => ({
+        ...prev,
+        [path]: { loading: false, error: null, data: diff },
+      }));
+    } catch (err) {
+      setFileDiffs((prev) => ({
+        ...prev,
+        [path]: {
+          loading: false,
+          error: err instanceof Error ? err.message : "Không thể tải diff file.",
+          data: null,
+        },
+      }));
+    }
+  };
+
+  if (loading && !summary) {
+    return (
+      <div className="empty-state">
+        <p className="empty-state-title">Đang tính Git Diff...</p>
+      </div>
+    );
+  }
+
+  if (error && !summary) {
+    return (
+      <div className="empty-state">
+        <p className="empty-state-title">Không thể tải Diff</p>
+        <p className="empty-state-desc">{error}</p>
+        <button type="button" className="btn btn--sm" onClick={loadSummary}>
+          Thử lại
+        </button>
+      </div>
+    );
+  }
+
+  if (!summary || !summary.isGitRepo) {
+    return (
+      <div className="empty-state">
+        <p className="empty-state-title">Không phải kho Git</p>
+        <p className="empty-state-desc">
+          Thư mục workspace của phiên này chưa khởi tạo Git repository.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="diff-panel">
+      <div className="diff-toolbar">
+        <div className="diff-stats">
+          {summary.branch && <span>{summary.branch}</span>}
+          <span>· {visibleFiles.length} file</span>
+          <span className="stat-add">+{summary.totalAdditions}</span>
+          <span className="stat-del">-{summary.totalDeletions}</span>
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {summary.hasTaskFilter && (
+            <div className="segmented" role="tablist" aria-label="Phạm vi diff">
+              <button
+                type="button"
+                className={`segmented-btn ${
+                  scope === "task" ? "segmented-btn--active" : ""
+                }`}
+                onClick={() => setScope("task")}
+              >
+                Phiên này
+              </button>
+              <button
+                type="button"
+                className={`segmented-btn ${
+                  scope === "all" ? "segmented-btn--active" : ""
+                }`}
+                onClick={() => setScope("all")}
+              >
+                Toàn repo
+              </button>
+            </div>
+          )}
+          <button
+            type="button"
+            className="btn btn--sm"
+            onClick={loadSummary}
+            disabled={loading}
+          >
+            {loading ? "..." : "↻"}
+          </button>
+        </div>
+      </div>
+
+      {summary.truncated && (
+        <div className="banner banner--warn">
+          <span>Danh sách file diff đã được rút gọn do vượt ngưỡng tối đa.</span>
+        </div>
+      )}
+
+      <div className="scroll-area">
+        {visibleFiles.length === 0 ? (
+          <div className="empty-state">
+            <p className="empty-state-title">Không có thay đổi</p>
+            <p className="empty-state-desc">
+              {summary.hasTaskFilter && scope === "task"
+                ? "Chưa phát hiện file nào phiên này chỉnh sửa. Thử chuyển sang Toàn repo."
+                : "Working tree đang sạch."}
+            </p>
+          </div>
+        ) : (
+          visibleFiles.map((file) => {
+            const isOpen = Boolean(expandedPaths[file.path]);
+            const fileState = fileDiffs[file.path];
+
+            return (
+              <div key={file.path} className="diff-file-card">
+                <button
+                  type="button"
+                  className="diff-file-row"
+                  onClick={() => void toggleFile(file.path)}
+                  aria-expanded={isOpen}
+                >
+                  <span
+                    className={`diff-status-badge diff-status-badge--${file.status}`}
+                  >
+                    {statusLetter(file.status)}
+                  </span>
+                  <span className="diff-file-path" title={file.path}>
+                    {file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}
+                  </span>
+                  <span className="diff-stats">
+                    {file.isBinary ? (
+                      <span>BIN</span>
+                    ) : (
+                      <>
+                        {file.additions > 0 && (
+                          <span className="stat-add">+{file.additions}</span>
+                        )}
+                        {file.deletions > 0 && (
+                          <span className="stat-del">-{file.deletions}</span>
+                        )}
+                      </>
+                    )}
+                    <span>{isOpen ? "▴" : "▾"}</span>
+                  </span>
+                </button>
+
+                {isOpen && (
+                  <div className="diff-hunks-wrap">
+                    {fileState?.loading && (
+                      <div className="diff-notice">Đang tải nội dung diff...</div>
+                    )}
+                    {fileState?.error && (
+                      <div className="diff-notice" style={{ color: "var(--status-negative-ink)" }}>
+                        {fileState.error}
+                      </div>
+                    )}
+                    {fileState?.data && fileState.data.isBinary && (
+                      <div className="diff-notice">
+                        File nhị phân — không hiển thị chi tiết từng dòng.
+                      </div>
+                    )}
+                    {fileState?.data && !fileState.data.isBinary && (
+                      <>
+                        {fileState.data.truncated && (
+                          <div className="diff-notice">
+                            Nội dung diff quá lớn và đã được cắt ngắn.
+                          </div>
+                        )}
+                        {fileState.data.hunks.length === 0 ? (
+                          <div className="diff-notice">
+                            Không có thay đổi nội dung (chỉ đổi quyền hoặc file rỗng).
+                          </div>
+                        ) : (
+                          fileState.data.hunks.map((hunk, hunkIdx) => (
+                            <div key={`${file.path}-h-${hunkIdx}`}>
+                              <div className="diff-hunk-header">{hunk.header}</div>
+                              <table className="diff-table">
+                                <tbody>
+                                  {hunk.lines.map((line, lineIdx) => {
+                                    const prefix =
+                                      line.type === "add"
+                                        ? "+"
+                                        : line.type === "del"
+                                          ? "-"
+                                          : " ";
+                                    return (
+                                      <tr
+                                        key={`${hunkIdx}-${lineIdx}`}
+                                        className={`diff-line--${line.type}`}
+                                      >
+                                        <td className="diff-gutter">
+                                          {line.oldLine > 0 ? line.oldLine : ""}
+                                        </td>
+                                        <td className="diff-gutter">
+                                          {line.newLine > 0 ? line.newLine : ""}
+                                        </td>
+                                        <td className="diff-code">
+                                          {prefix}
+                                          {line.content}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          ))
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+}
