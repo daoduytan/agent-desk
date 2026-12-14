@@ -3947,4 +3947,450 @@ mod tests {
             rpc_err_starter.join_servers();
         }
     }
+
+    mod e2e_git_diff_integration {
+        use std::fs;
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use agent_desk_core::acp::AcpEvent;
+        use agent_desk_core::gitdiff::{
+            DiffFileStatus, DiffLineType, DiffSource, compute_workspace_diff_summary,
+            compute_workspace_file_diff, extract_touched_files_from_messages,
+        };
+        use agent_desk_core::models::{AgentType, ChatMessage, WorkspaceSnapshot};
+
+        use super::super::{ChatViewMode, DiffFilter, DiffRow, WorkspaceState};
+        use super::make_session;
+
+        static TEMP_REPO_COUNTER: AtomicUsize = AtomicUsize::new(1);
+
+        struct TempGitRepo {
+            path: PathBuf,
+        }
+
+        impl TempGitRepo {
+            fn new(label: &str) -> Self {
+                let id = TEMP_REPO_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let dir = std::env::temp_dir().join(format!(
+                    "agent-desk-e2e-gitdiff-{label}-{}-{id}",
+                    std::process::id()
+                ));
+                fs::create_dir_all(&dir).expect("create temp git repo dir");
+                let repo = Self { path: dir };
+                repo.git(&["init", "-b", "main"]);
+                repo
+            }
+
+            fn path(&self) -> &Path {
+                &self.path
+            }
+
+            fn write_file(&self, rel: &str, content: &str) -> PathBuf {
+                let full = self.path.join(rel);
+                if let Some(parent) = full.parent() {
+                    fs::create_dir_all(parent).expect("create parent dirs");
+                }
+                fs::write(&full, content).expect("write test file");
+                full
+            }
+
+            fn git(&self, args: &[&str]) -> String {
+                self.git_with_env(args, &[])
+            }
+
+            fn git_with_env(&self, args: &[&str], envs: &[(&str, &str)]) -> String {
+                let mut cmd = Command::new("git");
+                cmd.args(args)
+                    .current_dir(&self.path)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null");
+                for (k, v) in envs {
+                    cmd.env(k, v);
+                }
+                let output = cmd.output().expect("spawn test git command");
+                assert!(
+                    output.status.success(),
+                    "git {:?} failed: stdout={} stderr={}",
+                    args,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8_lossy(&output.stdout).trim().to_string()
+            }
+
+            fn commit(&self, message: &str, epoch_secs: Option<i64>) {
+                let mut owned_envs: Vec<(&str, String)> = Vec::new();
+                if let Some(ts) = epoch_secs {
+                    let date = format!("{ts} +0000");
+                    owned_envs.push(("GIT_AUTHOR_DATE", date.clone()));
+                    owned_envs.push(("GIT_COMMITTER_DATE", date));
+                }
+                let env_refs: Vec<(&str, &str)> =
+                    owned_envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                self.git_with_env(
+                    &[
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.com",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "commit",
+                        "-m",
+                        message,
+                    ],
+                    &env_refs,
+                );
+            }
+        }
+
+        impl Drop for TempGitRepo {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.path);
+            }
+        }
+
+        fn json_escape_path(path: &Path) -> String {
+            path.to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+        }
+
+        fn make_tool_edit_message(
+            session_id: &str,
+            tool_name: &str,
+            target_path: &Path,
+            created_at_ms: i64,
+        ) -> ChatMessage {
+            ChatMessage {
+                id: format!("msg-{session_id}-{created_at_ms}"),
+                session_id: session_id.to_string(),
+                step_index: 1,
+                role: "tool".to_string(),
+                tool_name: tool_name.to_string(),
+                tool_args: format!(r#"{{"Path":"{}"}}"#, json_escape_path(target_path)),
+                created_at_ms,
+                ..ChatMessage::default()
+            }
+        }
+
+        #[test]
+        fn e2e_git_diff_working_tree_task_filter_lazy_expand_and_turn_invalidation() {
+            let repo = TempGitRepo::new("working-tree");
+            let touched_abs = repo.write_file(
+                "src/lib.rs",
+                "pub fn greet() -> &'static str {\n    \"hello\"\n}\n",
+            );
+            repo.git(&["add", "src/lib.rs"]);
+            repo.commit("initial commit", Some(1_700_000_000));
+
+            // Mutate the task-touched file and add an unrelated untracked file.
+            repo.write_file(
+                "src/lib.rs",
+                "pub fn greet() -> &'static str {\n    \"hello agent desk\"\n}\n\npub fn stage() -> &'static str {\n    \"2b\"\n}\n",
+            );
+            repo.write_file("notes/local.txt", "scratch note\nunrelated change\n");
+
+            let session_id = "sess-diff-wt";
+            let messages = vec![make_tool_edit_message(
+                session_id,
+                "edit_file",
+                &touched_abs,
+                1_700_000_100_000,
+            )];
+            let scope = extract_touched_files_from_messages(&messages);
+            assert_eq!(scope.paths.len(), 1);
+            assert_eq!(scope.first_edit_ms, Some(1_700_000_100_000));
+
+            let summary = compute_workspace_diff_summary(session_id, repo.path(), None, &scope)
+                .expect("working-tree diff summary should succeed");
+            assert!(summary.is_git_repo);
+            assert_eq!(summary.source, DiffSource::WorkingTree);
+            assert!(summary.committed_range.is_none());
+            assert!(summary.has_task_filter);
+            assert_eq!(summary.total_files, 2);
+
+            let touched_summary = summary
+                .files
+                .iter()
+                .find(|file| file.path == "src/lib.rs")
+                .expect("modified task file in summary");
+            assert_eq!(touched_summary.status, DiffFileStatus::Modified);
+            assert!(touched_summary.touched_by_task);
+            assert!(touched_summary.additions > 0);
+            assert!(touched_summary.deletions > 0);
+
+            let unrelated_summary = summary
+                .files
+                .iter()
+                .find(|file| file.path == "notes/local.txt")
+                .expect("unrelated untracked file in summary");
+            assert_eq!(unrelated_summary.status, DiffFileStatus::Untracked);
+            assert!(!unrelated_summary.touched_by_task);
+            assert_eq!(unrelated_summary.additions, 2);
+
+            let mut session = make_session(session_id);
+            session.agent_type = AgentType::Antigravity;
+            session.workspace_path = repo.path().to_string_lossy().into_owned();
+            session.project_name = "DiffDemo".into();
+
+            let mut state = WorkspaceState::new(WorkspaceSnapshot {
+                sessions: vec![session],
+                ..WorkspaceSnapshot::default()
+            });
+            state.set_chat_view_mode(ChatViewMode::Diff);
+
+            let summary_gen = state.begin_diff_summary_load(session_id);
+            assert!(state.apply_diff_summary_result(session_id, summary_gen, Ok(summary)));
+            assert_eq!(state.active_diff_file_count(), Some(2));
+
+            // Default DiffFilter::Task shows only the task-touched file.
+            let task_rows = state.build_diff_rows();
+            assert!(task_rows.contains(&DiffRow::SummaryBar));
+            assert!(task_rows.contains(&DiffRow::FilterBar {
+                task_count: 1,
+                all_count: 2,
+                active_filter: DiffFilter::Task,
+            }));
+            let task_file_headers: Vec<&str> = task_rows
+                .iter()
+                .filter_map(|row| match row {
+                    DiffRow::FileHeader { path } => Some(path.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(task_file_headers, vec!["src/lib.rs"]);
+
+            // Toggling to DiffFilter::All reveals both files.
+            assert!(state.set_diff_filter(DiffFilter::All));
+            let all_rows = state.build_diff_rows();
+            assert!(all_rows.contains(&DiffRow::FilterBar {
+                task_count: 1,
+                all_count: 2,
+                active_filter: DiffFilter::All,
+            }));
+            let all_file_headers: Vec<&str> = all_rows
+                .iter()
+                .filter_map(|row| match row {
+                    DiffRow::FileHeader { path } => Some(path.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(all_file_headers, vec!["src/lib.rs", "notes/local.txt"]);
+
+            // Lazy-expand src/lib.rs, compute its real unified diff, and verify rows.
+            assert!(state.toggle_diff_file(session_id, "src/lib.rs"));
+            let file_gen = state.begin_diff_file_load(session_id, "src/lib.rs");
+            let file_diff =
+                compute_workspace_file_diff(repo.path(), None, "src/lib.rs", None, None)
+                    .expect("file diff for modified working-tree file should succeed");
+            assert_eq!(file_diff.status, DiffFileStatus::Modified);
+            assert!(!file_diff.hunks.is_empty());
+
+            assert!(state.apply_diff_file_result(
+                session_id,
+                "src/lib.rs",
+                file_gen,
+                Ok(file_diff)
+            ));
+
+            let expanded_rows = state.build_diff_rows();
+            assert!(expanded_rows.iter().any(|row| matches!(
+                row,
+                DiffRow::HunkHeader { path, header }
+                    if path == "src/lib.rs" && header.starts_with("@@ ")
+            )));
+
+            let diff_state = state.active_diff_state().expect("active diff state");
+            let cached_patch = diff_state
+                .file_patches
+                .get("src/lib.rs")
+                .expect("cached patch for src/lib.rs");
+            let rendered_lines: Vec<(DiffLineType, &str)> = expanded_rows
+                .iter()
+                .filter_map(|row| match row {
+                    DiffRow::DiffLine {
+                        path,
+                        hunk_idx,
+                        line_idx,
+                    } if path == "src/lib.rs" => {
+                        let line = &cached_patch.hunks[*hunk_idx].lines[*line_idx];
+                        Some((line.line_type, line.content.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(!rendered_lines.is_empty());
+            assert!(rendered_lines.contains(&(DiffLineType::Del, "    \"hello\"")));
+            assert!(rendered_lines.contains(&(DiffLineType::Add, "    \"hello agent desk\"")));
+            assert!(
+                rendered_lines.contains(&(DiffLineType::Add, "pub fn stage() -> &'static str {"))
+            );
+
+            // Completing an ACP turn invalidates the session diff cache & bumps generations.
+            let turn_effect = state.apply_acp_event(
+                AcpEvent::TurnCompleted {
+                    session_id: session_id.to_string(),
+                    cancelled: false,
+                    error: None,
+                },
+                1_700_000_200_000,
+            );
+            assert!(turn_effect.reload_workspace);
+            assert_eq!(state.active_diff_file_count(), None);
+
+            let invalidated = state
+                .active_diff_state()
+                .expect("session diff entry remains after invalidation");
+            assert!(invalidated.summary.is_none());
+            assert!(invalidated.file_patches.is_empty());
+            assert!(!invalidated.loading);
+            assert!(invalidated.expanded_files.contains("src/lib.rs"));
+
+            // Stale results using pre-invalidation generations are ignored.
+            assert!(!state.apply_diff_summary_result(
+                session_id,
+                summary_gen,
+                Err("stale summary".to_string()),
+            ));
+            assert!(!state.apply_diff_file_result(
+                session_id,
+                "src/lib.rs",
+                file_gen,
+                Err("stale file patch".to_string()),
+            ));
+        }
+
+        #[test]
+        fn e2e_git_diff_committed_fallback_loads_committed_file_patch() {
+            let repo = TempGitRepo::new("committed-fallback");
+            let touched_abs =
+                repo.write_file("src/app.rs", "fn main() {\n    println!(\"v1\");\n}\n");
+            repo.write_file("README.md", "# Demo\n");
+            repo.git(&["add", "."]);
+            repo.commit("base commit", Some(1_700_000_000));
+
+            // Apply the task edit and commit it so the working tree is clean.
+            repo.write_file(
+                "src/app.rs",
+                "fn main() {\n    println!(\"v2 committed\");\n}\n",
+            );
+            repo.git(&["add", "src/app.rs"]);
+            repo.commit("update app output", Some(1_700_000_110));
+            assert!(
+                repo.git(&["status", "--porcelain"]).is_empty(),
+                "working tree must be clean before testing committed fallback"
+            );
+
+            let session_id = "sess-diff-committed";
+            let messages = vec![make_tool_edit_message(
+                session_id,
+                "write_file",
+                &touched_abs,
+                1_700_000_100_000,
+            )];
+            let scope = extract_touched_files_from_messages(&messages);
+            assert_eq!(scope.paths.len(), 1);
+
+            let summary = compute_workspace_diff_summary(session_id, repo.path(), None, &scope)
+                .expect("committed fallback diff summary should succeed");
+            assert!(summary.is_git_repo);
+            assert_eq!(summary.source, DiffSource::Committed);
+            let committed_range = summary
+                .committed_range
+                .clone()
+                .expect("committed fallback must populate committed_range");
+            assert!(!committed_range.base_ref.is_empty());
+            assert!(!committed_range.end_ref.is_empty());
+            assert_ne!(committed_range.base_ref, committed_range.end_ref);
+            assert_eq!(summary.total_files, 1);
+            assert_eq!(summary.files.len(), 1);
+            assert_eq!(summary.files[0].path, "src/app.rs");
+            assert_eq!(summary.files[0].status, DiffFileStatus::Modified);
+            assert!(summary.files[0].touched_by_task);
+            assert_eq!(summary.files[0].additions, 1);
+            assert_eq!(summary.files[0].deletions, 1);
+
+            let mut session = make_session(session_id);
+            session.agent_type = AgentType::Antigravity;
+            session.workspace_path = repo.path().to_string_lossy().into_owned();
+            session.project_name = "CommittedDemo".into();
+
+            let mut state = WorkspaceState::new(WorkspaceSnapshot {
+                sessions: vec![session],
+                ..WorkspaceSnapshot::default()
+            });
+            state.set_chat_view_mode(ChatViewMode::Diff);
+
+            let summary_gen = state.begin_diff_summary_load(session_id);
+            assert!(state.apply_diff_summary_result(session_id, summary_gen, Ok(summary)));
+            assert_eq!(state.active_diff_file_count(), Some(1));
+
+            // Expand the committed file and fetch its patch using the cached committed_range.
+            assert!(state.toggle_diff_file(session_id, "src/app.rs"));
+            let file_gen = state.begin_diff_file_load(session_id, "src/app.rs");
+            let cached_range = state
+                .active_diff_state()
+                .and_then(|diff| diff.summary.as_ref())
+                .and_then(|summary| summary.committed_range.clone());
+            assert_eq!(cached_range.as_ref(), Some(&committed_range));
+
+            let file_diff = compute_workspace_file_diff(
+                repo.path(),
+                None,
+                "src/app.rs",
+                None,
+                cached_range.as_ref(),
+            )
+            .expect("committed file diff should succeed");
+            assert_eq!(file_diff.status, DiffFileStatus::Modified);
+            assert_eq!(file_diff.additions, 1);
+            assert_eq!(file_diff.deletions, 1);
+            assert!(!file_diff.hunks.is_empty());
+
+            assert!(state.apply_diff_file_result(
+                session_id,
+                "src/app.rs",
+                file_gen,
+                Ok(file_diff)
+            ));
+
+            let rows = state.build_diff_rows();
+            assert!(rows.contains(&DiffRow::SummaryBar));
+            assert!(rows.contains(&DiffRow::FileHeader {
+                path: "src/app.rs".to_string(),
+            }));
+            assert!(rows.iter().any(|row| matches!(
+                row,
+                DiffRow::HunkHeader { path, header }
+                    if path == "src/app.rs" && header.starts_with("@@ ")
+            )));
+
+            let diff_state = state.active_diff_state().expect("active diff state");
+            let cached_patch = diff_state
+                .file_patches
+                .get("src/app.rs")
+                .expect("cached committed patch for src/app.rs");
+            let rendered_lines: Vec<(DiffLineType, &str)> = rows
+                .iter()
+                .filter_map(|row| match row {
+                    DiffRow::DiffLine {
+                        path,
+                        hunk_idx,
+                        line_idx,
+                    } if path == "src/app.rs" => {
+                        let line = &cached_patch.hunks[*hunk_idx].lines[*line_idx];
+                        Some((line.line_type, line.content.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(rendered_lines.contains(&(DiffLineType::Del, "    println!(\"v1\");")));
+            assert!(
+                rendered_lines.contains(&(DiffLineType::Add, "    println!(\"v2 committed\");"))
+            );
+        }
+    }
 }
