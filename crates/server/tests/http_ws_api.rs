@@ -1,0 +1,1062 @@
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use agent_desk_core::AppInfo;
+use agent_desk_core::acp::{AcpConfig, AcpManager, AcpStarter, AcpTransport};
+use agent_desk_core::models::CoreError;
+use agent_desk_core::workspace::WorkspacePaths;
+use agent_desk_server::{
+    ServerConfig, ServerRuntimeStatus, start_embedded_server,
+    start_embedded_server_on_ephemeral_port,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "agent-desk-server-test-{}-{}-{}",
+            std::process::id(),
+            seq,
+            label
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self { path: dir }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct PipeWriter {
+    tx: mpsc::Sender<Vec<u8>>,
+}
+
+impl Write for PipeWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.tx
+            .send(buf.to_vec())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe closed"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct PipeReader {
+    rx: mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl PipeReader {
+    fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+        Self {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl Read for PipeReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos < self.buf.len() {
+            let n = (self.buf.len() - self.pos).min(out.len());
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        match self.rx.recv() {
+            Ok(chunk) => {
+                self.buf = chunk;
+                self.pos = 0;
+                self.read(out)
+            }
+            Err(_) => Ok(0),
+        }
+    }
+}
+
+struct FakeAcpStarter {
+    session_id: String,
+    reply_text: String,
+}
+
+impl FakeAcpStarter {
+    fn new(session_id: &str, reply_text: &str) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            reply_text: reply_text.to_string(),
+        }
+    }
+}
+
+impl AcpStarter for FakeAcpStarter {
+    fn start(&self, _binary: &str, _args: &[String]) -> Result<AcpTransport, CoreError> {
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+        let session_id = self.session_id.clone();
+        let reply_text = self.reply_text.clone();
+        let out_tx_shutdown = out_tx.clone();
+        let shutdown_guard: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> =
+            Arc::new(Mutex::new(Some(out_tx_shutdown)));
+        let shutdown_guard_for_cb = Arc::clone(&shutdown_guard);
+
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(PipeReader::new(in_rx));
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = msg.get("id").cloned();
+
+                match method {
+                    "initialize" => {
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "protocolVersion": 1 }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    "session/new" => {
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "sessionId": session_id,
+                                    "models": {
+                                        "availableModels": [
+                                            { "modelId": "claude-sonnet", "name": "Claude Sonnet" }
+                                        ],
+                                        "currentModelId": "claude-sonnet"
+                                    }
+                                }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    "session/prompt" => {
+                        let sid = msg
+                            .pointer("/params/sessionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&session_id);
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": reply_text }
+                                }
+                            }
+                        });
+                        let _ = out_tx.send(format!("{notif}\n").into_bytes());
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    _ => {
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {}
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                }
+            }
+            if let Ok(mut guard) = shutdown_guard.lock() {
+                guard.take();
+            }
+        });
+
+        Ok(AcpTransport {
+            stdin: Box::new(PipeWriter { tx: in_tx }),
+            stdout: Box::new(PipeReader::new(out_rx)),
+            stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            shutdown: Box::new(move || {
+                if let Ok(mut guard) = shutdown_guard_for_cb.lock() {
+                    guard.take();
+                }
+            }),
+        })
+    }
+}
+
+fn make_fake_acp(session_id: &str, reply_text: &str) -> Arc<AcpManager> {
+    let cfg = AcpConfig {
+        binary_path: Some(PathBuf::from("fake-agy")),
+        app_data_dir: "antigravity".to_string(),
+        disable_sandbox: true,
+        starter: Arc::new(FakeAcpStarter::new(session_id, reply_text)),
+    };
+    let (mgr, _rx) = AcpManager::new(cfg);
+    Arc::new(mgr)
+}
+
+#[derive(Debug)]
+struct HttpResponse {
+    status: u16,
+    headers: HashMap<String, Vec<String>>,
+    body: String,
+}
+
+impl HttpResponse {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body)
+            .unwrap_or_else(|e| panic!("invalid JSON body ({e}): {:?}", self.body))
+    }
+
+    fn header_values(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(|vals| vals.iter().map(String::as_str).collect())
+            .unwrap_or_default()
+    }
+}
+
+async fn send_http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> HttpResponse {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(payload) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    req.push_str("\r\n");
+    if let Some(payload) = body {
+        req.push_str(payload);
+    }
+
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let split_idx = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response should contain header separator");
+    let head = String::from_utf8_lossy(&raw[..split_idx]);
+    let body_bytes = &raw[split_idx + 4..];
+
+    let mut lines = head.lines();
+    let status_line = lines.next().expect("status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("numeric status");
+
+    let mut parsed_headers: HashMap<String, Vec<String>> = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            parsed_headers
+                .entry(k.trim().to_ascii_lowercase())
+                .or_default()
+                .push(v.trim().to_string());
+        }
+    }
+
+    let is_chunked = parsed_headers.get("transfer-encoding").is_some_and(|vals| {
+        vals.iter()
+            .any(|v| v.to_ascii_lowercase().contains("chunked"))
+    });
+    let decoded_body = if is_chunked {
+        decode_chunked(body_bytes)
+    } else {
+        String::from_utf8_lossy(body_bytes).into_owned()
+    };
+
+    HttpResponse {
+        status,
+        headers: parsed_headers,
+        body: decoded_body,
+    }
+}
+
+fn decode_chunked(mut data: &[u8]) -> String {
+    let mut out = Vec::new();
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
+        let size_str = String::from_utf8_lossy(&data[..pos]);
+        let size_hex = size_str.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        data = &data[pos + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        let take = chunk_len.min(data.len());
+        out.extend_from_slice(&data[..take]);
+        data = &data[take..];
+        if data.starts_with(b"\r\n") {
+            data = &data[2..];
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Minimal RFC 6455 client-side text frame reader over an upgraded TcpStream.
+struct RawWsClient {
+    stream: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl RawWsClient {
+    async fn connect(addr: SocketAddr, path: &str) -> Result<Self, u16> {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let split_idx = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF during websocket handshake");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..split_idx]);
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let remaining = buf[split_idx + 4..].to_vec();
+        if status != 101 {
+            return Err(status);
+        }
+        Ok(Self {
+            stream,
+            buf: remaining,
+        })
+    }
+
+    async fn read_exact_buffered(&mut self, len: usize) -> Vec<u8> {
+        let mut tmp = [0u8; 1024];
+        while self.buf.len() < len {
+            let n = self.stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF reading websocket frame");
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+        let rest = self.buf.split_off(len);
+        std::mem::replace(&mut self.buf, rest)
+    }
+
+    async fn read_text_frame(&mut self) -> String {
+        loop {
+            let header = self.read_exact_buffered(2).await;
+            let opcode = header[0] & 0x0f;
+            let masked = (header[1] & 0x80) != 0;
+            let len_byte = header[1] & 0x7f;
+            let payload_len = match len_byte {
+                0..=125 => usize::from(len_byte),
+                126 => {
+                    let ext = self.read_exact_buffered(2).await;
+                    usize::from(u16::from_be_bytes([ext[0], ext[1]]))
+                }
+                127 => {
+                    let ext = self.read_exact_buffered(8).await;
+                    usize::try_from(u64::from_be_bytes([
+                        ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
+                    ]))
+                    .unwrap()
+                }
+                _ => unreachable!(),
+            };
+            let mask = if masked {
+                Some(self.read_exact_buffered(4).await)
+            } else {
+                None
+            };
+            let mut payload = self.read_exact_buffered(payload_len).await;
+            if let Some(m) = mask {
+                for (idx, byte) in payload.iter_mut().enumerate() {
+                    *byte ^= m[idx % 4];
+                }
+            }
+            if opcode == 0x1 {
+                return String::from_utf8(payload).unwrap();
+            }
+        }
+    }
+}
+
+fn run_git(repo: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .expect("git command should run");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn health_is_public_and_protected_routes_enforce_pin_bearer_query_and_cookie() {
+    let temp = TempDir::new("auth");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let acp = make_fake_acp("s-auth", "hi");
+    let token = "pin+1234=ok";
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some(token.to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle =
+        start_embedded_server_on_ephemeral_port(cfg, paths, Arc::clone(&acp), AppInfo::default())
+            .expect("server should start on ephemeral port");
+    let addr = handle.local_addr();
+    assert!(matches!(
+        handle.status(),
+        ServerRuntimeStatus::Running {
+            auth_enabled: true,
+            ..
+        }
+    ));
+
+    // Public root page
+    let root = send_http(addr, "GET", "/", &[], None).await;
+    assert_eq!(root.status, 200);
+    assert!(root.body.contains("Agent Desk"));
+    assert!(root.body.contains("/api/health"));
+
+    // Public health endpoint
+    let health = send_http(addr, "GET", "/api/health", &[], None).await;
+    assert_eq!(health.status, 200);
+    let health_json = health.json();
+    assert_eq!(health_json["ok"], true);
+    assert_eq!(health_json["authRequired"], true);
+    assert_eq!(health_json["app"]["name"], "Agent Desk");
+
+    // Protected route without auth -> 401
+    let unauth = send_http(addr, "GET", "/api/state", &[], None).await;
+    assert_eq!(unauth.status, 401);
+    assert_eq!(unauth.json()["error"], "unauthorized");
+
+    // WebSocket without auth -> 401 before upgrade
+    let ws_unauth = RawWsClient::connect(addr, "/ws").await;
+    assert_eq!(ws_unauth.err(), Some(401));
+
+    // POST /api/auth/verify with wrong token -> 401
+    let bad_verify = send_http(
+        addr,
+        "POST",
+        "/api/auth/verify",
+        &[("Content-Type", "application/json")],
+        Some(r#"{"token":"wrong-pin"}"#),
+    )
+    .await;
+    assert_eq!(bad_verify.status, 401);
+
+    // POST /api/auth/verify with right token -> 200 + Set-Cookie
+    let ok_verify = send_http(
+        addr,
+        "POST",
+        "/api/auth/verify",
+        &[("Content-Type", "application/json")],
+        Some(&json!({ "token": token }).to_string()),
+    )
+    .await;
+    assert_eq!(ok_verify.status, 200);
+    assert_eq!(ok_verify.json()["ok"], true);
+    let set_cookies = ok_verify.header_values("set-cookie");
+    assert_eq!(set_cookies.len(), 1);
+    assert!(set_cookies[0].contains("agent_desk_token=pin+1234=ok"));
+    assert!(set_cookies[0].contains("HttpOnly"));
+    assert!(set_cookies[0].contains("SameSite=Lax"));
+
+    // Cookie auth works
+    let cookie_pair = set_cookies[0].split(';').next().unwrap();
+    let by_cookie = send_http(addr, "GET", "/api/state", &[("Cookie", cookie_pair)], None).await;
+    assert_eq!(by_cookie.status, 200);
+
+    // Bearer auth works
+    let bearer_val = format!("Bearer {token}");
+    let by_bearer = send_http(
+        addr,
+        "GET",
+        "/api/state",
+        &[("Authorization", &bearer_val)],
+        None,
+    )
+    .await;
+    assert_eq!(by_bearer.status, 200);
+
+    // Percent-encoded query `?token=` auth works (`+` encoded as `%2B`, `=` as `%3D`)
+    let by_query = send_http(addr, "GET", "/api/state?token=pin%2B1234%3Dok", &[], None).await;
+    assert_eq!(by_query.status, 200);
+
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn state_messages_skills_and_diff_endpoints_serve_temp_workspace_and_reject_traversal() {
+    let temp = TempDir::new("workspace-api");
+    let home_dir = temp.path().join("home");
+    let allowed_root = temp.path().join("allowed");
+    let outside_dir = temp.path().join("outside");
+    let repo_dir = allowed_root.join("demo-repo");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    // Initialize temp git repo with a committed file and a working-tree modification.
+    run_git(&repo_dir, &["init"]);
+    run_git(&repo_dir, &["config", "user.email", "test@example.com"]);
+    run_git(&repo_dir, &["config", "user.name", "Test User"]);
+    std::fs::write(repo_dir.join("README.md"), "line 1\nline 2\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "initial"]);
+    std::fs::write(
+        repo_dir.join("README.md"),
+        "line 1\nline 2 updated\nline 3\n",
+    )
+    .unwrap();
+
+    // Create a workspace SKILL.md
+    let skill_dir = repo_dir.join(".agents").join("skills").join("demo-skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: demo-skill\ndescription: Demo workspace skill\n---\n# Body\n",
+    )
+    .unwrap();
+
+    // Pre-create Antigravity transcript for `sess-demo-1` with 4 messages for pagination tests.
+    let paths = WorkspacePaths::from_home(&home_dir);
+    let tx_dir = paths
+        .antigravity_brain_dir
+        .join("sess-demo-1")
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&tx_dir).unwrap();
+    std::fs::write(
+        tx_dir.join("transcript.jsonl"),
+        concat!(
+            r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>msg 1</USER_REQUEST>"}"#,
+            "\n",
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","content":"reply 2"}"#,
+            "\n",
+            r#"{"step_index":3,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>msg 3</USER_REQUEST>"}"#,
+            "\n",
+            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","content":"reply 4"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let acp = make_fake_acp("sess-demo-1", "Done inspecting");
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: None,
+        allowed_roots: Some(vec![allowed_root.clone()]),
+        home_dir: Some(home_dir),
+    };
+
+    let handle =
+        start_embedded_server_on_ephemeral_port(cfg, paths, Arc::clone(&acp), AppInfo::default())
+            .expect("server should start");
+    let addr = handle.local_addr();
+
+    // Invalid POST /api/sessions payloads -> 400
+    let bad_ws = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({ "workspacePath": outside_dir.to_string_lossy(), "prompt": "hi" }).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(bad_ws.status, 400);
+
+    let missing_ws = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[("Content-Type", "application/json")],
+        Some(r#"{"workspacePath":"/nonexistent/path/for/agent-desk","prompt":"hi"}"#),
+    )
+    .await;
+    assert_eq!(missing_ws.status, 400);
+
+    let empty_prompt = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[("Content-Type", "application/json")],
+        Some(&json!({ "workspacePath": repo_dir.to_string_lossy(), "prompt": "   " }).to_string()),
+    )
+    .await;
+    assert_eq!(empty_prompt.status, 400);
+
+    // Valid POST /api/sessions -> 202 Accepted
+    let created = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "workspacePath": repo_dir.to_string_lossy(),
+                "prompt": "Inspect repository"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, 202);
+    assert_eq!(created.json()["accepted"], true);
+
+    // Poll GET /api/state until synthetic session `sess-demo-1` appears and finishes its turn.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let state_json = loop {
+        let resp = send_http(addr, "GET", "/api/state", &[], None).await;
+        assert_eq!(resp.status, 200);
+        let body = resp.json();
+        let found = body["sessions"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|s| s["id"] == "sess-demo-1" && s["status"] == "idle")
+        });
+        if found {
+            break body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for sess-demo-1 in /api/state: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(state_json["app"]["name"], "Agent Desk");
+    assert_eq!(state_json["defaultModelId"], "claude-sonnet");
+
+    // GET /api/skills?workspacePath=<repo_dir> returns demo-skill
+    let encoded_repo = repo_dir.to_string_lossy().replace(' ', "%20");
+    let skills_resp = send_http(
+        addr,
+        "GET",
+        &format!("/api/skills?workspacePath={encoded_repo}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(skills_resp.status, 200);
+    let skills_arr = skills_resp.json()["skills"].as_array().unwrap().clone();
+    assert!(
+        skills_arr.iter().any(|s| s["name"] == "demo-skill"),
+        "expected demo-skill in {skills_arr:?}"
+    );
+
+    // GET /api/skills with outside workspacePath violates allowed_roots -> 400
+    let bad_skills = send_http(
+        addr,
+        "GET",
+        &format!(
+            "/api/skills?workspacePath={}",
+            outside_dir.to_string_lossy()
+        ),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(bad_skills.status, 400);
+
+    // GET /api/sessions/{id}/messages with tail pagination
+    let page1 = send_http(
+        addr,
+        "GET",
+        "/api/sessions/sess-demo-1/messages?limit=2",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(page1.status, 200);
+    let page1_json = page1.json();
+    assert_eq!(page1_json["hasMore"], true);
+    assert_eq!(page1_json["nextBeforeStep"], 3);
+    assert_eq!(page1_json["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(page1_json["messages"][0]["stepIndex"], 3);
+    assert_eq!(page1_json["messages"][1]["stepIndex"], 4);
+
+    let page2 = send_http(
+        addr,
+        "GET",
+        "/api/sessions/sess-demo-1/messages?limit=2&beforeStep=3",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(page2.status, 200);
+    let page2_json = page2.json();
+    assert_eq!(page2_json["hasMore"], false);
+    assert_eq!(page2_json["nextBeforeStep"], 1);
+    assert_eq!(page2_json["messages"][0]["stepIndex"], 1);
+    assert_eq!(page2_json["messages"][1]["stepIndex"], 2);
+
+    // Empty page when beforeStep is older than all messages -> nextBeforeStep is null
+    let empty_page = send_http(
+        addr,
+        "GET",
+        "/api/sessions/sess-demo-1/messages?limit=2&beforeStep=1",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(empty_page.status, 200);
+    let empty_page_json = empty_page.json();
+    assert_eq!(empty_page_json["messages"].as_array().unwrap().len(), 0);
+    assert_eq!(empty_page_json["hasMore"], false);
+    assert!(empty_page_json["nextBeforeStep"].is_null());
+
+    // Non-integer query param -> 400
+    let bad_limit = send_http(
+        addr,
+        "GET",
+        "/api/sessions/sess-demo-1/messages?limit=notanint",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(bad_limit.status, 400);
+
+    // GET /api/sessions/{id}/diff
+    let diff_resp = send_http(addr, "GET", "/api/sessions/sess-demo-1/diff", &[], None).await;
+    assert_eq!(diff_resp.status, 200);
+    let diff_json = diff_resp.json();
+    assert_eq!(diff_json["isGitRepo"], true);
+    assert!(
+        diff_json["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "README.md")
+    );
+
+    // GET /api/sessions/{id}/diff/file?path=README.md
+    let file_diff = send_http(
+        addr,
+        "GET",
+        "/api/sessions/sess-demo-1/diff/file?path=README.md",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(file_diff.status, 200);
+    let file_diff_json = file_diff.json();
+    assert_eq!(file_diff_json["path"], "README.md");
+    assert!(file_diff_json["additions"].as_u64().unwrap() >= 2);
+    assert!(!file_diff_json["hunks"].as_array().unwrap().is_empty());
+
+    // Traversal rejected with 400
+    let traversal = send_http(
+        addr,
+        "GET",
+        "/api/sessions/sess-demo-1/diff/file?path=../secret",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(traversal.status, 400);
+
+    // Missing file in diff -> 404
+    let missing_file = send_http(
+        addr,
+        "GET",
+        "/api/sessions/sess-demo-1/diff/file?path=no-such-file.txt",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(missing_file.status, 404);
+
+    // Missing session -> 404
+    let missing_sess_diff =
+        send_http(addr, "GET", "/api/sessions/does-not-exist/diff", &[], None).await;
+    assert_eq!(missing_sess_diff.status, 404);
+
+    let missing_sess_prompt = send_http(
+        addr,
+        "POST",
+        "/api/sessions/does-not-exist/prompt",
+        &[("Content-Type", "application/json")],
+        Some(r#"{"prompt":"hello"}"#),
+    )
+    .await;
+    assert_eq!(missing_sess_prompt.status, 404);
+
+    // Valid follow-up prompt via /prompt and alias /messages -> 202 Accepted
+    let prompt_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions/sess-demo-1/prompt",
+        &[("Content-Type", "application/json")],
+        Some(r#"{"prompt":"Follow-up via prompt"}"#),
+    )
+    .await;
+    assert_eq!(prompt_resp.status, 202);
+    assert_eq!(prompt_resp.json()["accepted"], true);
+
+    // Wait for turn to finish before testing the /messages alias
+    let alias_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let state_resp = send_http(addr, "GET", "/api/state", &[], None).await;
+        let idle = state_resp.json()["sessions"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|s| s["id"] == "sess-demo-1" && s["status"] == "idle")
+        });
+        if idle {
+            break;
+        }
+        assert!(
+            Instant::now() < alias_deadline,
+            "timed out waiting for idle"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let alias_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions/sess-demo-1/messages",
+        &[("Content-Type", "application/json")],
+        Some(r#"{"prompt":"Follow-up via messages alias"}"#),
+    )
+    .await;
+    assert_eq!(alias_resp.status, 202);
+    assert_eq!(alias_resp.json()["accepted"], true);
+
+    // Stop session -> 200
+    let stop_resp = send_http(addr, "POST", "/api/sessions/sess-demo-1/stop", &[], None).await;
+    assert_eq!(stop_resp.status, 200);
+    assert_eq!(stop_resp.json()["ok"], true);
+
+    // Decide missing permission -> 404
+    let missing_perm = send_http(
+        addr,
+        "POST",
+        "/api/permissions/missing-perm/decide",
+        &[("Content-Type", "application/json")],
+        Some(r#"{"allow":true}"#),
+    )
+    .await;
+    assert_eq!(missing_perm.status, 404);
+
+    // After AcpManager closes, ACP mutation endpoints map "acp manager closed" -> 503
+    acp.shutdown();
+    let closed_stop = send_http(addr, "POST", "/api/sessions/sess-demo-1/stop", &[], None).await;
+    assert_eq!(closed_stop.status, 503);
+    let closed_perm = send_http(
+        addr,
+        "POST",
+        "/api/permissions/p-1/decide",
+        &[("Content-Type", "application/json")],
+        Some(r#"{"allow":false}"#),
+    )
+    .await;
+    assert_eq!(closed_perm.status, 503);
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn websocket_sends_hello_streams_live_acp_event_and_unblocks_graceful_shutdown() {
+    let temp = TempDir::new("ws-live");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let paths = WorkspacePaths::from_home(temp.path());
+    let acp = make_fake_acp("sess-ws-1", "streamed chunk");
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("ws-secret".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle =
+        start_embedded_server_on_ephemeral_port(cfg, paths, Arc::clone(&acp), AppInfo::default())
+            .expect("server should start");
+    let addr = handle.local_addr();
+
+    let mut ws = RawWsClient::connect(addr, "/ws?token=ws-secret")
+        .await
+        .expect("websocket handshake should succeed");
+
+    // 1. First message is `hello`
+    let hello_raw = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for hello frame");
+    let hello: Value = serde_json::from_str(&hello_raw).unwrap();
+    assert_eq!(hello["type"], "hello");
+    assert_eq!(hello["app"]["name"], "Agent Desk");
+
+    // 2. Dispatch a session and observe live `acpEvent` frames over `/ws`
+    let created = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[
+            ("Content-Type", "application/json"),
+            ("Authorization", "Bearer ws-secret"),
+        ],
+        Some(
+            &json!({
+                "workspacePath": repo_dir.to_string_lossy(),
+                "prompt": "Say hello over WS"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, 202);
+
+    let mut saw_session_created = false;
+    let mut saw_update = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !(saw_session_created && saw_update) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for live WS events");
+        let frame = tokio::time::timeout(remaining, ws.read_text_frame())
+            .await
+            .expect("timed out reading WS event frame");
+        let parsed: Value = serde_json::from_str(&frame).unwrap();
+        if parsed["type"] == "acpEvent" {
+            match parsed["event"]["kind"].as_str() {
+                Some("sessionCreated") if parsed["event"]["data"]["sessionId"] == "sess-ws-1" => {
+                    saw_session_created = true;
+                }
+                Some("update")
+                    if parsed["event"]["data"]["sessionId"] == "sess-ws-1"
+                        && parsed["event"]["data"]["text"] == "streamed chunk" =>
+                {
+                    saw_update = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 3. Keep `ws` open and verify `handle.shutdown()` unblocks quickly (< 2s)
+    //    even before `acp.shutdown()` is called.
+    let started = Instant::now();
+    let shutdown_res = tokio::task::spawn_blocking(move || {
+        handle.shutdown();
+    });
+    tokio::time::timeout(Duration::from_secs(2), shutdown_res)
+        .await
+        .expect("server shutdown must not hang while WS client is open")
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "shutdown took too long: {:?}",
+        started.elapsed()
+    );
+
+    drop(ws);
+    acp.shutdown();
+}
+
+#[test]
+fn bind_conflict_returns_err_without_panicking() {
+    let blocker = TcpListener::bind("127.0.0.1:0").expect("blocker bind should succeed");
+    let occupied_port = blocker.local_addr().unwrap().port();
+
+    let temp = TempDir::new("bind-conflict");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let acp = make_fake_acp("s-conflict", "noop");
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: occupied_port,
+        ..Default::default()
+    };
+
+    let err = start_embedded_server(cfg, paths, Arc::clone(&acp), AppInfo::default())
+        .expect_err("binding an already-occupied port must return Err");
+    assert!(!err.is_empty(), "expected descriptive bind error message");
+
+    drop(blocker);
+    acp.shutdown();
+}
