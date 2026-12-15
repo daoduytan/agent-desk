@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock, mpsc};
@@ -8,6 +8,7 @@ use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpEvent, AcpManager};
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use agent_desk_core::keepawake::KeepAwakeManager;
+use agent_desk_core::metadata::ensure_default_labels_seeded;
 use agent_desk_core::network::{AccessEndpoint, AccessUrlKind, discover_access_endpoints};
 use agent_desk_core::questions::AskQuestionAnswer;
 use agent_desk_core::settings_store::SettingsStore;
@@ -38,6 +39,7 @@ pub struct EmbeddedServerHandle {
     auto_approve: Arc<AutoApproveManager>,
     hook_bridge: Arc<HookBridge>,
     live: Arc<RwLock<ServerLiveState>>,
+    queued_sessions: Arc<RwLock<HashSet<String>>>,
     http_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -129,6 +131,33 @@ impl EmbeddedServerHandle {
         let _ = self
             .ws_tx
             .send(WsServerMessage::AutoApproveChanged { auto_approve: cfg });
+    }
+
+    /// Broadcasts a [`WsServerMessage::Resync`] notification to all connected WebSocket clients.
+    pub fn broadcast_resync(&self) {
+        let _ = self.ws_tx.send(WsServerMessage::Resync);
+    }
+
+    /// Removes a deleted session from the live in-memory overlay (`synthetic_sessions` and `session_errors`).
+    pub fn prune_deleted_session(&self, session_id: &str) {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        let mut live = write_unpoisoned(&self.live);
+        live.synthetic_sessions.remove(sid);
+        live.session_errors.remove(sid);
+    }
+
+    /// Replaces the tracked set of session IDs that currently have desktop-queued prompts.
+    pub fn set_queued_sessions(&self, session_ids: HashSet<String>) {
+        let normalized: HashSet<String> = session_ids
+            .into_iter()
+            .map(|sid| sid.trim().to_string())
+            .filter(|sid| !sid.is_empty())
+            .collect();
+        let mut guard = write_unpoisoned(&self.queued_sessions);
+        *guard = normalized;
     }
 
     /// Evaluates queued ACP and hook permissions against `cfg` and immediately approves eligible ones.
@@ -280,7 +309,11 @@ fn start_inner(
         .as_ref()
         .and_then(|store| store.get_remote_intercept().ok())
         .unwrap_or(false);
+    if let Some(store) = settings_store.as_ref() {
+        let _ = ensure_default_labels_seeded(store, &paths, now_epoch_ms());
+    }
     let hook_bridge = Arc::new(HookBridge::new(initial_remote_intercept));
+    let queued_sessions = Arc::new(RwLock::new(HashSet::new()));
 
     let (push_tx, push_rx_opt) = if push.is_some() {
         let (tx, rx) = tokio_mpsc::unbounded_channel::<PushPayload>();
@@ -310,6 +343,7 @@ fn start_inner(
         push_tx: push_tx.clone(),
         hook_bridge,
         auto_approve,
+        queued_sessions: Arc::clone(&queued_sessions),
     });
 
     let bridge_live = Arc::clone(&live);
@@ -448,6 +482,7 @@ fn start_inner(
                 auto_approve: handle_auto_approve,
                 hook_bridge: handle_hook_bridge,
                 live: handle_live,
+                queued_sessions,
                 http_thread: Mutex::new(Some(http_thread)),
             })
         }
@@ -490,5 +525,96 @@ fn push_payload_for_acp_event(event: &AcpEvent) -> Option<PushPayload> {
             }),
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_desk_core::acp::AcpConfig;
+    use agent_desk_core::keepawake::SleepInhibitor;
+    use agent_desk_core::models::Session;
+
+    struct NoopInhibitor;
+
+    impl SleepInhibitor for NoopInhibitor {
+        fn is_supported(&self) -> bool {
+            false
+        }
+
+        fn acquire(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn release(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn handle_sync_helpers_update_live_queue_and_broadcast_resync() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-runtime-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let paths = WorkspacePaths::from_home(&temp_dir);
+        let (acp, _rx) = AcpManager::new(AcpConfig::default_antigravity(Some(&temp_dir)));
+        let acp = Arc::new(acp);
+        let keep_awake = Arc::new(KeepAwakeManager::with_inhibitor(Arc::new(NoopInhibitor)));
+        let auto_approve = Arc::new(AutoApproveManager::new(AutoApproveConfig::default()));
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            home_dir: Some(temp_dir.clone()),
+            ..Default::default()
+        };
+
+        let handle = start_embedded_server_on_ephemeral_port(
+            cfg,
+            paths,
+            Arc::clone(&acp),
+            AppInfo::default(),
+            keep_awake,
+            None,
+            auto_approve,
+        )
+        .expect("server should start");
+
+        let mut ws_rx = handle.ws_tx.subscribe();
+        handle.broadcast_resync();
+        assert!(matches!(ws_rx.try_recv(), Ok(WsServerMessage::Resync)));
+
+        handle.set_queued_sessions(HashSet::from(["  s-q-1  ".to_string(), String::new()]));
+        assert_eq!(
+            *read_unpoisoned(&handle.queued_sessions),
+            HashSet::from(["s-q-1".to_string()])
+        );
+
+        {
+            let mut live = write_unpoisoned(&handle.live);
+            live.synthetic_sessions.insert(
+                "s-del".to_string(),
+                Session {
+                    id: "s-del".to_string(),
+                    ..Session::default()
+                },
+            );
+            live.session_errors
+                .insert("s-del".to_string(), "stale error".to_string());
+        }
+        handle.prune_deleted_session(" s-del ");
+        {
+            let live = read_unpoisoned(&handle.live);
+            assert!(!live.synthetic_sessions.contains_key("s-del"));
+            assert!(!live.session_errors.contains_key("s-del"));
+        }
+
+        handle.shutdown();
+        acp.shutdown();
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

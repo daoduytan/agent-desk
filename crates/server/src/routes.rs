@@ -17,7 +17,15 @@ use agent_desk_core::hooks::{
     HookEventPayload, fallback_hook_response, should_intercept_pre_tool_use,
 };
 use agent_desk_core::keepawake::KeepAwakeManager;
-use agent_desk_core::models::{AgentType, ChatMessage, CoreError, Project, Session};
+use agent_desk_core::metadata::{
+    MetadataError, create_label, delete_label, delete_session, list_effective_labels,
+    set_session_labels, set_session_lifecycle, set_session_pin, set_session_project,
+    set_session_title, update_label,
+};
+use agent_desk_core::models::{
+    AgentType, ChatMessage, CoreError, Project, Session, SessionLabel, SessionStatus,
+    WorkspaceSnapshot,
+};
 use agent_desk_core::network::AccessEndpoint;
 use agent_desk_core::questions::{
     AskQuestionAnswer, AskQuestionItem, format_ask_question_hook_reason, is_ask_tool,
@@ -25,7 +33,11 @@ use agent_desk_core::questions::{
 };
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::{SkillInfo, discover_installed_skills, skills_for_workspace};
-use agent_desk_core::workspace::{WorkspacePaths, load_session_messages, load_workspace_snapshot};
+use agent_desk_core::workspace::{
+    StateOverrides, WorkspacePaths, apply_state_overrides_to_session,
+    is_deleted_in_state_overrides, load_session_messages, load_workspace_snapshot_with_store,
+    read_state_overrides,
+};
 use axum::body::Bytes;
 use axum::extract::rejection::{ExtensionRejection, JsonRejection, QueryRejection};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -33,7 +45,7 @@ use axum::extract::{ConnectInfo, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -61,6 +73,7 @@ pub enum ServerUiEvent {
     AutoApproveChanged(AutoApproveConfig),
     HookPermissionRequested(PendingPermissionInfo),
     HookPermissionResolved { perm_id: String, session_id: String },
+    WorkspaceMetadataChanged,
 }
 
 /// Shared state passed to every Axum HTTP and WebSocket route handler.
@@ -80,6 +93,7 @@ pub struct AppServerState {
     pub push_tx: Option<tokio_mpsc::UnboundedSender<PushPayload>>,
     pub hook_bridge: Arc<HookBridge>,
     pub auto_approve: Arc<AutoApproveManager>,
+    pub queued_sessions: Arc<RwLock<HashSet<String>>>,
 }
 
 impl AppServerState {
@@ -104,6 +118,11 @@ pub(crate) fn emit_ui_event_to(
 pub fn build_router(state: Arc<AppServerState>) -> Router {
     let protected = Router::new()
         .route("/api/state", get(get_state))
+        .route("/api/labels", get(get_labels).post(create_label_handler))
+        .route(
+            "/api/labels/{id}",
+            put(update_label_handler).delete(delete_label_handler),
+        )
         .route("/api/skills", get(get_skills))
         .route("/api/settings/keep-awake", post(set_keep_awake))
         .route("/api/settings/remote-intercept", post(set_remote_intercept))
@@ -114,6 +133,18 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         .route("/api/push/test", post(test_push))
         .route("/api/push/presence", post(report_push_presence))
         .route("/api/sessions", post(create_session))
+        .route("/api/sessions/{id}", delete(delete_session_handler))
+        .route("/api/sessions/{id}/title", put(set_session_title_handler))
+        .route("/api/sessions/{id}/pin", put(set_session_pin_handler))
+        .route(
+            "/api/sessions/{id}/lifecycle",
+            put(set_session_lifecycle_handler),
+        )
+        .route("/api/sessions/{id}/labels", put(set_session_labels_handler))
+        .route(
+            "/api/sessions/{id}/project",
+            put(set_session_project_handler),
+        )
         .route(
             "/api/sessions/{id}/messages",
             get(get_session_messages).post(send_session_prompt),
@@ -145,6 +176,7 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
 #[derive(Debug)]
 struct ApiError {
     status: StatusCode,
+    code: Option<&'static str>,
     message: String,
 }
 
@@ -152,6 +184,15 @@ impl ApiError {
     fn new(status: StatusCode, message: impl Into<String>) -> Self {
         Self {
             status,
+            code: None,
+            message: message.into(),
+        }
+    }
+
+    fn with_code(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: Some(code),
             message: message.into(),
         }
     }
@@ -183,7 +224,11 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(json!({ "error": self.message }))).into_response()
+        let body = match self.code {
+            Some(code) => json!({ "error": self.message, "code": code }),
+            None => json!({ "error": self.message }),
+        };
+        (self.status, Json(body)).into_response()
     }
 }
 
@@ -379,26 +424,39 @@ async fn set_auto_approve(
 
     if body.enabled {
         let paths = state.paths.clone();
+        let settings_store = state.settings_store.clone();
         let now_ms = now_epoch_ms();
-        let mut session_projects =
-            tokio::task::spawn_blocking(move || match load_workspace_snapshot(&paths, now_ms) {
-                Ok(snapshot) => snapshot
-                    .sessions
-                    .into_iter()
-                    .filter_map(|sess| {
-                        let project = sess.project_name.trim().to_string();
-                        (!project.is_empty()).then_some((sess.id, project))
-                    })
-                    .collect::<HashMap<String, String>>(),
-                Err(_) => HashMap::new(),
-            })
-            .await
-            .unwrap_or_default();
+        let (mut session_projects, overrides) = tokio::task::spawn_blocking(move || {
+            match load_snapshot_and_overrides_blocking(&paths, settings_store.as_deref(), now_ms) {
+                Ok((snapshot, overrides)) => {
+                    let map = snapshot
+                        .sessions
+                        .into_iter()
+                        .filter_map(|sess| {
+                            let project = sess.project_name.trim().to_string();
+                            (!project.is_empty()).then_some((sess.id, project))
+                        })
+                        .collect::<HashMap<String, String>>();
+                    (map, overrides)
+                }
+                Err(_) => (HashMap::new(), StateOverrides::default()),
+            }
+        })
+        .await
+        .unwrap_or_default();
 
         {
             let live = read_unpoisoned(&state.live);
             for (sid, synth) in &live.synthetic_sessions {
-                let project = synth.project_name.trim();
+                if is_deleted_in_state_overrides(&overrides, sid) {
+                    continue;
+                }
+                let project = overrides
+                    .session_projects
+                    .get(sid)
+                    .map(|ovr| ovr.project_name.trim())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| synth.project_name.trim());
                 if !project.is_empty() {
                     session_projects
                         .entry(sid.clone())
@@ -625,6 +683,7 @@ struct StateResponse {
     app: AppInfo,
     sessions: Vec<Session>,
     projects: Vec<Project>,
+    labels: Vec<SessionLabel>,
     pending_permissions: Vec<PendingPermissionInfo>,
     streaming_turns: Vec<ServerStreamingTurn>,
     available_models: Vec<AgentModelInfo>,
@@ -657,17 +716,22 @@ async fn get_state(
         push.set_client_visibility(endpoint, true);
     }
 
-    let paths = state.paths.clone();
-    let now_ms = now_epoch_ms();
-    let snapshot = tokio::task::spawn_blocking(move || load_workspace_snapshot(&paths, now_ms))
-        .await
-        .map_err(|err| ApiError::internal(format!("snapshot task failed: {err}")))?
-        .map_err(|err| ApiError::internal(err.to_string()))?;
+    let (snapshot, overrides) = load_workspace_snapshot_blocking(
+        state.paths.clone(),
+        state.settings_store.clone(),
+        now_epoch_ms(),
+    )
+    .await?;
 
     let disk_ids: HashSet<String> = snapshot
         .sessions
         .iter()
         .map(|sess| sess.id.clone())
+        .collect();
+    let valid_label_ids: HashSet<String> = snapshot
+        .labels
+        .iter()
+        .map(|label| label.id.clone())
         .collect();
 
     let (
@@ -680,7 +744,12 @@ async fn get_state(
     ) = {
         let mut live = write_unpoisoned(&state.live);
         live.prune_known_sessions(&disk_ids);
-        let sessions = live.merge_sessions(snapshot.sessions);
+        let sessions = merge_live_sessions_with_overrides(
+            &live,
+            snapshot.sessions,
+            &overrides,
+            &valid_label_ids,
+        );
         let pending_permissions = live.sorted_pending_permissions();
         let streaming_turns = live.sorted_streaming_turns();
         let available_models = live.available_models.clone();
@@ -706,6 +775,7 @@ async fn get_state(
         app: state.app_info.clone(),
         sessions,
         projects: snapshot.projects,
+        labels: snapshot.labels,
         pending_permissions,
         streaming_turns,
         available_models,
@@ -718,6 +788,351 @@ async fn get_state(
         push_supported,
         access_urls,
     }))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LabelsResponse {
+    labels: Vec<SessionLabel>,
+}
+
+async fn get_labels(
+    State(state): State<Arc<AppServerState>>,
+) -> Result<Json<LabelsResponse>, ApiError> {
+    let store = require_settings_store(&state)?;
+    let paths = state.paths.clone();
+    let labels = tokio::task::spawn_blocking(move || list_effective_labels(&store, &paths))
+        .await
+        .map_err(|err| ApiError::internal(format!("list labels task failed: {err}")))?
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+
+    Ok(Json(LabelsResponse { labels }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateLabelRequest {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    color: Option<String>,
+}
+
+async fn create_label_handler(
+    State(state): State<Arc<AppServerState>>,
+    payload: Result<Json<CreateLabelRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<SessionLabel>), ApiError> {
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let paths = state.paths.clone();
+    let now_ms = now_epoch_ms();
+
+    let created = tokio::task::spawn_blocking(move || {
+        create_label(&store, &paths, &body.name, body.color.as_deref(), now_ms)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("create label task failed: {err}")))?
+    .map_err(map_metadata_error)?;
+
+    emit_metadata_resync(&state);
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateLabelRequest {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    color: String,
+}
+
+async fn update_label_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(label_id): AxumPath<String>,
+    payload: Result<Json<UpdateLabelRequest>, JsonRejection>,
+) -> Result<Json<SessionLabel>, ApiError> {
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let paths = state.paths.clone();
+    let now_ms = now_epoch_ms();
+
+    let updated = tokio::task::spawn_blocking(move || {
+        update_label(&store, &paths, &label_id, &body.name, &body.color, now_ms)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("update label task failed: {err}")))?
+    .map_err(map_metadata_error)?;
+
+    emit_metadata_resync(&state);
+    Ok(Json(updated))
+}
+
+async fn delete_label_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(label_id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = require_settings_store(&state)?;
+    let paths = state.paths.clone();
+    let now_ms = now_epoch_ms();
+
+    tokio::task::spawn_blocking(move || delete_label(&store, &paths, &label_id, now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("delete label task failed: {err}")))?
+        .map_err(map_metadata_error)?;
+
+    emit_metadata_resync(&state);
+    Ok(Json(json!({ "ok": true })))
+}
+
+fn parse_json_with_store<T>(
+    state: &AppServerState,
+    payload: Result<Json<T>, JsonRejection>,
+) -> Result<(Arc<SettingsStore>, T), ApiError> {
+    let store = require_settings_store(state)?;
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    Ok((store, body))
+}
+
+async fn finish_session_metadata_mutation(
+    state: &Arc<AppServerState>,
+    session_id: &str,
+) -> Result<Json<Session>, ApiError> {
+    let (_snapshot, updated) = resolve_session_with_snapshot(state, session_id, true).await?;
+    emit_metadata_resync(state);
+    Ok(Json(updated))
+}
+
+async fn mutate_session_metadata<F>(
+    state: &Arc<AppServerState>,
+    store: Arc<SettingsStore>,
+    session_id: &str,
+    task_label: &'static str,
+    mutate: F,
+) -> Result<Json<Session>, ApiError>
+where
+    F: FnOnce(&SettingsStore, &WorkspacePaths, &Session) -> Result<(), MetadataError>
+        + Send
+        + 'static,
+{
+    let (_snapshot, session) = resolve_session_with_snapshot(state, session_id, true).await?;
+    let sid = session.id.clone();
+    let paths = state.paths.clone();
+
+    tokio::task::spawn_blocking(move || mutate(&store, &paths, &session))
+        .await
+        .map_err(|err| ApiError::internal(format!("{task_label} task failed: {err}")))?
+        .map_err(map_metadata_error)?;
+
+    finish_session_metadata_mutation(state, &sid).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetSessionTitleRequest {
+    #[serde(default)]
+    title: Option<String>,
+}
+
+async fn set_session_title_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+    payload: Result<Json<SetSessionTitleRequest>, JsonRejection>,
+) -> Result<Json<Session>, ApiError> {
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let title = body.title.unwrap_or_default();
+    mutate_session_metadata(
+        &state,
+        store,
+        &session_id,
+        "set session title",
+        move |store, _paths, session| set_session_title(store, &session.id, &title),
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetSessionPinRequest {
+    pinned: bool,
+}
+
+async fn set_session_pin_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+    payload: Result<Json<SetSessionPinRequest>, JsonRejection>,
+) -> Result<Json<Session>, ApiError> {
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let now_ms = now_epoch_ms();
+    mutate_session_metadata(
+        &state,
+        store,
+        &session_id,
+        "set session pin",
+        move |store, _paths, session| {
+            set_session_pin(
+                store,
+                &session.id,
+                body.pinned,
+                session.pinned_at_ms,
+                now_ms,
+            )
+            .map(|_| ())
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetSessionLifecycleRequest {
+    #[serde(default)]
+    state: Option<String>,
+}
+
+async fn set_session_lifecycle_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+    payload: Result<Json<SetSessionLifecycleRequest>, JsonRejection>,
+) -> Result<Json<Session>, ApiError> {
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let raw_state = body.state.unwrap_or_default();
+    mutate_session_metadata(
+        &state,
+        store,
+        &session_id,
+        "set session lifecycle",
+        move |store, _paths, session| {
+            set_session_lifecycle(store, &session.id, &raw_state).map(|_| ())
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetSessionLabelsRequest {
+    #[serde(default)]
+    label_ids: Option<Vec<String>>,
+}
+
+async fn set_session_labels_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+    payload: Result<Json<SetSessionLabelsRequest>, JsonRejection>,
+) -> Result<Json<Session>, ApiError> {
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let label_ids = body.label_ids.unwrap_or_default();
+    mutate_session_metadata(
+        &state,
+        store,
+        &session_id,
+        "set session labels",
+        move |store, paths, session| {
+            set_session_labels(store, paths, &session.id, &label_ids).map(|_| ())
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetSessionProjectRequest {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    workspace_path: Option<String>,
+}
+
+async fn set_session_project_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+    payload: Result<Json<SetSessionProjectRequest>, JsonRejection>,
+) -> Result<Json<Session>, ApiError> {
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let (snapshot, session) = resolve_session_with_snapshot(&state, &session_id, true).await?;
+    let is_active = is_session_active(&state, &session);
+    let has_queue = read_unpoisoned(&state.queued_sessions).contains(&session.id);
+
+    let sid = session.id;
+    let sid_for_write = sid.clone();
+    let acp = Arc::clone(&state.acp);
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        set_session_project(
+            &store,
+            &snapshot,
+            &sid_for_write,
+            body.project_id.as_deref(),
+            body.workspace_path.as_deref(),
+            is_active,
+            has_queue,
+        )
+        .map_err(map_metadata_error)?;
+        let _ = acp.invalidate_idle_session(&sid_for_write);
+        Ok(())
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("set session project task failed: {err}")))??;
+
+    finish_session_metadata_mutation(&state, &sid).await
+}
+
+async fn delete_session_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = require_settings_store(&state)?;
+    let (_snapshot, session) = resolve_session_with_snapshot(&state, &session_id, true).await?;
+    let is_active = is_session_active(&state, &session);
+    let sid = session.id;
+    let sid_for_write = sid.clone();
+    let acp = Arc::clone(&state.acp);
+    let auto_approve = Arc::clone(&state.auto_approve);
+    let now_ms = now_epoch_ms();
+
+    let auto_approve_update =
+        tokio::task::spawn_blocking(move || -> Result<Option<AutoApproveConfig>, ApiError> {
+            delete_session(&store, &sid_for_write, is_active, now_ms)
+                .map_err(map_metadata_error)?;
+            let next_cfg = if auto_approve
+                .snapshot()
+                .sessions
+                .contains_key(&sid_for_write)
+            {
+                let updated = auto_approve
+                    .set_scope_persisted(
+                        AutoApproveScope::Session,
+                        Some(&sid_for_write),
+                        false,
+                        Some(&store),
+                    )
+                    .map_err(ApiError::internal)?;
+                Some(updated)
+            } else {
+                None
+            };
+            let _ = acp.invalidate_idle_session(&sid_for_write);
+            Ok(next_cfg)
+        })
+        .await
+        .map_err(|err| ApiError::internal(format!("delete session task failed: {err}")))??;
+
+    {
+        let mut live = write_unpoisoned(&state.live);
+        live.synthetic_sessions.remove(&sid);
+        live.session_errors.remove(&sid);
+    }
+
+    if let Some(next_cfg) = auto_approve_update {
+        let _ = state.ws_tx.send(WsServerMessage::AutoApproveChanged {
+            auto_approve: next_cfg.clone(),
+        });
+        state.emit_ui_event(ServerUiEvent::AutoApproveChanged(next_cfg));
+    }
+    emit_metadata_resync(&state);
+
+    Ok(Json(json!({
+        "ok": true,
+        "deletedSessionId": sid
+    })))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -755,6 +1170,7 @@ async fn get_skills(
     let home_dir = state.config.home_dir.clone();
     let allowed_roots = state.config.allowed_roots.clone();
     let paths = state.paths.clone();
+    let settings_store = state.settings_store.clone();
 
     let skills = tokio::task::spawn_blocking(move || -> Result<Vec<SkillInfo>, ApiError> {
         if let Some(ws) = requested_ws {
@@ -772,7 +1188,9 @@ async fn get_skills(
 
         let mut ws_paths = Vec::new();
         let mut seen = HashSet::new();
-        if let Ok(snapshot) = load_workspace_snapshot(&paths, now_epoch_ms()) {
+        if let Ok(snapshot) =
+            load_workspace_snapshot_with_store(&paths, settings_store.as_deref(), now_epoch_ms())
+        {
             for raw in snapshot
                 .projects
                 .into_iter()
@@ -1511,31 +1929,172 @@ async fn send_ws_json(socket: &mut WebSocket, msg: &WsServerMessage) -> Result<(
         .map_err(|_| ())
 }
 
+fn require_settings_store(state: &AppServerState) -> Result<Arc<SettingsStore>, ApiError> {
+    state
+        .settings_store
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| ApiError::service_unavailable("metadata store is unavailable"))
+}
+
+fn emit_metadata_resync(state: &AppServerState) {
+    let _ = state.ws_tx.send(WsServerMessage::Resync);
+    state.emit_ui_event(ServerUiEvent::WorkspaceMetadataChanged);
+}
+
+fn is_session_active(state: &AppServerState, session: &Session) -> bool {
+    if matches!(
+        session.status,
+        SessionStatus::Running | SessionStatus::WaitingPermission
+    ) {
+        return true;
+    }
+    let live_active = {
+        let live = read_unpoisoned(&state.live);
+        live.streaming_turns.contains_key(&session.id)
+            || live
+                .pending_permissions
+                .values()
+                .any(|perm| perm.session_id == session.id)
+    };
+    live_active || state.hook_bridge.has_pending_for_session(&session.id)
+}
+
+fn load_snapshot_and_overrides_blocking(
+    paths: &WorkspacePaths,
+    settings_store: Option<&SettingsStore>,
+    now_ms: i64,
+) -> Result<(WorkspaceSnapshot, StateOverrides), CoreError> {
+    let snapshot = load_workspace_snapshot_with_store(paths, settings_store, now_ms)?;
+    let overrides = if let Some(store) = settings_store {
+        let (overrides, _warnings) = read_state_overrides(store)?;
+        overrides
+    } else {
+        StateOverrides::default()
+    };
+    Ok((snapshot, overrides))
+}
+
+async fn load_workspace_snapshot_blocking(
+    paths: WorkspacePaths,
+    settings_store: Option<Arc<SettingsStore>>,
+    now_ms: i64,
+) -> Result<(WorkspaceSnapshot, StateOverrides), ApiError> {
+    tokio::task::spawn_blocking(move || {
+        load_snapshot_and_overrides_blocking(&paths, settings_store.as_deref(), now_ms)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("snapshot task failed: {err}")))?
+    .map_err(|err| ApiError::internal(err.to_string()))
+}
+
+fn merge_live_sessions_with_overrides(
+    live: &ServerLiveState,
+    disk_sessions: Vec<Session>,
+    overrides: &StateOverrides,
+    valid_label_ids: &HashSet<String>,
+) -> Vec<Session> {
+    let disk_ids: HashSet<String> = disk_sessions
+        .iter()
+        .map(|session| session.id.clone())
+        .collect();
+
+    let mut merged = disk_sessions;
+    for (id, synth) in &live.synthetic_sessions {
+        if disk_ids.contains(id) || is_deleted_in_state_overrides(overrides, id) {
+            continue;
+        }
+        let mut overlaid = synth.clone();
+        let base_title = synth.title.clone();
+        apply_state_overrides_to_session(&mut overlaid, &base_title, overrides, valid_label_ids);
+        merged.push(overlaid);
+    }
+
+    for session in &mut merged {
+        session.status = live.effective_status(session);
+    }
+
+    merged.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    merged
+}
+
+async fn resolve_session_with_snapshot(
+    state: &Arc<AppServerState>,
+    session_id: &str,
+    include_not_found_code: bool,
+) -> Result<(WorkspaceSnapshot, Session), ApiError> {
+    let not_found = || {
+        if include_not_found_code {
+            ApiError::with_code(
+                StatusCode::NOT_FOUND,
+                "session_not_found",
+                "session not found",
+            )
+        } else {
+            ApiError::not_found("session not found")
+        }
+    };
+
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return Err(not_found());
+    }
+
+    let (snapshot, overrides) = load_workspace_snapshot_blocking(
+        state.paths.clone(),
+        state.settings_store.clone(),
+        now_epoch_ms(),
+    )
+    .await?;
+
+    let valid_label_ids: HashSet<String> = snapshot
+        .labels
+        .iter()
+        .map(|label| label.id.clone())
+        .collect();
+    let merged = {
+        let live = read_unpoisoned(&state.live);
+        merge_live_sessions_with_overrides(
+            &live,
+            snapshot.sessions.clone(),
+            &overrides,
+            &valid_label_ids,
+        )
+    };
+
+    let session = merged
+        .into_iter()
+        .find(|session| session.id == trimmed)
+        .ok_or_else(not_found)?;
+
+    Ok((snapshot, session))
+}
+
 async fn resolve_session(
     state: &Arc<AppServerState>,
     session_id: &str,
 ) -> Result<Session, ApiError> {
-    let trimmed = session_id.trim();
-    if trimmed.is_empty() {
-        return Err(ApiError::not_found("session not found"));
+    let (_snapshot, session) = resolve_session_with_snapshot(state, session_id, false).await?;
+    Ok(session)
+}
+
+fn map_metadata_error(err: MetadataError) -> ApiError {
+    match err {
+        MetadataError::InvalidInput { code, message } => {
+            ApiError::with_code(StatusCode::BAD_REQUEST, code, message)
+        }
+        MetadataError::NotFound { code, message } => {
+            ApiError::with_code(StatusCode::NOT_FOUND, code, message)
+        }
+        MetadataError::Conflict { code, message } => {
+            ApiError::with_code(StatusCode::CONFLICT, code, message)
+        }
+        MetadataError::Core(err) => ApiError::internal(err.to_string()),
     }
-
-    let paths = state.paths.clone();
-    let now_ms = now_epoch_ms();
-    let snapshot = tokio::task::spawn_blocking(move || load_workspace_snapshot(&paths, now_ms))
-        .await
-        .map_err(|err| ApiError::internal(format!("snapshot task failed: {err}")))?
-        .map_err(|err| ApiError::internal(err.to_string()))?;
-
-    let merged = {
-        let live = read_unpoisoned(&state.live);
-        live.merge_sessions(snapshot.sessions)
-    };
-
-    merged
-        .into_iter()
-        .find(|session| session.id == trimmed)
-        .ok_or_else(|| ApiError::not_found("session not found"))
 }
 
 fn validate_workspace_dir(
@@ -1865,5 +2424,130 @@ mod tests {
         );
         assert_eq!(extract_project_name_from_path("   "), None);
         assert_eq!(extract_project_name_from_path("/"), None);
+    }
+
+    #[tokio::test]
+    async fn api_error_and_metadata_error_mapping_preserve_legacy_and_coded_shapes() {
+        let legacy_resp = ApiError::bad_request("plain error").into_response();
+        assert_eq!(legacy_resp.status(), StatusCode::BAD_REQUEST);
+        let legacy_bytes = axum::body::to_bytes(legacy_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&legacy_bytes).unwrap(),
+            json!({ "error": "plain error" })
+        );
+
+        let coded = map_metadata_error(MetadataError::Conflict {
+            code: "session_has_queue",
+            message: "queued".to_string(),
+        });
+        assert_eq!(coded.status, StatusCode::CONFLICT);
+        let coded_resp = coded.into_response();
+        let coded_bytes = axum::body::to_bytes(coded_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&coded_bytes).unwrap(),
+            json!({ "error": "queued", "code": "session_has_queue" })
+        );
+
+        assert_eq!(
+            map_metadata_error(MetadataError::InvalidInput {
+                code: "invalid_label",
+                message: "bad".to_string(),
+            })
+            .status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            map_metadata_error(MetadataError::NotFound {
+                code: "label_not_found",
+                message: "missing".to_string(),
+            })
+            .status,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            map_metadata_error(MetadataError::Core(CoreError::Parse("corrupt".to_string()))).status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[test]
+    fn merge_live_sessions_with_overrides_filters_deleted_and_overlays_synthetic_sessions() {
+        use agent_desk_core::metadata::SessionProjectOverride;
+        use agent_desk_core::models::SessionLifecycleState;
+        use agent_desk_core::workspace::TitleOverride;
+
+        let mut live = ServerLiveState::default();
+        live.synthetic_sessions.insert(
+            "s-synth".to_string(),
+            Session {
+                id: "s-synth".to_string(),
+                title: "Base Synth Title".to_string(),
+                workspace_path: "/ws/old".to_string(),
+                project_name: "Old".to_string(),
+                group_id: "grp-1".to_string(),
+                updated_at_ms: 200,
+                ..Session::default()
+            },
+        );
+        live.synthetic_sessions.insert(
+            "s-deleted".to_string(),
+            Session {
+                id: "s-deleted".to_string(),
+                title: "Deleted Synth".to_string(),
+                updated_at_ms: 300,
+                ..Session::default()
+            },
+        );
+
+        let mut overrides = StateOverrides::default();
+        overrides.deleted_sessions.insert("s-deleted".to_string());
+        overrides
+            .session_titles
+            .insert("s-synth".to_string(), TitleOverride::Cleared);
+        overrides
+            .session_pins
+            .insert("s-synth".to_string(), Some(999));
+        overrides
+            .session_lifecycles
+            .insert("s-synth".to_string(), Some(SessionLifecycleState::OnHold));
+        overrides.session_labels.insert(
+            "s-synth".to_string(),
+            vec!["lbl_keep".to_string(), "lbl_gone".to_string()],
+        );
+        overrides.session_projects.insert(
+            "s-synth".to_string(),
+            SessionProjectOverride {
+                workspace_path: "/ws/new".to_string(),
+                project_name: "New".to_string(),
+            },
+        );
+
+        let valid_labels: HashSet<String> = ["lbl_keep".to_string()].into_iter().collect();
+        let merged = merge_live_sessions_with_overrides(
+            &live,
+            vec![Session {
+                id: "s-disk".to_string(),
+                title: "Disk".to_string(),
+                updated_at_ms: 100,
+                ..Session::default()
+            }],
+            &overrides,
+            &valid_labels,
+        );
+
+        let ids: Vec<&str> = merged.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["s-synth", "s-disk"]);
+        let synth = &merged[0];
+        assert_eq!(synth.title, "Base Synth Title");
+        assert_eq!(synth.pinned_at_ms, Some(999));
+        assert_eq!(synth.lifecycle_state, SessionLifecycleState::OnHold);
+        assert_eq!(synth.label_ids, vec!["lbl_keep"]);
+        assert_eq!(synth.workspace_path, "/ws/new");
+        assert_eq!(synth.project_name, "New");
+        assert!(synth.group_id.is_empty());
     }
 }
