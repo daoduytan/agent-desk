@@ -6,12 +6,14 @@ use crate::antigravity::{ConversationSummary, load_conversation_summaries, parse
 use crate::hub_reader::{HubData, load_hub_branch_snapshots, load_hub_messages, read_hub_data};
 pub use crate::metadata::{
     StateOverrides, TitleOverride, apply_state_overrides_to_session, is_deleted_in_state_overrides,
-    read_state_overrides,
+    normalize_session_hierarchy_and_groups, read_state_overrides,
 };
-use crate::metadata::{merge_effective_labels, resolve_base_title_or_fallback};
+use crate::metadata::{
+    load_state_branch_snapshots, merge_effective_groups, merge_effective_labels,
+    resolve_base_title_or_fallback,
+};
 use crate::models::{
-    AgentType, ChatMessage, CoreError, Project, Session, SessionGroup, SessionLifecycleState,
-    WorkspaceSnapshot,
+    AgentType, ChatMessage, CoreError, Project, Session, SessionLifecycleState, WorkspaceSnapshot,
 };
 use crate::settings_store::SettingsStore;
 
@@ -106,8 +108,12 @@ pub fn load_workspace_snapshot_with_store(
         &sessions,
     );
 
-    let mut groups: Vec<SessionGroup> = hub_data.groups.into_values().collect();
-    groups.sort_by(|a, b| compare_name_then_id(&a.name, &a.id, &b.name, &b.id));
+    let groups = merge_effective_groups(
+        std::mem::take(&mut hub_data.groups),
+        &local_overrides,
+        &projects,
+    );
+    normalize_session_hierarchy_and_groups(&mut sessions, &groups, &projects);
 
     Ok(WorkspaceSnapshot {
         projects,
@@ -123,6 +129,16 @@ pub fn load_workspace_snapshot_with_store(
 pub fn load_session_messages(
     paths: &WorkspacePaths,
     session: &Session,
+) -> Result<Vec<ChatMessage>, CoreError> {
+    load_session_messages_with_store(paths, session, None)
+}
+
+/// Lazily loads chat history for a single session, prioritizing `state.db` branch snapshots
+/// over `hub.db` and returning Antigravity branch snapshots even before `transcript.jsonl` exists.
+pub fn load_session_messages_with_store(
+    paths: &WorkspacePaths,
+    session: &Session,
+    store: Option<&SettingsStore>,
 ) -> Result<Vec<ChatMessage>, CoreError> {
     let sid = session.id.trim();
     if sid.is_empty() {
@@ -140,13 +156,25 @@ pub fn load_session_messages(
             .join(".system_generated")
             .join("logs")
             .join("transcript.jsonl");
-        if tx_path.exists() {
-            let tx_msgs = parse_transcript(&tx_path, sid)?;
-            if !tx_msgs.is_empty() {
-                let mut combined = load_hub_branch_snapshots(&paths.hub_db, sid)?;
-                combined.extend(tx_msgs);
-                return Ok(combined);
+        let tx_msgs = if tx_path.exists() {
+            parse_transcript(&tx_path, sid)?
+        } else {
+            Vec::new()
+        };
+
+        let state_snaps = match store {
+            Some(store) => load_state_branch_snapshots(store, sid)?,
+            None => None,
+        };
+        if let Some(mut snaps) = state_snaps {
+            if !tx_msgs.is_empty() || !snaps.is_empty() {
+                snaps.extend(tx_msgs);
+                return Ok(snaps);
             }
+        } else if !tx_msgs.is_empty() {
+            let mut combined = load_hub_branch_snapshots(&paths.hub_db, sid)?;
+            combined.extend(tx_msgs);
+            return Ok(combined);
         }
     }
 
@@ -300,6 +328,10 @@ fn apply_session_overlays(sess: &mut Session, hub_data: &HubData) {
             || sess.parent_session_id == sess.id)
     {
         sess.parent_session_id.clear();
+    }
+
+    if let Some(origin) = hub_data.session_branch_origins.get(&sess.id) {
+        sess.branch_origin = Some(origin.clone());
     }
 
     if let Some(&completed_ms) = hub_data.session_completed_at.get(&sess.id) {
@@ -939,13 +971,13 @@ mod tests {
                 &conn,
                 "session_group_def",
                 "grp-2",
-                r#"{"id":"grp-2","projectId":"p1","name":"Zeta Group"}"#,
+                r#"{"id":"grp-2","projectId":"inferred:my-repo","name":"Zeta Group"}"#,
             );
             insert_kv(
                 &conn,
                 "session_group_def",
                 "grp-1",
-                r#"{"id":"grp-1","projectId":"p1","name":"alpha group"}"#,
+                r#"{"id":"grp-1","projectId":"inferred:my-repo","name":"alpha group"}"#,
             );
 
             // Real Antigravity fallback session with empty projectName (derived from workspacePath).
@@ -955,6 +987,7 @@ mod tests {
                 "s-real",
                 r#"{"id":"s-real","agentType":"antigravity","workspacePath":"/ws/my-repo/","projectName":"","title":"Deploy Fix","status":"idle","updatedAt":1796815800}"#,
             );
+            insert_kv(&conn, "session_group", "s-real", r#"{"groupId":"grp-1"}"#);
             // agy-* placeholder matching s-real's (project_name, title) case-insensitively -> must be removed.
             insert_kv(
                 &conn,
@@ -1057,10 +1090,11 @@ mod tests {
         assert_eq!(utf8_sess.title, "Session #phở-1234");
         assert_eq!(utf8_sess.workspace_path, "/ws/Relocated");
         assert_eq!(utf8_sess.project_name, "Relocated");
-        assert_eq!(utf8_sess.group_id, "grp-1");
+        assert!(utf8_sess.group_id.is_empty());
         assert_eq!(utf8_sess.parent_session_id, "s-real");
 
         assert_eq!(snapshot.sessions[2].project_name, "my-repo");
+        assert_eq!(snapshot.sessions[2].group_id, "grp-1");
         assert!(snapshot.sessions[3].parent_session_id.is_empty());
         assert!(snapshot.sessions[4].parent_session_id.is_empty());
 
@@ -1467,5 +1501,331 @@ mod tests {
             "expected warning for corrupt session_label_def row, got: {:?}",
             snapshot.warnings
         );
+    }
+
+    #[test]
+    fn workspace_snapshot_remaps_inferred_groups_normalizes_hierarchy_and_reads_branch_origins() {
+        let home = TempHome::new("remap-groups-hierarchy-branch");
+        let paths = WorkspacePaths::from_home(home.path());
+        let now_ms: i64 = 1_796_816_200_000;
+
+        {
+            let conn = create_hub_db(&paths.hub_db);
+            // Managed project "Alpha" replaces "inferred:alpha".
+            insert_kv(
+                &conn,
+                "project",
+                "p-alpha",
+                r#"{"id":"p-alpha","name":"Alpha","path":"/ws/alpha","nodeId":"n1","source":"local"}"#,
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-root",
+                r#"{"id":"s-root","agentType":"opencode","workspacePath":"/ws/alpha","projectName":"Alpha","title":"Root","updatedAt":1796815900}"#,
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-mid",
+                r#"{"id":"s-mid","agentType":"opencode","workspacePath":"/ws/alpha","projectName":"Alpha","title":"Mid","updatedAt":1796815850}"#,
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-grandchild",
+                r#"{"id":"s-grandchild","agentType":"opencode","workspacePath":"/ws/alpha","projectName":"Alpha","title":"Grandchild","updatedAt":1796815800}"#,
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-cycle-a",
+                r#"{"id":"s-cycle-a","agentType":"opencode","workspacePath":"/ws/alpha","projectName":"Alpha","title":"Cycle A","updatedAt":1796815700}"#,
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-cycle-b",
+                r#"{"id":"s-cycle-b","agentType":"opencode","workspacePath":"/ws/alpha","projectName":"Alpha","title":"Cycle B","updatedAt":1796815650}"#,
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-hub-branch",
+                r#"{"id":"s-hub-branch","agentType":"antigravity","workspacePath":"/ws/alpha","projectName":"Alpha","title":"Hub Branch","updatedAt":1796815600}"#,
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-state-branch",
+                r#"{"id":"s-state-branch","agentType":"antigravity","workspacePath":"/ws/alpha","projectName":"Alpha","title":"State Branch","updatedAt":1796815550}"#,
+            );
+
+            // Legacy 2-level hierarchy: s-grandchild -> s-mid -> s-root, plus cycle A <-> B.
+            insert_kv(
+                &conn,
+                "session_parent",
+                "s-mid",
+                r#"{"parentSessionId":"s-root"}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_parent",
+                "s-grandchild",
+                r#"{"parentSessionId":"s-mid"}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_parent",
+                "s-cycle-a",
+                r#"{"parentSessionId":"s-cycle-b"}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_parent",
+                "s-cycle-b",
+                r#"{"parentSessionId":"s-cycle-a"}"#,
+            );
+
+            // hub.db branch origin for s-hub-branch.
+            insert_kv(
+                &conn,
+                "session_branch",
+                "s-hub-branch",
+                r#"{"origin":{"sourceSessionId":"s-root","sourceSessionTitle":"Root","sourceStepIndex":3,"snapshotCount":2,"createdAt":"2026-12-09T11:30:00Z"},"snapshotMessages":[{"id":"b0","sessionId":"s-hub-branch","stepIndex":-1,"role":"user","content":"hub snap"}]}"#,
+            );
+        }
+
+        let store = SettingsStore::open(home.path().join(".agent-desk").join("state.db")).unwrap();
+
+        // State group with projectId="inferred:alpha" must remap at read time to "p-alpha" without mutating state.db.
+        store
+            .set_kv(
+                "session_group_def",
+                "grp_inferred_alpha",
+                r#"{"id":"grp_inferred_alpha","projectId":"inferred:alpha","name":"alpha group","createdAt":1000,"updatedAt":1000}"#,
+            )
+            .unwrap();
+        // Another group on managed p-alpha for deterministic sorting check.
+        store
+            .set_kv(
+                "session_group_def",
+                "grp_zeta_alpha",
+                r#"{"id":"grp_zeta_alpha","projectId":"p-alpha","name":"Zeta Group","createdAt":1001,"updatedAt":1001}"#,
+            )
+            .unwrap();
+        // Group whose project has no sessions right now: must be hidden from snapshot.groups but preserved in state.db.
+        store
+            .set_kv(
+                "session_group_def",
+                "grp_orphan_proj",
+                r#"{"id":"grp_orphan_proj","projectId":"inferred:ghost","name":"Ghost Group","createdAt":1002,"updatedAt":1002}"#,
+            )
+            .unwrap();
+        store
+            .set_kv(
+                "session_group",
+                "s-root",
+                r#"{"groupId":"grp_inferred_alpha"}"#,
+            )
+            .unwrap();
+        // Child session having a groupId must have groupId stripped by normalization.
+        store
+            .set_kv("session_group", "s-mid", r#"{"groupId":"grp_zeta_alpha"}"#)
+            .unwrap();
+        // State branch record with deliberately non-ChatMessage snapshotMessages proves read_state_overrides only parses origin!
+        store
+            .set_kv(
+                "session_branch",
+                "s-state-branch",
+                r#"{"origin":{"sourceSessionId":"s-root","sourceSessionTitle":"Root","sourceStepIndex":5,"snapshotCount":4,"createdAt":1796815500000},"snapshotMessages":"not-parsed-on-snapshot-load"}"#,
+            )
+            .unwrap();
+
+        let snapshot = load_workspace_snapshot_with_store(&paths, Some(&store), now_ms).unwrap();
+        assert_eq!(snapshot.groups.len(), 2);
+        assert_eq!(snapshot.groups[0].id, "grp_inferred_alpha");
+        assert_eq!(snapshot.groups[0].project_id, "p-alpha");
+        assert_eq!(snapshot.groups[0].name, "alpha group");
+        assert_eq!(snapshot.groups[1].id, "grp_zeta_alpha");
+        assert_eq!(snapshot.groups[1].project_id, "p-alpha");
+
+        // Underlying state.db rows remained intact (not deleted or rewritten).
+        let raw_inferred = store
+            .get_kv("session_group_def", "grp_inferred_alpha")
+            .unwrap()
+            .unwrap();
+        assert!(raw_inferred.contains("inferred:alpha"));
+        assert!(
+            store
+                .get_kv("session_group_def", "grp_orphan_proj")
+                .unwrap()
+                .is_some()
+        );
+
+        let by_id: HashMap<&str, &Session> = snapshot
+            .sessions
+            .iter()
+            .map(|s| (s.id.as_str(), s))
+            .collect();
+        assert_eq!(by_id["s-root"].group_id, "grp_inferred_alpha");
+        assert_eq!(by_id["s-mid"].parent_session_id, "s-root");
+        assert!(by_id["s-mid"].group_id.is_empty());
+        assert_eq!(by_id["s-grandchild"].parent_session_id, "s-root");
+        assert!(by_id["s-cycle-a"].parent_session_id.is_empty());
+        assert!(by_id["s-cycle-b"].parent_session_id.is_empty());
+
+        let hub_origin = by_id["s-hub-branch"]
+            .branch_origin
+            .as_ref()
+            .expect("hub branch_origin hydrated");
+        assert_eq!(hub_origin.source_session_id, "s-root");
+        assert_eq!(hub_origin.source_step_index, 3);
+        assert_eq!(hub_origin.snapshot_count, 2);
+
+        let state_origin = by_id["s-state-branch"]
+            .branch_origin
+            .as_ref()
+            .expect("state branch_origin hydrated");
+        assert_eq!(state_origin.source_session_id, "s-root");
+        assert_eq!(state_origin.source_step_index, 5);
+        assert_eq!(state_origin.snapshot_count, 4);
+
+        // Verify re-exported normalize_session_hierarchy_and_groups clears group on project mismatch too.
+        let mut manual_sessions = vec![Session {
+            id: "s-mismatch".to_string(),
+            workspace_path: "/ws/other".to_string(),
+            project_name: "Other".to_string(),
+            group_id: "grp_inferred_alpha".to_string(),
+            ..Session::default()
+        }];
+        normalize_session_hierarchy_and_groups(
+            &mut manual_sessions,
+            &snapshot.groups,
+            &snapshot.projects,
+        );
+        assert!(manual_sessions[0].group_id.is_empty());
+    }
+
+    #[test]
+    fn load_session_messages_with_store_returns_state_branch_snapshots_before_and_after_transcript()
+    {
+        let home = TempHome::new("state-branch-messages");
+        let paths = WorkspacePaths::from_home(home.path());
+        let store = SettingsStore::open(home.path().join(".agent-desk").join("state.db")).unwrap();
+
+        {
+            let conn = create_hub_db(&paths.hub_db);
+            insert_kv(
+                &conn,
+                "session_branch",
+                "s-hub-only-branch",
+                r#"{"origin":{"sourceSessionId":"s-src","sourceSessionTitle":"Src","sourceStepIndex":0,"snapshotCount":1,"createdAt":1796815000000},"snapshotMessages":[{"id":"hb0","sessionId":"s-hub-only-branch","stepIndex":-1,"role":"user","content":"from hub snapshot"}]}"#,
+            );
+        }
+
+        let origin = crate::models::SessionBranchOrigin {
+            source_session_id: "s-src".to_string(),
+            source_session_title: "Source".to_string(),
+            source_step_index: 1,
+            snapshot_count: 0,
+            created_at_ms: 1_796_816_000_000,
+        };
+        let snaps = vec![
+            ChatMessage {
+                id: "orig-0".to_string(),
+                session_id: "s-src".to_string(),
+                step_index: 0,
+                role: "user".to_string(),
+                content: "prior prompt".to_string(),
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "orig-1".to_string(),
+                session_id: "s-src".to_string(),
+                step_index: 1,
+                role: "assistant".to_string(),
+                content: "prior reply".to_string(),
+                ..Default::default()
+            },
+        ];
+        crate::metadata::save_session_branch_and_parent(
+            &store,
+            "s-state-branch",
+            "s-src",
+            origin,
+            &snaps,
+            1_796_816_000_000,
+        )
+        .unwrap();
+
+        let state_sess = Session {
+            id: "s-state-branch".to_string(),
+            agent_type: AgentType::Antigravity,
+            ..Default::default()
+        };
+
+        // 1. Before transcript.jsonl exists on disk: still returns snapshotMessages immediately.
+        let before_tx =
+            load_session_messages_with_store(&paths, &state_sess, Some(&store)).unwrap();
+        assert_eq!(before_tx.len(), 2);
+        assert!(
+            before_tx
+                .iter()
+                .all(|m| m.is_branch_context && m.step_index < 0)
+        );
+        assert_eq!(before_tx[0].content, "prior prompt");
+        assert_eq!(before_tx[1].content, "prior reply");
+
+        // 2. Empty transcript.jsonl (no user/model turns yet): still returns snapshotMessages.
+        let tx_dir = paths
+            .antigravity_brain_dir
+            .join("s-state-branch")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&tx_dir).unwrap();
+        std::fs::write(
+            tx_dir.join("transcript.jsonl"),
+            r#"{"step_index":1,"type":"GENERIC","content":"ignored"}"#,
+        )
+        .unwrap();
+        let empty_tx = load_session_messages_with_store(&paths, &state_sess, Some(&store)).unwrap();
+        assert_eq!(empty_tx.len(), 2);
+        assert!(empty_tx.iter().all(|m| m.is_branch_context));
+
+        // 3. After transcript.jsonl has live turns: returns [snapshotMessages..., tx_msgs...].
+        std::fs::write(
+            tx_dir.join("transcript.jsonl"),
+            concat!(
+                r#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>branch prompt</USER_REQUEST>"}"#,
+                "\n",
+                r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","content":"branch reply"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let after_tx = load_session_messages_with_store(&paths, &state_sess, Some(&store)).unwrap();
+        assert_eq!(after_tx.len(), 4);
+        assert!(after_tx[0].is_branch_context);
+        assert!(after_tx[1].is_branch_context);
+        assert_eq!(after_tx[2].content, "branch prompt");
+        assert!(!after_tx[2].is_branch_context);
+        assert_eq!(after_tx[3].content, "branch reply");
+        assert!(!after_tx[3].is_branch_context);
+
+        // 4. Fallback to hub.db when not present in state.db.
+        let hub_sess = Session {
+            id: "s-hub-only-branch".to_string(),
+            agent_type: AgentType::Antigravity,
+            ..Default::default()
+        };
+        let hub_msgs = load_session_messages_with_store(&paths, &hub_sess, Some(&store)).unwrap();
+        assert_eq!(hub_msgs.len(), 1);
+        assert_eq!(hub_msgs[0].content, "from hub snapshot");
+        assert!(hub_msgs[0].is_branch_context);
+
+        // load_session_messages delegates cleanly with store = None.
+        let via_legacy = load_session_messages(&paths, &hub_sess).unwrap();
+        assert_eq!(via_legacy, hub_msgs);
     }
 }
