@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
@@ -5492,6 +5492,1515 @@ async fn create_session_supports_subconversation_group_and_branching_with_state_
             .unwrap(),
         hub_mtime_before
     );
+
+    drop(ws);
+    handle.shutdown();
+    acp.shutdown();
+}
+
+static LS_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct LsEnvGuard {
+    prev_addr: Option<std::ffi::OsString>,
+    prev_csrf: Option<std::ffi::OsString>,
+}
+
+impl LsEnvGuard {
+    fn set(addr: &str, csrf: &str) -> Self {
+        let prev_addr = std::env::var_os("ANTIGRAVITY_LS_ADDRESS");
+        let prev_csrf = std::env::var_os("ANTIGRAVITY_CSRF_TOKEN");
+        // SAFETY: callers hold `LS_ENV_LOCK` across the entire test, serializing process env access.
+        unsafe {
+            std::env::set_var("ANTIGRAVITY_LS_ADDRESS", addr);
+            std::env::set_var("ANTIGRAVITY_CSRF_TOKEN", csrf);
+        }
+        agent_desk_core::antigravity_ls::invalidate_ls_discovery_cache();
+        Self {
+            prev_addr,
+            prev_csrf,
+        }
+    }
+}
+
+impl Drop for LsEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: callers hold `LS_ENV_LOCK` for the guard's lifetime.
+        unsafe {
+            match &self.prev_addr {
+                Some(v) => std::env::set_var("ANTIGRAVITY_LS_ADDRESS", v),
+                None => std::env::remove_var("ANTIGRAVITY_LS_ADDRESS"),
+            }
+            match &self.prev_csrf {
+                Some(v) => std::env::set_var("ANTIGRAVITY_CSRF_TOKEN", v),
+                None => std::env::remove_var("ANTIGRAVITY_CSRF_TOKEN"),
+            }
+        }
+        agent_desk_core::antigravity_ls::invalidate_ls_discovery_cache();
+    }
+}
+
+fn seed_antigravity_summaries_db(db_path: &Path, inserts_sql: &str) {
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let full_sql = format!(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT,
+            workspace_uris TEXT,
+            status TEXT,
+            project_id TEXT,
+            parent_conversation_id TEXT,
+            nesting_depth INTEGER,
+            not_fully_idle INTEGER,
+            killed INTEGER,
+            last_modified_time
+        );\n{inserts_sql}"
+    );
+    let mut child = Command::new("sqlite3")
+        .arg(db_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("sqlite3 should spawn");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(full_sql.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "sqlite3 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn write_brain_transcript(paths: &WorkspacePaths, conversation_id: &str, lines: &[String]) {
+    let dir = paths
+        .antigravity_brain_dir
+        .join(conversation_id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut body = lines.join("\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    std::fs::write(dir.join("transcript.jsonl"), body).unwrap();
+}
+
+async fn spawn_mock_ls_server(
+    expected_csrf: &str,
+) -> (
+    SocketAddr,
+    Arc<Mutex<Vec<(String, String)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls_ref = Arc::clone(&calls);
+    let expected = expected_csrf.to_string();
+
+    let router = Router::new().route(
+        "/exa.language_server_pb.LanguageServerService/{method}",
+        post(
+            move |axum::extract::Path(method): axum::extract::Path<String>,
+                  headers: HeaderMap,
+                  body: Bytes| {
+                let calls_ref = Arc::clone(&calls_ref);
+                let expected = expected.clone();
+                async move {
+                    let got_csrf = headers
+                        .get("x-codeium-csrf-token")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if got_csrf != expected {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            axum::Json(json!({"error":"bad csrf"})),
+                        );
+                    }
+                    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let cascade_id = parsed
+                        .get("cascadeId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    calls_ref.lock().unwrap().push((method, cascade_id));
+                    (StatusCode::OK, axum::Json(json!({"cancelledByMock": true})))
+                }
+            },
+        ),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (addr, calls, task)
+}
+
+#[tokio::test]
+async fn subagent_state_and_messages_api_enforces_auth_ownership_and_pagination() {
+    let _env_lock = LS_ENV_LOCK.lock().await;
+    let closed_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let _ls_guard = LsEnvGuard::set(&format!("127.0.0.1:{closed_port}"), "unused-csrf");
+
+    let temp = TempDir::new("subagent-state-messages");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj_dir = temp.path().join("repos").join("DemoSub");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let ws_uris = serde_json::to_string(&vec![format!("file://{}", proj_dir.display())]).unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    let sub_active_uuid = "11111111-2222-3333-4444-555555555501";
+    let sub_other_uuid = "11111111-2222-3333-4444-555555555502";
+
+    let mut sql = format!(
+        "INSERT INTO conversation_summaries VALUES ('root-a', 'Root A', '{ws_uris}', 'CASCADE_RUN_STATUS_IDLE', 'p1', '', 0, 1, 0, {});\n\
+         INSERT INTO conversation_summaries VALUES ('root-b', 'Root B', '{ws_uris}', 'CASCADE_RUN_STATUS_IDLE', 'p1', '', 0, 0, 0, {});\n\
+         INSERT INTO conversation_summaries VALUES ('{sub_active_uuid}', 'Fallback Title', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', 'root-a', 1, 0, 0, {});\n\
+         INSERT INTO conversation_summaries VALUES ('{sub_other_uuid}', 'Other Sub', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', 'root-b', 1, 0, 0, {});\n",
+        now_ms - 1_000,
+        now_ms - 2_000,
+        now_ms - 500,
+        now_ms - 600,
+    );
+    for idx in 1..=11 {
+        let sub_id = format!("sub-idle-{idx:02}");
+        sql.push_str(&format!(
+            "INSERT INTO conversation_summaries VALUES ('{sub_id}', 'Idle Sub {idx:02}', '[]', 'CASCADE_RUN_STATUS_IDLE', 'p1', 'root-a', 1, 0, 0, {});\n",
+            now_ms - 10_000 + (idx as i64 * 100)
+        ));
+    }
+    seed_antigravity_summaries_db(&paths.antigravity_summaries_db, &sql);
+
+    write_brain_transcript(
+        &paths,
+        "root-a",
+        &[
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{
+                    "name": "invoke_subagent",
+                    "args": { "Role": "Code Auditor", "TypeName": "research", "Prompt": "Check auth" }
+                }]
+            })
+            .to_string(),
+            json!({
+                "step_index": 2,
+                "source": "SYSTEM",
+                "type": "GENERIC",
+                "content": format!("Spawned subagent conversationId: {sub_active_uuid}")
+            })
+            .to_string(),
+        ],
+    );
+
+    write_brain_transcript(
+        &paths,
+        sub_active_uuid,
+        &[
+            json!({
+                "step_index": 1,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "content": "<SYSTEM_MESSAGE>timestamp=2026-12-15 content=Check auth flow carefully</SYSTEM_MESSAGE>"
+            })
+            .to_string(),
+            json!({
+                "step_index": 2,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>Start audit</USER_REQUEST>"
+            })
+            .to_string(),
+            json!({
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "Inspecting routes"
+            })
+            .to_string(),
+            json!({
+                "step_index": 4,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "Audit step 4 complete"
+            })
+            .to_string(),
+        ],
+    );
+
+    let db_bytes_before = std::fs::read(&paths.antigravity_summaries_db).unwrap();
+    let db_mtime_before = std::fs::metadata(&paths.antigravity_summaries_db)
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    let store =
+        Arc::new(SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap());
+    let acp = make_fake_acp("s-sub-api", "noop");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("sub-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths.clone(),
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer sub-pin");
+
+    // 1. GET /api/state returns sessions[].subagents (1 active + 10 idle cap) & waitingSubagents.
+    let state_resp = send_http(addr, "GET", "/api/state", &[auth_header], None).await;
+    assert_eq!(state_resp.status, 200);
+    let state_json = state_resp.json();
+    let root_a = state_json["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "root-a")
+        .expect("root-a in /api/state");
+    assert_eq!(root_a["status"], "running");
+    assert_eq!(root_a["waitingSubagents"], true);
+    let subagents = root_a["subagents"].as_array().unwrap();
+    assert_eq!(subagents.len(), 11);
+    assert_eq!(subagents[0]["id"], sub_active_uuid);
+    assert_eq!(subagents[0]["name"], "Code Auditor");
+    assert_eq!(subagents[0]["role"], "research");
+    assert_eq!(subagents[0]["status"], "running");
+
+    // 2. Auth enforcement on subagent messages endpoint.
+    let unauth = send_http(
+        addr,
+        "GET",
+        &format!("/api/sessions/root-a/subagents/{sub_active_uuid}/messages"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(unauth.status, 401);
+
+    // 3. Ownership & path traversal checks -> 404.
+    for bad_sub in ["..%2Fsecret", ".", sub_other_uuid] {
+        let bad_resp = send_http(
+            addr,
+            "GET",
+            &format!("/api/sessions/root-a/subagents/{bad_sub}/messages"),
+            &[auth_header],
+            None,
+        )
+        .await;
+        assert_eq!(bad_resp.status, 404, "expected 404 for {bad_sub}");
+        assert_eq!(bad_resp.json()["code"], "subagent_not_found");
+    }
+
+    let missing_parent = send_http(
+        addr,
+        "GET",
+        &format!("/api/sessions/missing-parent/subagents/{sub_active_uuid}/messages"),
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(missing_parent.status, 404);
+    assert_eq!(missing_parent.json()["code"], "session_not_found");
+
+    // 4. Pagination & role="system" task message.
+    let page1 = send_http(
+        addr,
+        "GET",
+        &format!("/api/sessions/root-a/subagents/{sub_active_uuid}/messages?limit=2"),
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(page1.status, 200);
+    let p1 = page1.json();
+    assert_eq!(p1["parentSession"]["id"], "root-a");
+    assert_eq!(p1["subagent"]["id"], sub_active_uuid);
+    assert_eq!(p1["subagent"]["name"], "Code Auditor");
+    assert_eq!(p1["hasMore"], true);
+    assert_eq!(p1["nextBeforeStep"], 3);
+    let m1 = p1["messages"].as_array().unwrap();
+    assert_eq!(m1.len(), 2);
+    assert_eq!(m1[0]["stepIndex"], 3);
+    assert_eq!(m1[1]["stepIndex"], 4);
+
+    let page2 = send_http(
+        addr,
+        "GET",
+        &format!("/api/sessions/root-a/subagents/{sub_active_uuid}/messages?limit=2&beforeStep=3"),
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(page2.status, 200);
+    let p2 = page2.json();
+    assert_eq!(p2["hasMore"], false);
+    assert_eq!(p2["nextBeforeStep"], 1);
+    let m2 = p2["messages"].as_array().unwrap();
+    assert_eq!(m2.len(), 2);
+    assert_eq!(m2[0]["role"], "system");
+    assert!(
+        m2[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Check auth flow carefully")
+    );
+    assert_eq!(m2[1]["role"], "user");
+
+    // 5. Fallback lineage works even for idle subagent outside top-10 cap (sub-idle-01),
+    //    and reflects live stopped overlay when stopped!
+    let outside_cap = send_http(
+        addr,
+        "GET",
+        "/api/sessions/root-a/subagents/sub-idle-01/messages",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(outside_cap.status, 200);
+    assert_eq!(outside_cap.json()["subagent"]["id"], "sub-idle-01");
+    assert_eq!(outside_cap.json()["messages"], json!([]));
+
+    let stop_outside = send_http(
+        addr,
+        "POST",
+        "/api/sessions/root-a/subagents/sub-idle-01/stop",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(stop_outside.status, 200);
+    let outside_after_stop = send_http(
+        addr,
+        "GET",
+        "/api/sessions/root-a/subagents/sub-idle-01/messages",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(outside_after_stop.status, 200);
+    assert_eq!(outside_after_stop.json()["subagent"]["status"], "idle");
+    assert_eq!(
+        outside_after_stop.json()["subagent"]["summary"],
+        "Đã dừng bởi người dùng"
+    );
+
+    // Verify conversation_summaries.db remained strictly read-only.
+    assert_eq!(
+        std::fs::read(&paths.antigravity_summaries_db).unwrap(),
+        db_bytes_before
+    );
+    assert_eq!(
+        std::fs::metadata(&paths.antigravity_summaries_db)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        db_mtime_before
+    );
+
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn stop_subagent_api_denies_hook_permission_demotes_parent_and_clears_409_conflict() {
+    let _env_lock = LS_ENV_LOCK.lock().await;
+    // Bind and immediately drop a loopback listener so LS calls fail fast deterministically
+    // without touching any host Antigravity process.
+    let closed_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let _ls_guard = LsEnvGuard::set(&format!("127.0.0.1:{closed_port}"), "unused-csrf");
+
+    let temp = TempDir::new("stop-subagent-api");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj_a = temp.path().join("repos").join("ProjA");
+    let proj_b = temp.path().join("repos").join("ProjB");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+    let ws_a = serde_json::to_string(&vec![format!("file://{}", proj_a.display())]).unwrap();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    let sql = format!(
+        "INSERT INTO conversation_summaries VALUES ('parent-idle-wait', 'Parent Idle Wait', '{ws_a}', 'CASCADE_RUN_STATUS_IDLE', 'p-a', '', 0, 1, 0, {now_ms});\n\
+         INSERT INTO conversation_summaries VALUES ('sub-hook-wait', 'Sub Hook Wait', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p-a', 'parent-idle-wait', 1, 0, 0, {now_ms});\n\
+         INSERT INTO conversation_summaries VALUES ('parent-raw-run', 'Parent Raw Run', '{ws_a}', 'CASCADE_RUN_STATUS_RUNNING', 'p-a', '', 0, 0, 0, {});\n\
+         INSERT INTO conversation_summaries VALUES ('sub-under-raw', 'Sub Under Raw', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p-a', 'parent-raw-run', 1, 0, 0, {});\n",
+        now_ms - 100,
+        now_ms - 50,
+    );
+    seed_antigravity_summaries_db(&paths.antigravity_summaries_db, &sql);
+
+    let store =
+        Arc::new(SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap());
+    let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
+    hub_store
+        .set_kv(
+            "project",
+            "p-b",
+            &json!({ "id": "p-b", "name": "ProjB", "path": proj_b.display().to_string() })
+                .to_string(),
+        )
+        .unwrap();
+    drop(hub_store);
+
+    let acp = make_fake_acp("s-stop-sub", "noop");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("stop-sub-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths.clone(),
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer stop-sub-pin");
+    let json_ct = ("Content-Type", "application/json");
+    let ui_rx = handle.subscribe_ui_events();
+
+    let mut ws = RawWsClient::connect(addr, "/ws?token=stop-sub-pin")
+        .await
+        .expect("ws connect");
+    let _hello = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .unwrap();
+
+    // Enable remoteIntercept and queue PreToolUse hook permission for sub-hook-wait.
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            "/api/settings/remote-intercept",
+            &[auth_header, json_ct],
+            Some(r#"{"enabled":true}"#),
+        )
+        .await
+        .status,
+        200
+    );
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "remoteInterceptChanged").await;
+
+    let hook_payload = json!({
+        "conversationId": "sub-hook-wait",
+        "workspacePaths": [proj_a.display().to_string()],
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "run_command",
+            "args": { "BypassSandbox": true, "CommandLine": "rm -rf build" }
+        }
+    })
+    .to_string();
+    let hook_task = tokio::spawn(async move {
+        send_http(
+            addr,
+            "POST",
+            "/hook/PreToolUse",
+            &[json_ct],
+            Some(&hook_payload),
+        )
+        .await
+    });
+
+    let perm_ws = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent" && v["event"]["kind"] == "permissionRequested"
+    })
+    .await;
+    assert_eq!(perm_ws["event"]["data"]["sessionId"], "sub-hook-wait");
+    assert_eq!(
+        perm_ws["event"]["data"]["parentSessionId"],
+        "parent-idle-wait"
+    );
+    assert!(matches!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::HookPermissionRequested(_)
+    ));
+
+    // Parent must reject PUT /project and DELETE with 409 session_active while child waits.
+    let active_move = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/parent-idle-wait/project",
+        &[auth_header, json_ct],
+        Some(r#"{"projectId":"p-b"}"#),
+    )
+    .await;
+    assert_eq!(active_move.status, 409);
+    assert_eq!(active_move.json()["code"], "session_active");
+
+    let active_del = send_http(
+        addr,
+        "DELETE",
+        "/api/sessions/parent-idle-wait",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(active_del.status, 409);
+    assert_eq!(active_del.json()["code"], "session_active");
+
+    // Cross-owner or traversal stop returns 404 subagent_not_found.
+    let wrong_stop = send_http(
+        addr,
+        "POST",
+        "/api/sessions/parent-idle-wait/subagents/sub-under-raw/stop",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(wrong_stop.status, 404);
+    assert_eq!(wrong_stop.json()["code"], "subagent_not_found");
+
+    // Stop sub-hook-wait -> 200 OK even when LS is offline, denies hook, emits Resync, demotes parent.
+    let stop_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions/parent-idle-wait/subagents/sub-hook-wait/stop",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(stop_resp.status, 200);
+    let stop_json = stop_resp.json();
+    assert_eq!(stop_json["ok"], true);
+    assert_eq!(stop_json["subagentId"], "sub-hook-wait");
+    assert_eq!(stop_json["lsCancelled"], false);
+    assert!(stop_json["warning"].as_str().is_some());
+
+    let hook_resp = tokio::time::timeout(Duration::from_secs(2), hook_task)
+        .await
+        .expect("hook should return after subagent stop")
+        .unwrap();
+    assert_eq!(hook_resp.status, 200);
+    assert_eq!(hook_resp.json()["decision"], "deny");
+    assert_eq!(hook_resp.json()["reason"], "Stopped by user");
+
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+
+    let state_after = send_http(addr, "GET", "/api/state", &[auth_header], None)
+        .await
+        .json();
+    let demoted_parent = state_after["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "parent-idle-wait")
+        .unwrap();
+    assert_eq!(demoted_parent["status"], "idle");
+    assert_ne!(demoted_parent["waitingSubagents"], true);
+    assert_eq!(demoted_parent["subagents"][0]["status"], "idle");
+    assert_eq!(
+        demoted_parent["subagents"][0]["summary"],
+        "Đã dừng bởi người dùng"
+    );
+
+    // Immediately deleting parent-idle-wait succeeds 200 OK (no 409 session_active!).
+    let del_ok = send_http(
+        addr,
+        "DELETE",
+        "/api/sessions/parent-idle-wait",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(del_ok.status, 200, "body={}", del_ok.body);
+    assert_eq!(del_ok.json()["ok"], true);
+
+    // Stopping sub-under-raw keeps parent-raw-run in Running because parent itself is CASCADE_RUN_STATUS_RUNNING.
+    let stop_raw_sub = send_http(
+        addr,
+        "POST",
+        "/api/sessions/parent-raw-run/subagents/sub-under-raw/stop",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(stop_raw_sub.status, 200);
+    let state_raw = send_http(addr, "GET", "/api/state", &[auth_header], None)
+        .await
+        .json();
+    let parent_raw = state_raw["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "parent-raw-run")
+        .unwrap();
+    assert_eq!(parent_raw["status"], "running");
+    assert_ne!(parent_raw["waitingSubagents"], true);
+
+    drop(ws);
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn stop_parent_session_api_cancels_child_hooks_and_subagents_without_ls_cancelling_parent() {
+    let _env_lock = LS_ENV_LOCK.lock().await;
+    let (ls_addr, ls_calls, ls_task) = spawn_mock_ls_server("mock-ls-csrf").await;
+    let _ls_guard = LsEnvGuard::set(&ls_addr.to_string(), "mock-ls-csrf");
+
+    let temp = TempDir::new("stop-parent-session");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj_dir = temp.path().join("repos").join("ProjStop");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let ws_uri = serde_json::to_string(&vec![format!("file://{}", proj_dir.display())]).unwrap();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let sql = format!(
+        "INSERT INTO conversation_summaries VALUES ('parent-stop', 'Parent Stop', '{ws_uri}', 'CASCADE_RUN_STATUS_IDLE', 'p1', '', 0, 1, 0, {now_ms});\n\
+         INSERT INTO conversation_summaries VALUES ('sub-active-1', 'Sub Active 1', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', 'parent-stop', 1, 0, 0, {now_ms});\n\
+         INSERT INTO conversation_summaries VALUES ('sub-idle-2', 'Sub Idle 2', '[]', 'CASCADE_RUN_STATUS_IDLE', 'p1', 'parent-stop', 1, 0, 0, {});\n",
+        now_ms - 1_000,
+    );
+    seed_antigravity_summaries_db(&paths.antigravity_summaries_db, &sql);
+
+    let store =
+        Arc::new(SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap());
+    let acp = make_fake_acp("parent-stop", "noop");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("stop-parent-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer stop-parent-pin");
+    let json_ct = ("Content-Type", "application/json");
+
+    let mut ws = RawWsClient::connect(addr, "/ws?token=stop-parent-pin")
+        .await
+        .expect("ws connect");
+    let _hello = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            "/api/settings/remote-intercept",
+            &[auth_header, json_ct],
+            Some(r#"{"enabled":true}"#),
+        )
+        .await
+        .status,
+        200
+    );
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "remoteInterceptChanged").await;
+
+    // Queue pending hook permission on child `sub-active-1`.
+    let hook_payload = json!({
+        "conversationId": "sub-active-1",
+        "workspacePaths": [proj_dir.display().to_string()],
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "run_command",
+            "args": { "BypassSandbox": true, "CommandLine": "npm test" }
+        }
+    })
+    .to_string();
+    let hook_task = tokio::spawn(async move {
+        send_http(
+            addr,
+            "POST",
+            "/hook/PreToolUse",
+            &[json_ct],
+            Some(&hook_payload),
+        )
+        .await
+    });
+    let _perm_ws = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent" && v["event"]["kind"] == "permissionRequested"
+    })
+    .await;
+
+    // Stop parent session -> denies child hook, cancels active child via LS, NEVER LS-cancels `parent-stop`.
+    let stop_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions/parent-stop/stop",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(stop_resp.status, 200);
+    assert_eq!(stop_resp.json()["ok"], true);
+
+    let hook_resp = tokio::time::timeout(Duration::from_secs(2), hook_task)
+        .await
+        .expect("child hook should return denied")
+        .unwrap();
+    assert_eq!(hook_resp.json()["decision"], "deny");
+    assert_eq!(hook_resp.json()["reason"], "Stopped by user");
+
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+
+    let recorded_ls_calls = ls_calls.lock().unwrap().clone();
+    let cancelled_ids: Vec<&str> = recorded_ls_calls
+        .iter()
+        .map(|(_, id)| id.as_str())
+        .collect();
+    assert!(
+        cancelled_ids.contains(&"sub-active-1"),
+        "expected sub-active-1 to be LS-cancelled, got {recorded_ls_calls:?}"
+    );
+    assert!(
+        !cancelled_ids.contains(&"parent-stop"),
+        "parent-stop MUST NOT be LS-cancelled, got {recorded_ls_calls:?}"
+    );
+    assert!(
+        !cancelled_ids.contains(&"sub-idle-2"),
+        "already-idle subagent should not be LS-cancelled, got {recorded_ls_calls:?}"
+    );
+
+    let state_after = send_http(addr, "GET", "/api/state", &[auth_header], None)
+        .await
+        .json();
+    let parent = state_after["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "parent-stop")
+        .unwrap();
+    assert_eq!(parent["status"], "idle");
+    assert_ne!(parent["waitingSubagents"], true);
+
+    ls_task.abort();
+    drop(ws);
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn pre_tool_use_subagent_hook_inherits_parent_auto_approve_checks_deleted_and_deep_links_push()
+ {
+    let _env_lock = LS_ENV_LOCK.lock().await;
+    let closed_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let _ls_guard = LsEnvGuard::set(&format!("127.0.0.1:{closed_port}"), "unused-csrf");
+
+    let temp = TempDir::new("subagent-hook-routing");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj_dir = temp.path().join("repos").join("ProjHook");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let ws_uri = serde_json::to_string(&vec![format!("file://{}", proj_dir.display())]).unwrap();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let sql = format!(
+        "INSERT INTO conversation_summaries VALUES ('parent-acp', 'Parent ACP', '{ws_uri}', 'CASCADE_RUN_STATUS_IDLE', 'p1', '', 0, 1, 0, {now_ms});\n\
+         INSERT INTO conversation_summaries VALUES ('sub-hook-1', 'Hook Worker', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', 'parent-acp', 1, 0, 0, {now_ms});\n\
+         INSERT INTO conversation_summaries VALUES ('sub-deleted-raw', 'Deleted Raw', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', 'parent-acp', 1, 0, 0, {});\n",
+        now_ms - 10,
+    );
+    seed_antigravity_summaries_db(&paths.antigravity_summaries_db, &sql);
+
+    let store =
+        Arc::new(SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap());
+
+    // Mock Web Push gateway to verify decrypted deep-link URL and title.
+    let captured_push: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let push_cap_ref = Arc::clone(&captured_push);
+    let push_gw = Router::new().route(
+        "/push/sub",
+        post(move |body: Bytes| {
+            let push_cap_ref = Arc::clone(&push_cap_ref);
+            async move {
+                push_cap_ref.lock().unwrap().push(body.to_vec());
+                StatusCode::CREATED
+            }
+        }),
+    );
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_task = tokio::spawn(async move {
+        let _ = axum::serve(gw_listener, push_gw).await;
+    });
+
+    let (acp, harness) = make_controllable_acp("parent-acp", "done", true);
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("hook-sub-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer hook-sub-pin");
+    let json_ct = ("Content-Type", "application/json");
+    let ui_rx = handle.subscribe_ui_events();
+
+    let mut ws = RawWsClient::connect(addr, "/ws?token=hook-sub-pin")
+        .await
+        .expect("ws connect");
+    let _hello = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .unwrap();
+
+    // Subscribe UA for encrypted push delivery.
+    let (ua_secret, ua_pub, ua_auth, p256dh_b64, auth_b64) = make_test_ua_keys();
+    let push_endpoint = format!("http://{gw_addr}/push/sub");
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            "/api/push/subscribe",
+            &[auth_header, json_ct],
+            Some(
+                &json!({
+                    "endpoint": push_endpoint,
+                    "keys": { "p256dh": p256dh_b64, "auth": auth_b64 }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .status,
+        200
+    );
+
+    // 1. Start ACP turn on `parent-acp` while `remoteIntercept == false`.
+    let start_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": proj_dir.display().to_string(),
+                "prompt": "Run background subagent"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(start_resp.status, 202);
+    let _ = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent"
+            && v["event"]["kind"] == "sessionCreated"
+            && v["event"]["data"]["sessionId"] == "parent-acp"
+    })
+    .await;
+
+    // 2. Direct `PreToolUse` on `parent-acp` (`is_acp_direct == true`) passes through `"ask"` for `run_command`.
+    let direct_ask = send_http(
+        addr,
+        "POST",
+        "/hook/PreToolUse",
+        &[json_ct],
+        Some(
+            &json!({
+                "conversationId": "parent-acp",
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": { "BypassSandbox": true, "CommandLine": "echo direct" }
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(direct_ask.status, 200);
+    assert_eq!(direct_ask.json()["decision"], "ask");
+
+    // 3. `PreToolUse` on `sub-hook-1` (`is_acp_direct == false && is_acp_parent == true`)
+    //    MUST intercept even with `remoteIntercept == false`, attribute parent/name, and push deep-link URL!
+    let sub_hook_payload = json!({
+        "conversationId": "sub-hook-1",
+        "workspacePaths": [proj_dir.display().to_string()],
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "run_command",
+            "args": { "BypassSandbox": true, "CommandLine": "git status" }
+        }
+    })
+    .to_string();
+    let sub_hook_task = tokio::spawn(async move {
+        send_http(
+            addr,
+            "POST",
+            "/hook/PreToolUse",
+            &[json_ct],
+            Some(&sub_hook_payload),
+        )
+        .await
+    });
+
+    let perm_ws = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent" && v["event"]["kind"] == "permissionRequested"
+    })
+    .await;
+    let perm_id = perm_ws["event"]["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(perm_ws["event"]["data"]["sessionId"], "sub-hook-1");
+    assert_eq!(perm_ws["event"]["data"]["parentSessionId"], "parent-acp");
+    assert_eq!(perm_ws["event"]["data"]["subagentName"], "Hook Worker");
+    assert!(matches!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::HookPermissionRequested(ref p)
+            if p.id == perm_id
+                && p.parent_session_id.as_deref() == Some("parent-acp")
+                && p.subagent_name.as_deref() == Some("Hook Worker")
+    ));
+
+    // Wait briefly for encrypted Web Push delivery and verify deep-link URL + title + sessionId.
+    let push_deadline = Instant::now() + Duration::from_secs(3);
+    while captured_push.lock().unwrap().is_empty() {
+        assert!(
+            Instant::now() < push_deadline,
+            "timed out waiting for subagent push delivery"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let encrypted_push = captured_push.lock().unwrap()[0].clone();
+    let decrypted = decrypt_aes128gcm_for_test(&ua_secret, &ua_pub, &ua_auth, &encrypted_push);
+    let push_json: Value = serde_json::from_slice(&decrypted).unwrap();
+    assert_eq!(push_json["title"], "⚡ Cần duyệt lệnh · Hook Worker");
+    assert_eq!(
+        push_json["url"],
+        "/#/session/parent-acp/subagent/sub-hook-1"
+    );
+    assert_eq!(push_json["sessionId"], "parent-acp");
+
+    // Decide permission -> emits permissionResolved + resync (and WorkspaceMetadataChanged).
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            &format!("/api/permissions/{perm_id}/decide"),
+            &[auth_header, json_ct],
+            Some(r#"{"allow":true}"#),
+        )
+        .await
+        .status,
+        200
+    );
+    let hook_ok = tokio::time::timeout(Duration::from_secs(2), sub_hook_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hook_ok.json()["decision"], "allow");
+    let _ = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent" && v["event"]["kind"] == "permissionResolved"
+    })
+    .await;
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+
+    let mut saw_perm_resolved_ui = false;
+    let mut saw_meta_ui = false;
+    for _ in 0..2 {
+        match ui_rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            ServerUiEvent::HookPermissionResolved { perm_id: pid, .. } if pid == perm_id => {
+                saw_perm_resolved_ui = true;
+            }
+            ServerUiEvent::WorkspaceMetadataChanged => saw_meta_ui = true,
+            other => panic!("unexpected UI event: {other:?}"),
+        }
+    }
+    assert!(saw_perm_resolved_ui && saw_meta_ui);
+
+    // 4. Enable Auto-Approve on parent session (and test project-scope fallback without workspacePaths) -> subagent `sub-hook-1` inherits it!
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            "/api/settings/auto-approve",
+            &[auth_header, json_ct],
+            Some(r#"{"scope":"project","target":"ProjHook","enabled":true}"#),
+        )
+        .await
+        .status,
+        200
+    );
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "autoApproveChanged").await;
+    let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let inherited_proj_aa = send_http(
+        addr,
+        "POST",
+        "/hook/PreToolUse",
+        &[json_ct],
+        Some(
+            &json!({
+                "conversationId": "sub-hook-1",
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": { "BypassSandbox": true, "CommandLine": "git diff" }
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(inherited_proj_aa.status, 200);
+    assert_eq!(inherited_proj_aa.json()["decision"], "allow");
+    assert_eq!(
+        inherited_proj_aa.json()["reason"],
+        "Auto-approved by Agent Desk"
+    );
+
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            "/api/settings/auto-approve",
+            &[auth_header, json_ct],
+            Some(r#"{"scope":"project","target":"ProjHook","enabled":false}"#),
+        )
+        .await
+        .status,
+        200
+    );
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "autoApproveChanged").await;
+    let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            "/api/settings/auto-approve",
+            &[auth_header, json_ct],
+            Some(r#"{"scope":"session","target":"parent-acp","enabled":true}"#),
+        )
+        .await
+        .status,
+        200
+    );
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "autoApproveChanged").await;
+    let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let inherited_aa = send_http(
+        addr,
+        "POST",
+        "/hook/PreToolUse",
+        &[json_ct],
+        Some(
+            &json!({
+                "conversationId": "sub-hook-1",
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": { "BypassSandbox": true, "CommandLine": "cargo check" }
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(inherited_aa.status, 200);
+    assert_eq!(inherited_aa.json()["decision"], "allow");
+    assert_eq!(inherited_aa.json()["reason"], "Auto-approved by Agent Desk");
+
+    // 5. Stop/PostToolUse/SessionStart hooks with non-empty conversationId emit Resync.
+    for (event, body) in [
+        ("Stop", json!({"conversationId": "sub-hook-1"})),
+        ("PostToolUse", json!({"conversationId": "sub-hook-1"})),
+        ("SessionStart", json!({"conversationId": "sub-hook-1"})),
+    ] {
+        let resp = send_http(
+            addr,
+            "POST",
+            &format!("/hook/{event}"),
+            &[json_ct],
+            Some(&body.to_string()),
+        )
+        .await;
+        assert_eq!(resp.status, 200);
+        let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+        assert_eq!(
+            ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            ServerUiEvent::WorkspaceMetadataChanged
+        );
+    }
+
+    // 6. Deleted session tombstones on either `raw_sid` or `effective_sid` return `ask` immediately!
+    store
+        .set_kv("deleted_session", "sub-deleted-raw", r#"{"deletedAt":1}"#)
+        .unwrap();
+    let raw_deleted_resp = send_http(
+        addr,
+        "POST",
+        "/hook/PreToolUse",
+        &[json_ct],
+        Some(
+            &json!({
+                "conversationId": "sub-deleted-raw",
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": { "BypassSandbox": true, "CommandLine": "ls" }
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(raw_deleted_resp.status, 200);
+    assert_eq!(raw_deleted_resp.json()["decision"], "ask");
+
+    // Release parent ACP turn, stop sub-hook-1, delete parent-acp, and confirm child `sub-hook-1` returns `ask`.
+    harness.set_held(false);
+    let _ = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent"
+            && v["event"]["kind"] == "turnCompleted"
+            && v["event"]["data"]["sessionId"] == "parent-acp"
+    })
+    .await;
+
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            "/api/sessions/parent-acp/subagents/sub-hook-1/stop",
+            &[auth_header],
+            None,
+        )
+        .await
+        .status,
+        200
+    );
+    let del_parent = send_http(
+        addr,
+        "DELETE",
+        "/api/sessions/parent-acp",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(del_parent.status, 200);
+
+    let parent_deleted_resp = send_http(
+        addr,
+        "POST",
+        "/hook/PreToolUse",
+        &[json_ct],
+        Some(
+            &json!({
+                "conversationId": "sub-hook-1",
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": { "BypassSandbox": true, "CommandLine": "cargo test" }
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(parent_deleted_resp.status, 200);
+    assert_eq!(parent_deleted_resp.json()["decision"], "ask");
+
+    gw_task.abort();
+    drop(ws);
+    handle.shutdown();
+    acp.shutdown();
+}
+
+struct SubagentAcpPermissionStarter;
+
+impl AcpStarter for SubagentAcpPermissionStarter {
+    fn start(&self, _binary: &str, _args: &[String]) -> Result<AcpTransport, CoreError> {
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+        let shutdown_guard: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> =
+            Arc::new(Mutex::new(Some(out_tx.clone())));
+        let shutdown_guard_for_cb = Arc::clone(&shutdown_guard);
+
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(PipeReader::new(in_rx));
+            let mut line = String::new();
+            let mut pending_prompt_id: Option<Value> = None;
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = msg.get("id").cloned();
+
+                match method {
+                    "initialize" => {
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "protocolVersion": 1 }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    "session/new" => {
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "sessionId": "acp-parent-live",
+                                    "models": {
+                                        "availableModels": [
+                                            { "modelId": "claude-sonnet", "name": "Claude Sonnet" }
+                                        ],
+                                        "currentModelId": "claude-sonnet"
+                                    }
+                                }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    "session/prompt" => {
+                        pending_prompt_id = id;
+                        // Emit a permission request originating from child subagent `acp-sub-live`
+                        // while `acp-parent-live` has an active uncancelled turn.
+                        let perm_req = json!({
+                            "jsonrpc": "2.0",
+                            "id": 777,
+                            "method": "session/request_permission",
+                            "params": {
+                                "sessionId": "acp-sub-live",
+                                "toolCall": {
+                                    "toolCallId": "tc-sub-1",
+                                    "title": "run_command",
+                                    "rawInput": { "command": "cargo check" }
+                                },
+                                "options": [
+                                    { "optionId": "allow-once", "name": "Allow", "kind": "allow_once" },
+                                    { "optionId": "deny-once", "name": "Deny", "kind": "reject_once" }
+                                ]
+                            }
+                        });
+                        let _ = out_tx.send(format!("{perm_req}\n").into_bytes());
+                    }
+                    "" if id == Some(json!(777)) => {
+                        if let Some(prompt_id) = pending_prompt_id.take() {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": prompt_id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    _ => {
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {}
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                }
+            }
+            if let Ok(mut guard) = shutdown_guard.lock() {
+                guard.take();
+            }
+        });
+
+        Ok(AcpTransport {
+            stdin: Box::new(PipeWriter { tx: in_tx }),
+            stdout: Box::new(PipeReader::new(out_rx)),
+            stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            shutdown: Box::new(move || {
+                if let Ok(mut guard) = shutdown_guard_for_cb.lock() {
+                    guard.take();
+                }
+            }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn acp_subagent_permission_wired_by_start_inner_resyncs_on_decide() {
+    let temp = TempDir::new("acp-subagent-resolver");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj_dir = temp.path().join("repos").join("ProjAcpSub");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let ws_uri = serde_json::to_string(&vec![format!("file://{}", proj_dir.display())]).unwrap();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let sql = format!(
+        "INSERT INTO conversation_summaries VALUES ('acp-parent-live', 'ACP Parent', '{ws_uri}', 'CASCADE_RUN_STATUS_IDLE', 'p1', '', 0, 1, 0, {now_ms});\n\
+         INSERT INTO conversation_summaries VALUES ('acp-sub-live', 'ACP Worker', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', 'acp-parent-live', 1, 0, 0, {now_ms});\n",
+    );
+    seed_antigravity_summaries_db(&paths.antigravity_summaries_db, &sql);
+
+    let acp_cfg = AcpConfig {
+        binary_path: Some(PathBuf::from("fake-agy")),
+        app_data_dir: "antigravity".to_string(),
+        disable_sandbox: true,
+        starter: Arc::new(SubagentAcpPermissionStarter),
+    };
+    let (acp, _rx) = AcpManager::new(acp_cfg);
+    let acp = Arc::new(acp);
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("acp-sub-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        None,
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer acp-sub-pin");
+    let json_ct = ("Content-Type", "application/json");
+    let ui_rx = handle.subscribe_ui_events();
+
+    let mut ws = RawWsClient::connect(addr, "/ws?token=acp-sub-pin")
+        .await
+        .expect("ws connect");
+    let _hello = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .unwrap();
+
+    let start_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": proj_dir.display().to_string(),
+                "prompt": "Trigger ACP subagent permission"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(start_resp.status, 202);
+
+    // start_inner wired AcpManager::set_subagent_resolver, so `acp-sub-live` permission stays pending
+    // (not auto-cancelled) and carries parentSessionId + subagentName!
+    let perm_ws = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent" && v["event"]["kind"] == "permissionRequested"
+    })
+    .await;
+    let perm_id = perm_ws["event"]["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(perm_ws["event"]["data"]["sessionId"], "acp-sub-live");
+    assert_eq!(
+        perm_ws["event"]["data"]["parentSessionId"],
+        "acp-parent-live"
+    );
+    assert_eq!(perm_ws["event"]["data"]["subagentName"], "ACP Worker");
+
+    // Deciding ACP subagent permission resolves turn AND emits Resync + WorkspaceMetadataChanged.
+    let decide_resp = send_http(
+        addr,
+        "POST",
+        &format!("/api/permissions/{perm_id}/decide"),
+        &[auth_header, json_ct],
+        Some(r#"{"allow":true}"#),
+    )
+    .await;
+    assert_eq!(decide_resp.status, 200);
+
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+    let _ = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent"
+            && v["event"]["kind"] == "turnCompleted"
+            && v["event"]["data"]["sessionId"] == "acp-parent-live"
+    })
+    .await;
 
     drop(ws);
     handle.shutdown();

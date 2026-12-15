@@ -17,7 +17,7 @@ pub use push::{
     DEFAULT_VAPID_SUBJECT, PushPayload, PushSendReport, PushService, PushSubscription,
     PushSubscriptionKeys, VapidKeyPair,
 };
-pub use routes::{AppServerState, ServerUiEvent, build_router};
+pub use routes::{AppServerState, ServerUiEvent, StopSubagentOutcome, build_router};
 pub use runtime::{
     EmbeddedServerHandle, start_embedded_server, start_embedded_server_on_ephemeral_port,
 };
