@@ -23,6 +23,8 @@ import {
   type SetGroupSessionsResponse,
   type SkillsResponse,
   type StateResponse,
+  type StopSubagentResponse,
+  type SubagentMessagesResponse,
   type VapidPublicKeyResponse,
   type WsConnectionStatus,
   type WsServerMessage,
@@ -73,6 +75,8 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   empty_branch_snapshot:
     "Không có tin nhắn nguồn nào tại hoặc trước bước đã chọn để rẽ nhánh.",
   unsupported_agent: "Chỉ hỗ trợ tạo hoặc rẽ nhánh phiên Antigravity.",
+  subagent_not_found:
+    "Không tìm thấy subagent này hoặc không thuộc phiên đã chọn.",
 };
 
 export function formatApiError(err: unknown, fallback: string): string {
@@ -236,6 +240,33 @@ export function getSessionMessages(
   const qs = params.toString();
   const base = `/api/sessions/${encodeURIComponent(sessionId)}/messages`;
   return requestJson<MessagesResponse>(qs ? `${base}?${qs}` : base);
+}
+
+export function getSubagentMessages(
+  parentId: string,
+  subagentId: string,
+  opts?: { limit?: number; beforeStep?: number }
+): Promise<SubagentMessagesResponse> {
+  const params = new URLSearchParams();
+  if (opts?.limit !== undefined) {
+    params.set("limit", String(opts.limit));
+  }
+  if (opts?.beforeStep !== undefined) {
+    params.set("beforeStep", String(opts.beforeStep));
+  }
+  const qs = params.toString();
+  const base = `/api/sessions/${encodeURIComponent(parentId)}/subagents/${encodeURIComponent(subagentId)}/messages`;
+  return requestJson<SubagentMessagesResponse>(qs ? `${base}?${qs}` : base);
+}
+
+export function stopSubagent(
+  parentId: string,
+  subagentId: string
+): Promise<StopSubagentResponse> {
+  return requestJson<StopSubagentResponse>(
+    `/api/sessions/${encodeURIComponent(parentId)}/subagents/${encodeURIComponent(subagentId)}/stop`,
+    { method: "POST" }
+  );
 }
 
 export function sendSessionPrompt(

@@ -1,0 +1,596 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ApiError,
+  decidePermission,
+  formatApiError,
+  getSubagentMessages,
+  stopSubagent,
+} from "../api";
+import {
+  formatJsonPretty,
+  formatTime,
+  mergeMessages,
+  mergeTailMessages,
+} from "../lib/format";
+import {
+  extractQuestionsFromPermission,
+  type QuestionWizardDraft,
+} from "../lib/questions";
+import {
+  effectiveSubagentStatus,
+  subagentDisplayName,
+  subagentStatusLabel,
+} from "../lib/subagents";
+import {
+  isSubagentActive,
+  sessionDisplayTitle,
+  type AskQuestionAnswer,
+  type ChatMessage,
+  type PendingPermissionInfo,
+  type Session,
+  type SubagentInfo,
+} from "../types";
+import { CollapsibleBlock } from "./CollapsibleBlock";
+import { PermissionCard } from "./PermissionCard";
+import { QuestionWizardCard } from "./QuestionWizardCard";
+
+interface SubagentDetailProps {
+  parentSession: Session;
+  subagentId: string;
+  pendingPermissions: PendingPermissionInfo[];
+  refreshSignal: number;
+  onBackToParent: () => void;
+  onSubagentStateChanged: () => Promise<void>;
+}
+
+export function SubagentDetail({
+  parentSession,
+  subagentId,
+  pendingPermissions,
+  refreshSignal,
+  onBackToParent,
+  onSubagentStateChanged,
+}: SubagentDetailProps) {
+  const [fetchedParent, setFetchedParent] = useState<Session | null>(null);
+  const [fetchedSubagent, setFetchedSubagent] = useState<SubagentInfo | null>(
+    null
+  );
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextBeforeStep, setNextBeforeStep] = useState<number | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [notFound, setNotFound] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [stopWarning, setStopWarning] = useState<string | null>(null);
+  const [stopping, setStopping] = useState(false);
+  const [decidingPermIds, setDecidingPermIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [questionDrafts, setQuestionDrafts] = useState<
+    Record<string, QuestionWizardDraft>
+  >({});
+
+  const loadGenRef = useRef(0);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const skipNextAutoScrollRef = useRef(false);
+  const messagesStateRef = useRef<{
+    messages: ChatMessage[];
+    hasMore: boolean;
+    nextBeforeStep: number | null;
+  }>({ messages: [], hasMore: false, nextBeforeStep: null });
+  messagesStateRef.current = { messages, hasMore, nextBeforeStep };
+
+  const parentSubagentSnapshot = useMemo(
+    () =>
+      parentSession.subagents?.find((sub) => sub.id === subagentId) ?? null,
+    [parentSession.subagents, subagentId]
+  );
+
+  const subagentPermissions = useMemo(
+    () =>
+      pendingPermissions.filter(
+        (perm) => perm.sessionId.trim() === subagentId.trim()
+      ),
+    [pendingPermissions, subagentId]
+  );
+
+  const activeSubagent = useMemo<SubagentInfo | null>(
+    () => fetchedSubagent ?? parentSubagentSnapshot,
+    [fetchedSubagent, parentSubagentSnapshot]
+  );
+
+  const loadLatest = useCallback(
+    async (silent: boolean) => {
+      const gen = ++loadGenRef.current;
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+      }
+      try {
+        const res = await getSubagentMessages(parentSession.id, subagentId, {
+          limit: 30,
+        });
+        if (gen !== loadGenRef.current) return;
+
+        setFetchedParent(res.parentSession);
+        setFetchedSubagent(res.subagent);
+        setNotFound(false);
+        setError(null);
+
+        if (silent) {
+          const cur = messagesStateRef.current;
+          const merged = mergeTailMessages(
+            cur.messages,
+            cur.hasMore,
+            cur.nextBeforeStep,
+            res.messages,
+            res.hasMore,
+            res.nextBeforeStep
+          );
+          setMessages(merged.messages);
+          setHasMore(merged.hasMore);
+          setNextBeforeStep(merged.nextBeforeStep);
+        } else {
+          setMessages(res.messages);
+          setHasMore(res.hasMore);
+          setNextBeforeStep(res.nextBeforeStep);
+        }
+      } catch (err) {
+        if (gen !== loadGenRef.current) return;
+        const isNotFound =
+          err instanceof ApiError &&
+          (err.status === 404 || err.code === "subagent_not_found");
+        if (isNotFound) {
+          setNotFound(true);
+          setError(formatApiError(err, "Không tìm thấy subagent này."));
+        } else if (!silent || messagesStateRef.current.messages.length === 0) {
+          setError(
+            formatApiError(err, "Không thể tải tiến độ của subagent.")
+          );
+        }
+      } finally {
+        if (gen === loadGenRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [parentSession.id, subagentId]
+  );
+
+  useEffect(() => {
+    setFetchedParent(null);
+    setFetchedSubagent(null);
+    setMessages([]);
+    setHasMore(false);
+    setNextBeforeStep(null);
+    setNotFound(false);
+    setError(null);
+    setStopWarning(null);
+    setStopping(false);
+    skipNextAutoScrollRef.current = false;
+    void loadLatest(false);
+    return () => {
+      loadGenRef.current += 1;
+    };
+  }, [parentSession.id, subagentId, loadLatest]);
+
+  useEffect(() => {
+    if (refreshSignal > 0) {
+      void loadLatest(true);
+    }
+  }, [refreshSignal, loadLatest]);
+
+  useEffect(() => {
+    const activeIds = new Set(subagentPermissions.map((p) => p.id));
+    setQuestionDrafts((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((id) => activeIds.has(id))) {
+        return prev;
+      }
+      const next: Record<string, QuestionWizardDraft> = {};
+      for (const id of keys) {
+        if (activeIds.has(id)) {
+          next[id] = prev[id];
+        }
+      }
+      return next;
+    });
+  }, [subagentPermissions]);
+
+  const lastMessageSignature = useMemo(() => {
+    const last = messages[messages.length - 1];
+    if (!last) return "empty";
+    return `${last.id}:${last.stepIndex}:${last.content.length}:${last.thinking.length}:${last.toolArgs.length}`;
+  }, [messages]);
+
+  useEffect(() => {
+    if (skipNextAutoScrollRef.current) {
+      skipNextAutoScrollRef.current = false;
+      return;
+    }
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, [lastMessageSignature, subagentPermissions.length]);
+
+  const handleLoadOlder = async () => {
+    if (!hasMore || nextBeforeStep === null || loadingOlder) return;
+    const gen = loadGenRef.current;
+    setLoadingOlder(true);
+    setError(null);
+    try {
+      const res = await getSubagentMessages(parentSession.id, subagentId, {
+        limit: 30,
+        beforeStep: nextBeforeStep,
+      });
+      if (gen !== loadGenRef.current) return;
+      skipNextAutoScrollRef.current = true;
+      setMessages((prev) => mergeMessages(res.messages, prev));
+      setHasMore(res.hasMore);
+      setNextBeforeStep(res.nextBeforeStep);
+    } catch (err) {
+      if (gen !== loadGenRef.current) return;
+      setError(formatApiError(err, "Không thể tải thêm tin nhắn cũ."));
+    } finally {
+      if (gen === loadGenRef.current) {
+        setLoadingOlder(false);
+      }
+    }
+  };
+
+  const handleStopSubagent = async () => {
+    if (stopping || notFound) return;
+    setStopping(true);
+    setError(null);
+    setStopWarning(null);
+    try {
+      const res = await stopSubagent(parentSession.id, subagentId);
+      if (res.warning && res.warning.trim().length > 0) {
+        setStopWarning(res.warning.trim());
+      }
+      setFetchedSubagent((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: "idle",
+              hasPendingPermission: false,
+              activity: "",
+              summary: "Đã dừng bởi người dùng",
+            }
+          : prev
+      );
+      await onSubagentStateChanged();
+      await loadLatest(true);
+    } catch (err) {
+      setError(formatApiError(err, "Không thể dừng subagent."));
+    } finally {
+      setStopping(false);
+    }
+  };
+
+  const handleDecidePermission = async (
+    permId: string,
+    allow: boolean,
+    opts?: { reason?: string; answers?: AskQuestionAnswer[] }
+  ) => {
+    setDecidingPermIds((prev) => ({ ...prev, [permId]: true }));
+    setError(null);
+    try {
+      await decidePermission(permId, allow, opts);
+      await onSubagentStateChanged();
+      await loadLatest(true);
+    } catch (err) {
+      setError(formatApiError(err, "Không thể gửi quyết định quyền."));
+    } finally {
+      setDecidingPermIds((prev) => {
+        const next = { ...prev };
+        delete next[permId];
+        return next;
+      });
+    }
+  };
+
+  const subName = subagentDisplayName(subagentId, activeSubagent);
+  const subRole = activeSubagent?.role?.trim() ?? "";
+  const effectiveStatus =
+    subagentPermissions.length > 0
+      ? "waiting_permission"
+      : effectiveSubagentStatus(activeSubagent);
+  const statusLabelText =
+    subagentPermissions.length > 0
+      ? "Cần duyệt"
+      : subagentStatusLabel(activeSubagent);
+  const canStop =
+    !notFound &&
+    (Boolean(activeSubagent && isSubagentActive(activeSubagent)) ||
+      subagentPermissions.length > 0);
+  const parentTitle = sessionDisplayTitle(fetchedParent ?? parentSession);
+
+  return (
+    <>
+      <header className="detail-header subagent-header">
+        <div className="detail-header-top">
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Quay lại phiên cha"
+            title="Quay lại phiên cha"
+            onClick={onBackToParent}
+          >
+            ←
+          </button>
+
+          <div className="detail-title-group">
+            <div className="subagent-detail-title-row">
+              <span className="detail-title">{subName}</span>
+              {subRole.length > 0 && (
+                <span className="subagent-role-badge">{subRole}</span>
+              )}
+            </div>
+            <span className="detail-subtitle">
+              <span>Subagent</span>
+              <span>·</span>
+              <span>{parentTitle}</span>
+            </span>
+          </div>
+
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Làm mới tiến độ subagent"
+            title="Làm mới"
+            disabled={loading}
+            onClick={() => void loadLatest(false)}
+          >
+            ↻
+          </button>
+        </div>
+
+        <div className="detail-header-bar subagent-header-bar">
+          <span className={`status-pill status-pill--${effectiveStatus}`}>
+            <span className="status-dot" />
+            <span>{statusLabelText}</span>
+          </span>
+
+          {canStop && (
+            <button
+              type="button"
+              className="btn btn--danger subagent-header-stop-btn"
+              disabled={stopping}
+              onClick={() => void handleStopSubagent()}
+              aria-label="Dừng Subagent"
+            >
+              {stopping ? "Đang dừng..." : "■ Dừng Subagent"}
+            </button>
+          )}
+        </div>
+      </header>
+
+      {error && (
+        <div className="banner banner--error" role="alert">
+          <span>{error}</span>
+          <button
+            type="button"
+            className="banner-dismiss"
+            aria-label="Đóng thông báo lỗi"
+            onClick={() => setError(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {stopWarning && (
+        <div className="banner banner--warn" role="status">
+          <span>⚠ {stopWarning}</span>
+          <button
+            type="button"
+            className="banner-dismiss"
+            aria-label="Đóng cảnh báo"
+            onClick={() => setStopWarning(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      <div className="chat-scroll">
+        {hasMore && nextBeforeStep !== null && (
+          <div className="load-more-wrap">
+            <button
+              type="button"
+              className="btn btn--sm subagent-load-more-btn"
+              disabled={loadingOlder}
+              onClick={() => void handleLoadOlder()}
+            >
+              {loadingOlder ? "Đang tải..." : "Tải thêm tin nhắn cũ"}
+            </button>
+          </div>
+        )}
+
+        {loading && messages.length === 0 ? (
+          <div className="empty-state">
+            <p className="empty-state-title">Đang tải tiến độ subagent...</p>
+          </div>
+        ) : notFound ? (
+          <div className="empty-state">
+            <p className="empty-state-title">Không tìm thấy subagent</p>
+            <p className="empty-state-desc">
+              Subagent này không còn tồn tại hoặc không thuộc phiên cha đã chọn.
+            </p>
+            <button
+              type="button"
+              className="btn btn--primary"
+              onClick={onBackToParent}
+            >
+              ← Về phiên cha
+            </button>
+          </div>
+        ) : messages.length === 0 ? (
+          <div className="empty-state">
+            <p className="empty-state-title">Chưa có nhật ký hoạt động</p>
+            <p className="empty-state-desc">
+              Subagent chưa ghi nhận bước thực thi hoặc tin nhắn nào.
+            </p>
+          </div>
+        ) : (
+          messages.map((msg, idx) => {
+            const roleLower = msg.role.trim().toLowerCase();
+            const isSystem = roleLower === "system";
+            const isUser = roleLower === "user";
+            const prettyToolArgs = formatJsonPretty(msg.toolArgs);
+            const key = msg.id || `${msg.stepIndex}-${idx}`;
+
+            if (isSystem) {
+              return (
+                <div
+                  key={key}
+                  className="subagent-task-card"
+                  role="region"
+                  aria-label="Nhiệm vụ được giao"
+                >
+                  <div className="subagent-task-header">
+                    <div className="subagent-task-title-group">
+                      <span className="subagent-task-title">
+                        📋 Nhiệm vụ được giao
+                      </span>
+                      <span className="subagent-task-badge">
+                        Nhiệm vụ hệ thống
+                      </span>
+                    </div>
+                    {msg.createdAt > 0 && (
+                      <span className="subagent-task-time">
+                        {formatTime(msg.createdAt)}
+                      </span>
+                    )}
+                  </div>
+                  {msg.content.trim().length > 0 && (
+                    <div className="subagent-task-body">{msg.content}</div>
+                  )}
+                </div>
+              );
+            }
+
+            return (
+              <div
+                key={key}
+                className={`msg-row ${
+                  isUser ? "msg-row--user" : "msg-row--assistant"
+                }`}
+              >
+                <div
+                  className={`msg-bubble ${
+                    isUser ? "msg-bubble--user" : "msg-bubble--assistant"
+                  }`}
+                >
+                  {!isUser && msg.thinking.trim().length > 0 && (
+                    <CollapsibleBlock
+                      label="💭 Suy nghĩ"
+                      content={msg.thinking}
+                    />
+                  )}
+
+                  {!isUser && msg.toolName.trim().length > 0 && (
+                    <CollapsibleBlock
+                      label={`🛠 Tool: ${msg.toolName}`}
+                      content={
+                        prettyToolArgs ||
+                        msg.toolArgs ||
+                        "(không có tham số)"
+                      }
+                    />
+                  )}
+
+                  {msg.content.trim().length > 0 && <div>{msg.content}</div>}
+
+                  {msg.attachments.length > 0 && (
+                    <div
+                      className="msg-meta"
+                      style={{ marginTop: 6, padding: 0 }}
+                    >
+                      {msg.attachments.map((att) => (
+                        <span key={att.id || att.name} className="project-tag">
+                          📎 {att.name}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {(msg.model || msg.createdAt > 0) && (
+                  <div className="msg-meta">
+                    {!isUser && msg.model && <span>{msg.model}</span>}
+                    {msg.createdAt > 0 && (
+                      <span>{formatTime(msg.createdAt)}</span>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+
+        {subagentPermissions.map((perm) => {
+          const questions = extractQuestionsFromPermission(perm);
+          const busy = Boolean(decidingPermIds[perm.id]);
+          if (questions.length > 0) {
+            return (
+              <QuestionWizardCard
+                key={perm.id}
+                perm={perm}
+                questions={questions}
+                draft={questionDrafts[perm.id]}
+                busy={busy}
+                currentSubagentId={subagentId}
+                onDraftChange={(updater) => {
+                  setQuestionDrafts((prev) => {
+                    const current = prev[perm.id] ?? {
+                      stepIndex: 0,
+                      answers: {},
+                    };
+                    return {
+                      ...prev,
+                      [perm.id]: updater(current),
+                    };
+                  });
+                }}
+                onSubmit={(permId, answers, reason) =>
+                  void handleDecidePermission(permId, true, {
+                    reason: reason.trim().length > 0 ? reason : undefined,
+                    answers,
+                  })
+                }
+                onSkip={(permId) => void handleDecidePermission(permId, false)}
+              />
+            );
+          }
+          return (
+            <PermissionCard
+              key={perm.id}
+              perm={perm}
+              busy={busy}
+              currentSubagentId={subagentId}
+              onDecide={(permId, allow) =>
+                void handleDecidePermission(permId, allow)
+              }
+            />
+          );
+        })}
+
+        <div ref={chatEndRef} />
+      </div>
+
+      <footer className="subagent-footer">
+        <span className="subagent-footer-text">
+          Đang xem tiến độ Subagent (chỉ đọc)
+        </span>
+        <button
+          type="button"
+          className="btn subagent-footer-back-btn"
+          onClick={onBackToParent}
+        >
+          ← Về phiên cha
+        </button>
+      </footer>
+    </>
+  );
+}

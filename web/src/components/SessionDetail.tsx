@@ -24,19 +24,28 @@ import {
   setSessionLifecycle,
   setSessionParent,
   stopSession,
+  stopSubagent,
 } from "../api";
+import { formatJsonPretty, formatTime, mergeMessages } from "../lib/format";
 import {
   extractQuestionsFromPermission,
   type QuestionWizardDraft,
 } from "../lib/questions";
 import { matchesSearchQuery } from "../lib/search";
 import {
+  effectiveSubagentStatus,
+  subagentDisplayName,
+  subagentStatusLabel,
+} from "../lib/subagents";
+import {
   countUnicodeChars,
   formatBranchOriginBanner,
   getLabelColorClass,
   getLifecycleLabel,
   groupsForSession,
+  hasActiveSubagent,
   isSessionPinned,
+  isSubagentActive,
   MAX_LABEL_NAME_CHARS,
   MAX_LABELS_PER_SESSION,
   MAX_SESSION_TITLE_CHARS,
@@ -59,10 +68,15 @@ import {
   type SessionLabel,
   type SessionLifecycleState,
   type SkillInfo,
+  type SubagentInfo,
 } from "../types";
+import { CollapsibleBlock } from "./CollapsibleBlock";
 import { DiffPanel } from "./DiffPanel";
 import { LabelColorPicker } from "./LabelColorPicker";
+import { PermissionCard } from "./PermissionCard";
 import { QuestionWizardCard } from "./QuestionWizardCard";
+
+export { PermissionCard } from "./PermissionCard";
 
 type DetailTab = "chat" | "diff";
 type SheetFocusSection =
@@ -97,6 +111,7 @@ interface SessionDetailProps {
   onSessionDeleted: (sessionId: string) => Promise<void>;
   onSelectSession: (sessionId: string) => void;
   onOpenSubSession: (parentSession: Session) => void;
+  onOpenSubagent: (parentSessionId: string, subagentId: string) => void;
   onBack: () => void;
   onClearSessionError: () => void;
 }
@@ -113,107 +128,171 @@ function branchPreviewSnippet(msg: ChatMessage): string {
   return `${chars.slice(0, 120).join("")}…`;
 }
 
-function formatTime(epochMs: number): string {
-  if (!epochMs || epochMs <= 0) return "";
-  return new Date(epochMs).toLocaleTimeString("vi-VN", {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-function formatJsonPretty(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed === "{}") return "";
-  try {
-    return JSON.stringify(JSON.parse(trimmed), null, 2);
-  } catch {
-    return trimmed;
-  }
-}
-
-function mergeMessages(older: ChatMessage[], current: ChatMessage[]): ChatMessage[] {
-  const seen = new Set<string>();
-  const out: ChatMessage[] = [];
-  for (const msg of [...older, ...current]) {
-    const key = msg.id || `${msg.stepIndex}:${msg.role}:${msg.createdAt}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(msg);
-  }
-  return out;
-}
-
-function CollapsibleBlock({
-  label,
-  content,
-  defaultOpen = false,
+function SubagentsCard({
+  session,
+  stoppingIds,
+  idleExpanded,
+  finishedExpanded,
+  onToggleIdleExpanded,
+  onToggleFinishedExpanded,
+  onOpenSubagent,
+  onStopSubagent,
 }: {
-  label: string;
-  content: string;
-  defaultOpen?: boolean;
+  session: Session;
+  stoppingIds: Record<string, boolean>;
+  idleExpanded: boolean;
+  finishedExpanded: boolean;
+  onToggleIdleExpanded: () => void;
+  onToggleFinishedExpanded: () => void;
+  onOpenSubagent: (parentSessionId: string, subagentId: string) => void;
+  onStopSubagent: (subagentId: string) => void;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
-  if (!content.trim()) return null;
+  const subs = session.subagents ?? [];
+  if (subs.length === 0) return null;
 
-  return (
-    <div className="collapsible-card">
-      <button
-        type="button"
-        className="collapsible-toggle"
-        onClick={() => setOpen((v) => !v)}
-        aria-expanded={open}
+  const active = subs.filter((sub) => isSubagentActive(sub));
+  const finished = subs.filter((sub) => !isSubagentActive(sub));
+
+  const renderRow = (sub: SubagentInfo) => {
+    const isActive = isSubagentActive(sub);
+    const st = effectiveSubagentStatus(sub);
+    const isStopping = Boolean(stoppingIds[sub.id]);
+    const displayName = subagentDisplayName(sub.id, sub);
+    const role = sub.role?.trim() ?? "";
+    const detailText =
+      (sub.status === "running" ? sub.activity?.trim() : "") ||
+      sub.summary?.trim() ||
+      sub.activity?.trim() ||
+      "";
+
+    return (
+      <div key={sub.id} className={`subagent-row subagent-row--${st}`}>
+        <button
+          type="button"
+          className="subagent-row-open"
+          onClick={() => onOpenSubagent(session.id, sub.id)}
+        >
+          <span
+            className={`subagent-dot subagent-dot--${st}`}
+            aria-hidden="true"
+          />
+          <span className="subagent-row-main">
+            <span className="subagent-row-title-line">
+              <span className="subagent-row-name">{displayName}</span>
+              {role.length > 0 && (
+                <span className="subagent-role-badge">{role}</span>
+              )}
+            </span>
+            {detailText.length > 0 && (
+              <span className="subagent-row-summary">{detailText}</span>
+            )}
+          </span>
+          <span className={`subagent-row-state subagent-row-state--${st}`}>
+            {subagentStatusLabel(sub)}
+          </span>
+          <span className="subagent-row-chevron" aria-hidden="true">
+            ›
+          </span>
+        </button>
+
+        {isActive && (
+          <button
+            type="button"
+            className="btn btn--danger subagent-stop-btn"
+            disabled={isStopping}
+            aria-label={`Dừng ${displayName}`}
+            onClick={() => onStopSubagent(sub.id)}
+          >
+            {isStopping ? "..." : "■ Dừng"}
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  if (active.length === 0) {
+    return (
+      <section
+        className="subagents-card subagents-card--collapsed"
+        aria-label="Danh sách subagent đã hoàn tất"
       >
-        <span>{label}</span>
-        <span>{open ? "▴" : "▾"}</span>
-      </button>
-      {open && <div className="collapsible-body">{content}</div>}
-    </div>
-  );
-}
+        <button
+          type="button"
+          className="subagents-fold-btn"
+          aria-expanded={idleExpanded}
+          onClick={onToggleIdleExpanded}
+        >
+          <span className="subagents-fold-title">
+            Subagents · {finished.length} đã xong {idleExpanded ? "▾" : "▸"}
+          </span>
+          <span className="subagents-fold-hint">
+            {idleExpanded ? "Thu gọn" : "Mở xem"}
+          </span>
+        </button>
 
-function PermissionCard({
-  perm,
-  busy,
-  onDecide,
-}: {
-  perm: PendingPermissionInfo;
-  busy: boolean;
-  onDecide: (permId: string, allow: boolean) => void;
-}) {
-  const prettyArgs = useMemo(() => formatJsonPretty(perm.argsJson), [perm.argsJson]);
+        {idleExpanded && (
+          <div className="subagents-list">{finished.map(renderRow)}</div>
+        )}
+      </section>
+    );
+  }
+
+  const hasWaitingPerm = active.some(
+    (sub) =>
+      Boolean(sub.hasPendingPermission) || sub.status === "waiting_permission"
+  );
+  const headingText = session.waitingSubagents
+    ? "Đang chờ subagent"
+    : "Subagents đang chạy";
 
   return (
-    <div className="permission-card" role="region" aria-label="Yêu cầu phê duyệt">
-      <div className="permission-header">
-        <span className="permission-title">⚠ Cần phê duyệt</span>
-        <span className="permission-tool">{perm.toolName}</span>
+    <section
+      className="subagents-card subagents-card--active"
+      aria-label={headingText}
+    >
+      <div className="subagents-card-head">
+        <span className="subagents-card-title-wrap">
+          <span
+            className={`subagent-dot ${
+              hasWaitingPerm
+                ? "subagent-dot--waiting_permission"
+                : "subagent-dot--running"
+            }`}
+            aria-hidden="true"
+          />
+          <span className="subagents-card-title">{headingText}</span>
+        </span>
+        <span
+          className={`subagents-count-pill ${
+            hasWaitingPerm
+              ? "subagents-count-pill--warn"
+              : "subagents-count-pill--run"
+          }`}
+        >
+          {active.length} đang chạy
+        </span>
       </div>
 
-      <div className="permission-summary">{perm.summary}</div>
+      <div className="subagents-list">{active.map(renderRow)}</div>
 
-      {prettyArgs && (
-        <CollapsibleBlock label="Tham số chi tiết" content={prettyArgs} />
+      {finished.length > 0 && (
+        <div className="subagents-finished-wrap">
+          <button
+            type="button"
+            className="subagents-fold-btn subagents-fold-btn--sub"
+            aria-expanded={finishedExpanded}
+            onClick={onToggleFinishedExpanded}
+          >
+            <span>
+              Đã hoàn tất ({finished.length}) {finishedExpanded ? "▾" : "▸"}
+            </span>
+          </button>
+          {finishedExpanded && (
+            <div className="subagents-list">{finished.map(renderRow)}</div>
+          )}
+        </div>
       )}
-
-      <div className="permission-actions">
-        <button
-          type="button"
-          className="btn btn--allow"
-          disabled={busy}
-          onClick={() => onDecide(perm.id, true)}
-        >
-          {busy ? "Đang gửi..." : "✓ Cho phép"}
-        </button>
-        <button
-          type="button"
-          className="btn btn--deny"
-          disabled={busy}
-          onClick={() => onDecide(perm.id, false)}
-        >
-          {busy ? "Đang gửi..." : "✕ Từ chối"}
-        </button>
-      </div>
-    </div>
+    </section>
   );
 }
 
@@ -240,6 +319,7 @@ export function SessionDetail({
   onSessionDeleted,
   onSelectSession,
   onOpenSubSession,
+  onOpenSubagent,
   onBack,
   onClearSessionError,
 }: SessionDetailProps) {
@@ -250,6 +330,13 @@ export function SessionDetail({
   const [loadingMessages, setLoadingMessages] = useState(true);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [subagentWarning, setSubagentWarning] = useState<string | null>(null);
+  const [stoppingSubagentIds, setStoppingSubagentIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [idleSubagentsExpanded, setIdleSubagentsExpanded] = useState(false);
+  const [finishedSubagentsExpanded, setFinishedSubagentsExpanded] =
+    useState(false);
 
   const [draft, setDraft] = useState("");
   const [selectedModel, setSelectedModel] = useState<string>("");
@@ -336,6 +423,10 @@ export function SessionDetail({
     setHasMore(false);
     setNextBeforeStep(null);
     setLocalError(null);
+    setSubagentWarning(null);
+    setStoppingSubagentIds({});
+    setIdleSubagentsExpanded(false);
+    setFinishedSubagentsExpanded(false);
     setTab("chat");
     setSelectedModel(session.model || "");
     void loadLatestMessages();
@@ -511,7 +602,11 @@ export function SessionDetail({
     branchError ?? (branchTargetMsg ? pendingCreateError : null);
 
   const pinned = isSessionPinned(session);
-  const isBusyActive = isRunning || pendingPermissions.length > 0;
+  const isBusyActive =
+    isRunning ||
+    pendingPermissions.length > 0 ||
+    hasActiveSubagent(session) ||
+    Boolean(session.waitingSubagents);
   const renameTrimmed = renameDraft.trim();
   const renameCharCount = countUnicodeChars(renameTrimmed);
   const renameTooLong = renameCharCount > MAX_SESSION_TITLE_CHARS;
@@ -934,10 +1029,35 @@ export function SessionDetail({
     setLocalError(null);
     try {
       await stopSession(session.id);
+      await onMetadataUpdated();
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : "Không thể dừng phiên.");
     } finally {
       setStopping(false);
+    }
+  };
+
+  const handleQuickStopSubagent = async (subagentId: string) => {
+    if (stoppingSubagentIds[subagentId]) return;
+    setStoppingSubagentIds((prev) => ({ ...prev, [subagentId]: true }));
+    setLocalError(null);
+    setSubagentWarning(null);
+    try {
+      const res = await stopSubagent(session.id, subagentId);
+      if (res.warning && res.warning.trim().length > 0) {
+        setSubagentWarning(res.warning.trim());
+      }
+      await onMetadataUpdated();
+    } catch (err) {
+      setLocalError(
+        formatApiError(err, "Không thể dừng subagent.")
+      );
+    } finally {
+      setStoppingSubagentIds((prev) => {
+        const next = { ...prev };
+        delete next[subagentId];
+        return next;
+      });
     }
   };
 
@@ -946,10 +1066,14 @@ export function SessionDetail({
     allow: boolean,
     opts?: { reason?: string; answers?: AskQuestionAnswer[] }
   ) => {
+    const targetPerm = pendingPermissions.find((p) => p.id === permId);
     setDecidingPermIds((prev) => ({ ...prev, [permId]: true }));
     setLocalError(null);
     try {
       await decidePermission(permId, allow, opts);
+      if (targetPerm?.parentSessionId?.trim()) {
+        void onMetadataUpdated();
+      }
     } catch (err) {
       setLocalError(
         err instanceof Error ? err.message : "Không thể gửi quyết định quyền."
@@ -1088,7 +1212,9 @@ export function SessionDetail({
                 {pendingPermissions.length > 0
                   ? "Cần duyệt"
                   : isRunning
-                    ? "Đang chạy"
+                    ? session.waitingSubagents
+                      ? "Chờ subagent"
+                      : "Đang chạy"
                     : session.status === "error"
                       ? "Lỗi"
                       : "Sẵn sàng"}
@@ -1245,6 +1371,20 @@ export function SessionDetail({
         </div>
       )}
 
+      {subagentWarning && (
+        <div className="banner banner--warn" role="status">
+          <span>⚠ {subagentWarning}</span>
+          <button
+            type="button"
+            className="banner-dismiss"
+            aria-label="Đóng cảnh báo"
+            onClick={() => setSubagentWarning(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
       {tab === "diff" ? (
         <DiffPanel sessionId={session.id} refreshSignal={refreshSignal} />
       ) : (
@@ -1272,6 +1412,21 @@ export function SessionDetail({
               )}
             </div>
           )}
+
+          <SubagentsCard
+            session={session}
+            stoppingIds={stoppingSubagentIds}
+            idleExpanded={idleSubagentsExpanded}
+            finishedExpanded={finishedSubagentsExpanded}
+            onToggleIdleExpanded={() =>
+              setIdleSubagentsExpanded((v) => !v)
+            }
+            onToggleFinishedExpanded={() =>
+              setFinishedSubagentsExpanded((v) => !v)
+            }
+            onOpenSubagent={onOpenSubagent}
+            onStopSubagent={(subId) => void handleQuickStopSubagent(subId)}
+          />
 
           <div className="chat-scroll">
             {hasMore && nextBeforeStep !== null && (
@@ -1436,6 +1591,7 @@ export function SessionDetail({
                     onSkip={(permId) =>
                       void handleDecidePermission(permId, false)
                     }
+                    onOpenSubagent={onOpenSubagent}
                   />
                 );
               }
@@ -1447,6 +1603,7 @@ export function SessionDetail({
                   onDecide={(permId, allow) =>
                     void handleDecidePermission(permId, allow)
                   }
+                  onOpenSubagent={onOpenSubagent}
                 />
               );
             })}
@@ -2192,7 +2349,7 @@ export function SessionDetail({
                           className={`option-item ${
                             isCurrent ? "option-item--selected" : ""
                           }`}
-                          disabled={actionBusy || isCurrent}
+                          disabled={actionBusy || isCurrent || isBusyActive}
                           onClick={() => void handleMoveProject(proj)}
                         >
                           <div className="option-main">
