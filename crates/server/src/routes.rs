@@ -1092,23 +1092,8 @@ async fn delete_session_handler(
         tokio::task::spawn_blocking(move || -> Result<Option<AutoApproveConfig>, ApiError> {
             delete_session(&store, &sid_for_write, is_active, now_ms)
                 .map_err(map_metadata_error)?;
-            let next_cfg = if auto_approve
-                .snapshot()
-                .sessions
-                .contains_key(&sid_for_write)
-            {
-                let updated = auto_approve
-                    .set_scope_persisted(
-                        AutoApproveScope::Session,
-                        Some(&sid_for_write),
-                        false,
-                        Some(&store),
-                    )
-                    .map_err(ApiError::internal)?;
-                Some(updated)
-            } else {
-                None
-            };
+            let next_cfg =
+                clear_deleted_session_auto_approve(&auto_approve, &store, &sid_for_write);
             let _ = acp.invalidate_idle_session(&sid_for_write);
             Ok(next_cfg)
         })
@@ -1133,6 +1118,31 @@ async fn delete_session_handler(
         "ok": true,
         "deletedSessionId": sid
     })))
+}
+
+fn clear_deleted_session_auto_approve(
+    auto_approve: &AutoApproveManager,
+    store: &SettingsStore,
+    session_id: &str,
+) -> Option<AutoApproveConfig> {
+    if !auto_approve.snapshot().sessions.contains_key(session_id) {
+        return None;
+    }
+    match auto_approve.set_scope_persisted(
+        AutoApproveScope::Session,
+        Some(session_id),
+        false,
+        Some(store),
+    ) {
+        Ok(updated) => Some(updated),
+        Err(err) => {
+            eprintln!(
+                "[agent-desk-server] warning: failed to clear auto-approve after deleting session {}: {err}",
+                session_id
+            );
+            None
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2549,5 +2559,43 @@ mod tests {
         assert_eq!(synth.workspace_path, "/ws/new");
         assert_eq!(synth.project_name, "New");
         assert!(synth.group_id.is_empty());
+    }
+
+    #[test]
+    fn clear_deleted_session_auto_approve_handles_absent_present_and_error_best_effort() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-routes-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let store = SettingsStore::open(temp_dir.join("state.db")).expect("open test state.db");
+
+        let mut initial = AutoApproveConfig::default();
+        initial.sessions.insert("s-ok".to_string(), true);
+        initial.sessions.insert("   ".to_string(), true);
+        let mgr = AutoApproveManager::new(initial);
+
+        // Absent session returns None without mutating config.
+        assert_eq!(
+            clear_deleted_session_auto_approve(&mgr, &store, "s-missing"),
+            None
+        );
+
+        // Present valid session clears and persists None for that session.
+        let cleared = clear_deleted_session_auto_approve(&mgr, &store, "s-ok")
+            .expect("valid session auto-approve entry is cleared");
+        assert!(!cleared.sessions.contains_key("s-ok"));
+
+        // Best-effort cleanup swallows errors (e.g., invalid key / persistence failure) and returns None.
+        assert_eq!(
+            clear_deleted_session_auto_approve(&mgr, &store, "   "),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
