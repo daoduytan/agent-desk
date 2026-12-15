@@ -219,14 +219,12 @@ pub enum ActiveModal {
     None,
     Spotlight,
     LabelManager,
-    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
     GroupManager {
         project_id: String,
     },
     MoveProject {
         session_id: String,
     },
-    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
     AttachParent {
         session_id: String,
     },
@@ -242,7 +240,6 @@ pub enum ActiveHeaderPopover {
     None,
     Lifecycle,
     Labels,
-    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
     Group,
 }
 
@@ -445,7 +442,6 @@ pub struct GroupFormState {
 
 impl GroupFormState {
     /// Populates the form to edit an existing group and its current member root session IDs.
-    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
     pub fn start_edit(
         &mut self,
         group: &SessionGroup,
@@ -457,19 +453,16 @@ impl GroupFormState {
     }
 
     /// Toggles a root session ID in `member_session_ids`.
-    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
     pub fn toggle_member(&mut self, session_id: &str) {
         toggle_set_entry(&mut self.member_session_ids, session_id);
     }
 
     /// Arms two-step delete confirmation for `group_id` without modifying the edit target.
-    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
     pub fn request_delete(&mut self, group_id: String) {
         self.pending_delete_group_id = Some(group_id);
     }
 
     /// Cancels two-step delete confirmation.
-    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
     pub fn cancel_delete(&mut self) {
         self.pending_delete_group_id = None;
     }
@@ -1003,7 +996,6 @@ impl WorkspaceState {
 
     /// Resolves the canonical `Project.id` for `project_name`, preferring the active session's
     /// project when multiple projects share the same display name.
-    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
     pub fn resolve_project_id_for_name(&self, project_name: &str) -> Option<String> {
         let target_key = normalize_project_key(project_name);
         if target_key.is_empty() {
@@ -1030,7 +1022,6 @@ impl WorkspaceState {
     }
 
     /// Returns direct child sessions attached to `parent_id`, sorted by `updated_at_ms` desc then ID.
-    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
     pub fn child_sessions_of(&self, parent_id: &str) -> Vec<&Session> {
         let pid = parent_id.trim();
         if pid.is_empty() {
@@ -1047,7 +1038,6 @@ impl WorkspaceState {
     }
 
     /// Returns valid root session candidates under which `session_id` can be attached (excluding self and children).
-    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
     pub fn valid_parent_candidates_for(&self, session_id: &str) -> Vec<&Session> {
         let sid = session_id.trim();
         if sid.is_empty()
@@ -1068,7 +1058,6 @@ impl WorkspaceState {
     }
 
     /// Returns `true` when `session_id` is an independent root without children and at least one parent candidate exists.
-    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
     pub fn can_attach_parent(&self, session_id: &str) -> bool {
         let sid = session_id.trim();
         let Some(sess) = self.snapshot.sessions.iter().find(|sess| sess.id == sid) else {
@@ -1345,7 +1334,6 @@ impl WorkspaceState {
     }
 
     /// Sets the selected group filter and updates the default session selection.
-    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
     pub fn select_group(&mut self, group_id: Option<String>) {
         self.selected_group_id = group_id
             .map(|id| id.trim().to_string())
@@ -1354,7 +1342,6 @@ impl WorkspaceState {
     }
 
     /// Toggles collapse state for a parent session's sub-conversation rows in Inbox.
-    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
     pub fn toggle_parent_collapsed(&mut self, parent_id: &str) {
         let pid = parent_id.trim();
         if pid.is_empty() {
@@ -1638,7 +1625,6 @@ impl WorkspaceState {
     }
 
     /// Opens a draft for creating a 1-level sub-conversation under `parent_session_id`'s root session.
-    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
     pub fn begin_sub_session_draft(&mut self, parent_session_id: &str) -> bool {
         if self
             .new_session_draft
@@ -1706,7 +1692,6 @@ impl WorkspaceState {
 
     /// Opens a draft for branching from `source_session_id` at `step_index`, locking the workspace
     /// and resolving `parent_session_id` to the root session of `source_session_id`.
-    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
     pub fn begin_branch_session_draft(
         &mut self,
         source_session_id: &str,
