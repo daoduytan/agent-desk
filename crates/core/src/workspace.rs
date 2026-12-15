@@ -4,10 +4,16 @@ use std::path::{Path, PathBuf};
 use crate::AppInfo;
 use crate::antigravity::{ConversationSummary, load_conversation_summaries, parse_transcript};
 use crate::hub_reader::{HubData, load_hub_branch_snapshots, load_hub_messages, read_hub_data};
-use crate::models::{
-    AgentType, ChatMessage, CoreError, Project, Session, SessionGroup, SessionLabel,
-    SessionLifecycleState, WorkspaceSnapshot,
+pub use crate::metadata::{
+    StateOverrides, TitleOverride, apply_state_overrides_to_session, is_deleted_in_state_overrides,
+    read_state_overrides,
 };
+use crate::metadata::{merge_effective_labels, resolve_base_title_or_fallback};
+use crate::models::{
+    AgentType, ChatMessage, CoreError, Project, Session, SessionGroup, SessionLifecycleState,
+    WorkspaceSnapshot,
+};
+use crate::settings_store::SettingsStore;
 
 /// Maximum number of top-level Antigravity conversation summaries loaded per refresh.
 pub const DEFAULT_SUMMARY_LIMIT: usize = 300;
@@ -37,15 +43,43 @@ pub fn load_workspace_snapshot(
     paths: &WorkspacePaths,
     now_ms: i64,
 ) -> Result<WorkspaceSnapshot, CoreError> {
+    load_workspace_snapshot_with_store(paths, None, now_ms)
+}
+
+/// Loads and merges read-only `hub.db` overlays, optional writable `state.db` overrides,
+/// and Antigravity conversation summaries.
+pub fn load_workspace_snapshot_with_store(
+    paths: &WorkspacePaths,
+    store: Option<&SettingsStore>,
+    now_ms: i64,
+) -> Result<WorkspaceSnapshot, CoreError> {
     let mut hub_data = read_hub_data(&paths.hub_db)?;
     let mut warnings = std::mem::take(&mut hub_data.warnings);
+
+    let local_overrides = if let Some(store) = store {
+        let (overrides, mut store_warnings) = read_state_overrides(store)?;
+        warnings.append(&mut store_warnings);
+        overrides
+    } else {
+        StateOverrides::default()
+    };
+
+    let labels = merge_effective_labels(std::mem::take(&mut hub_data.labels), &local_overrides);
+    let valid_label_ids: HashSet<String> = labels.iter().map(|l| l.id.clone()).collect();
 
     let (summaries, summaries_available) =
         load_summaries_with_fallback(&paths.antigravity_summaries_db, now_ms, &mut warnings);
 
-    let mut merged = merge_sessions(&hub_data, summaries, summaries_available);
+    let mut merged = merge_sessions(
+        &hub_data,
+        &local_overrides.deleted_sessions,
+        summaries,
+        summaries_available,
+    );
     for sess in merged.values_mut() {
+        let base_title = sess.title.clone();
         apply_session_overlays(sess, &hub_data);
+        apply_state_overrides_to_session(sess, &base_title, &local_overrides, &valid_label_ids);
     }
 
     let visible: Vec<Session> = merged
@@ -71,9 +105,6 @@ pub fn load_workspace_snapshot(
         &hub_data.hidden_projects,
         &sessions,
     );
-
-    let mut labels: Vec<SessionLabel> = hub_data.labels.into_values().collect();
-    labels.sort_by(|a, b| compare_name_then_id(&a.name, &a.id, &b.name, &b.id));
 
     let mut groups: Vec<SessionGroup> = hub_data.groups.into_values().collect();
     groups.sort_by(|a, b| compare_name_then_id(&a.name, &a.id, &b.name, &b.id));
@@ -157,13 +188,14 @@ fn load_summaries_with_fallback(
 
 fn merge_sessions(
     hub_data: &HubData,
+    local_deleted: &HashSet<String>,
     summaries: Vec<ConversationSummary>,
     summaries_available: bool,
 ) -> HashMap<String, Session> {
     let mut merged = HashMap::new();
 
     for (id, sess) in &hub_data.sessions {
-        if is_excluded_session_id(hub_data, id) {
+        if is_excluded_session_id(hub_data, local_deleted, id) {
             continue;
         }
         if sess.agent_type == AgentType::Antigravity
@@ -176,7 +208,7 @@ fn merge_sessions(
     }
 
     for summary in summaries {
-        if is_excluded_session_id(hub_data, &summary.conversation_id) {
+        if is_excluded_session_id(hub_data, local_deleted, &summary.conversation_id) {
             continue;
         }
         if let Some(existing) = merged.get_mut(&summary.conversation_id) {
@@ -203,8 +235,14 @@ fn merge_sessions(
     merged
 }
 
-fn is_excluded_session_id(hub_data: &HubData, session_id: &str) -> bool {
-    hub_data.deleted_sessions.contains(session_id) || hub_data.peer_owner.contains_key(session_id)
+fn is_excluded_session_id(
+    hub_data: &HubData,
+    local_deleted: &HashSet<String>,
+    session_id: &str,
+) -> bool {
+    hub_data.deleted_sessions.contains(session_id)
+        || local_deleted.contains(session_id)
+        || hub_data.peer_owner.contains_key(session_id)
 }
 
 fn backfill_session_from_summary(sess: &mut Session, summary: &ConversationSummary) {
@@ -293,8 +331,7 @@ fn apply_session_overlays(sess: &mut Session, hub_data: &HubData) {
     }
 
     if sess.title.trim().is_empty() {
-        let short_id: String = sess.id.chars().take(8).collect();
-        sess.title = format!("Session #{short_id}");
+        sess.title = resolve_base_title_or_fallback("", &sess.id);
     }
 }
 
@@ -404,7 +441,7 @@ fn collect_projects(
     projects
 }
 
-fn workspace_basename(raw_path: &str) -> String {
+pub(crate) fn workspace_basename(raw_path: &str) -> String {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -421,7 +458,12 @@ fn workspace_basename(raw_path: &str) -> String {
         .to_string()
 }
 
-fn compare_name_then_id(a_name: &str, a_id: &str, b_name: &str, b_id: &str) -> std::cmp::Ordering {
+pub(crate) fn compare_name_then_id(
+    a_name: &str,
+    a_id: &str,
+    b_name: &str,
+    b_id: &str,
+) -> std::cmp::Ordering {
     a_name
         .to_lowercase()
         .cmp(&b_name.to_lowercase())
@@ -1369,5 +1411,61 @@ mod tests {
         agy_multi.agent_type = AgentType::Antigravity;
         let agy_multi_msgs = load_session_messages(&paths, &agy_multi).unwrap();
         assert_eq!(agy_multi_msgs.len(), 3);
+    }
+
+    #[test]
+    fn corrupt_state_db_rows_emit_warnings_without_failing_snapshot() {
+        let home = TempHome::new("corrupt-state-db");
+        let paths = WorkspacePaths::from_home(home.path());
+        let now_ms: i64 = 1_796_816_200_000;
+
+        {
+            let conn = create_hub_db(&paths.hub_db);
+            insert_kv(
+                &conn,
+                "session",
+                "s-ok",
+                r#"{"id":"s-ok","agentType":"opencode","workspacePath":"/ws/app","projectName":"app","title":"Original Title","status":"idle","updatedAt":1796815800}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_label_def",
+                "lbl-valid",
+                r#"{"id":"lbl-valid","name":"Valid","color":"blue"}"#,
+            );
+        }
+
+        let store = crate::settings_store::SettingsStore::open(
+            home.path().join(".agent-desk").join("state.db"),
+        )
+        .unwrap();
+        store
+            .set_kv("session_title", "s-ok", "{corrupt-title-json")
+            .unwrap();
+        store
+            .set_kv("session_label_def", "lbl-bad", "{corrupt-label-json")
+            .unwrap();
+
+        let snapshot = load_workspace_snapshot_with_store(&paths, Some(&store), now_ms).unwrap();
+        assert_eq!(snapshot.sessions.len(), 1);
+        assert_eq!(snapshot.sessions[0].title, "Original Title");
+        assert_eq!(snapshot.labels.len(), 1);
+        assert_eq!(snapshot.labels[0].id, "lbl-valid");
+        assert!(
+            snapshot
+                .warnings
+                .iter()
+                .any(|w| w.contains("session_title") && w.contains("s-ok")),
+            "expected warning for corrupt session_title row, got: {:?}",
+            snapshot.warnings
+        );
+        assert!(
+            snapshot
+                .warnings
+                .iter()
+                .any(|w| w.contains("session_label_def") && w.contains("lbl-bad")),
+            "expected warning for corrupt session_label_def row, got: {:?}",
+            snapshot.warnings
+        );
     }
 }
