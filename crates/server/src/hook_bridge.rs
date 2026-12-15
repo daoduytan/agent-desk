@@ -120,6 +120,8 @@ impl HookBridge {
             args_json,
             created_at_ms,
             questions,
+            parent_session_id: None,
+            subagent_name: None,
         };
         let (tx, rx) = oneshot::channel();
         let mut pending = self.lock_pending();

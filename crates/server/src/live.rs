@@ -385,6 +385,8 @@ mod tests {
             args_json: r#"{"cmd":"cargo test"}"#.to_string(),
             created_at_ms,
             questions: Vec::new(),
+            parent_session_id: None,
+            subagent_name: None,
         }
     }
 

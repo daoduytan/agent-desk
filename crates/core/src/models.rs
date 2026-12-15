@@ -13,6 +13,7 @@ pub enum CoreError {
     Acp(String),
     Git(String),
     Parse(String),
+    Ls(String),
 }
 
 impl fmt::Display for CoreError {
@@ -23,6 +24,7 @@ impl fmt::Display for CoreError {
             Self::Acp(msg) => write!(f, "{msg}"),
             Self::Git(msg) => write!(f, "Git error: {msg}"),
             Self::Parse(msg) => write!(f, "Parse error: {msg}"),
+            Self::Ls(msg) => write!(f, "Language Server error: {msg}"),
         }
     }
 }
@@ -31,7 +33,7 @@ impl std::error::Error for CoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::Sqlite(_) | Self::Acp(_) | Self::Git(_) | Self::Parse(_) => None,
+            Self::Sqlite(_) | Self::Acp(_) | Self::Git(_) | Self::Parse(_) | Self::Ls(_) => None,
         }
     }
 }
@@ -272,6 +274,56 @@ pub struct SessionBranchOrigin {
     pub created_at_ms: i64,
 }
 
+/// Runtime subagent metadata rolled up onto a root Antigravity [`Session`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubagentInfo {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub parent_id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub role: String,
+    pub status: SessionStatus,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub summary: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub activity: String,
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero_usize",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub nesting_depth: usize,
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub has_pending_permission: bool,
+    #[serde(
+        rename = "updatedAt",
+        alias = "updatedAtMs",
+        alias = "updated_at_ms",
+        deserialize_with = "deserialize_timestamp_ms"
+    )]
+    pub updated_at_ms: i64,
+}
+
 /// Unified coding agent session after merging `hub.db` overlays and Antigravity summaries.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -296,6 +348,18 @@ pub struct Session {
     pub parent_session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_origin: Option<SessionBranchOrigin>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub subagents: Vec<SubagentInfo>,
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub waiting_subagents: bool,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub label_ids: Vec<String>,
     #[serde(deserialize_with = "deserialize_null_default")]
@@ -326,6 +390,26 @@ pub struct Session {
         deserialize_with = "deserialize_timestamp_ms"
     )]
     pub updated_at_ms: i64,
+}
+
+impl Session {
+    /// Returns `true` if any attached runtime subagent is currently running or awaiting permission.
+    pub fn has_active_subagent(&self) -> bool {
+        self.subagents.iter().any(|sub| {
+            matches!(
+                sub.status,
+                SessionStatus::Running | SessionStatus::WaitingPermission
+            ) || sub.has_pending_permission
+        })
+    }
+
+    /// Returns `true` if this session or any attached subagent is currently active.
+    pub fn is_status_or_subagent_active(&self) -> bool {
+        matches!(
+            self.status,
+            SessionStatus::Running | SessionStatus::WaitingPermission
+        ) || self.has_active_subagent()
+    }
 }
 
 /// Normalized chat message from `hub.db` or Antigravity `transcript.jsonl`.
@@ -378,6 +462,14 @@ pub struct WorkspaceSnapshot {
     pub sessions: Vec<Session>,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub warnings: Vec<String>,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn deserialize_enum_or_default<'de, D, T>(
@@ -703,5 +795,96 @@ mod tests {
         )
         .unwrap();
         assert_eq!(from_rfc3339, origin);
+    }
+
+    #[test]
+    fn subagent_info_and_session_subagents_serde_roundtrip_and_omit_defaults() {
+        let ls_err = CoreError::Ls("boom".to_string());
+        assert_eq!(ls_err.to_string(), "Language Server error: boom");
+        assert!(ls_err.source().is_none());
+
+        let plain = Session {
+            id: "s-plain".to_string(),
+            ..Session::default()
+        };
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json.get("subagents").is_none());
+        assert!(plain_json.get("waitingSubagents").is_none());
+        assert!(!plain.has_active_subagent());
+        assert!(!plain.is_status_or_subagent_active());
+
+        let null_deser: Session =
+            serde_json::from_str(r#"{"id":"s-null","subagents":null,"waitingSubagents":null}"#)
+                .unwrap();
+        assert!(null_deser.subagents.is_empty());
+        assert!(!null_deser.waiting_subagents);
+
+        let default_sub = SubagentInfo {
+            id: "sub-min".to_string(),
+            parent_id: "root-1".to_string(),
+            name: "Worker".to_string(),
+            status: SessionStatus::Idle,
+            updated_at_ms: 1_796_815_800_000,
+            ..SubagentInfo::default()
+        };
+        let min_json = serde_json::to_value(&default_sub).unwrap();
+        assert!(min_json.get("role").is_none());
+        assert!(min_json.get("summary").is_none());
+        assert!(min_json.get("activity").is_none());
+        assert!(min_json.get("nestingDepth").is_none());
+        assert!(min_json.get("hasPendingPermission").is_none());
+        assert_eq!(min_json["updatedAt"], 1_796_815_800_000_i64);
+
+        let from_updated_at_ms: SubagentInfo = serde_json::from_str(
+            r#"{
+                "id":"sub-ms",
+                "parentId":"root-1",
+                "name":"Researcher",
+                "role":"research",
+                "status":"running",
+                "summary":"Inspecting files",
+                "activity":"read_file: lib.rs",
+                "nestingDepth":2,
+                "hasPendingPermission":true,
+                "updatedAtMs":"2026-12-09T11:30:00Z"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(from_updated_at_ms.role, "research");
+        assert_eq!(from_updated_at_ms.status, SessionStatus::Running);
+        assert_eq!(from_updated_at_ms.nesting_depth, 2);
+        assert!(from_updated_at_ms.has_pending_permission);
+        assert_eq!(from_updated_at_ms.updated_at_ms, 1_796_815_800_000);
+
+        let with_subs = Session {
+            id: "root-1".to_string(),
+            status: SessionStatus::Idle,
+            waiting_subagents: true,
+            subagents: vec![default_sub.clone(), from_updated_at_ms.clone()],
+            ..Session::default()
+        };
+        assert!(with_subs.has_active_subagent());
+        assert!(with_subs.is_status_or_subagent_active());
+
+        let roundtrip_json = serde_json::to_value(&with_subs).unwrap();
+        assert_eq!(roundtrip_json["waitingSubagents"], true);
+        let roundtripped: Session = serde_json::from_value(roundtrip_json).unwrap();
+        assert_eq!(roundtripped, with_subs);
+
+        let idle_subs_only = Session {
+            id: "root-idle".to_string(),
+            status: SessionStatus::Idle,
+            subagents: vec![default_sub],
+            ..Session::default()
+        };
+        assert!(!idle_subs_only.has_active_subagent());
+        assert!(!idle_subs_only.is_status_or_subagent_active());
+
+        let running_parent_idle_subs = Session {
+            status: SessionStatus::Running,
+            ..idle_subs_only
+        };
+        assert!(!running_parent_idle_subs.has_active_subagent());
+        assert!(running_parent_idle_subs.is_status_or_subagent_active());
     }
 }
