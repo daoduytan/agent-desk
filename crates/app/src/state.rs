@@ -74,7 +74,6 @@ pub enum ChatViewMode {
     #[default]
     Chat,
     Diff,
-    #[cfg_attr(not(test), allow(dead_code))] // Wired into GPUI subagent viewer in Task 5.
     Subagent {
         parent_session_id: String,
         subagent_id: String,
@@ -617,7 +616,7 @@ impl WorkspaceState {
     /// Replaces the snapshot, preserves live ACP state and undiscovered synthetic sessions,
     /// clears stale label/modal state when entities disappear, clears cached messages and load errors,
     /// and reconciles selection.
-    #[cfg_attr(not(test), allow(dead_code))] // Preserved for callers/tests alongside replace_snapshot_with_meta.
+    #[cfg(test)]
     pub fn replace_snapshot(&mut self, snapshot: WorkspaceSnapshot) {
         self.base_session_statuses = snapshot
             .sessions
@@ -667,6 +666,7 @@ impl WorkspaceState {
 
     /// Replaces the snapshot while pruning remotely deleted sessions and keeping
     /// `synthetic_sessions` synchronized with optional `StateOverrides`.
+    #[cfg(test)]
     pub fn replace_snapshot_with_overrides(
         &mut self,
         snapshot: WorkspaceSnapshot,
@@ -1498,7 +1498,6 @@ impl WorkspaceState {
     }
 
     /// Returns `true` when `session` is currently waiting on active or permission-blocked subagents.
-    #[cfg_attr(not(test), allow(dead_code))] // Wired into GPUI Inbox badges in Task 5.
     pub fn effective_waiting_subagents(&self, session: &Session) -> bool {
         let sid = session.id.trim();
         session.waiting_subagents
@@ -1514,7 +1513,6 @@ impl WorkspaceState {
     }
 
     /// Opens the read-only subagent viewer for `(parent_session_id, subagent_id)` in Column 3.
-    #[cfg_attr(not(test), allow(dead_code))] // Wired into GPUI subagent navigation in Task 5.
     pub fn open_subagent(&mut self, parent_session_id: String, subagent_id: String) {
         self.select_session(parent_session_id.clone());
         if self.subagent_loading.as_deref() != Some(subagent_id.as_str()) {
@@ -1539,7 +1537,6 @@ impl WorkspaceState {
     }
 
     /// Returns `(parent_session, optional_subagent_info)` when Column 3 is in `ChatViewMode::Subagent`.
-    #[cfg_attr(not(test), allow(dead_code))] // Wired into GPUI subagent viewer in Task 5.
     pub fn active_subagent_info(&self) -> Option<(&Session, Option<&SubagentInfo>)> {
         if self.new_session_draft.is_some() {
             return None;
@@ -1561,7 +1558,6 @@ impl WorkspaceState {
     }
 
     /// Caches loaded transcript messages for a runtime `subagent_id` and clears matching loading state.
-    #[cfg_attr(not(test), allow(dead_code))] // Wired into GPUI subagent transcript loader in Task 5.
     pub fn set_subagent_messages(&mut self, subagent_id: String, messages: Vec<ChatMessage>) {
         if self.subagent_loading.as_deref() == Some(subagent_id.as_str()) {
             self.subagent_loading = None;
@@ -1570,7 +1566,6 @@ impl WorkspaceState {
     }
 
     /// Returns `true` when background polling should run for active subagents or an open subagent viewer.
-    #[cfg_attr(not(test), allow(dead_code))] // Wired into GPUI conditional polling loop in Task 5.
     pub fn has_any_active_subagent_for_poll(&self) -> bool {
         matches!(self.chat_view_mode, ChatViewMode::Subagent { .. })
             || self
@@ -1582,7 +1577,6 @@ impl WorkspaceState {
 
     /// Returns `true` when `session_id` or any attached subagent is running or awaiting permission,
     /// protecting metadata mutations like Move Project and Delete Session.
-    #[cfg_attr(not(test), allow(dead_code))] // Wired into view.rs metadata guard in Task 5.
     pub fn is_session_active_for_mutation(&self, session_id: &str) -> bool {
         let sid = session_id.trim();
         if sid.is_empty() {
