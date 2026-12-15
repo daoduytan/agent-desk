@@ -29,6 +29,7 @@ const DEFAULT_APP_DATA_DIR: &str = "antigravity";
 const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_PROMPT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 const ACP_SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const ACP_CLOSING_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const RPC_ERR_METHOD_NOT_FOUND: i64 = -32601;
 const RPC_ERR_INVALID_PARAMS: i64 = -32602;
 
@@ -141,6 +142,7 @@ struct ManagerState {
     proc: Option<ManagedProcess>,
     initializing_proc: Option<ManagedProcess>,
     loaded_sessions: HashSet<String>,
+    closing_sessions: HashSet<String>,
     session_models: HashMap<String, String>,
     session_projects: HashMap<String, String>,
     active_turns: HashMap<String, ActiveTurn>,
@@ -160,6 +162,7 @@ struct ManagerInner {
     shutting_down: AtomicBool,
     next_seq: AtomicU64,
     state: Mutex<ManagerState>,
+    closing_cv: Condvar,
 }
 
 impl ManagerInner {
@@ -207,6 +210,7 @@ impl AcpManager {
             shutting_down: AtomicBool::new(false),
             next_seq: AtomicU64::new(1),
             state: Mutex::new(ManagerState::default()),
+            closing_cv: Condvar::new(),
         });
         (Self { inner }, event_rx)
     }
@@ -392,6 +396,7 @@ impl AcpManager {
             if let Some(turn) = state.active_turns.get(sid) {
                 turn.cancel_flag.store(true, Ordering::Release);
             }
+            self.inner.closing_cv.notify_all();
             let proc = state.proc.as_ref().map(|mp| Arc::clone(&mp.proc));
             let to_cancel = drain_session_permissions(&mut state, sid);
             (proc, to_cancel)
@@ -413,12 +418,12 @@ impl AcpManager {
         if sid.is_empty() {
             return Err(CoreError::Acp("session_id must not be empty".to_string()));
         }
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return Err(CoreError::Acp("acp manager closed".to_string()));
+        }
 
         let proc_to_close = {
-            let mut state = lock_unpoisoned(&self.inner.state);
-            if state.closed || self.inner.shutting_down.load(Ordering::Acquire) {
-                return Err(CoreError::Acp("acp manager closed".to_string()));
-            }
+            let mut state = wait_while_session_closing(&self.inner, sid, None)?;
             if state.active_turns.contains_key(sid) {
                 return Err(CoreError::Acp(format!(
                     "session `{sid}` already has an active turn"
@@ -438,7 +443,7 @@ impl AcpManager {
             state.session_models.remove(sid);
             state.session_projects.remove(sid);
 
-            if was_loaded {
+            let proc_to_close = if was_loaded {
                 state
                     .proc
                     .as_ref()
@@ -446,10 +451,19 @@ impl AcpManager {
                     .filter(|proc| !proc.is_closed())
             } else {
                 None
+            };
+
+            if proc_to_close.is_some() {
+                state.closing_sessions.insert(sid.to_string());
             }
+            proc_to_close
         };
 
         if let Some(proc) = proc_to_close {
+            let _closing_guard = ClosingSessionGuard {
+                inner: &self.inner,
+                session_id: sid.to_string(),
+            };
             let cancel_flag = AtomicBool::new(false);
             let _ = proc.call_with_cancel(
                 "session/close",
@@ -590,8 +604,10 @@ impl AcpManager {
                 turn.cancel_flag.store(true, Ordering::Release);
             }
             state.loaded_sessions.clear();
+            state.closing_sessions.clear();
             state.session_models.clear();
             state.session_projects.clear();
+            self.inner.closing_cv.notify_all();
             let proc = state.proc.take().map(|mp| mp.proc);
             let init_proc = state.initializing_proc.take().map(|mp| mp.proc);
             let pending_perms: Vec<(String, PendingPermission)> =
@@ -631,6 +647,43 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct ClosingSessionGuard<'a> {
+    inner: &'a ManagerInner,
+    session_id: String,
+}
+
+impl Drop for ClosingSessionGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = lock_unpoisoned(&self.inner.state);
+        state.closing_sessions.remove(&self.session_id);
+        self.inner.closing_cv.notify_all();
+    }
+}
+
+fn wait_while_session_closing<'a>(
+    inner: &'a ManagerInner,
+    session_id: &str,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<MutexGuard<'a, ManagerState>, CoreError> {
+    let mut state = lock_unpoisoned(&inner.state);
+    loop {
+        if state.closed || inner.shutting_down.load(Ordering::Acquire) {
+            return Err(CoreError::Acp("acp manager closed".to_string()));
+        }
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(CoreError::Acp("acp turn cancelled".to_string()));
+        }
+        if !state.closing_sessions.contains(session_id) {
+            return Ok(state);
+        }
+        let (guard, _) = inner
+            .closing_cv
+            .wait_timeout(state, ACP_CLOSING_WAIT_POLL_INTERVAL)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state = guard;
+    }
 }
 
 fn spawn_worker_into_state(
@@ -836,15 +889,14 @@ fn prepare_session_for_prompt(
     workspace_path: &str,
     cancel_flag: &AtomicBool,
 ) -> Result<ManagedProcess, CoreError> {
+    drop(wait_while_session_closing(
+        inner,
+        session_id,
+        Some(cancel_flag),
+    )?);
     let managed = ensure_process(inner, cancel_flag)?;
     let already_loaded = {
-        let state = lock_unpoisoned(&inner.state);
-        if state.closed || inner.shutting_down.load(Ordering::Acquire) {
-            return Err(CoreError::Acp("acp manager closed".to_string()));
-        }
-        if cancel_flag.load(Ordering::Acquire) {
-            return Err(CoreError::Acp("acp turn cancelled".to_string()));
-        }
+        let state = wait_while_session_closing(inner, session_id, Some(cancel_flag))?;
         state.loaded_sessions.contains(session_id)
     };
 
@@ -4902,6 +4954,250 @@ mod tests {
             manager.invalidate_idle_session("sess-move"),
             Err(CoreError::Acp(_))
         ));
+        starter.join_servers();
+    }
+
+    #[test]
+    fn send_prompt_waits_for_in_flight_session_close_before_session_load() {
+        let events_log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let events_log_srv = Arc::clone(&events_log);
+        let (close_arrived_tx, close_arrived_rx) = mpsc::channel();
+        let (close_release_tx, close_release_rx) = mpsc::channel::<()>();
+        let close_release_rx = Arc::new(Mutex::new(close_release_rx));
+
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let events_log_srv = Arc::clone(&events_log_srv);
+            let close_arrived_tx = close_arrived_tx.clone();
+            let close_release_rx = Arc::clone(&close_release_rx);
+            Ok(Box::new(move |_, mut reader, writer| {
+                let writer = Arc::new(Mutex::new(writer));
+                let mut close_threads = Vec::new();
+                while let Some(req) = read_json_line(&mut reader) {
+                    let method = req["method"].as_str().unwrap_or("");
+                    match method {
+                        "initialize" => {
+                            let mut w = writer.lock().expect("writer lock");
+                            write_json_line(
+                                &mut *w,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req["id"],
+                                    "result": { "protocolVersion": 1 }
+                                }),
+                            );
+                        }
+                        "session/load" => {
+                            let sid = req["params"]["sessionId"].as_str().unwrap_or("");
+                            let cwd = req["params"]["cwd"].as_str().unwrap_or("");
+                            events_log_srv
+                                .lock()
+                                .expect("events log")
+                                .push(format!("load:{sid}:{cwd}"));
+                            let mut w = writer.lock().expect("writer lock");
+                            write_json_line(
+                                &mut *w,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req["id"],
+                                    "result": {}
+                                }),
+                            );
+                        }
+                        "session/prompt" => {
+                            let sid = req["params"]["sessionId"].as_str().unwrap_or("");
+                            events_log_srv
+                                .lock()
+                                .expect("events log")
+                                .push(format!("prompt:{sid}"));
+                            let mut w = writer.lock().expect("writer lock");
+                            write_json_line(
+                                &mut *w,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req["id"],
+                                    "result": { "stopReason": "end_turn" }
+                                }),
+                            );
+                        }
+                        "session/close" => {
+                            let sid = req["params"]["sessionId"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            events_log_srv
+                                .lock()
+                                .expect("events log")
+                                .push(format!("close_started:{sid}"));
+                            let writer_c = Arc::clone(&writer);
+                            let events_c = Arc::clone(&events_log_srv);
+                            let close_arrived_tx_c = close_arrived_tx.clone();
+                            let close_release_rx_c = Arc::clone(&close_release_rx);
+                            let req_id = req["id"].clone();
+                            close_threads.push(thread::spawn(move || {
+                                let _ = close_arrived_tx_c.send(sid.clone());
+                                let _ = close_release_rx_c
+                                    .lock()
+                                    .expect("close release rx")
+                                    .recv_timeout(Duration::from_secs(3));
+                                events_c
+                                    .lock()
+                                    .expect("events log")
+                                    .push(format!("close_responded:{sid}"));
+                                let mut w = writer_c.lock().expect("writer lock");
+                                write_json_line(
+                                    &mut *w,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "result": {}
+                                    }),
+                                );
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                for h in close_threads {
+                    let _ = h.join();
+                }
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        // 1. Load & complete turn 1 for both sess-race and sess-cancel.
+        manager
+            .send_prompt(
+                "sess-race".to_string(),
+                "/ws/a".to_string(),
+                "turn 1".to_string(),
+            )
+            .expect("turn 1 sess-race");
+        recv_until(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, AcpEvent::TurnCompleted { session_id, .. } if session_id == "sess-race"),
+        );
+
+        manager
+            .send_prompt(
+                "sess-cancel".to_string(),
+                "/ws/a".to_string(),
+                "turn 1".to_string(),
+            )
+            .expect("turn 1 sess-cancel");
+        recv_until(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, AcpEvent::TurnCompleted { session_id, .. } if session_id == "sess-cancel"),
+        );
+
+        // 2. Start invalidate_idle_session("sess-race"), hold session/close open, and dispatch send_prompt concurrently.
+        let mgr_ref = &manager;
+        thread::scope(|s| {
+            let close_handle = s.spawn(|| mgr_ref.invalidate_idle_session("sess-race"));
+            let arrived = close_arrived_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("session/close started for sess-race");
+            assert_eq!(arrived, "sess-race");
+
+            manager
+                .send_prompt(
+                    "sess-race".to_string(),
+                    "/ws/b".to_string(),
+                    "turn 2".to_string(),
+                )
+                .expect("concurrent send_prompt accepted while session/close in flight");
+
+            // Give the worker thread a chance to hit the barrier before releasing session/close.
+            thread::sleep(Duration::from_millis(120));
+            assert!(
+                !events_log
+                    .lock()
+                    .expect("events log")
+                    .iter()
+                    .any(|e| e == "load:sess-race:/ws/b"),
+                "session/load must wait until in-flight session/close finishes"
+            );
+            close_release_tx.send(()).expect("release session/close");
+            close_handle
+                .join()
+                .expect("join invalidate thread")
+                .expect("invalidate_idle_session succeeds");
+        });
+
+        recv_until(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, AcpEvent::TurnCompleted { session_id, .. } if session_id == "sess-race"),
+        );
+
+        // 3. Also verify cancel_session immediately wakes a worker waiting on closing_cv without sending session/load.
+        thread::scope(|s| {
+            let close_handle = s.spawn(|| mgr_ref.invalidate_idle_session("sess-cancel"));
+            let arrived = close_arrived_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("session/close started for sess-cancel");
+            assert_eq!(arrived, "sess-cancel");
+
+            manager
+                .send_prompt(
+                    "sess-cancel".to_string(),
+                    "/ws/c".to_string(),
+                    "cancelled turn".to_string(),
+                )
+                .expect("send_prompt while closing");
+            thread::sleep(Duration::from_millis(50));
+            manager
+                .cancel_session("sess-cancel")
+                .expect("cancel_session while waiting on closing_cv");
+
+            let cancelled_events = recv_until(
+                &rx,
+                Duration::from_secs(3),
+                |ev| matches!(ev, AcpEvent::TurnCompleted { session_id, .. } if session_id == "sess-cancel"),
+            );
+            assert!(cancelled_events.iter().any(|ev| matches!(
+                ev,
+                AcpEvent::TurnCompleted {
+                    session_id,
+                    cancelled: true,
+                    error: None
+                } if session_id == "sess-cancel"
+            )));
+
+            close_release_tx
+                .send(())
+                .expect("release sess-cancel close");
+            close_handle
+                .join()
+                .expect("join sess-cancel invalidate")
+                .expect("invalidate sess-cancel succeeds");
+        });
+
+        let log = events_log.lock().expect("events log").clone();
+        assert_eq!(
+            log,
+            vec![
+                "load:sess-race:/ws/a".to_string(),
+                "prompt:sess-race".to_string(),
+                "load:sess-cancel:/ws/a".to_string(),
+                "prompt:sess-cancel".to_string(),
+                "close_started:sess-race".to_string(),
+                "close_responded:sess-race".to_string(),
+                "load:sess-race:/ws/b".to_string(),
+                "prompt:sess-race".to_string(),
+                "close_started:sess-cancel".to_string(),
+                "close_responded:sess-cancel".to_string(),
+            ]
+        );
+
+        manager.shutdown();
         starter.join_servers();
     }
 }
