@@ -1,6 +1,7 @@
 pub mod acp;
 pub mod antigravity;
 pub mod auto_approve;
+pub mod branch;
 pub mod gitdiff;
 pub mod hooks;
 pub mod hub_reader;

@@ -172,6 +172,28 @@ impl ManagerInner {
     }
 }
 
+/// Callback invoked on the session startup worker after `session/new` succeeds and registers,
+/// outside the internal state lock and before [`AcpEvent::SessionCreated`] is emitted.
+pub type SessionCreatedCallback = Box<dyn FnOnce(&str) + Send>;
+
+/// Optional overrides and lifecycle callback for [`AcpManager::start_session_with_options`].
+#[derive(Default)]
+pub struct StartSessionOptions {
+    pub model: Option<String>,
+    pub dispatched_prompt: Option<String>,
+    pub on_created: Option<SessionCreatedCallback>,
+}
+
+impl fmt::Debug for StartSessionOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StartSessionOptions")
+            .field("model", &self.model)
+            .field("has_dispatched_prompt", &self.dispatched_prompt.is_some())
+            .field("has_on_created", &self.on_created.is_some())
+            .finish()
+    }
+}
+
 /// Lifecycle, session dispatch, and permission coordinator for a lazy `agy acp` subprocess.
 pub struct AcpManager {
     inner: Arc<ManagerInner>,
@@ -230,7 +252,7 @@ impl AcpManager {
     /// Validates `workspace_path` and `prompt` synchronously, then spawns a worker thread
     /// to initialize `agy acp`, create a new session via `session/new`, and run `session/prompt`.
     pub fn start_session(&self, workspace_path: String, prompt: String) -> Result<(), CoreError> {
-        self.start_session_with_model(workspace_path, prompt, None)
+        self.start_session_with_options(workspace_path, prompt, StartSessionOptions::default())
     }
 
     /// Validates `workspace_path` and `prompt` synchronously, then spawns a worker thread
@@ -241,6 +263,27 @@ impl AcpManager {
         workspace_path: String,
         prompt: String,
         model: Option<String>,
+    ) -> Result<(), CoreError> {
+        self.start_session_with_options(
+            workspace_path,
+            prompt,
+            StartSessionOptions {
+                model,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Validates `workspace_path` and `prompt` synchronously, then spawns a worker thread
+    /// to initialize `agy acp`, create a new session via `session/new`, invoke
+    /// `options.on_created` outside the internal state lock before emitting
+    /// [`AcpEvent::SessionCreated`], apply `options.model`, and dispatch
+    /// `options.dispatched_prompt` (falling back to `prompt`).
+    pub fn start_session_with_options(
+        &self,
+        workspace_path: String,
+        prompt: String,
+        options: StartSessionOptions,
     ) -> Result<(), CoreError> {
         let trimmed_ws = workspace_path.trim().to_string();
         if trimmed_ws.is_empty() {
@@ -276,7 +319,7 @@ impl AcpManager {
                 startup_id,
                 ws_for_worker,
                 prompt_for_worker,
-                model,
+                options,
                 cancel_for_worker,
             );
         });
@@ -705,7 +748,7 @@ fn run_start_session_worker(
     startup_id: u64,
     workspace_path: String,
     prompt: String,
-    model: Option<String>,
+    options: StartSessionOptions,
     cancel_flag: Arc<AtomicBool>,
 ) {
     let created = create_session_and_register(&inner, startup_id, &workspace_path, &cancel_flag);
@@ -727,6 +770,10 @@ fn run_start_session_worker(
         }
     };
 
+    if let Some(on_created) = options.on_created {
+        on_created(&session_id);
+    }
+
     let project_name = project_name_from_workspace(&workspace_path);
     inner.emit_event(AcpEvent::SessionCreated {
         session_id: session_id.clone(),
@@ -740,7 +787,7 @@ fn run_start_session_worker(
         &inner,
         &managed,
         &session_id,
-        model.as_deref(),
+        options.model.as_deref(),
         &cancel_flag,
     ) {
         let (cancelled, error) = if cancel_flag.load(Ordering::Acquire) {
@@ -752,11 +799,15 @@ fn run_start_session_worker(
         return;
     }
 
+    let prompt_to_dispatch = options
+        .dispatched_prompt
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(prompt);
     execute_prompt_turn(
         &inner,
         &managed.proc,
         session_id,
-        prompt,
+        prompt_to_dispatch,
         turn_id,
         cancel_flag,
     );
@@ -5196,6 +5247,135 @@ mod tests {
                 "close_responded:sess-cancel".to_string(),
             ]
         );
+
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn start_session_with_options_runs_on_created_outside_lock_before_event_and_dispatches_separate_prompt()
+     {
+        let display_prompt = "Clean user prompt".to_string();
+        let dispatched_prompt = format!(
+            "[AGENT_MANAGER_HANDOFF_START]\nBranched conversation context for antigravity from prior turns:\n[antigravity | user] prior step\n[AGENT_MANAGER_HANDOFF_END]\n\n{display_prompt}"
+        );
+        let expected_dispatched = dispatched_prompt.clone();
+
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let expected_dispatched = expected_dispatched.clone();
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize req");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+
+                let new_req = read_json_line(&mut reader).expect("session/new req");
+                assert_eq!(new_req["method"], "session/new");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "result": { "sessionId": "sess-branch-1" }
+                    }),
+                );
+
+                let prompt_req = read_json_line(&mut reader).expect("session/prompt req");
+                assert_eq!(prompt_req["method"], "session/prompt");
+                assert_eq!(prompt_req["params"]["sessionId"], "sess-branch-1");
+                assert_eq!(
+                    prompt_req["params"]["prompt"],
+                    json!([{ "type": "text", "text": expected_dispatched }])
+                );
+
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt_req["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+        let manager = Arc::new(manager);
+        let rx_observer = manager.subscribe();
+
+        let on_created_called = Arc::new(AtomicBool::new(false));
+        let on_created_sid = Arc::new(Mutex::new(None::<String>));
+        let lock_probe_ok = Arc::new(AtomicBool::new(false));
+        let pre_event_empty_ok = Arc::new(AtomicBool::new(false));
+
+        let mgr_cb = Arc::clone(&manager);
+        let called_cb = Arc::clone(&on_created_called);
+        let sid_cb = Arc::clone(&on_created_sid);
+        let lock_cb = Arc::clone(&lock_probe_ok);
+        let event_cb = Arc::clone(&pre_event_empty_ok);
+
+        manager
+            .start_session_with_options(
+                "/ws/branch-proj".to_string(),
+                display_prompt.clone(),
+                StartSessionOptions {
+                    model: None,
+                    dispatched_prompt: Some(dispatched_prompt),
+                    on_created: Some(Box::new(move |sid| {
+                        *sid_cb.lock().expect("sid lock") = Some(sid.to_string());
+                        // Must NOT deadlock on `inner.state` and must observe the active turn.
+                        let err = mgr_cb
+                            .invalidate_idle_session(sid)
+                            .expect_err("active session cannot be invalidated");
+                        assert!(err.to_string().contains("already has an active turn"));
+                        lock_cb.store(true, Ordering::Release);
+                        // Must run BEFORE AcpEvent::SessionCreated is emitted.
+                        assert!(matches!(
+                            rx_observer.try_recv(),
+                            Err(mpsc::TryRecvError::Empty)
+                        ));
+                        event_cb.store(true, Ordering::Release);
+                        called_cb.store(true, Ordering::Release);
+                    })),
+                },
+            )
+            .expect("start_session_with_options succeeds");
+
+        let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+
+        assert!(on_created_called.load(Ordering::Acquire));
+        assert!(lock_probe_ok.load(Ordering::Acquire));
+        assert!(pre_event_empty_ok.load(Ordering::Acquire));
+        assert_eq!(
+            on_created_sid.lock().expect("sid lock").as_deref(),
+            Some("sess-branch-1")
+        );
+
+        let created = events
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::SessionCreated {
+                    session_id, prompt, ..
+                } => Some((session_id.as_str(), prompt.as_str())),
+                _ => None,
+            })
+            .expect("SessionCreated emitted");
+        assert_eq!(created, ("sess-branch-1", display_prompt.as_str()));
+        assert!(!created.1.contains("[AGENT_MANAGER_HANDOFF_START]"));
 
         manager.shutdown();
         starter.join_servers();

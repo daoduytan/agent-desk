@@ -251,6 +251,27 @@ pub struct PromptAttachment {
     pub is_image: bool,
 }
 
+/// Provenance metadata recorded for a session branched from an earlier conversation step.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SessionBranchOrigin {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub source_session_id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub source_session_title: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub source_step_index: i64,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub snapshot_count: usize,
+    #[serde(
+        rename = "createdAt",
+        alias = "createdAtMs",
+        alias = "created_at_ms",
+        deserialize_with = "deserialize_timestamp_ms"
+    )]
+    pub created_at_ms: i64,
+}
+
 /// Unified coding agent session after merging `hub.db` overlays and Antigravity summaries.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -273,6 +294,8 @@ pub struct Session {
     pub activity: String,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub parent_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_origin: Option<SessionBranchOrigin>,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub label_ids: Vec<String>,
     #[serde(deserialize_with = "deserialize_null_default")]
@@ -612,5 +635,73 @@ mod tests {
         let parse_err = CoreError::Parse("invalid hooks.json".to_string());
         assert!(parse_err.to_string().contains("invalid hooks.json"));
         assert!(parse_err.source().is_none());
+    }
+
+    #[test]
+    fn session_branch_origin_serde_roundtrips_and_omits_none() {
+        let without_origin = Session {
+            id: "s-plain".to_string(),
+            ..Session::default()
+        };
+        let plain_json = serde_json::to_value(&without_origin).unwrap();
+        assert!(
+            plain_json.get("branchOrigin").is_none(),
+            "Session.branch_origin == None must omit branchOrigin key: {plain_json}"
+        );
+
+        let origin = SessionBranchOrigin {
+            source_session_id: "src-1".to_string(),
+            source_session_title: "Root Session".to_string(),
+            source_step_index: 5,
+            snapshot_count: 3,
+            created_at_ms: 1_796_815_800_000,
+        };
+        let with_origin = Session {
+            id: "s-branch".to_string(),
+            branch_origin: Some(origin.clone()),
+            ..Session::default()
+        };
+        let json_val = serde_json::to_value(&with_origin).unwrap();
+        let origin_obj = json_val
+            .get("branchOrigin")
+            .and_then(|v| v.as_object())
+            .expect("branchOrigin object present");
+        assert_eq!(
+            origin_obj.get("sourceSessionId").and_then(|v| v.as_str()),
+            Some("src-1")
+        );
+        assert_eq!(
+            origin_obj
+                .get("sourceSessionTitle")
+                .and_then(|v| v.as_str()),
+            Some("Root Session")
+        );
+        assert_eq!(
+            origin_obj.get("sourceStepIndex").and_then(|v| v.as_i64()),
+            Some(5)
+        );
+        assert_eq!(
+            origin_obj.get("snapshotCount").and_then(|v| v.as_u64()),
+            Some(3)
+        );
+        assert_eq!(
+            origin_obj.get("createdAt").and_then(|v| v.as_i64()),
+            Some(1_796_815_800_000)
+        );
+
+        let roundtripped: Session = serde_json::from_value(json_val).unwrap();
+        assert_eq!(roundtripped.branch_origin, Some(origin.clone()));
+
+        let from_rfc3339: SessionBranchOrigin = serde_json::from_str(
+            r#"{
+                "sourceSessionId":"src-1",
+                "sourceSessionTitle":"Root Session",
+                "sourceStepIndex":5,
+                "snapshotCount":3,
+                "createdAt":"2026-12-09T11:30:00Z"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(from_rfc3339, origin);
     }
 }

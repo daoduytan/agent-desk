@@ -7,8 +7,8 @@ use serde::de::Deserializer;
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::models::{
-    AgentType, ChatMessage, CoreError, Project, Session, SessionGroup, SessionLabel,
-    SessionLifecycleState,
+    AgentType, ChatMessage, CoreError, Project, Session, SessionBranchOrigin, SessionGroup,
+    SessionLabel, SessionLifecycleState,
 };
 use crate::time_parse::{epoch_float_to_millis, epoch_int_to_millis, parse_flexible_timestamp_ms};
 
@@ -31,6 +31,17 @@ const HUB_BUCKETS_SQL: &str = "SELECT bucket, id, payload FROM kv_records WHERE 
     'deleted_session',
     'session_agent_meta'
 )";
+
+const HUB_BRANCH_ORIGINS_SQL: &str = "SELECT
+    id,
+    COALESCE(json_valid(payload), 0),
+    CASE WHEN json_valid(payload) THEN json_type(payload, '$.origin') ELSE NULL END,
+    CASE WHEN json_valid(payload) AND json_type(payload, '$.origin') = 'object'
+         THEN json_extract(payload, '$.origin')
+         ELSE NULL
+    END
+FROM kv_records
+WHERE bucket = 'session_branch'";
 
 /// Workspace path and display name override stored in the `session_project` bucket.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +79,7 @@ pub struct HubData {
     pub multi_agent_sessions: HashSet<String>,
     pub peer_owner: HashMap<String, String>,
     pub session_agent_meta: HashMap<String, SessionAgentMetaOverlay>,
+    pub session_branch_origins: HashMap<String, SessionBranchOrigin>,
     pub warnings: Vec<String>,
 }
 
@@ -109,8 +121,57 @@ pub fn read_hub_data(db_path: &Path) -> Result<HubData, CoreError> {
         let payload: String = row.get(2).map_err(sqlite_err)?;
         apply_hub_record(&mut data, &bucket, &id, &payload);
     }
+    load_hub_branch_origins(&conn, &mut data)?;
 
     Ok(data)
+}
+
+fn load_hub_branch_origins(conn: &Connection, data: &mut HubData) -> Result<(), CoreError> {
+    let mut stmt = conn.prepare(HUB_BRANCH_ORIGINS_SQL).map_err(sqlite_err)?;
+    let mut rows = stmt.query([]).map_err(sqlite_err)?;
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        let id: String = row.get(0).map_err(sqlite_err)?;
+        let trimmed_id = id.trim();
+        if trimmed_id.is_empty() {
+            continue;
+        }
+        let is_valid_json: i64 = row.get(1).map_err(sqlite_err)?;
+        if is_valid_json == 0 {
+            data.warnings.push(format!(
+                "corrupt JSON in hub.db bucket 'session_branch' id '{id}'"
+            ));
+            continue;
+        }
+        let origin_type: Option<String> = row.get(2).map_err(sqlite_err)?;
+        let Some(origin_type) = origin_type else {
+            continue;
+        };
+        if origin_type == "null" {
+            continue;
+        }
+        if origin_type != "object" {
+            data.warnings.push(format!(
+                "unexpected origin shape in hub.db bucket 'session_branch' id '{id}'"
+            ));
+            continue;
+        }
+        let Some(origin_payload) = row.get::<_, Option<String>>(3).map_err(sqlite_err)? else {
+            continue;
+        };
+        let Some(mut origin) =
+            parse_payload::<SessionBranchOrigin>(data, "session_branch", &id, &origin_payload)
+        else {
+            continue;
+        };
+        origin.source_session_id = origin.source_session_id.trim().to_string();
+        origin.source_session_title = origin.source_session_title.trim().to_string();
+        if origin.source_session_id.is_empty() {
+            continue;
+        }
+        data.session_branch_origins
+            .insert(trimmed_id.to_string(), origin);
+    }
+    Ok(())
 }
 
 /// Lazily loads and sorts `session_branch` snapshot messages for a single `session_id`.
@@ -1287,5 +1348,52 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn read_hub_data_loads_session_branch_origins_without_failing_on_corrupt_rows() {
+        let db = TempDb::new("branch-origins");
+        let conn = db.create_kv_db();
+
+        // Include invalid ChatMessage shape inside snapshotMessages to prove read_hub_data
+        // reads only $.origin without deserializing snapshotMessages.
+        insert_kv(
+            &conn,
+            "session_branch",
+            "s_branched",
+            r#"{
+                "origin":{
+                    "sourceSessionId":"s_src",
+                    "sourceSessionTitle":"Source Title",
+                    "sourceStepIndex":4,
+                    "snapshotCount":2,
+                    "createdAt":"2026-12-09T11:30:00Z"
+                },
+                "snapshotMessages":[{"stepIndex":"ignored-not-an-int"}]
+            }"#,
+        );
+        insert_kv(&conn, "session_branch", "s_corrupt", "{corrupt branch json");
+        insert_kv(
+            &conn,
+            "session_branch",
+            "s_no_origin",
+            r#"{"snapshotMessages":[]}"#,
+        );
+        drop(conn);
+
+        let data = read_hub_data(db.path()).unwrap();
+        assert_eq!(
+            data.session_branch_origins.get("s_branched"),
+            Some(&crate::models::SessionBranchOrigin {
+                source_session_id: "s_src".to_string(),
+                source_session_title: "Source Title".to_string(),
+                source_step_index: 4,
+                snapshot_count: 2,
+                created_at_ms: 1_796_815_800_000,
+            })
+        );
+        assert!(!data.session_branch_origins.contains_key("s_corrupt"));
+        assert!(!data.session_branch_origins.contains_key("s_no_origin"));
+        assert_eq!(data.warnings.len(), 1);
     }
 }
