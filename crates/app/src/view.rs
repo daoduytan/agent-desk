@@ -482,6 +482,26 @@ fn should_refresh_diff_after_acp_event(
     active_turn_completed || prev_selected_id != current_selected_id
 }
 
+fn should_handle_root_escape(focused_composing: bool) -> bool {
+    !focused_composing
+}
+
+fn should_refresh_diff_after_metadata_mutation(
+    chat_view_mode: ChatViewMode,
+    is_draft: bool,
+    prev_selected_id: Option<&str>,
+    current_selected_id: Option<&str>,
+    invalidated_session_id: Option<&str>,
+) -> bool {
+    if chat_view_mode != ChatViewMode::Diff || is_draft {
+        return false;
+    }
+    let selection_changed = prev_selected_id != current_selected_id;
+    let active_session_invalidated =
+        invalidated_session_id.is_some() && invalidated_session_id == current_selected_id;
+    selection_changed || active_session_invalidated
+}
+
 fn truncate_chars(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -1567,6 +1587,28 @@ impl AgentDeskView {
         self.sync_queued_sessions_to_server();
     }
 
+    fn sync_and_load_active_diff_if_needed(
+        &mut self,
+        prev_selected_id: Option<&str>,
+        invalidated_session_id: Option<&str>,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let current_id = self.state.selected_session_id.clone();
+        if should_refresh_diff_after_metadata_mutation(
+            self.state.chat_view_mode,
+            self.state.new_session_draft.is_some(),
+            prev_selected_id,
+            current_id.as_deref(),
+            invalidated_session_id,
+        ) {
+            self.sync_diff_list(true);
+            if let Some(active_id) = current_id {
+                self.request_diff_summary_load(active_id, force, cx);
+            }
+        }
+    }
+
     fn run_metadata_mutation<F>(
         &mut self,
         mutate: F,
@@ -2131,6 +2173,13 @@ impl AgentDeskView {
             },
             move |view, window, cx| {
                 view.state.invalidate_session_diff(&sid_for_diff);
+                let current_selected_id = view.state.selected_session_id.clone();
+                view.sync_and_load_active_diff_if_needed(
+                    current_selected_id.as_deref(),
+                    Some(&sid_for_diff),
+                    true,
+                    cx,
+                );
                 view.close_active_modal(window, cx);
             },
             |_view, _cx| {},
@@ -2214,10 +2263,17 @@ impl AgentDeskView {
                 view.state.metadata_pending = false;
                 match result {
                     Ok((deleted_sid, (snapshot, overrides), auto_approve_update)) => {
+                        let prev_selected_id = view.state.selected_session_id.clone();
                         view.state.prune_deleted_session(&deleted_sid);
                         view.expanded_perm_args
                             .retain(|id| view.state.pending_permissions.contains_key(id));
                         view.apply_metadata_reload(snapshot, overrides, cx);
+                        view.sync_and_load_active_diff_if_needed(
+                            prev_selected_id.as_deref(),
+                            Some(&deleted_sid),
+                            false,
+                            cx,
+                        );
                         view.spotlight_input.update(cx, |input, cx| {
                             input.restore_text(String::new(), cx);
                         });
@@ -2259,6 +2315,21 @@ impl AgentDeskView {
             && !mods.control
             && !mods.alt
         {
+            let focused_composing = [
+                &self.composer,
+                &self.wizard_input,
+                &self.spotlight_input,
+                &self.rename_input,
+                &self.label_name_input,
+            ]
+            .into_iter()
+            .any(|input| {
+                let view = input.read(cx);
+                view.focus_handle().is_focused(window) && view.is_composing_ime()
+            });
+            if !should_handle_root_escape(focused_composing) {
+                return;
+            }
             if self.state.active_modal != ActiveModal::None {
                 self.close_active_modal(window, cx);
                 cx.stop_propagation();
@@ -10549,5 +10620,149 @@ mod tests {
             .find(|s| s.id == "s-synth-keep")
             .expect("synthetic session present");
         assert_eq!(synth_keep.title, "Synth Override");
+    }
+
+    #[test]
+    fn root_escape_guard_defers_while_focused_composer_is_composing_ime() {
+        assert!(should_handle_root_escape(false));
+        assert!(!should_handle_root_escape(true));
+
+        let mut composer = crate::composer::ComposerState::default();
+        assert!(!composer.is_composing_ime());
+        assert!(should_handle_root_escape(composer.is_composing_ime()));
+
+        composer.replace_and_mark_text_in_range_utf16(None, "tie", Some(3..3));
+        assert!(composer.is_composing_ime());
+        assert!(!should_handle_root_escape(composer.is_composing_ime()));
+
+        composer.unmark_text();
+        assert!(!composer.is_composing_ime());
+        assert!(should_handle_root_escape(composer.is_composing_ime()));
+    }
+
+    #[test]
+    fn metadata_diff_refresh_covers_active_move_invalidation_and_delete_selection_switch() {
+        assert!(!should_refresh_diff_after_metadata_mutation(
+            ChatViewMode::Chat,
+            false,
+            Some("s1"),
+            Some("s2"),
+            Some("s1"),
+        ));
+        assert!(!should_refresh_diff_after_metadata_mutation(
+            ChatViewMode::Diff,
+            true,
+            Some("s1"),
+            Some("s2"),
+            Some("s1"),
+        ));
+        assert!(!should_refresh_diff_after_metadata_mutation(
+            ChatViewMode::Diff,
+            false,
+            Some("s1"),
+            Some("s1"),
+            Some("s2"),
+        ));
+
+        // Active move invalidation: selection stays on s1, invalidated_session_id == Some("s1").
+        assert!(should_refresh_diff_after_metadata_mutation(
+            ChatViewMode::Diff,
+            false,
+            Some("s1"),
+            Some("s1"),
+            Some("s1"),
+        ));
+
+        // Active delete: prev_selected_id was s1 before prune_deleted_session switched to s2.
+        assert!(should_refresh_diff_after_metadata_mutation(
+            ChatViewMode::Diff,
+            false,
+            Some("s1"),
+            Some("s2"),
+            Some("s1"),
+        ));
+        assert!(should_refresh_diff_after_metadata_mutation(
+            ChatViewMode::Diff,
+            false,
+            Some("s1"),
+            None,
+            Some("s1"),
+        ));
+
+        // State transition checks with WorkspaceState in ChatViewMode::Diff.
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![
+                Session {
+                    id: "s1".into(),
+                    title: "One".into(),
+                    updated_at_ms: 200,
+                    ..Default::default()
+                },
+                Session {
+                    id: "s2".into(),
+                    title: "Two".into(),
+                    updated_at_ms: 100,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        state.selected_session_id = Some("s1".into());
+        state.chat_view_mode = ChatViewMode::Diff;
+
+        let gen_s1 = state.begin_diff_summary_load("s1");
+        assert!(state.apply_diff_summary_result(
+            "s1",
+            gen_s1,
+            Ok(agent_desk_core::gitdiff::SessionDiffSummary {
+                session_id: "s1".into(),
+                workspace_path: "/ws/alpha".into(),
+                repo_root: "/ws/alpha".into(),
+                branch: "main".into(),
+                source: agent_desk_core::gitdiff::DiffSource::WorkingTree,
+                committed_range: None,
+                is_git_repo: true,
+                has_task_filter: false,
+                total_files: 0,
+                truncated: false,
+                total_additions: 0,
+                total_deletions: 0,
+                files: Vec::new(),
+            }),
+        ));
+        assert!(
+            state
+                .diff_by_session
+                .get("s1")
+                .is_some_and(|d| d.summary.is_some())
+        );
+
+        // Move project invalidates s1's cached diff while selected_session_id stays s1.
+        state.invalidate_session_diff("s1");
+        assert!(
+            state
+                .diff_by_session
+                .get("s1")
+                .is_some_and(|d| d.summary.is_none())
+        );
+        assert!(should_refresh_diff_after_metadata_mutation(
+            state.chat_view_mode,
+            state.new_session_draft.is_some(),
+            state.selected_session_id.as_deref(),
+            state.selected_session_id.as_deref(),
+            Some("s1"),
+        ));
+
+        // Delete active session s1: capture prev_selected_id before prune_deleted_session.
+        let prev_selected_id = state.selected_session_id.clone();
+        state.prune_deleted_session("s1");
+        assert_eq!(state.selected_session_id.as_deref(), Some("s2"));
+        assert!(should_refresh_diff_after_metadata_mutation(
+            state.chat_view_mode,
+            state.new_session_draft.is_some(),
+            prev_selected_id.as_deref(),
+            state.selected_session_id.as_deref(),
+            Some("s1"),
+        ));
     }
 }
