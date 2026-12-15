@@ -393,6 +393,12 @@ export function SessionDetail({
   }, [branchTargetMsg, pendingCreateError, onMarkBranchSubmitting]);
 
   useEffect(() => {
+    if (branchModel && !availableModels.some((m) => m.id === branchModel)) {
+      setBranchModel("");
+    }
+  }, [branchModel, availableModels]);
+
+  useEffect(() => {
     if (!actionsSheetOpen) return;
     const targetRef =
       sheetFocusSection === "lifecycle"
@@ -530,8 +536,15 @@ export function SessionDetail({
   };
 
   const openBranchSheet = (msg: ChatMessage) => {
+    const candidateModel = (selectedModel || session.model || "").trim();
+    const initialBranchModel =
+      session.agentType === "antigravity" &&
+      candidateModel.length > 0 &&
+      availableModels.some((m) => m.id === candidateModel)
+        ? candidateModel
+        : "";
     setBranchTargetMsg(msg);
-    setBranchModel(selectedModel || session.model || "");
+    setBranchModel(initialBranchModel);
     setBranchPrompt("");
     setBranchError(null);
     setBranchSubmitting(false);
@@ -554,6 +567,11 @@ export function SessionDetail({
       return;
     }
 
+    const effectiveBranchModel =
+      branchModel && availableModels.some((m) => m.id === branchModel)
+        ? branchModel
+        : undefined;
+
     setBranchSubmitting(true);
     setBranchError(null);
     onClearPendingCreateError();
@@ -562,7 +580,7 @@ export function SessionDetail({
       await createSession({
         workspacePath: session.workspacePath,
         prompt: trimmedPrompt,
-        model: branchModel || undefined,
+        model: effectiveBranchModel,
         branchFromSessionId: session.id,
         branchFromStepIndex: branchTargetMsg.stepIndex,
       });
