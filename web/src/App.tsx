@@ -18,20 +18,28 @@ import { PinGate } from "./components/PinGate";
 import { SessionDetail } from "./components/SessionDetail";
 import { SessionInbox } from "./components/SessionInbox";
 import { SettingsSheet } from "./components/SettingsSheet";
-import type {
-  AccessEndpoint,
-  AcpEvent,
-  AgentModelInfo,
-  AppInfo,
-  AutoApproveConfig,
-  PendingPermissionInfo,
-  Project,
-  ServerStreamingTurn,
-  Session,
-  SessionLabel,
-  WsConnectionStatus,
-  WsServerMessage,
+import {
+  resolveRootSession,
+  type AccessEndpoint,
+  type AcpEvent,
+  type AgentModelInfo,
+  type AppInfo,
+  type AutoApproveConfig,
+  type PendingPermissionInfo,
+  type Project,
+  type ServerStreamingTurn,
+  type Session,
+  type SessionGroup,
+  type SessionLabel,
+  type WsConnectionStatus,
+  type WsServerMessage,
 } from "./types";
+
+interface NewSessionPreset {
+  parentSession?: Session | null;
+  workspacePath?: string;
+  groupId?: string;
+}
 
 const DEFAULT_APP_INFO: AppInfo = {
   name: "Agent Desk",
@@ -119,6 +127,7 @@ export function App() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [labels, setLabels] = useState<SessionLabel[]>([]);
+  const [groups, setGroups] = useState<SessionGroup[]>([]);
   const [pendingPermissions, setPendingPermissions] = useState<
     PendingPermissionInfo[]
   >([]);
@@ -152,12 +161,14 @@ export function App() {
   >({});
 
   const [newSessionOpen, setNewSessionOpen] = useState(false);
+  const [newSessionPreset, setNewSessionPreset] =
+    useState<NewSessionPreset | null>(null);
   const [pendingCreateError, setPendingCreateError] = useState<string | null>(
     null
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
 
-  const awaitingNewSessionRef = useRef(false);
+  const awaitingCreateKindRef = useRef<"new" | "branch" | null>(null);
   const pushEndpointRef = useRef<string | null>(null);
   const sessionsRef = useRef<Session[]>([]);
   const loadGenRef = useRef(0);
@@ -179,6 +190,7 @@ export function App() {
       setSessions(state.sessions);
       setProjects(state.projects);
       setLabels(state.labels ?? []);
+      setGroups(state.groups ?? []);
       setPendingPermissions(state.pendingPermissions);
       setStreamingTurns(turnsArrayToMap(state.streamingTurns));
       setAvailableModels(state.availableModels);
@@ -369,18 +381,25 @@ export function App() {
             return next;
           });
 
-          if (awaitingNewSessionRef.current) {
-            awaitingNewSessionRef.current = false;
+          if (awaitingCreateKindRef.current !== null) {
+            awaitingCreateKindRef.current = null;
             setNewSessionOpen(false);
+            setNewSessionPreset(null);
             setPendingCreateError(null);
             navigateToHash(`#/session/${encodeURIComponent(sessionId)}`);
             setActiveSessionId(sessionId);
           }
+
+          setSessionRefreshMap((prev) => ({
+            ...prev,
+            [sessionId]: (prev[sessionId] ?? 0) + 1,
+          }));
+          void loadState();
           break;
         }
 
         case "sessionCreateFailed": {
-          awaitingNewSessionRef.current = false;
+          awaitingCreateKindRef.current = null;
           setPendingCreateError(event.data.error);
           break;
         }
@@ -670,11 +689,19 @@ export function App() {
   }, [pendingPermissions, activeSessionId]);
 
   const handleSelectSession = (sessionId: string) => {
+    if (awaitingCreateKindRef.current === "branch") {
+      awaitingCreateKindRef.current = null;
+      setPendingCreateError(null);
+    }
     navigateToHash(`#/session/${encodeURIComponent(sessionId)}`);
     setActiveSessionId(sessionId);
   };
 
   const handleBackToInbox = () => {
+    if (awaitingCreateKindRef.current === "branch") {
+      awaitingCreateKindRef.current = null;
+      setPendingCreateError(null);
+    }
     navigateToHash("#/");
     setActiveSessionId(null);
   };
@@ -725,11 +752,46 @@ export function App() {
     );
   }, []);
 
+  const handleGroupUpserted = useCallback((group: SessionGroup) => {
+    loadGenRef.current += 1;
+    setLoadingState(false);
+    setGroups((prev) => {
+      const exists = prev.some((g) => g.id === group.id);
+      const next = exists
+        ? prev.map((g) => (g.id === group.id ? group : g))
+        : [...prev, group];
+      return [...next].sort(
+        (a, b) =>
+          a.projectId.localeCompare(b.projectId) ||
+          a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) ||
+          a.name.localeCompare(b.name) ||
+          a.id.localeCompare(b.id)
+      );
+    });
+  }, []);
+
+  const handleGroupDeleted = useCallback((deletedGroupId: string) => {
+    loadGenRef.current += 1;
+    setLoadingState(false);
+    setGroups((prev) => prev.filter((g) => g.id !== deletedGroupId));
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.groupId === deletedGroupId ? { ...s, groupId: "" } : s
+      )
+    );
+  }, []);
+
   const handleSessionDeleted = useCallback(
     async (deletedId: string) => {
       loadGenRef.current += 1;
       setLoadingState(false);
-      setSessions((prev) => prev.filter((s) => s.id !== deletedId));
+      setSessions((prev) =>
+        prev
+          .filter((s) => s.id !== deletedId)
+          .map((s) =>
+            s.parentSessionId === deletedId ? { ...s, parentSessionId: "" } : s
+          )
+      );
       setPendingPermissions((prev) =>
         prev.filter((p) => p.sessionId !== deletedId)
       );
@@ -878,7 +940,28 @@ export function App() {
   };
 
   const handleMarkNewSessionSubmitting = useCallback((active: boolean) => {
-    awaitingNewSessionRef.current = active;
+    awaitingCreateKindRef.current = active ? "new" : null;
+  }, []);
+
+  const handleMarkBranchSubmitting = useCallback((active: boolean) => {
+    awaitingCreateKindRef.current = active ? "branch" : null;
+  }, []);
+
+  const handleOpenNewSession = useCallback(
+    (preset?: { workspacePath?: string; groupId?: string }) => {
+      setNewSessionPreset(preset ?? null);
+      setPendingCreateError(null);
+      setNewSessionOpen(true);
+    },
+    []
+  );
+
+  const handleOpenSubSession = useCallback((targetSession: Session) => {
+    const byId = new Map(sessionsRef.current.map((s) => [s.id, s]));
+    const rootParent = resolveRootSession(byId, targetSession);
+    setNewSessionPreset({ parentSession: rootParent });
+    setPendingCreateError(null);
+    setNewSessionOpen(true);
   }, []);
 
   if (booting) {
@@ -916,7 +999,9 @@ export function App() {
         <SessionDetail
           key={activeSession.id}
           session={activeSession}
+          sessions={sessions}
           labels={labels}
+          groups={groups}
           projects={projects}
           pendingPermissions={activeSessionPermissions}
           streamingTurn={streamingTurns[activeSession.id] ?? null}
@@ -925,6 +1010,9 @@ export function App() {
           sessionError={sessionErrors[activeSession.id] ?? null}
           refreshSignal={sessionRefreshMap[activeSession.id] ?? 0}
           autoApprove={autoApprove}
+          pendingCreateError={pendingCreateError}
+          onClearPendingCreateError={() => setPendingCreateError(null)}
+          onMarkBranchSubmitting={handleMarkBranchSubmitting}
           onAutoApproveUpdated={(next) =>
             setAutoApprove(normalizeAutoApprove(next))
           }
@@ -932,6 +1020,8 @@ export function App() {
           onLabelUpserted={handleLabelUpserted}
           onMetadataUpdated={handleMetadataUpdated}
           onSessionDeleted={handleSessionDeleted}
+          onSelectSession={handleSelectSession}
+          onOpenSubSession={handleOpenSubSession}
           onBack={handleBackToInbox}
           onClearSessionError={() => {
             setSessionErrors((prev) => {
@@ -949,6 +1039,7 @@ export function App() {
           sessions={sessions}
           projects={projects}
           labels={labels}
+          groups={groups}
           pendingPermissions={pendingPermissions}
           streamingTurns={streamingTurns}
           loading={loadingState}
@@ -956,10 +1047,7 @@ export function App() {
           onDismissError={() => setGlobalError(null)}
           onRefresh={() => void loadState()}
           onSelectSession={handleSelectSession}
-          onOpenNewSession={() => {
-            setPendingCreateError(null);
-            setNewSessionOpen(true);
-          }}
+          onOpenNewSession={handleOpenNewSession}
           onOpenSettings={() => setSettingsOpen(true)}
         />
       )}
@@ -967,14 +1055,20 @@ export function App() {
       <NewSessionSheet
         open={newSessionOpen}
         projects={projects}
+        groups={groups}
         availableModels={availableModels}
         defaultModelId={defaultModelId}
+        presetParentSession={newSessionPreset?.parentSession ?? null}
+        initialWorkspacePath={newSessionPreset?.workspacePath}
+        initialGroupId={newSessionPreset?.groupId}
         pendingCreateError={pendingCreateError}
         onClearPendingCreateError={() => setPendingCreateError(null)}
         onMarkSubmitting={handleMarkNewSessionSubmitting}
         onClose={() => {
-          awaitingNewSessionRef.current = false;
+          awaitingCreateKindRef.current = null;
           setNewSessionOpen(false);
+          setNewSessionPreset(null);
+          setPendingCreateError(null);
         }}
       />
 
@@ -988,6 +1082,7 @@ export function App() {
         projects={projects}
         sessions={sessions}
         labels={labels}
+        groups={groups}
         pushSupported={pushSupported}
         pushSubscribed={pushSubscribed}
         pushBusy={pushBusy}
@@ -1000,6 +1095,8 @@ export function App() {
         }
         onLabelUpserted={handleLabelUpserted}
         onLabelDeleted={handleLabelDeleted}
+        onGroupUpserted={handleGroupUpserted}
+        onGroupDeleted={handleGroupDeleted}
         onMetadataUpdated={handleMetadataUpdated}
         onToggleRemoteIntercept={handleToggleRemoteIntercept}
         onTogglePush={handleTogglePush}

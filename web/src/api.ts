@@ -1,27 +1,31 @@
-import type {
-  AcceptedResponse,
-  AskQuestionAnswer,
-  AutoApproveResponse,
-  AutoApproveScope,
-  DeleteSessionResponse,
-  HealthResponse,
-  KeepAwakeResponse,
-  LabelsResponse,
-  MessagesResponse,
-  OkResponse,
-  PushSubscriptionPayload,
-  PushTestResponse,
-  RemoteInterceptResponse,
-  Session,
-  SessionDiffSummary,
-  SessionFileDiff,
-  SessionLabel,
-  SessionLifecycleState,
-  SkillsResponse,
-  StateResponse,
-  VapidPublicKeyResponse,
-  WsConnectionStatus,
-  WsServerMessage,
+import {
+  MAX_GROUP_NAME_CHARS,
+  type AcceptedResponse,
+  type AskQuestionAnswer,
+  type AutoApproveResponse,
+  type AutoApproveScope,
+  type DeleteSessionResponse,
+  type GroupsResponse,
+  type HealthResponse,
+  type KeepAwakeResponse,
+  type LabelsResponse,
+  type MessagesResponse,
+  type OkResponse,
+  type PushSubscriptionPayload,
+  type PushTestResponse,
+  type RemoteInterceptResponse,
+  type Session,
+  type SessionDiffSummary,
+  type SessionFileDiff,
+  type SessionGroup,
+  type SessionLabel,
+  type SessionLifecycleState,
+  type SetGroupSessionsResponse,
+  type SkillsResponse,
+  type StateResponse,
+  type VapidPublicKeyResponse,
+  type WsConnectionStatus,
+  type WsServerMessage,
 } from "./types";
 
 export class ApiError extends Error {
@@ -58,6 +62,17 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   session_active: "Không thể thực hiện khi phiên đang chạy hoặc chờ duyệt.",
   session_has_queue:
     "Không thể đổi dự án khi phiên vẫn còn tin nhắn trong hàng chờ.",
+  invalid_group: `Tên nhóm không hợp lệ (1–${MAX_GROUP_NAME_CHARS} ký tự, không chứa ký tự rỗng).`,
+  duplicate_group: "Tên nhóm này đã tồn tại trong dự án.",
+  group_not_found: "Không tìm thấy nhóm này (có thể đã bị xóa).",
+  project_not_found: "Không tìm thấy dự án tương ứng.",
+  session_project_mismatch: "Phiên không thuộc cùng dự án với nhóm đã chọn.",
+  invalid_session_parent:
+    "Không thể gắn phiên cha (chỉ hỗ trợ tối đa 1 cấp và không tự tham chiếu).",
+  invalid_branch: "Thông tin mốc rẽ nhánh không hợp lệ.",
+  empty_branch_snapshot:
+    "Không có tin nhắn nguồn nào tại hoặc trước bước đã chọn để rẽ nhánh.",
+  unsupported_agent: "Chỉ hỗ trợ rẽ nhánh sang phiên Antigravity.",
 };
 
 export function formatApiError(err: unknown, fallback: string): string {
@@ -155,17 +170,55 @@ export function getSkills(workspacePath?: string): Promise<SkillsResponse> {
 }
 
 export function createSession(params: {
-  workspacePath: string;
+  workspacePath?: string;
   prompt: string;
   model?: string;
+  agentType?: string;
+  parentSessionId?: string;
+  groupId?: string;
+  branchFromSessionId?: string;
+  branchFromStepIndex?: number;
 }): Promise<AcceptedResponse> {
+  const payload: {
+    workspacePath?: string;
+    prompt: string;
+    model?: string;
+    agentType?: string;
+    parentSessionId?: string;
+    groupId?: string;
+    branchFromSessionId?: string;
+    branchFromStepIndex?: number;
+  } = {
+    prompt: params.prompt,
+  };
+  if (params.workspacePath && params.workspacePath.trim().length > 0) {
+    payload.workspacePath = params.workspacePath.trim();
+  }
+  if (params.model && params.model.trim().length > 0) {
+    payload.model = params.model.trim();
+  }
+  if (params.agentType && params.agentType.trim().length > 0) {
+    payload.agentType = params.agentType.trim();
+  }
+  if (params.parentSessionId && params.parentSessionId.trim().length > 0) {
+    payload.parentSessionId = params.parentSessionId.trim();
+  }
+  if (params.groupId && params.groupId.trim().length > 0) {
+    payload.groupId = params.groupId.trim();
+  }
+  if (
+    params.branchFromSessionId &&
+    params.branchFromSessionId.trim().length > 0
+  ) {
+    payload.branchFromSessionId = params.branchFromSessionId.trim();
+  }
+  if (params.branchFromStepIndex !== undefined) {
+    payload.branchFromStepIndex = params.branchFromStepIndex;
+  }
+
   return requestJson<AcceptedResponse>("/api/sessions", {
     method: "POST",
-    body: JSON.stringify({
-      workspacePath: params.workspacePath,
-      prompt: params.prompt,
-      model: params.model && params.model.trim().length > 0 ? params.model.trim() : undefined,
-    }),
+    body: JSON.stringify(payload),
   });
 }
 
@@ -329,6 +382,93 @@ export function deleteSession(
   return requestJson<DeleteSessionResponse>(
     `/api/sessions/${encodeURIComponent(sessionId)}`,
     { method: "DELETE" }
+  );
+}
+
+export function fetchGroups(): Promise<GroupsResponse> {
+  return requestJson<GroupsResponse>("/api/groups");
+}
+
+export function createGroup(params: {
+  projectId: string;
+  name: string;
+  sessionIds?: string[];
+}): Promise<SessionGroup> {
+  const payload: {
+    projectId: string;
+    name: string;
+    sessionIds?: string[];
+  } = {
+    projectId: params.projectId,
+    name: params.name,
+  };
+  if (params.sessionIds !== undefined) {
+    payload.sessionIds = params.sessionIds;
+  }
+  return requestJson<SessionGroup>("/api/groups", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function renameGroup(
+  groupId: string,
+  name: string
+): Promise<SessionGroup> {
+  return requestJson<SessionGroup>(
+    `/api/groups/${encodeURIComponent(groupId)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ name }),
+    }
+  );
+}
+
+export function deleteGroup(groupId: string): Promise<OkResponse> {
+  return requestJson<OkResponse>(
+    `/api/groups/${encodeURIComponent(groupId)}`,
+    {
+      method: "DELETE",
+    }
+  );
+}
+
+export function setGroupSessions(
+  groupId: string,
+  sessionIds: string[]
+): Promise<SetGroupSessionsResponse> {
+  return requestJson<SetGroupSessionsResponse>(
+    `/api/groups/${encodeURIComponent(groupId)}/sessions`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ sessionIds }),
+    }
+  );
+}
+
+export function setSessionGroup(
+  sessionId: string,
+  groupId: string
+): Promise<Session> {
+  return requestJson<Session>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/group`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ groupId }),
+    }
+  );
+}
+
+export function setSessionParent(
+  sessionId: string,
+  parentSessionId: string
+): Promise<Session> {
+  return requestJson<Session>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/parent`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ parentSessionId }),
+    }
   );
 }
 

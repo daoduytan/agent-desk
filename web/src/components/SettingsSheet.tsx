@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
+  createGroup,
   createLabel,
+  deleteGroup,
   deleteLabel,
   formatApiError,
+  renameGroup,
   setAutoApprove,
   setKeepAwake,
   updateLabel,
@@ -10,8 +13,10 @@ import {
 import {
   countUnicodeChars,
   getLabelColorClass,
+  MAX_GROUP_NAME_CHARS,
   MAX_LABEL_NAME_CHARS,
   normalizeLabelColor,
+  sortSessionGroups,
   type AccessEndpoint,
   type AppInfo,
   type AutoApproveConfig,
@@ -19,6 +24,7 @@ import {
   type LabelColor,
   type Project,
   type Session,
+  type SessionGroup,
   type SessionLabel,
   type WsConnectionStatus,
 } from "../types";
@@ -34,6 +40,7 @@ interface SettingsSheetProps {
   projects: Project[];
   sessions: Session[];
   labels: SessionLabel[];
+  groups: SessionGroup[];
   pushSupported: boolean;
   pushSubscribed: boolean;
   pushBusy: boolean;
@@ -44,6 +51,8 @@ interface SettingsSheetProps {
   onAutoApproveUpdated: (config: AutoApproveConfig) => void;
   onLabelUpserted: (label: SessionLabel) => void;
   onLabelDeleted: (labelId: string) => void;
+  onGroupUpserted: (group: SessionGroup) => void;
+  onGroupDeleted: (groupId: string) => void;
   onMetadataUpdated: () => Promise<void>;
   onToggleRemoteIntercept: () => Promise<void>;
   onTogglePush: () => Promise<void>;
@@ -126,6 +135,7 @@ export function SettingsSheet({
   projects,
   sessions,
   labels,
+  groups,
   pushSupported,
   pushSubscribed,
   pushBusy,
@@ -136,6 +146,8 @@ export function SettingsSheet({
   onAutoApproveUpdated,
   onLabelUpserted,
   onLabelDeleted,
+  onGroupUpserted,
+  onGroupDeleted,
   onMetadataUpdated,
   onToggleRemoteIntercept,
   onTogglePush,
@@ -163,6 +175,16 @@ export function SettingsSheet({
   const [labelBusy, setLabelBusy] = useState(false);
   const [labelError, setLabelError] = useState<string | null>(null);
   const labelComposingRef = useRef(false);
+
+  const [selectedGroupProjectId, setSelectedGroupProjectId] = useState("");
+  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
+  const [groupNameDraft, setGroupNameDraft] = useState("");
+  const [pendingDeleteGroupId, setPendingDeleteGroupId] = useState<
+    string | null
+  >(null);
+  const [groupBusy, setGroupBusy] = useState(false);
+  const [groupError, setGroupError] = useState<string | null>(null);
+  const groupComposingRef = useRef(false);
   const wasOpenRef = useRef(false);
 
   const labelUsageCounts = useMemo(() => {
@@ -175,6 +197,50 @@ export function SettingsSheet({
     }
     return counts;
   }, [sessions]);
+
+  const sortedProjects = useMemo(() => {
+    return [...projects].sort(
+      (a, b) =>
+        a.name.toLowerCase().localeCompare(b.name.toLowerCase()) ||
+        a.name.localeCompare(b.name) ||
+        a.id.localeCompare(b.id)
+    );
+  }, [projects]);
+
+  const duplicateProjectNames = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const proj of sortedProjects) {
+      const key = proj.name.trim().toLowerCase();
+      if (!key) continue;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return new Set(
+      Array.from(counts.entries())
+        .filter(([, count]) => count > 1)
+        .map(([key]) => key)
+    );
+  }, [sortedProjects]);
+
+  const groupRootCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const sess of sessions) {
+      if (sess.parentSessionId.trim().length > 0) continue;
+      const gid = sess.groupId.trim();
+      if (!gid) continue;
+      counts.set(gid, (counts.get(gid) ?? 0) + 1);
+    }
+    return counts;
+  }, [sessions]);
+
+  const projectGroups = useMemo(() => {
+    if (!selectedGroupProjectId) return [];
+    return sortSessionGroups(
+      groups.filter((g) => g.projectId === selectedGroupProjectId)
+    );
+  }, [groups, selectedGroupProjectId]);
+
+  const sortedProjectsRef = useRef(sortedProjects);
+  sortedProjectsRef.current = sortedProjects;
 
   const projectNames = useMemo(() => {
     const map = new Map<string, string>();
@@ -211,8 +277,46 @@ export function SettingsSheet({
       setLabelColorDraft(null);
       setPendingDeleteLabelId(null);
       labelComposingRef.current = false;
+
+      setGroupError(null);
+      setEditingGroupId(null);
+      setGroupNameDraft("");
+      setPendingDeleteGroupId(null);
+      groupComposingRef.current = false;
+      setSelectedGroupProjectId((prev) => {
+        const list = sortedProjectsRef.current;
+        if (prev && list.some((p) => p.id === prev)) return prev;
+        return list[0]?.id ?? "";
+      });
     }
   }, [open]);
+
+  useEffect(() => {
+    if (
+      selectedGroupProjectId &&
+      !sortedProjects.some((p) => p.id === selectedGroupProjectId)
+    ) {
+      setSelectedGroupProjectId(sortedProjects[0]?.id ?? "");
+      setEditingGroupId(null);
+      setGroupNameDraft("");
+      setPendingDeleteGroupId(null);
+    } else if (!selectedGroupProjectId && sortedProjects.length > 0) {
+      setSelectedGroupProjectId(sortedProjects[0].id);
+    }
+  }, [sortedProjects, selectedGroupProjectId]);
+
+  useEffect(() => {
+    if (editingGroupId && !groups.some((g) => g.id === editingGroupId)) {
+      setEditingGroupId(null);
+      setGroupNameDraft("");
+    }
+    if (
+      pendingDeleteGroupId &&
+      !groups.some((g) => g.id === pendingDeleteGroupId)
+    ) {
+      setPendingDeleteGroupId(null);
+    }
+  }, [groups, editingGroupId, pendingDeleteGroupId]);
 
   useEffect(() => {
     if (editingLabelId && !labels.some((l) => l.id === editingLabelId)) {
@@ -322,6 +426,103 @@ export function SettingsSheet({
     }
     e.preventDefault();
     void handleSubmitLabel();
+  };
+
+  const isEditingGroup = editingGroupId !== null;
+  const groupTrimmed = groupNameDraft.trim();
+  const groupCharCount = countUnicodeChars(groupTrimmed);
+  const groupTooLong = groupCharCount > MAX_GROUP_NAME_CHARS;
+
+  const resetGroupForm = () => {
+    setEditingGroupId(null);
+    setGroupNameDraft("");
+    setGroupError(null);
+  };
+
+  const handleSelectGroupProject = (projectId: string) => {
+    setSelectedGroupProjectId(projectId);
+    setEditingGroupId(null);
+    setGroupNameDraft("");
+    setPendingDeleteGroupId(null);
+    setGroupError(null);
+  };
+
+  const handleStartEditGroup = (group: SessionGroup) => {
+    setEditingGroupId(group.id);
+    setGroupNameDraft(group.name);
+    setPendingDeleteGroupId(null);
+    setGroupError(null);
+  };
+
+  const handleSubmitGroup = async () => {
+    if (groupBusy || !selectedGroupProjectId) return;
+    const trimmed = groupNameDraft.trim();
+    if (!trimmed) {
+      setGroupError("Vui lòng nhập tên nhóm.");
+      return;
+    }
+    if (countUnicodeChars(trimmed) > MAX_GROUP_NAME_CHARS) {
+      setGroupError(`Tên nhóm tối đa ${MAX_GROUP_NAME_CHARS} ký tự.`);
+      return;
+    }
+
+    setGroupBusy(true);
+    setGroupError(null);
+    try {
+      if (editingGroupId) {
+        const updated = await renameGroup(editingGroupId, trimmed);
+        onGroupUpserted(updated);
+      } else {
+        const created = await createGroup({
+          projectId: selectedGroupProjectId,
+          name: trimmed,
+        });
+        onGroupUpserted(created);
+      }
+      resetGroupForm();
+      await onMetadataUpdated();
+    } catch (err) {
+      setGroupError(
+        formatApiError(
+          err,
+          editingGroupId ? "Không thể đổi tên nhóm." : "Không thể tạo nhóm."
+        )
+      );
+    } finally {
+      setGroupBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteGroup = async (groupId: string) => {
+    if (groupBusy) return;
+    setGroupBusy(true);
+    setGroupError(null);
+    try {
+      await deleteGroup(groupId);
+      onGroupDeleted(groupId);
+      if (editingGroupId === groupId) {
+        resetGroupForm();
+      }
+      setPendingDeleteGroupId(null);
+      await onMetadataUpdated();
+    } catch (err) {
+      setGroupError(formatApiError(err, "Không thể xóa nhóm."));
+    } finally {
+      setGroupBusy(false);
+    }
+  };
+
+  const handleGroupInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== "Enter") return;
+    if (
+      e.nativeEvent.isComposing ||
+      e.keyCode === 229 ||
+      groupComposingRef.current
+    ) {
+      return;
+    }
+    e.preventDefault();
+    void handleSubmitGroup();
   };
 
   const isIos = detectIosDevice();
@@ -735,6 +936,212 @@ export function SettingsSheet({
                 })
               )}
             </div>
+          </div>
+
+          <div className="setting-card setting-card--stack">
+            <div className="setting-card-head">
+              <div className="option-main">
+                <span className="option-name">Quản lý Nhóm</span>
+                <span className="option-desc">
+                  Tạo, đổi tên hoặc xóa nhóm phiên theo từng dự án (xóa nhóm chỉ
+                  gỡ liên kết, không xóa phiên).
+                </span>
+              </div>
+              <span className="project-tag">{projectGroups.length} nhóm</span>
+            </div>
+
+            {groupError && (
+              <div className="banner banner--error" style={{ margin: 0 }} role="alert">
+                <span>{groupError}</span>
+                <button
+                  type="button"
+                  className="banner-dismiss"
+                  aria-label="Đóng thông báo lỗi nhóm"
+                  onClick={() => setGroupError(null)}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
+            {sortedProjects.length === 0 ? (
+              <p className="empty-state-desc">
+                Chưa có dự án nào trong workspace để tạo nhóm.
+              </p>
+            ) : (
+              <>
+                <div className="field-group">
+                  <label className="field-label" htmlFor="settings-group-project">
+                    Dự án
+                  </label>
+                  <select
+                    id="settings-group-project"
+                    className="select-input"
+                    value={selectedGroupProjectId}
+                    disabled={groupBusy}
+                    onChange={(e) => handleSelectGroupProject(e.target.value)}
+                  >
+                    {sortedProjects.map((proj) => {
+                      const hasDup = duplicateProjectNames.has(
+                        proj.name.trim().toLowerCase()
+                      );
+                      const label = hasDup
+                        ? `${proj.name || proj.path} (${proj.path})`
+                        : proj.name || proj.path;
+                      return (
+                        <option key={proj.id} value={proj.id}>
+                          {label}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                <div className="label-manager-form">
+                  <div className="action-section-head">
+                    <span className="field-label">
+                      {isEditingGroup ? "Đổi tên nhóm" : "Tạo nhóm mới"}
+                    </span>
+                    <span
+                      className={`char-counter ${
+                        groupTooLong ? "char-counter--error" : ""
+                      }`}
+                    >
+                      {groupCharCount}/{MAX_GROUP_NAME_CHARS}
+                    </span>
+                  </div>
+                  <input
+                    type="text"
+                    className="text-input"
+                    placeholder="Tên nhóm (tối đa 48 ký tự)..."
+                    value={groupNameDraft}
+                    disabled={groupBusy || !selectedGroupProjectId}
+                    onCompositionStart={() => {
+                      groupComposingRef.current = true;
+                    }}
+                    onCompositionEnd={() => {
+                      groupComposingRef.current = false;
+                    }}
+                    onBlur={() => {
+                      groupComposingRef.current = false;
+                    }}
+                    onKeyDown={handleGroupInputKeyDown}
+                    onChange={(e) => setGroupNameDraft(e.target.value)}
+                    aria-label="Tên nhóm"
+                  />
+                  <div className="action-btn-row">
+                    <button
+                      type="button"
+                      className="btn btn--primary"
+                      disabled={
+                        groupBusy ||
+                        !selectedGroupProjectId ||
+                        groupTrimmed.length === 0 ||
+                        groupTooLong
+                      }
+                      onClick={() => void handleSubmitGroup()}
+                    >
+                      {groupBusy
+                        ? "Đang lưu..."
+                        : isEditingGroup
+                          ? "Lưu tên nhóm"
+                          : "Tạo nhóm"}
+                    </button>
+                    {isEditingGroup && (
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={groupBusy}
+                        onClick={resetGroupForm}
+                      >
+                        Hủy sửa
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="setting-sublist">
+                  {projectGroups.length === 0 ? (
+                    <p className="empty-state-desc">
+                      Dự án này chưa có nhóm nào.
+                    </p>
+                  ) : (
+                    projectGroups.map((group) => {
+                      const rootCount = groupRootCounts.get(group.id) ?? 0;
+                      const confirmingDelete =
+                        pendingDeleteGroupId === group.id;
+                      const isBeingEdited = editingGroupId === group.id;
+
+                      return (
+                        <div
+                          key={group.id}
+                          className={`label-manager-row ${
+                            isBeingEdited ? "label-manager-row--editing" : ""
+                          }`}
+                        >
+                          <div className="label-manager-info">
+                            <span className="group-tag">
+                              <span aria-hidden="true">◈</span>
+                              <span className="label-chip-text">{group.name}</span>
+                            </span>
+                            <span className="label-usage-pill">
+                              {rootCount} phiên gốc
+                            </span>
+                          </div>
+
+                          <div className="label-manager-actions">
+                            {confirmingDelete ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn btn--danger"
+                                  disabled={groupBusy}
+                                  onClick={() =>
+                                    void handleConfirmDeleteGroup(group.id)
+                                  }
+                                >
+                                  Xác nhận xóa
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  disabled={groupBusy}
+                                  onClick={() => setPendingDeleteGroupId(null)}
+                                >
+                                  Hủy
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn"
+                                  disabled={groupBusy}
+                                  onClick={() => handleStartEditGroup(group)}
+                                >
+                                  Sửa
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn--danger"
+                                  disabled={groupBusy}
+                                  onClick={() => {
+                                    setGroupError(null);
+                                    setPendingDeleteGroupId(group.id);
+                                  }}
+                                >
+                                  Xóa
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </>
+            )}
           </div>
 
           <div className="setting-card setting-card--stack">

@@ -8,6 +8,7 @@ import {
 } from "react";
 import {
   createLabel,
+  createSession,
   decidePermission,
   deleteSession,
   formatApiError,
@@ -18,24 +19,32 @@ import {
   renameSession,
   sendSessionPrompt,
   setAutoApprove,
+  setSessionGroup,
   setSessionLabels,
   setSessionLifecycle,
+  setSessionParent,
   stopSession,
 } from "../api";
 import {
   extractQuestionsFromPermission,
   type QuestionWizardDraft,
 } from "../lib/questions";
+import { matchesSearchQuery } from "../lib/search";
 import {
   countUnicodeChars,
+  formatBranchOriginBanner,
   getLabelColorClass,
   getLifecycleLabel,
+  groupsForSession,
   isSessionPinned,
   MAX_LABEL_NAME_CHARS,
   MAX_LABELS_PER_SESSION,
   MAX_SESSION_TITLE_CHARS,
+  normalizePathForCompare,
+  resolveRootSession,
   resolveSessionLabels,
   SESSION_LIFECYCLE_ORDER,
+  sessionDisplayTitle,
   type AgentModelInfo,
   type AskQuestionAnswer,
   type AutoApproveConfig,
@@ -46,6 +55,7 @@ import {
   type Project,
   type ServerStreamingTurn,
   type Session,
+  type SessionGroup,
   type SessionLabel,
   type SessionLifecycleState,
   type SkillInfo,
@@ -55,11 +65,20 @@ import { LabelColorPicker } from "./LabelColorPicker";
 import { QuestionWizardCard } from "./QuestionWizardCard";
 
 type DetailTab = "chat" | "diff";
-type SheetFocusSection = "overview" | "lifecycle" | "labels" | "project" | "delete";
+type SheetFocusSection =
+  | "overview"
+  | "lifecycle"
+  | "labels"
+  | "group"
+  | "hierarchy"
+  | "project"
+  | "delete";
 
 interface SessionDetailProps {
   session: Session;
+  sessions: Session[];
   labels: SessionLabel[];
+  groups: SessionGroup[];
   projects: Project[];
   pendingPermissions: PendingPermissionInfo[];
   streamingTurn: ServerStreamingTurn | null;
@@ -68,19 +87,30 @@ interface SessionDetailProps {
   sessionError: string | null;
   refreshSignal: number;
   autoApprove: AutoApproveConfig;
+  pendingCreateError: string | null;
+  onClearPendingCreateError: () => void;
+  onMarkBranchSubmitting: (active: boolean) => void;
   onAutoApproveUpdated: (config: AutoApproveConfig) => void;
   onSessionPatched: (updated: Session) => void;
   onLabelUpserted: (label: SessionLabel) => void;
   onMetadataUpdated: () => Promise<void>;
   onSessionDeleted: (sessionId: string) => Promise<void>;
+  onSelectSession: (sessionId: string) => void;
+  onOpenSubSession: (parentSession: Session) => void;
   onBack: () => void;
   onClearSessionError: () => void;
 }
 
-function normalizePathForCompare(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed === "/") return "/";
-  return trimmed.replace(/\/+$/, "").toLowerCase();
+function branchPreviewSnippet(msg: ChatMessage): string {
+  const raw =
+    msg.content.trim() ||
+    (msg.toolName.trim() ? `Tool: ${msg.toolName.trim()}` : "") ||
+    msg.thinking.trim() ||
+    (msg.role === "user" ? "Tin nhắn người dùng" : "Phản hồi agent");
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  const chars = Array.from(collapsed);
+  if (chars.length <= 120) return collapsed;
+  return `${chars.slice(0, 120).join("")}…`;
 }
 
 function formatTime(epochMs: number): string {
@@ -189,7 +219,9 @@ function PermissionCard({
 
 export function SessionDetail({
   session,
+  sessions,
   labels,
+  groups,
   projects,
   pendingPermissions,
   streamingTurn,
@@ -198,11 +230,16 @@ export function SessionDetail({
   sessionError,
   refreshSignal,
   autoApprove,
+  pendingCreateError,
+  onClearPendingCreateError,
+  onMarkBranchSubmitting,
   onAutoApproveUpdated,
   onSessionPatched,
   onLabelUpserted,
   onMetadataUpdated,
   onSessionDeleted,
+  onSelectSession,
+  onOpenSubSession,
   onBack,
   onClearSessionError,
 }: SessionDetailProps) {
@@ -241,15 +278,28 @@ export function SessionDetail({
   const [quickLabelOpen, setQuickLabelOpen] = useState(false);
   const [quickLabelName, setQuickLabelName] = useState("");
   const [quickLabelColor, setQuickLabelColor] = useState<LabelColor | null>(null);
+  const [parentPickerOpen, setParentPickerOpen] = useState(false);
+  const [parentSearch, setParentSearch] = useState("");
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+
+  const [branchTargetMsg, setBranchTargetMsg] = useState<ChatMessage | null>(
+    null
+  );
+  const [branchModel, setBranchModel] = useState("");
+  const [branchPrompt, setBranchPrompt] = useState("");
+  const [branchSubmitting, setBranchSubmitting] = useState(false);
+  const [branchError, setBranchError] = useState<string | null>(null);
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const loadGenRef = useRef(0);
   const renameComposingRef = useRef(false);
   const quickLabelComposingRef = useRef(false);
+  const branchComposingRef = useRef(false);
   const lifecycleSectionRef = useRef<HTMLDivElement | null>(null);
   const labelsSectionRef = useRef<HTMLDivElement | null>(null);
+  const groupSectionRef = useRef<HTMLDivElement | null>(null);
+  const hierarchySectionRef = useRef<HTMLDivElement | null>(null);
   const projectSectionRef = useRef<HTMLDivElement | null>(null);
   const deleteSectionRef = useRef<HTMLDivElement | null>(null);
 
@@ -336,17 +386,28 @@ export function SessionDetail({
   }, [draft]);
 
   useEffect(() => {
+    if (branchTargetMsg && pendingCreateError) {
+      setBranchSubmitting(false);
+      onMarkBranchSubmitting(false);
+    }
+  }, [branchTargetMsg, pendingCreateError, onMarkBranchSubmitting]);
+
+  useEffect(() => {
     if (!actionsSheetOpen) return;
     const targetRef =
       sheetFocusSection === "lifecycle"
         ? lifecycleSectionRef
         : sheetFocusSection === "labels"
           ? labelsSectionRef
-          : sheetFocusSection === "project"
-            ? projectSectionRef
-            : sheetFocusSection === "delete"
-              ? deleteSectionRef
-              : null;
+          : sheetFocusSection === "group"
+            ? groupSectionRef
+            : sheetFocusSection === "hierarchy"
+              ? hierarchySectionRef
+              : sheetFocusSection === "project"
+                ? projectSectionRef
+                : sheetFocusSection === "delete"
+                  ? deleteSectionRef
+                  : null;
     if (!targetRef?.current) return;
     const timer = window.setTimeout(() => {
       targetRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -367,6 +428,82 @@ export function SessionDetail({
     [session.labelIds, labelsById]
   );
 
+  const sessionsById = useMemo(() => {
+    const map = new Map<string, Session>();
+    for (const s of sessions) {
+      if (s.id) map.set(s.id, s);
+    }
+    return map;
+  }, [sessions]);
+
+  const rootSession = useMemo(
+    () => resolveRootSession(sessionsById, session),
+    [sessionsById, session]
+  );
+
+  const isSubSession = rootSession.id !== session.id;
+
+  const parentSession = useMemo(() => {
+    const pid = session.parentSessionId.trim();
+    return pid ? (sessionsById.get(pid) ?? null) : null;
+  }, [session.parentSessionId, sessionsById]);
+
+  const childSessions = useMemo(() => {
+    return sessions
+      .filter((s) => s.id !== session.id && s.parentSessionId.trim() === session.id)
+      .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+  }, [sessions, session.id]);
+
+  const parentCandidates = useMemo(() => {
+    if (session.parentSessionId.trim().length > 0 || childSessions.length > 0) {
+      return [];
+    }
+    return sessions
+      .filter((s) => s.id !== session.id && s.parentSessionId.trim() === "")
+      .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+  }, [sessions, session.id, session.parentSessionId, childSessions.length]);
+
+  const filteredParentCandidates = useMemo(() => {
+    if (!parentSearch.trim()) return parentCandidates;
+    return parentCandidates.filter((cand) =>
+      matchesSearchQuery(parentSearch, [
+        sessionDisplayTitle(cand),
+        cand.projectName,
+        cand.workspacePath,
+        cand.id,
+      ])
+    );
+  }, [parentCandidates, parentSearch]);
+
+  const eligibleGroups = useMemo(
+    () => groupsForSession(rootSession, groups, projects),
+    [rootSession, groups, projects]
+  );
+
+  const effectiveGroup = useMemo(() => {
+    const gid = rootSession.groupId.trim();
+    if (!gid) return null;
+    return (
+      eligibleGroups.find((g) => g.id === gid) ??
+      groups.find((g) => g.id === gid) ??
+      null
+    );
+  }, [rootSession.groupId, eligibleGroups, groups]);
+
+  const canBranchFromSession =
+    session.workspacePath.trim().length > 0 &&
+    !session.workspacePath.includes("\0");
+  const canCreateSubSession =
+    rootSession.workspacePath.trim().length > 0 ||
+    session.workspacePath.trim().length > 0;
+
+  const branchSourceId = session.branchOrigin?.sourceSessionId?.trim() ?? "";
+  const branchSourceSession = branchSourceId
+    ? (sessionsById.get(branchSourceId) ?? null)
+    : null;
+  const branchDisplayedError =
+    branchError ?? (branchTargetMsg ? pendingCreateError : null);
+
   const pinned = isSessionPinned(session);
   const isBusyActive = isRunning || pendingPermissions.length > 0;
   const renameTrimmed = renameDraft.trim();
@@ -384,10 +521,71 @@ export function SessionDetail({
     setQuickLabelOpen(false);
     setQuickLabelName("");
     setQuickLabelColor(null);
+    setParentPickerOpen(false);
+    setParentSearch("");
     setDeleteConfirmOpen(false);
     renameComposingRef.current = false;
     quickLabelComposingRef.current = false;
     setActionsSheetOpen(true);
+  };
+
+  const openBranchSheet = (msg: ChatMessage) => {
+    setBranchTargetMsg(msg);
+    setBranchModel(selectedModel || session.model || "");
+    setBranchPrompt("");
+    setBranchError(null);
+    setBranchSubmitting(false);
+    onClearPendingCreateError();
+    branchComposingRef.current = false;
+  };
+
+  const closeBranchSheet = () => {
+    if (branchSubmitting) return;
+    onMarkBranchSubmitting(false);
+    onClearPendingCreateError();
+    setBranchTargetMsg(null);
+  };
+
+  const handleSubmitBranch = async () => {
+    if (!branchTargetMsg || branchSubmitting) return;
+    const trimmedPrompt = branchPrompt.trim();
+    if (!trimmedPrompt) {
+      setBranchError("Vui lòng nhập yêu cầu cho nhánh mới.");
+      return;
+    }
+
+    setBranchSubmitting(true);
+    setBranchError(null);
+    onClearPendingCreateError();
+    onMarkBranchSubmitting(true);
+    try {
+      await createSession({
+        workspacePath: session.workspacePath,
+        prompt: trimmedPrompt,
+        model: branchModel || undefined,
+        branchFromSessionId: session.id,
+        branchFromStepIndex: branchTargetMsg.stepIndex,
+      });
+    } catch (err) {
+      setBranchSubmitting(false);
+      onMarkBranchSubmitting(false);
+      setBranchError(formatApiError(err, "Không thể rẽ nhánh hội thoại."));
+    }
+  };
+
+  const handleBranchPromptKeyDown = (
+    e: KeyboardEvent<HTMLTextAreaElement>
+  ) => {
+    if (!(e.metaKey || e.ctrlKey) || e.key !== "Enter") return;
+    if (
+      e.nativeEvent.isComposing ||
+      e.keyCode === 229 ||
+      branchComposingRef.current
+    ) {
+      return;
+    }
+    e.preventDefault();
+    void handleSubmitBranch();
   };
 
   const handleTogglePin = async (fromSheet: boolean) => {
@@ -568,6 +766,58 @@ export function SessionDetail({
       await onMetadataUpdated();
     } catch (err) {
       setActionError(formatApiError(err, "Không thể chuyển dự án cho phiên."));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleSelectGroup = async (groupId: string) => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      const updated = await setSessionGroup(session.id, groupId);
+      onSessionPatched(updated);
+      if (!groupId) {
+        setActionNotice("Đã gỡ phiên khỏi nhóm.");
+      } else {
+        const picked = groups.find((g) => g.id === groupId);
+        setActionNotice(
+          picked ? `Đã gắn vào nhóm "${picked.name}".` : "Đã cập nhật nhóm phiên."
+        );
+      }
+      await onMetadataUpdated();
+    } catch (err) {
+      setActionError(formatApiError(err, "Không thể cập nhật nhóm phiên."));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleSetParent = async (parentSessionId: string) => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      const updated = await setSessionParent(session.id, parentSessionId);
+      onSessionPatched(updated);
+      setParentPickerOpen(false);
+      setParentSearch("");
+      if (!parentSessionId) {
+        setActionNotice("Đã tách phiên thành phiên độc lập.");
+      } else {
+        const pickedParent = sessionsById.get(parentSessionId);
+        setActionNotice(
+          pickedParent
+            ? `Đã gắn làm phiên con của "${sessionDisplayTitle(pickedParent)}".`
+            : "Đã gắn phiên cha."
+        );
+      }
+      await onMetadataUpdated();
+    } catch (err) {
+      setActionError(formatApiError(err, "Không thể cập nhật phiên cha."));
     } finally {
       setActionBusy(false);
     }
@@ -786,10 +1036,7 @@ export function SessionDetail({
     );
   }, [streamingTurn, messages]);
 
-  const headerTitle =
-    session.title.trim() ||
-    session.summary.trim() ||
-    `Phiên ${session.id.slice(0, 8)}`;
+  const headerTitle = sessionDisplayTitle(session);
 
   const disabledHint = useMemo(() => {
     if (session.agentType !== "antigravity") {
@@ -933,6 +1180,33 @@ export function SessionDetail({
               </span>
             )}
           </button>
+
+          {session.parentSessionId.trim().length > 0 ? (
+            <button
+              type="button"
+              className="meta-pill meta-pill--hierarchy"
+              onClick={() => openActionsSheet("hierarchy")}
+              aria-label="Phiên cha và phiên con"
+            >
+              <span>
+                ↳{" "}
+                {parentSession
+                  ? sessionDisplayTitle(parentSession)
+                  : "Phiên con"}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={`meta-pill ${effectiveGroup ? "meta-pill--group" : ""}`}
+              onClick={() => openActionsSheet("group")}
+              aria-label="Quản lý nhóm phiên"
+            >
+              <span>
+                {effectiveGroup ? `◈ ${effectiveGroup.name}` : "+ Nhóm"}
+              </span>
+            </button>
+          )}
         </div>
       </header>
 
@@ -957,6 +1231,30 @@ export function SessionDetail({
         <DiffPanel sessionId={session.id} refreshSignal={refreshSignal} />
       ) : (
         <>
+          {session.branchOrigin && (
+            <div
+              className="branch-origin-banner"
+              role="region"
+              aria-label="Nguồn nhánh"
+            >
+              <div className="branch-origin-text">
+                <span className="branch-badge">⑂ Nhánh</span>
+                <span className="branch-origin-desc">
+                  {formatBranchOriginBanner(session.branchOrigin)}
+                </span>
+              </div>
+              {branchSourceSession && (
+                <button
+                  type="button"
+                  className="branch-origin-btn"
+                  onClick={() => onSelectSession(branchSourceSession.id)}
+                >
+                  Mở nguồn →
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="chat-scroll">
             {hasMore && nextBeforeStep !== null && (
               <div className="load-more-wrap">
@@ -1030,8 +1328,21 @@ export function SessionDetail({
                     </div>
 
                     <div className="msg-meta">
+                      {msg.isBranchContext && (
+                        <span className="branch-context-badge">Nhánh cha</span>
+                      )}
                       {!isUser && msg.model && <span>{msg.model}</span>}
                       {msg.createdAt > 0 && <span>{formatTime(msg.createdAt)}</span>}
+                      {canBranchFromSession && (
+                        <button
+                          type="button"
+                          className="msg-branch-btn"
+                          onClick={() => openBranchSheet(msg)}
+                          aria-label={`Rẽ nhánh từ bước ${msg.stepIndex}`}
+                        >
+                          <span className="msg-branch-pill">⑂ Rẽ nhánh</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -1602,6 +1913,236 @@ export function SessionDetail({
                 )}
               </div>
 
+              <div className="action-section" ref={groupSectionRef}>
+                <div className="action-section-head">
+                  <span className="field-label">Nhóm phiên</span>
+                  {effectiveGroup && (
+                    <span className="group-tag">◈ {effectiveGroup.name}</span>
+                  )}
+                </div>
+
+                {isSubSession && (
+                  <p className="setting-hint">
+                    Phiên con dùng chung nhóm với phiên gốc "
+                    {sessionDisplayTitle(rootSession)}". Chọn bên dưới sẽ cập
+                    nhật nhóm cho phiên gốc.
+                  </p>
+                )}
+
+                <div className="option-list">
+                  <button
+                    type="button"
+                    className={`option-item ${
+                      rootSession.groupId.trim() === ""
+                        ? "option-item--selected"
+                        : ""
+                    }`}
+                    aria-pressed={rootSession.groupId.trim() === ""}
+                    disabled={actionBusy || rootSession.groupId.trim() === ""}
+                    onClick={() => void handleSelectGroup("")}
+                  >
+                    <span className="option-name">Không thuộc nhóm</span>
+                    {rootSession.groupId.trim() === "" && (
+                      <span className="label-picker-check">✓</span>
+                    )}
+                  </button>
+
+                  {eligibleGroups.map((grp) => {
+                    const assigned = rootSession.groupId.trim() === grp.id;
+                    return (
+                      <button
+                        key={grp.id}
+                        type="button"
+                        className={`option-item ${
+                          assigned ? "option-item--selected" : ""
+                        }`}
+                        aria-pressed={assigned}
+                        disabled={actionBusy || assigned}
+                        onClick={() => void handleSelectGroup(grp.id)}
+                      >
+                        <span className="group-tag">
+                          <span aria-hidden="true">◈</span>
+                          <span>{grp.name}</span>
+                        </span>
+                        <span className="label-picker-check">
+                          {assigned ? "✓" : ""}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {eligibleGroups.length === 0 && (
+                  <p className="empty-state-desc">
+                    Dự án này chưa có nhóm nào. Bạn có thể tạo nhóm trong Cài
+                    đặt → Quản lý Nhóm.
+                  </p>
+                )}
+              </div>
+
+              <div className="action-section" ref={hierarchySectionRef}>
+                <span className="field-label">Phiên con &amp; Phiên cha</span>
+
+                <button
+                  type="button"
+                  className="btn action-full-btn"
+                  disabled={actionBusy || !canCreateSubSession}
+                  onClick={() => {
+                    setActionsSheetOpen(false);
+                    onOpenSubSession(rootSession);
+                  }}
+                >
+                  + Tạo phiên con mới
+                </button>
+                {isSubSession && canCreateSubSession && (
+                  <p className="setting-hint">
+                    Sẽ tạo phiên con mới gắn dưới phiên gốc "
+                    {sessionDisplayTitle(rootSession)}" (tối đa 1 cấp).
+                  </p>
+                )}
+
+                {session.parentSessionId.trim().length > 0 ? (
+                  <div className="quick-label-card">
+                    <span className="field-label">
+                      Đang là phiên con của{" "}
+                      <strong>
+                        {parentSession
+                          ? sessionDisplayTitle(parentSession)
+                          : session.parentSessionId}
+                      </strong>
+                    </span>
+                    <div className="action-btn-row">
+                      {parentSession && (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={actionBusy}
+                          onClick={() => {
+                            setActionsSheetOpen(false);
+                            onSelectSession(parentSession.id);
+                          }}
+                        >
+                          Mở phiên cha
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn--danger"
+                        disabled={actionBusy}
+                        onClick={() => void handleSetParent("")}
+                      >
+                        Tách khỏi phiên cha
+                      </button>
+                    </div>
+                  </div>
+                ) : childSessions.length > 0 ? (
+                  <>
+                    <p className="setting-hint">
+                      Phiên này đang có {childSessions.length} phiên con (không
+                      thể gắn vào phiên cha khác — tối đa 1 cấp).
+                    </p>
+                    <div className="option-list">
+                      {childSessions.map((child) => (
+                        <button
+                          key={child.id}
+                          type="button"
+                          className="option-item"
+                          disabled={actionBusy}
+                          onClick={() => {
+                            setActionsSheetOpen(false);
+                            onSelectSession(child.id);
+                          }}
+                        >
+                          <div className="option-main">
+                            <span className="option-name">
+                              {child.branchOrigin ? "⑂ " : "↳ "}
+                              {sessionDisplayTitle(child)}
+                            </span>
+                            {child.projectName && (
+                              <span className="option-desc">
+                                {child.projectName}
+                              </span>
+                            )}
+                          </div>
+                          <span className="project-tag">Mở →</span>
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                ) : parentCandidates.length === 0 ? (
+                  <p className="empty-state-desc">
+                    Không có phiên gốc khác khả dụng để gắn làm phiên cha.
+                  </p>
+                ) : !parentPickerOpen ? (
+                  <button
+                    type="button"
+                    className="btn action-full-btn"
+                    disabled={actionBusy}
+                    onClick={() => {
+                      setParentSearch("");
+                      setParentPickerOpen(true);
+                    }}
+                  >
+                    Gắn vào phiên cha...
+                  </button>
+                ) : (
+                  <div className="quick-label-card">
+                    <div className="action-section-head">
+                      <span className="field-label">Chọn phiên cha (1 cấp)</span>
+                      <button
+                        type="button"
+                        className="inline-link-btn"
+                        disabled={actionBusy}
+                        onClick={() => {
+                          setParentPickerOpen(false);
+                          setParentSearch("");
+                        }}
+                      >
+                        Đóng
+                      </button>
+                    </div>
+                    <input
+                      type="search"
+                      className="text-input"
+                      placeholder="Tìm phiên gốc..."
+                      value={parentSearch}
+                      disabled={actionBusy}
+                      onChange={(e) => setParentSearch(e.target.value)}
+                      aria-label="Tìm phiên cha"
+                    />
+                    {filteredParentCandidates.length === 0 ? (
+                      <p className="empty-state-desc">
+                        Không tìm thấy phiên gốc phù hợp.
+                      </p>
+                    ) : (
+                      <div className="option-list option-list--compact">
+                        {filteredParentCandidates.map((cand) => (
+                          <button
+                            key={cand.id}
+                            type="button"
+                            className="option-item"
+                            disabled={actionBusy}
+                            onClick={() => void handleSetParent(cand.id)}
+                          >
+                            <div className="option-main">
+                              <span className="option-name">
+                                {sessionDisplayTitle(cand)}
+                              </span>
+                              {cand.projectName && (
+                                <span className="option-desc">
+                                  {cand.projectName}
+                                </span>
+                              )}
+                            </div>
+                            <span className="project-tag">Chọn</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
               <div className="action-section" ref={projectSectionRef}>
                 <span className="field-label">Chuyển dự án</span>
                 {isBusyActive && (
@@ -1703,6 +2244,137 @@ export function SessionDetail({
                     </div>
                   </div>
                 )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {branchTargetMsg && (
+        <div
+          className="sheet-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !branchSubmitting) {
+              closeBranchSheet();
+            }
+          }}
+        >
+          <div className="sheet" role="dialog" aria-label="Rẽ nhánh hội thoại">
+            <div className="sheet-handle" />
+            <div className="sheet-header">
+              <h3 className="sheet-title">Rẽ nhánh hội thoại</h3>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Đóng"
+                disabled={branchSubmitting}
+                onClick={closeBranchSheet}
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="sheet-body">
+              {branchDisplayedError && (
+                <div className="banner banner--error" style={{ margin: 0 }} role="alert">
+                  <span>{branchDisplayedError}</span>
+                </div>
+              )}
+
+              <div className="branch-preview-card">
+                <div className="branch-preview-meta">
+                  <span className="branch-badge">
+                    ⑂ Bước #{branchTargetMsg.stepIndex}
+                  </span>
+                  <span className="detail-header-hint">
+                    {(() => {
+                      const count = messages.filter(
+                        (m) => m.stepIndex <= branchTargetMsg.stepIndex
+                      ).length;
+                      return hasMore
+                        ? `Ít nhất ${count} tin nhắn ngữ cảnh`
+                        : `${count} tin nhắn ngữ cảnh`;
+                    })()}
+                  </span>
+                </div>
+                <p className="branch-preview-snippet">
+                  {branchPreviewSnippet(branchTargetMsg)}
+                </p>
+                <p className="detail-header-hint" style={{ margin: 0 }}>
+                  Nhánh mới sẽ giữ lại ngữ cảnh tới bước này, chạy bằng
+                  Antigravity và gắn làm phiên con của "
+                  {sessionDisplayTitle(rootSession)}".
+                </p>
+              </div>
+
+              {availableModels.length > 0 && (
+                <div className="field-group">
+                  <label className="field-label" htmlFor="branch-model-select">
+                    Model cho nhánh mới (tùy chọn)
+                  </label>
+                  <select
+                    id="branch-model-select"
+                    className="select-input"
+                    value={branchModel}
+                    onChange={(e) => setBranchModel(e.target.value)}
+                    disabled={branchSubmitting}
+                  >
+                    <option value="">
+                      Mặc định{defaultModelId ? ` (${defaultModelId})` : ""}
+                    </option>
+                    {availableModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="field-group">
+                <label className="field-label" htmlFor="branch-prompt-input">
+                  Prompt cho nhánh mới
+                </label>
+                <textarea
+                  id="branch-prompt-input"
+                  className="text-area"
+                  rows={4}
+                  placeholder="Mô tả hướng thử nghiệm mới từ bước này..."
+                  value={branchPrompt}
+                  disabled={branchSubmitting}
+                  onCompositionStart={() => {
+                    branchComposingRef.current = true;
+                  }}
+                  onCompositionEnd={() => {
+                    branchComposingRef.current = false;
+                  }}
+                  onBlur={() => {
+                    branchComposingRef.current = false;
+                  }}
+                  onKeyDown={handleBranchPromptKeyDown}
+                  onChange={(e) => setBranchPrompt(e.target.value)}
+                />
+              </div>
+
+              <div className="action-btn-row">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={branchSubmitting}
+                  onClick={closeBranchSheet}
+                >
+                  Hủy
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  disabled={
+                    branchSubmitting || branchPrompt.trim().length === 0
+                  }
+                  onClick={() => void handleSubmitBranch()}
+                >
+                  {branchSubmitting ? "Đang rẽ nhánh..." : "Tạo nhánh mới"}
+                </button>
               </div>
             </div>
           </div>
