@@ -4846,6 +4846,56 @@ async fn groups_and_parent_routes_enforce_auth_503_validation_and_emit_resync() 
         ServerUiEvent::WorkspaceMetadataChanged
     );
 
+    // Detach synthetic session `s-synth-grp-1` back to root, then attach disk session `s-other-a`
+    // under live synthetic session `s-synth-grp-1` and verify both PUT and GET /api/state preserve it.
+    let detach_synth = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-synth-grp-1/parent",
+        &[auth_header, json_ct],
+        Some(r#"{"parentSessionId":""}"#),
+    )
+    .await;
+    assert_eq!(detach_synth.status, 200);
+    assert_eq!(detach_synth.json()["parentSessionId"], "");
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    let attach_disk_to_synth = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-other-a/parent",
+        &[auth_header, json_ct],
+        Some(r#"{"parentSessionId":"s-synth-grp-1"}"#),
+    )
+    .await;
+    assert_eq!(attach_disk_to_synth.status, 200);
+    assert_eq!(
+        attach_disk_to_synth.json()["parentSessionId"],
+        "s-synth-grp-1"
+    );
+    assert_eq!(attach_disk_to_synth.json()["groupId"], "");
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    let state_disk_under_synth = send_http(addr, "GET", "/api/state", &[auth_header], None)
+        .await
+        .json();
+    let other_under_synth = state_disk_under_synth["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "s-other-a")
+        .unwrap();
+    assert_eq!(other_under_synth["parentSessionId"], "s-synth-grp-1");
+    assert_eq!(other_under_synth["groupId"], "");
+
     // DELETE /api/groups/{id} deletes `grp-hub` (from hub.db) and clears member `s-other-a`.
     let del_hub_grp = send_http(addr, "DELETE", "/api/groups/grp-hub", &[auth_header], None).await;
     assert_eq!(del_hub_grp.status, 200);
