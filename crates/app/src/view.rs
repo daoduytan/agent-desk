@@ -880,6 +880,7 @@ fn spotlight_kind_badge(kind: &SpotlightItemKind) -> (&'static str, u32) {
     match kind {
         SpotlightItemKind::Session { .. } => ("Phiên", 0x3b82f6),
         SpotlightItemKind::Project { .. } => ("Dự án", 0x22c55e),
+        SpotlightItemKind::Group { .. } => ("Nhóm", 0x06b6d4),
         SpotlightItemKind::Label { .. } => ("Nhãn", 0xa855f7),
         SpotlightItemKind::Action { .. } => ("Lệnh", 0xf59e0b),
     }
@@ -1787,6 +1788,16 @@ impl AgentDeskView {
                 self.close_active_modal_without_focus(cx);
                 self.update_selection_and_notify(cx, move |state| {
                     state.select_project_from_spotlight(&project_name);
+                });
+                self.restore_previous_focus(window, cx);
+            }
+            SpotlightItemKind::Group {
+                group_id,
+                project_name,
+            } => {
+                self.close_active_modal_without_focus(cx);
+                self.update_selection_and_notify(cx, move |state| {
+                    state.select_group_from_spotlight(&group_id, &project_name);
                 });
                 self.restore_previous_focus(window, cx);
             }
@@ -4239,6 +4250,7 @@ impl AgentDeskView {
                     InboxRow::Session {
                         section_prefix,
                         session_index,
+                        ..
                     } => {
                         let Some(sess) = view.state.snapshot.sessions.get(*session_index) else {
                             return div().into_any_element();
@@ -5340,7 +5352,7 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         let card: Div = match self.state.active_header_popover {
-            ActiveHeaderPopover::None => return None,
+            ActiveHeaderPopover::None | ActiveHeaderPopover::Group => return None,
             ActiveHeaderPopover::Lifecycle => {
                 let options = [
                     SessionLifecycleState::Active,
@@ -8397,7 +8409,9 @@ impl AgentDeskView {
 
     fn render_active_modal(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let (backdrop_id, dialog): (&'static str, Stateful<Div>) = match &self.state.active_modal {
-            ActiveModal::None => return None,
+            ActiveModal::None
+            | ActiveModal::GroupManager { .. }
+            | ActiveModal::AttachParent { .. } => return None,
             ActiveModal::Spotlight => ("spotlight-backdrop", self.render_spotlight_modal(cx)),
             ActiveModal::LabelManager => (
                 "label-manager-backdrop",
@@ -9875,6 +9889,7 @@ mod tests {
             project_name: "agent-desk".into(),
             workspace_path: "/Users/dev/agent-desk".into(),
             submitting: false,
+            ..NewSessionDraft::default()
         };
         assert_eq!(
             new_session_header_subtitle(&full),
@@ -9885,6 +9900,7 @@ mod tests {
             project_name: "   ".into(),
             workspace_path: "/Users/dev/agent-desk".into(),
             submitting: false,
+            ..NewSessionDraft::default()
         };
         assert_eq!(
             new_session_header_subtitle(&path_only),
@@ -9895,6 +9911,7 @@ mod tests {
             project_name: "agent-desk".into(),
             workspace_path: " ".into(),
             submitting: false,
+            ..NewSessionDraft::default()
         };
         assert_eq!(new_session_header_subtitle(&project_only), "agent-desk");
 
@@ -9902,6 +9919,7 @@ mod tests {
             project_name: String::new(),
             workspace_path: String::new(),
             submitting: true,
+            ..NewSessionDraft::default()
         };
         assert_eq!(new_session_header_subtitle(&empty), "Antigravity");
     }
