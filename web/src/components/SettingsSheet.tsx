@@ -1,14 +1,28 @@
-import { useEffect, useMemo, useState } from "react";
-import { setAutoApprove, setKeepAwake } from "../api";
-import type {
-  AccessEndpoint,
-  AppInfo,
-  AutoApproveConfig,
-  AutoApproveScope,
-  Project,
-  Session,
-  WsConnectionStatus,
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import {
+  createLabel,
+  deleteLabel,
+  formatApiError,
+  setAutoApprove,
+  setKeepAwake,
+  updateLabel,
+} from "../api";
+import {
+  countUnicodeChars,
+  getLabelColorClass,
+  MAX_LABEL_NAME_CHARS,
+  normalizeLabelColor,
+  type AccessEndpoint,
+  type AppInfo,
+  type AutoApproveConfig,
+  type AutoApproveScope,
+  type LabelColor,
+  type Project,
+  type Session,
+  type SessionLabel,
+  type WsConnectionStatus,
 } from "../types";
+import { LabelColorPicker } from "./LabelColorPicker";
 
 interface SettingsSheetProps {
   open: boolean;
@@ -19,6 +33,7 @@ interface SettingsSheetProps {
   autoApprove: AutoApproveConfig;
   projects: Project[];
   sessions: Session[];
+  labels: SessionLabel[];
   pushSupported: boolean;
   pushSubscribed: boolean;
   pushBusy: boolean;
@@ -27,6 +42,7 @@ interface SettingsSheetProps {
   authRequired: boolean;
   onKeepAwakeUpdated: (enabled: boolean) => void;
   onAutoApproveUpdated: (config: AutoApproveConfig) => void;
+  onMetadataUpdated: () => void;
   onToggleRemoteIntercept: () => Promise<void>;
   onTogglePush: () => Promise<void>;
   onSendTestPush: () => Promise<void>;
@@ -107,6 +123,7 @@ export function SettingsSheet({
   autoApprove,
   projects,
   sessions,
+  labels,
   pushSupported,
   pushSubscribed,
   pushBusy,
@@ -115,6 +132,7 @@ export function SettingsSheet({
   authRequired,
   onKeepAwakeUpdated,
   onAutoApproveUpdated,
+  onMetadataUpdated,
   onToggleRemoteIntercept,
   onTogglePush,
   onSendTestPush,
@@ -129,6 +147,30 @@ export function SettingsSheet({
   const [loggingOut, setLoggingOut] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+
+  const [editingLabelId, setEditingLabelId] = useState<string | null>(null);
+  const [labelNameDraft, setLabelNameDraft] = useState("");
+  const [labelColorDraft, setLabelColorDraft] = useState<LabelColor | null>(
+    null
+  );
+  const [pendingDeleteLabelId, setPendingDeleteLabelId] = useState<
+    string | null
+  >(null);
+  const [labelBusy, setLabelBusy] = useState(false);
+  const [labelError, setLabelError] = useState<string | null>(null);
+  const labelComposingRef = useRef(false);
+  const wasOpenRef = useRef(false);
+
+  const labelUsageCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const sess of sessions) {
+      const seen = new Set(sess.labelIds);
+      for (const id of seen) {
+        counts.set(id, (counts.get(id) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [sessions]);
 
   const projectNames = useMemo(() => {
     const map = new Map<string, string>();
@@ -155,12 +197,125 @@ export function SettingsSheet({
   }, [projects, sessions]);
 
   useEffect(() => {
-    if (open) {
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (open && !wasOpen) {
       setError(null);
+      setLabelError(null);
+      setEditingLabelId(null);
+      setLabelNameDraft("");
+      setLabelColorDraft(null);
+      setPendingDeleteLabelId(null);
+      labelComposingRef.current = false;
     }
   }, [open]);
 
+  useEffect(() => {
+    if (editingLabelId && !labels.some((l) => l.id === editingLabelId)) {
+      setEditingLabelId(null);
+      setLabelNameDraft("");
+      setLabelColorDraft(null);
+    }
+    if (
+      pendingDeleteLabelId &&
+      !labels.some((l) => l.id === pendingDeleteLabelId)
+    ) {
+      setPendingDeleteLabelId(null);
+    }
+  }, [labels, editingLabelId, pendingDeleteLabelId]);
+
   if (!open) return null;
+
+  const isEditingLabel = editingLabelId !== null;
+  const labelTrimmed = labelNameDraft.trim();
+  const labelCharCount = countUnicodeChars(labelTrimmed);
+  const labelTooLong = labelCharCount > MAX_LABEL_NAME_CHARS;
+
+  const resetLabelForm = () => {
+    setEditingLabelId(null);
+    setLabelNameDraft("");
+    setLabelColorDraft(null);
+    setLabelError(null);
+  };
+
+  const handleStartEditLabel = (label: SessionLabel) => {
+    setEditingLabelId(label.id);
+    setLabelNameDraft(label.name);
+    setLabelColorDraft(normalizeLabelColor(label.color));
+    setPendingDeleteLabelId(null);
+    setLabelError(null);
+  };
+
+  const handleSubmitLabel = async () => {
+    if (labelBusy) return;
+    const trimmed = labelNameDraft.trim();
+    if (!trimmed) {
+      setLabelError("Vui lòng nhập tên nhãn.");
+      return;
+    }
+    if (countUnicodeChars(trimmed) > MAX_LABEL_NAME_CHARS) {
+      setLabelError(`Tên nhãn tối đa ${MAX_LABEL_NAME_CHARS} ký tự.`);
+      return;
+    }
+
+    setLabelBusy(true);
+    setLabelError(null);
+    try {
+      if (editingLabelId) {
+        await updateLabel(editingLabelId, {
+          name: trimmed,
+          color: labelColorDraft ?? "slate",
+        });
+      } else {
+        await createLabel({
+          name: trimmed,
+          color: labelColorDraft ?? undefined,
+        });
+      }
+      resetLabelForm();
+      onMetadataUpdated();
+    } catch (err) {
+      setLabelError(
+        formatApiError(
+          err,
+          editingLabelId ? "Không thể cập nhật nhãn." : "Không thể tạo nhãn."
+        )
+      );
+    } finally {
+      setLabelBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteLabel = async (labelId: string) => {
+    if (labelBusy) return;
+    setLabelBusy(true);
+    setLabelError(null);
+    try {
+      await deleteLabel(labelId);
+      if (editingLabelId === labelId) {
+        resetLabelForm();
+      }
+      setPendingDeleteLabelId(null);
+      onMetadataUpdated();
+    } catch (err) {
+      setLabelError(formatApiError(err, "Không thể xóa nhãn."));
+    } finally {
+      setLabelBusy(false);
+    }
+  };
+
+  const handleLabelInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== "Enter") return;
+    if (
+      e.nativeEvent.isComposing ||
+      e.keyCode === 229 ||
+      labelComposingRef.current
+    ) {
+      return;
+    }
+    e.preventDefault();
+    void handleSubmitLabel();
+  };
 
   const isIos = detectIosDevice();
   const isStandalone = detectStandalonePwa();
@@ -395,6 +550,179 @@ export function SettingsSheet({
                       >
                         <span className="toggle-knob" />
                       </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          <div className="setting-card setting-card--stack">
+            <div className="setting-card-head">
+              <div className="option-main">
+                <span className="option-name">Quản lý Nhãn</span>
+                <span className="option-desc">
+                  Tạo, đổi tên/màu hoặc xóa nhãn dùng chung giữa Desktop và
+                  Mobile.
+                </span>
+              </div>
+              <span className="project-tag">{labels.length} nhãn</span>
+            </div>
+
+            {labelError && (
+              <div className="banner banner--error" style={{ margin: 0 }} role="alert">
+                <span>{labelError}</span>
+                <button
+                  type="button"
+                  className="banner-dismiss"
+                  aria-label="Đóng thông báo lỗi nhãn"
+                  onClick={() => setLabelError(null)}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
+            <div className="label-manager-form">
+              <div className="action-section-head">
+                <span className="field-label">
+                  {isEditingLabel ? "Chỉnh sửa nhãn" : "Tạo nhãn mới"}
+                </span>
+                <span
+                  className={`char-counter ${
+                    labelTooLong ? "char-counter--error" : ""
+                  }`}
+                >
+                  {labelCharCount}/{MAX_LABEL_NAME_CHARS}
+                </span>
+              </div>
+              <input
+                type="text"
+                className="text-input"
+                placeholder="Tên nhãn (tối đa 32 ký tự)..."
+                value={labelNameDraft}
+                disabled={labelBusy}
+                onCompositionStart={() => {
+                  labelComposingRef.current = true;
+                }}
+                onCompositionEnd={() => {
+                  labelComposingRef.current = false;
+                }}
+                onBlur={() => {
+                  labelComposingRef.current = false;
+                }}
+                onKeyDown={handleLabelInputKeyDown}
+                onChange={(e) => setLabelNameDraft(e.target.value)}
+                aria-label="Tên nhãn"
+              />
+              <LabelColorPicker
+                value={labelColorDraft}
+                allowAuto={!isEditingLabel}
+                disabled={labelBusy}
+                onChange={setLabelColorDraft}
+              />
+              <div className="action-btn-row">
+                <button
+                  type="button"
+                  className="btn btn--primary"
+                  disabled={
+                    labelBusy || labelTrimmed.length === 0 || labelTooLong
+                  }
+                  onClick={() => void handleSubmitLabel()}
+                >
+                  {labelBusy
+                    ? "Đang lưu..."
+                    : isEditingLabel
+                      ? "Lưu thay đổi"
+                      : "Tạo nhãn"}
+                </button>
+                {isEditingLabel && (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={labelBusy}
+                    onClick={resetLabelForm}
+                  >
+                    Hủy sửa
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="setting-sublist">
+              {labels.length === 0 ? (
+                <p className="empty-state-desc">Chưa có nhãn nào.</p>
+              ) : (
+                labels.map((label) => {
+                  const usageCount = labelUsageCounts.get(label.id) ?? 0;
+                  const confirmingDelete = pendingDeleteLabelId === label.id;
+                  const isBeingEdited = editingLabelId === label.id;
+
+                  return (
+                    <div
+                      key={label.id}
+                      className={`label-manager-row ${
+                        isBeingEdited ? "label-manager-row--editing" : ""
+                      }`}
+                    >
+                      <div className="label-manager-info">
+                        <span
+                          className={`label-chip ${getLabelColorClass(label.color)}`}
+                        >
+                          <span className="label-dot" aria-hidden="true" />
+                          <span className="label-chip-text">{label.name}</span>
+                        </span>
+                        <span className="label-usage-pill">
+                          {usageCount} phiên
+                        </span>
+                      </div>
+
+                      <div className="label-manager-actions">
+                        {confirmingDelete ? (
+                          <>
+                            <button
+                              type="button"
+                              className="btn btn--danger"
+                              disabled={labelBusy}
+                              onClick={() =>
+                                void handleConfirmDeleteLabel(label.id)
+                              }
+                            >
+                              Xác nhận xóa
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={labelBusy}
+                              onClick={() => setPendingDeleteLabelId(null)}
+                            >
+                              Hủy
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={labelBusy}
+                              onClick={() => handleStartEditLabel(label)}
+                            >
+                              Sửa
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn--danger"
+                              disabled={labelBusy}
+                              onClick={() => {
+                                setLabelError(null);
+                                setPendingDeleteLabelId(label.id);
+                              }}
+                            >
+                              Xóa
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
                   );
                 })

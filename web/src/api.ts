@@ -3,15 +3,20 @@ import type {
   AskQuestionAnswer,
   AutoApproveResponse,
   AutoApproveScope,
+  DeleteSessionResponse,
   HealthResponse,
   KeepAwakeResponse,
+  LabelsResponse,
   MessagesResponse,
   OkResponse,
   PushSubscriptionPayload,
   PushTestResponse,
   RemoteInterceptResponse,
+  Session,
   SessionDiffSummary,
   SessionFileDiff,
+  SessionLabel,
+  SessionLifecycleState,
   SkillsResponse,
   StateResponse,
   VapidPublicKeyResponse,
@@ -21,12 +26,52 @@ import type {
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly code?: string;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, code?: string) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.code = code;
   }
+}
+
+export class ApiRequestError extends ApiError {
+  constructor(status: number, message: string, code?: string) {
+    super(status, message, code);
+    this.name = "ApiRequestError";
+  }
+}
+
+const ERROR_CODE_MESSAGES: Record<string, string> = {
+  invalid_session_id: "ID phiên không hợp lệ.",
+  invalid_title: "Tiêu đề phiên không hợp lệ (tối đa 200 ký tự).",
+  invalid_lifecycle: "Trạng thái tiến độ không hợp lệ.",
+  invalid_label_name: "Tên nhãn không hợp lệ (1–32 ký tự).",
+  invalid_label_color: "Màu nhãn không hợp lệ.",
+  duplicate_label: "Tên nhãn đã tồn tại (không phân biệt hoa/thường).",
+  label_not_found: "Không tìm thấy nhãn này (có thể đã bị xóa).",
+  too_many_labels: "Mỗi phiên chỉ được gắn tối đa 10 nhãn.",
+  unknown_label: "Có nhãn không tồn tại hoặc đã bị xóa. Vui lòng thử lại.",
+  invalid_project: "Dự án không hợp lệ hoặc thư mục không tồn tại trên đĩa.",
+  session_active: "Không thể thực hiện khi phiên đang chạy hoặc chờ duyệt.",
+  session_has_queue:
+    "Không thể đổi dự án khi phiên vẫn còn tin nhắn trong hàng chờ.",
+};
+
+export function formatApiError(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) {
+    if (err.code && err.code in ERROR_CODE_MESSAGES) {
+      return ERROR_CODE_MESSAGES[err.code];
+    }
+    if (err.message.trim().length > 0) {
+      return err.message;
+    }
+  }
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message;
+  }
+  return fallback;
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -43,15 +88,19 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 
   if (!res.ok) {
     let message = `HTTP ${res.status}`;
+    let code: string | undefined;
     try {
-      const parsed = (await res.json()) as { error?: unknown };
+      const parsed = (await res.json()) as { error?: unknown; code?: unknown };
       if (typeof parsed.error === "string" && parsed.error.trim().length > 0) {
         message = parsed.error.trim();
+      }
+      if (typeof parsed.code === "string" && parsed.code.trim().length > 0) {
+        code = parsed.code.trim();
       }
     } catch {
       // Ignore non-JSON error bodies.
     }
-    throw new ApiError(res.status, message);
+    throw new ApiRequestError(res.status, message, code);
   }
 
   return (await res.json()) as T;
@@ -150,6 +199,130 @@ export function stopSession(sessionId: string): Promise<OkResponse> {
   return requestJson<OkResponse>(
     `/api/sessions/${encodeURIComponent(sessionId)}/stop`,
     { method: "POST" }
+  );
+}
+
+export function fetchLabels(): Promise<LabelsResponse> {
+  return requestJson<LabelsResponse>("/api/labels");
+}
+
+export function createLabel(params: {
+  name: string;
+  color?: string;
+}): Promise<SessionLabel> {
+  const payload: { name: string; color?: string } = { name: params.name };
+  if (params.color !== undefined && params.color.trim().length > 0) {
+    payload.color = params.color.trim();
+  }
+  return requestJson<SessionLabel>("/api/labels", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateLabel(
+  labelId: string,
+  params: { name: string; color: string }
+): Promise<SessionLabel> {
+  return requestJson<SessionLabel>(
+    `/api/labels/${encodeURIComponent(labelId)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify({
+        name: params.name,
+        color: params.color,
+      }),
+    }
+  );
+}
+
+export function deleteLabel(labelId: string): Promise<OkResponse> {
+  return requestJson<OkResponse>(`/api/labels/${encodeURIComponent(labelId)}`, {
+    method: "DELETE",
+  });
+}
+
+export function renameSession(
+  sessionId: string,
+  title: string
+): Promise<Session> {
+  return requestJson<Session>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/title`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ title }),
+    }
+  );
+}
+
+export function pinSession(
+  sessionId: string,
+  pinned: boolean
+): Promise<Session> {
+  return requestJson<Session>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/pin`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ pinned }),
+    }
+  );
+}
+
+export function setSessionLifecycle(
+  sessionId: string,
+  state: SessionLifecycleState | ""
+): Promise<Session> {
+  return requestJson<Session>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/lifecycle`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ state }),
+    }
+  );
+}
+
+export function setSessionLabels(
+  sessionId: string,
+  labelIds: string[]
+): Promise<Session> {
+  return requestJson<Session>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/labels`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ labelIds }),
+    }
+  );
+}
+
+export function moveSessionProject(
+  sessionId: string,
+  target: { projectId?: string; workspacePath?: string }
+): Promise<Session> {
+  const payload: { projectId?: string; workspacePath?: string } = {};
+  if (target.projectId !== undefined && target.projectId.trim().length > 0) {
+    payload.projectId = target.projectId.trim();
+  }
+  if (
+    target.workspacePath !== undefined &&
+    target.workspacePath.trim().length > 0
+  ) {
+    payload.workspacePath = target.workspacePath.trim();
+  }
+  return requestJson<Session>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/project`,
+    {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function deleteSession(
+  sessionId: string
+): Promise<DeleteSessionResponse> {
+  return requestJson<DeleteSessionResponse>(
+    `/api/sessions/${encodeURIComponent(sessionId)}`,
+    { method: "DELETE" }
   );
 }
 
