@@ -95,47 +95,54 @@ agent-desk-with-rust/
 
 ## 6. Danh sách Feature & Task toàn dự án (đối chiếu từ `agent-manager`)
 
-Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** để triển khai và brainstorm dần từng chặng một:
+Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** để triển khai và brainstorm dần từng chặng một *(cập nhật trạng thái ngày 2026-12-15)*:
 
-### Chặng 0 — Khởi tạo Workspace & Cửa sổ GPUI tối giản *(chặng hiện tại)*
-- [ ] Tạo Cargo workspace root + `.gitignore`
-- [ ] Tạo `crates/core` (`AppInfo` + unit test)
-- [ ] Tạo `crates/server` (`ServerConfig` + unit test)
-- [ ] Tạo `crates/app` với cửa sổ GPUI `0.2.2`, layout flex và 1 nút bấm có state reactive
-- [ ] Kiểm chứng `cargo test --workspace` và chạy thử cửa sổ native trên macOS
+### Chặng 0 — Khởi tạo Workspace & Cửa sổ GPUI tối giản *(Hoàn thành)*
+- [x] Tạo Cargo workspace root + `.gitignore`
+- [x] Tạo `crates/core` (`AppInfo` + unit test)
+- [x] Tạo `crates/server` (`ServerConfig` + unit test)
+- [x] Tạo `crates/app` với cửa sổ GPUI `0.2.2`, layout flex và 1 nút bấm có state reactive
+- [x] Kiểm chứng `cargo test --workspace` và chạy thử cửa sổ native trên macOS
 
-### Chặng 1 — Lõi dữ liệu SQLite & Giao diện 3 cột Read-Only
-- [ ] `core`: Định nghĩa domain models tương ứng `internal/protocol/` (`MachineNode`, `Project`, `Session`, `ChatMessage`, `PermissionRequest`, `SessionLabel`, `SubagentInfo`)
-- [ ] `core`: Tầng đọc/ghi SQLite (`rusqlite`) tương thích bảng `kv_records` trong `~/.agent-manager/hub.db`
-- [ ] `core`: Bộ đọc dữ liệu Antigravity local (`~/.gemini/antigravity/brain`, `transcript.jsonl`, `conversation_summaries.db`, danh sách skills)
-- [ ] `app`: Khung giao diện 3 cột GPUI (Sidebar Project, Session Inbox có search/filter/pin/label, Chat Stream viewer)
-- [ ] `app`: Hiển thị lịch sử tin nhắn (user/assistant, khối thinking, gom nhóm tool calls, phân trang `beforeStep`)
+### Chặng 1 — Lõi dữ liệu SQLite & Giao diện 3 cột Read-Only *(Hoàn thành)*
+- [x] `core`: Định nghĩa domain models tương ứng `internal/protocol/` (`Project`, `Session`, `ChatMessage`, `SessionLabel`, `SessionGroup`, `SessionLifecycleState`, `AgentType`, ...)
+- [x] `core`: Tầng đọc SQLite (`rusqlite`) tương thích bảng `kv_records` trong `~/.agent-manager/hub.db` (read-only) & lưu state ghi riêng tại `~/.agent-desk/state.db`
+- [x] `core`: Bộ đọc dữ liệu Antigravity local (`~/.gemini/antigravity/brain`, `transcript.jsonl`, `conversation_summaries.db`, danh sách skills)
+- [x] `app`: Khung giao diện 3 cột GPUI (Sidebar Project, Session Inbox có filter/pin/label + tìm nhanh qua Spotlight `Cmd+K` & ô search trên Mobile PWA, Chat Stream viewer)
+- [x] `app`: Hiển thị lịch sử tin nhắn (user/assistant, khối thinking, tool calls, phân trang tải thêm tin nhắn cũ)
 
-### Chặng 2 — Điều phối Agent (6 Coding Agents) & Tương tác Chat
-- [ ] `core`: Lõi **ACP JSON-RPC over stdio** dùng chung cho các agent hỗ trợ ACP (**Antigravity**, **Cline**, **Grok Build [`cursor`]**, **Devin**)
-- [ ] `core`: **Antigravity Hooks CLI** (`agent-desk hook <event>`, `install-hooks` ghi vào `~/.gemini/config/hooks.json`) & **Language Server client**
+### Chặng 2 — Điều phối Agent (6 Coding Agents) & Tương tác Chat *(Đang triển khai — đã xong luồng Antigravity)*
+- [x] `core`: Lõi **ACP JSON-RPC over stdio** cho **Antigravity** (`crates/core/src/acp/`)
+- [ ] `core`: Mở rộng ACP runner cho **Cline**, **Grok Build (`cursor`)**, **Devin**
+- [x] `core`: **Antigravity Hooks CLI** (`agent-desk hook [Event]`, `install-hooks`, `uninstall-hooks` ghi key `"agent-desk"` vào `~/.gemini/config/hooks.json`)
+- [ ] `core`: **Antigravity Language Server client**
 - [ ] `core`: Adapter **OpenCode** và **Codex** (CLI/server runner, đồng bộ phiên, stream kết quả, danh sách model)
-- [ ] `core`: Chuyển đổi agent & model giữa phiên (**Cross-agent handoff** giữa 6 agent), chuẩn hóa thứ tự tin nhắn (`message_order`), và làm mới danh mục model
-- [ ] `core`: Hàng đợi tin nhắn khi phiên đang bận (**Message Queue**), đính kèm file/ảnh (**Prompt Attachments** + `@` mention file workspace), cơ chế **Auto-Approve** (global / project / session) và **Remote Intercept**
-- [ ] `core`: Bộ sinh **Git Diff** theo session (tóm tắt file thay đổi, lọc file task chạm tới, parse hunk từng file)
-- [ ] `app`: Khung soạn prompt (chọn Agent/Model, Skill Picker, đính kèm file, gửi/xếp hàng/dừng phiên)
-- [ ] `app`: Thẻ duyệt **Permission Card**, hộp thoại **Question Wizard** nhiều bước, và **Git Diff Viewer**
+- [ ] `core`: Chuyển đổi agent & model giữa phiên (**Cross-agent handoff** giữa 6 agent), chuẩn hóa thứ tự tin nhắn (`message_order`), và làm mới danh mục model đa agent
+- [x] `core` + `app` + `server`: Hàng đợi tin nhắn khi phiên đang bận (**Message Queue**), cơ chế **Auto-Approve** (global / project / session) và **Remote Intercept**
+- [ ] `core` + `app`: Đính kèm file/ảnh (**Prompt Attachments** + `@` mention file workspace)
+- [x] `core`: Bộ sinh **Git Diff** theo session (tóm tắt file thay đổi, lọc file task chạm tới, parse hunk từng file)
+- [x] `app`: Khung soạn prompt cơ bản (chọn Model, Skill Picker, tạo phiên mới, gửi/xếp hàng/dừng phiên) — *còn chọn đa Agent & đính kèm file*
+- [x] `app` + `web`: Thẻ duyệt **Permission Card**, hộp thoại **Question Wizard** nhiều bước (`ask_question`), và **Git Diff Viewer**
 
-### Chặng 3 — Thay thế hoàn toàn Server Go & Truy cập Điện thoại
-- [ ] `server`: Máy chủ HTTP + WebSocket (`axum` + `tokio`), xác thực Bearer/PIN token, đồng bộ trạng thái realtime (`/api/state`, `/ws`)
-- [ ] `server`: Toàn bộ REST endpoints tương thích giao diện mobile (`/api/sessions/*`, `/api/permissions/*`, `/api/settings/*`, `/hook/*`, ...)
-- [ ] `server`: Nhúng và phục vụ giao diện mobile (tái sử dụng React PWA `web/` hoặc bản web rút gọn)
-- [ ] `server`: **Web Push Notification** chuẩn VAPID (ES256) + mã hóa RFC 8291 (`aes128gcm`) và quản lý subscription/presence
-- [ ] `core` / `app`: Phát hiện địa chỉ truy cập (**Local / LAN / Bonjour / Tailscale / ngrok**), **Keep-Awake** chống ngủ máy trên macOS, CLI flags (`up`, `--port`, `--token`, `--roots`, `--name`, `--tunnel`)
+### Chặng 3 — Thay thế hoàn toàn Server Go & Truy cập Điện thoại *(Đang triển khai — gần hoàn tất)*
+- [x] `server`: Máy chủ HTTP + WebSocket (`axum` + `tokio`), xác thực Bearer/Cookie/Query PIN token, đồng bộ trạng thái realtime (`/api/state`, `/ws`)
+- [x] `server`: REST endpoints cho các tính năng Chặng 1–4A-2a (`/api/health`, `/api/auth/*`, `/api/state`, `/api/labels/*`, `/api/groups/*`, `/api/skills`, `/api/sessions/*`, `/api/permissions/*/decide`, `/api/settings/*`, `/api/push/*`, `/hook/{event}`) — *các endpoint của Chặng 4A-2b–5 bổ sung theo từng chặng*
+- [x] `server` + `web`: Nhúng tĩnh và phục vụ giao diện **React Mobile PWA** (`web/dist/` qua `rust-embed`)
+- [x] `server`: **Web Push Notification** chuẩn VAPID (ES256) + mã hóa RFC 8291 (`aes128gcm`) và quản lý subscription/presence
+- [x] `core` + `app`: Phát hiện địa chỉ truy cập (**Local / LAN / Bonjour / Tailscale**) và **Keep-Awake** chống ngủ máy trên macOS
+- [ ] `core` + `app`: Hỗ trợ **ngrok / tunnel** (`--tunnel`), QR code, và CLI `up` với bộ flags đầy đủ (`--port`, `--token`, `--roots`, `--name`, `--tunnel`)
 
-### Chặng 4 — Không gian làm việc nâng cao (Tasks, Workflows, Automations)
-- [ ] `core` + `app` + `server`: Quản lý metadata Session đầy đủ (sửa tiêu đề, đổi project, xóa phiên, CRUD **Labels**, **Session Groups** theo project, ghim **Pin**, vòng đời `active`/`on_hold`/`complete`/`dropped`, **Sub-conversations** 1 cấp, tách nhánh **Branching**, xem & dừng **Subagents**)
-- [ ] `app`: Nâng cao trải nghiệm desktop — **Spotlight Search (`Cmd+K`)**, **Split Panes**, phím tắt tùy chỉnh và Quote Reply
+### Chặng 4 — Không gian làm việc nâng cao (Tasks, Workflows, Automations) *(Đang triển khai — đã xong 4A-1 & 4A-2a)*
+- [x] `core` + `app` + `server` + `web`: Quản lý metadata Session 2 chiều (sửa tiêu đề, đổi project, ẩn/xóa phiên qua tombstone, CRUD **Labels** + gán nhãn, ghim/bỏ ghim **Pin**, vòng đời `active`/`on_hold`/`complete`/`dropped`)
+- [x] `core` + `app` + `server` + `web`: **Session Groups** theo project, **Sub-conversations** 1 cấp, tách nhánh **Branching** kèm handoff context & snapshot
+- [ ] `core` + `app` + `server` + `web`: Xem & dừng **Runtime Subagents** *(Chặng 4A-2b)*
+- [x] `core` + `app`: **Spotlight Search (`Cmd+K`)** trên desktop GPUI (tìm nhanh Phiên/Dự án/Nhãn/Nhóm/Lệnh, hỗ trợ bỏ dấu tiếng Việt NFC/NFD & ghim trực tiếp)
+- [ ] `app`: Nâng cao trải nghiệm desktop — **Split Panes**, phím tắt tùy chỉnh và **Quote Reply**
 - [ ] `core` + `app` + `server`: **Kanban Tasks** (trạng thái `todo`/`reopen`/`doing`/`review`/`done`, lọc theo project, liên kết nhiều session, chạy trực tiếp task với agent)
 - [ ] `core` + `app` + `server`: **Workflows nhiều bước** (CRUD templates, engine chạy step `agent_prompt` continue/new/existing, `checkpoint`, `update_task_status`, pause/resume/retry/skip/cancel, gắn workflow vào composer)
 - [ ] `core` + `app` + `server`: **Scheduled Automations** (lịch `once`/`daily`/`weekly`/`interval`, kích hoạt session hoặc workflow, chuỗi follow-up templates/steps, lịch sử run)
 
-### Chặng 5 — Tích hợp GitHub/GitLab, Quản lý Project, Extensions & Vận hành
+### Chặng 5 — Tích hợp GitHub/GitLab, Quản lý Project, Extensions & Vận hành *(Chưa triển khai)*
 - [ ] `core` + `app` + `server`: **GitHub & GitLab PR/MR** (quản lý nhiều tài khoản PAT, watched repos, poller nền, xem danh sách & chi tiết PR/MR, diff, bình luận, approve, merge)
 - [ ] `core` + `app` + `server`: **Quản lý Project & Editors** (duyệt thư mục local, import project có sẵn, tạo project mới, clone từ GitHub/GitLab có trạng thái live, mở thư mục/Editor, ẩn/xóa/dọn project)
 - [ ] `core` + `app` + `server`: **Extensions & MCP/Skills** (quản lý MCP servers, skills, model bindings)
