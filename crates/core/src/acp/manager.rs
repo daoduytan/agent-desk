@@ -5757,4 +5757,201 @@ mod tests {
         manager.shutdown();
         starter.join_servers();
     }
+
+    #[test]
+    fn subagent_pending_permission_blocks_parent_invalidation_and_drains_on_normal_finish_turn() {
+        use crate::acp::{ResolvedSubagentParent, SubagentParentResolver};
+
+        let saw_sub_perm_cancelled = Arc::new(AtomicBool::new(false));
+        let saw_sub_perm_c = Arc::clone(&saw_sub_perm_cancelled);
+        let (allow_finish_tx, allow_finish_rx) = mpsc::channel::<()>();
+        let allow_finish_rx = Arc::new(Mutex::new(allow_finish_rx));
+
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let saw_sub_perm_c = Arc::clone(&saw_sub_perm_c);
+            let allow_finish_rx = Arc::clone(&allow_finish_rx);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+
+                let load_req = read_json_line(&mut reader).expect("session/load");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": load_req["id"],
+                        "result": {}
+                    }),
+                );
+
+                let prompt_req = read_json_line(&mut reader).expect("session/prompt");
+
+                // Subagent sends permission while parent turn is active.
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 1101,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sub-finish",
+                            "toolCall": {
+                                "toolCallId": "tc-sub-finish",
+                                "kind": "run_command",
+                                "title": "echo finish"
+                            },
+                            "options": [
+                                { "optionId": "allow-sub-finish", "name": "Allow once", "kind": "allow_once" }
+                            ]
+                        }
+                    }),
+                );
+
+                // Wait until the test observes PermissionRequested, then end the parent turn normally
+                // without deciding the subagent permission.
+                let _ = allow_finish_rx
+                    .lock()
+                    .expect("rx lock")
+                    .recv_timeout(Duration::from_secs(3));
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt_req["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+
+                while let Some(msg) = read_json_line(&mut reader) {
+                    if msg.get("id") == Some(&json!(1101))
+                        && msg["result"]["outcome"]["outcome"] == "cancelled"
+                    {
+                        saw_sub_perm_c.store(true, Ordering::Release);
+                    }
+                    if msg.get("method") == Some(&json!("session/close")) {
+                        write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {}
+                            }),
+                        );
+                    }
+                }
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+        let resolver: SubagentParentResolver = Arc::new(|sid| {
+            (sid == "sub-finish").then(|| ResolvedSubagentParent {
+                parent_session_id: "sess-parent".to_string(),
+                subagent_name: "Finish Guard".to_string(),
+            })
+        });
+        manager.set_subagent_resolver(resolver);
+
+        manager
+            .send_prompt(
+                "sess-parent".to_string(),
+                "/ws/proj-finish".to_string(),
+                "turn 1".to_string(),
+            )
+            .expect("send_prompt succeeds");
+
+        let pre_events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::PermissionRequested(_))
+        });
+        let perm = pre_events
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::PermissionRequested(info) => Some(info.clone()),
+                _ => None,
+            })
+            .expect("subagent PermissionRequested");
+        assert_eq!(perm.session_id, "sub-finish");
+        assert_eq!(perm.parent_session_id.as_deref(), Some("sess-parent"));
+
+        // While parent turn is active (and permission pending), invalidate_idle_session rejects.
+        assert!(matches!(
+            manager.invalidate_idle_session("sess-parent"),
+            Err(CoreError::Acp(_))
+        ));
+
+        allow_finish_tx.send(()).expect("release prompt turn");
+        let done_events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        let resolved_idx = done_events
+            .iter()
+            .position(|ev| {
+                ev == &AcpEvent::PermissionResolved {
+                    perm_id: perm.id.clone(),
+                    session_id: "sub-finish".to_string(),
+                }
+            })
+            .expect("finish_turn must emit PermissionResolved for subagent");
+        let completed_idx = done_events
+            .iter()
+            .position(|ev| {
+                ev == &AcpEvent::TurnCompleted {
+                    session_id: "sess-parent".to_string(),
+                    cancelled: false,
+                    error: None,
+                }
+            })
+            .expect("TurnCompleted present");
+        assert!(resolved_idx < completed_idx);
+
+        // Even with NO active turn on sess-parent, a pending permission whose parent_session_id
+        // is sess-parent must block invalidate_idle_session and keep sess-parent loaded.
+        {
+            let mut state = lock_unpoisoned(&manager.inner.state);
+            let proc = Arc::clone(&state.proc.as_ref().expect("live proc").proc);
+            state.pending_permissions.insert(
+                "perm-sub-orphan".to_string(),
+                PendingPermission {
+                    proc_seq: 1,
+                    proc,
+                    req_id: json!(1199),
+                    session_id: "sub-finish".to_string(),
+                    parent_session_id: Some("sess-parent".to_string()),
+                    tool_name: "run_command".to_string(),
+                    questions: Vec::new(),
+                    allow_option_id: "allow".to_string(),
+                    deny_option_id: "deny".to_string(),
+                },
+            );
+        }
+        let err = manager
+            .invalidate_idle_session("sess-parent")
+            .expect_err("pending subagent permission must block parent invalidation");
+        assert!(err.to_string().contains("has pending permissions"));
+        {
+            let mut state = lock_unpoisoned(&manager.inner.state);
+            assert!(state.loaded_sessions.contains("sess-parent"));
+            state.pending_permissions.remove("perm-sub-orphan");
+        }
+
+        // Once subagent permission is cleared, invalidate_idle_session succeeds cleanly.
+        manager
+            .invalidate_idle_session("sess-parent")
+            .expect("invalidate_idle_session succeeds once subagent permissions clear");
+
+        manager.shutdown();
+        starter.join_servers();
+        assert!(saw_sub_perm_cancelled.load(Ordering::Acquire));
+    }
 }

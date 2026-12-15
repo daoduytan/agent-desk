@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
@@ -168,7 +168,7 @@ pub fn validate_csrf_token(raw: &str) -> Result<String, CoreError> {
 pub fn parse_ls_process_and_log_output(ps_output: &str, log_output: &str) -> Vec<LsClientConfig> {
     let log_ports = parse_log_ports(log_output);
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
 
     for line in ps_output.lines() {
         if !line.contains("language_server") {
@@ -180,7 +180,7 @@ pub fn parse_ls_process_and_log_output(ps_output: &str, log_output: &str) -> Vec
 
         if let Some(port) = port_flag {
             let addr = format!("127.0.0.1:{port}");
-            if seen.insert(addr.clone()) {
+            if seen.insert((addr.clone(), csrf.clone())) {
                 out.push(LsClientConfig {
                     address: addr,
                     csrf_token: csrf.clone(),
@@ -191,7 +191,7 @@ pub fn parse_ls_process_and_log_output(ps_output: &str, log_output: &str) -> Vec
 
         for &(port, use_https) in log_ports.iter().rev() {
             let addr = format!("127.0.0.1:{port}");
-            if seen.insert(addr.clone()) {
+            if seen.insert((addr.clone(), csrf.clone())) {
                 out.push(LsClientConfig {
                     address: addr,
                     csrf_token: csrf.clone(),
@@ -303,7 +303,7 @@ fn extract_ps_flags(line: &str) -> Option<(String, Option<u16>)> {
     csrf.map(|token| (token, port_flag))
 }
 
-/// Parses `lsof -nP -iTCP -sTCP:LISTEN -c language_` output into deduplicated `127.0.0.1:<port>` addresses.
+/// Parses `lsof -nP -iTCP -sTCP:LISTEN -c language_` output into deduplicated loopback addresses.
 pub fn parse_lsof_listening_ports(lsof_output: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -317,13 +317,14 @@ pub fn parse_lsof_listening_ports(lsof_output: &str) -> Vec<String> {
             let Some((host, port_str)) = pair[0].rsplit_once(':') else {
                 continue;
             };
-            if !matches!(host, "127.0.0.1" | "localhost" | "*") {
-                continue;
-            }
-            let Some(port) = parse_valid_port(port_str) else {
+            let candidate = match host {
+                "127.0.0.1" | "localhost" | "*" => format!("127.0.0.1:{port_str}"),
+                "[::1]" => format!("[::1]:{port_str}"),
+                _ => continue,
+            };
+            let Ok(addr) = validate_loopback_address(&candidate) else {
                 continue;
             };
-            let addr = format!("127.0.0.1:{port}");
             if seen.insert(addr.clone()) {
                 out.push(addr);
             }
@@ -347,18 +348,18 @@ pub fn order_ls_candidates(
     let live_set: HashSet<&str> = lsof_addrs.iter().map(String::as_str).collect();
 
     let mut ordered = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
 
     for cfg in &log_configs {
         if (live_set.is_empty() || live_set.contains(cfg.address.as_str()))
-            && seen.insert(cfg.address.clone())
+            && seen.insert((cfg.address.clone(), cfg.csrf_token.clone()))
         {
             ordered.push(cfg.clone());
         }
     }
 
     for cfg in &log_configs {
-        if seen.insert(cfg.address.clone()) {
+        if seen.insert((cfg.address.clone(), cfg.csrf_token.clone())) {
             ordered.push(cfg.clone());
         }
     }
@@ -371,7 +372,7 @@ pub fn order_ls_candidates(
             continue;
         };
         for addr in &lsof_addrs {
-            if seen.insert(addr.clone()) {
+            if seen.insert((addr.clone(), csrf.clone())) {
                 ordered.push(LsClientConfig {
                     address: addr.clone(),
                     csrf_token: csrf.clone(),
@@ -483,9 +484,24 @@ pub fn invalidate_ls_discovery_cache() {
 pub fn discover_language_servers() -> Vec<LsClientConfig> {
     let env_addr = std::env::var("ANTIGRAVITY_LS_ADDRESS").ok();
     let env_csrf = std::env::var("ANTIGRAVITY_CSRF_TOKEN").ok();
+    discover_language_servers_with(
+        env_addr.as_deref(),
+        env_csrf.as_deref(),
+        probe_language_servers_from_system,
+    )
+}
+
+fn discover_language_servers_with<F>(
+    env_addr: Option<&str>,
+    env_csrf: Option<&str>,
+    probe_fn: F,
+) -> Vec<LsClientConfig>
+where
+    F: FnOnce() -> Vec<LsClientConfig>,
+{
     if let (Some(addr_raw), Some(csrf_raw)) = (
-        env_addr.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        env_csrf.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        env_addr.map(str::trim).filter(|s| !s.is_empty()),
+        env_csrf.map(str::trim).filter(|s| !s.is_empty()),
     ) {
         return match (
             validate_loopback_address(addr_raw),
@@ -522,30 +538,7 @@ pub fn discover_language_servers() -> Vec<LsClientConfig> {
         }
     }
 
-    let timeout = Duration::from_millis(LS_DISCOVERY_TIMEOUT_MS);
-    let ps_output =
-        run_command_with_timeout("ps", &["ax", "-o", "command="], timeout).unwrap_or_default();
-
-    let configs = if ps_output.trim().is_empty() {
-        Vec::new()
-    } else {
-        let mut log_content = String::new();
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            for rel in LS_LOG_RELATIVE_PATHS {
-                if let Some(tail) = read_log_tail(&home.join(rel), LS_MAX_LOG_TAIL_BYTES) {
-                    log_content.push('\n');
-                    log_content.push_str(&tail);
-                }
-            }
-        }
-        let lsof_output = run_command_with_timeout(
-            "lsof",
-            &["-nP", "-iTCP", "-sTCP:LISTEN", "-c", "language_"],
-            timeout,
-        )
-        .unwrap_or_default();
-        order_ls_candidates(&ps_output, &log_content, &lsof_output)
-    };
+    let configs = probe_fn();
 
     let mut cache = lock_unpoisoned(&DISCOVERY_CACHE);
     if configs.is_empty() {
@@ -560,7 +553,34 @@ pub fn discover_language_servers() -> Vec<LsClientConfig> {
     configs
 }
 
-fn read_log_tail(path: &PathBuf, max_bytes: usize) -> Option<String> {
+fn probe_language_servers_from_system() -> Vec<LsClientConfig> {
+    let timeout = Duration::from_millis(LS_DISCOVERY_TIMEOUT_MS);
+    let ps_output =
+        run_command_with_timeout("ps", &["ax", "-o", "command="], timeout).unwrap_or_default();
+
+    if ps_output.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let mut log_content = String::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for rel in LS_LOG_RELATIVE_PATHS {
+            if let Some(tail) = read_log_tail(&home.join(rel), LS_MAX_LOG_TAIL_BYTES) {
+                log_content.push('\n');
+                log_content.push_str(&tail);
+            }
+        }
+    }
+    let lsof_output = run_command_with_timeout(
+        "lsof",
+        &["-nP", "-iTCP", "-sTCP:LISTEN", "-c", "language_"],
+        timeout,
+    )
+    .unwrap_or_default();
+    order_ls_candidates(&ps_output, &log_content, &lsof_output)
+}
+
+fn read_log_tail(path: &Path, max_bytes: usize) -> Option<String> {
     let mut file = File::open(path).ok()?;
     if max_bytes > 0
         && let Ok(meta) = file.metadata()
@@ -769,6 +789,18 @@ fn call_ls_rpc_curl(
     method: &str,
     payload: &Value,
 ) -> Result<Value, CoreError> {
+    call_ls_rpc_with_runner(cfg, method, payload, run_curl_with_stdin)
+}
+
+fn call_ls_rpc_with_runner<F>(
+    cfg: &LsClientConfig,
+    method: &str,
+    payload: &Value,
+    mut run_curl: F,
+) -> Result<Value, CoreError>
+where
+    F: FnMut(&[String], &str) -> Result<CurlRunOutput, CoreError>,
+{
     if !ALLOWED_LS_RPC_METHODS.contains(&method) {
         return Err(CoreError::Ls(format!(
             "disallowed LS RPC method `{method}`"
@@ -793,7 +825,7 @@ fn call_ls_rpc_curl(
             format!("{scheme}://{address}/exa.language_server_pb.LanguageServerService/{method}");
         let config_stdin = build_curl_stdin_config(&url, &csrf_token, &body_json)?;
         let args = build_curl_args(scheme);
-        let run = run_curl_with_stdin(&args, &config_stdin)?;
+        let run = run_curl(&args, &config_stdin)?;
 
         let trimmed = run.stdout.trim_end_matches(['\r', '\n']);
         let (resp_body, status_str) = trimmed
@@ -815,16 +847,16 @@ fn call_ls_rpc_curl(
                 "LS RPC {method} status {http_status}: {}",
                 resp_body.trim()
             )));
-        } else {
-            let err_detail = run.stderr.trim();
-            last_err = Some(CoreError::Ls(if run.timed_out {
-                format!("LS RPC {method} timed out")
-            } else if err_detail.is_empty() {
-                format!("LS RPC {method} failed (curl exit {:?})", run.exit_code)
-            } else {
-                format!("LS RPC {method} failed: {err_detail}")
-            }));
+            break;
         }
+        let err_detail = run.stderr.trim();
+        last_err = Some(CoreError::Ls(if run.timed_out {
+            format!("LS RPC {method} timed out")
+        } else if err_detail.is_empty() {
+            format!("LS RPC {method} failed (curl exit {:?})", run.exit_code)
+        } else {
+            format!("LS RPC {method} failed: {err_detail}")
+        }));
     }
 
     if !had_http_response {
@@ -1394,5 +1426,195 @@ mod tests {
         assert_eq!(parsed, json!({ "ok": true, "from": "mock-ls" }));
 
         srv.join().expect("server thread");
+    }
+
+    #[test]
+    fn multi_process_ls_discovery_preserves_every_address_token_pair_and_ipv6_lsof() {
+        let ps_output = concat!(
+            "/Applications/Antigravity.app/language_server --https_server_port 0 --csrf_token csrf-proc-1\n",
+            "/Applications/Antigravity IDE.app/language_server --https_server_port 44002 --csrf_token csrf-proc-2\n",
+        );
+        let log_output = "Language server listening on random port at 53000 for HTTPS (gRPC)\n";
+        let lsof_output = concat!(
+            "language_   100 dev  10u IPv4 0x1 0t0 TCP 127.0.0.1:53000 (LISTEN)\n",
+            "language_   101 dev  11u IPv6 0x2 0t0 TCP [::1]:56000 (LISTEN)\n",
+            "language_   101 dev  12u IPv6 0x3 0t0 TCP [::1]:0 (LISTEN)\n",
+            "language_   101 dev  13u IPv6 0x4 0t0 TCP [fe80::1]:57000 (LISTEN)\n",
+        );
+
+        let lsof_ports = parse_lsof_listening_ports(lsof_output);
+        assert_eq!(
+            lsof_ports,
+            vec!["127.0.0.1:53000".to_string(), "[::1]:56000".to_string()]
+        );
+
+        let parsed = parse_ls_process_and_log_output(ps_output, log_output);
+        assert_eq!(
+            parsed,
+            vec![
+                LsClientConfig {
+                    address: "127.0.0.1:53000".to_string(),
+                    csrf_token: "csrf-proc-1".to_string(),
+                    use_https: true,
+                },
+                LsClientConfig {
+                    address: "127.0.0.1:44002".to_string(),
+                    csrf_token: "csrf-proc-2".to_string(),
+                    use_https: true,
+                },
+                LsClientConfig {
+                    address: "127.0.0.1:53000".to_string(),
+                    csrf_token: "csrf-proc-2".to_string(),
+                    use_https: true,
+                },
+            ]
+        );
+
+        let ordered = order_ls_candidates(ps_output, log_output, lsof_output);
+        assert_eq!(
+            ordered,
+            vec![
+                LsClientConfig {
+                    address: "127.0.0.1:53000".to_string(),
+                    csrf_token: "csrf-proc-1".to_string(),
+                    use_https: true,
+                },
+                LsClientConfig {
+                    address: "127.0.0.1:53000".to_string(),
+                    csrf_token: "csrf-proc-2".to_string(),
+                    use_https: true,
+                },
+                LsClientConfig {
+                    address: "127.0.0.1:44002".to_string(),
+                    csrf_token: "csrf-proc-2".to_string(),
+                    use_https: true,
+                },
+                LsClientConfig {
+                    address: "[::1]:56000".to_string(),
+                    csrf_token: "csrf-proc-1".to_string(),
+                    use_https: true,
+                },
+                LsClientConfig {
+                    address: "[::1]:56000".to_string(),
+                    csrf_token: "csrf-proc-2".to_string(),
+                    use_https: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn env_override_fail_closed_short_circuit_https_http_and_cache_invalidation() {
+        // 1. Env override: valid loopback returns immediately; non-loopback or bad CSRF fails closed.
+        assert_eq!(
+            discover_language_servers_with(
+                Some("  127.0.0.1:49999  "),
+                Some("  tok-env-1  "),
+                || panic!("env override must not probe"),
+            ),
+            vec![LsClientConfig {
+                address: "127.0.0.1:49999".to_string(),
+                csrf_token: "tok-env-1".to_string(),
+                use_https: false,
+            }]
+        );
+        assert!(
+            discover_language_servers_with(Some("192.168.1.50:8080"), Some("tok-env-1"), || {
+                panic!("invalid env address must fail closed without probing")
+            })
+            .is_empty()
+        );
+        assert!(
+            discover_language_servers_with(Some("127.0.0.1:49999"), Some("bad\"tok"), || {
+                panic!("invalid env csrf must fail closed without probing")
+            })
+            .is_empty()
+        );
+        assert!(
+            discover_language_servers_with(Some("localhost:0"), Some("tok-env-1"), || {
+                panic!("zero env port must fail closed without probing")
+            })
+            .is_empty()
+        );
+
+        // 2. HTTPS HTTP-status response (e.g. 404) short-circuits without falling back to plain HTTP
+        //    and preserves positive discovery cache (`had_http_response == true`).
+        invalidate_ls_discovery_cache();
+        let mut probe_calls = 0usize;
+        let cached = discover_language_servers_with(None, None, || {
+            probe_calls += 1;
+            vec![LsClientConfig {
+                address: "127.0.0.1:42000".to_string(),
+                csrf_token: "tok-cache".to_string(),
+                use_https: true,
+            }]
+        });
+        assert_eq!(cached.len(), 1);
+        assert_eq!(probe_calls, 1);
+
+        let mut scheme_attempts = Vec::new();
+        let https_err = call_ls_rpc_with_runner(
+            &cached[0],
+            "CancelCascadeInvocation",
+            &json!({ "cascadeId": "conv-404" }),
+            |args, stdin| {
+                scheme_attempts.push((args.iter().any(|a| a == "-k"), stdin.to_string()));
+                Ok(CurlRunOutput {
+                    stdout: "cascade missing\n404\n".to_string(),
+                    stderr: String::new(),
+                    exit_code: Some(0),
+                    timed_out: false,
+                })
+            },
+        )
+        .expect_err("HTTP 404 should return Ls error");
+        assert_eq!(scheme_attempts.len(), 1);
+        assert!(scheme_attempts[0].0, "first attempt must be https (-k)");
+        assert!(
+            https_err
+                .to_string()
+                .contains("LS RPC CancelCascadeInvocation status 404: cascade missing")
+        );
+
+        // Positive cache stays valid after an HTTP response (probe_calls still 1).
+        let still_cached = discover_language_servers_with(None, None, || {
+            probe_calls += 1;
+            Vec::new()
+        });
+        assert_eq!(still_cached.len(), 1);
+        assert_eq!(probe_calls, 1);
+
+        // 3. When no HTTP status is received on any scheme (!had_http_response),
+        //    `call_ls_rpc_curl` invalidates the discovery cache.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let closed_addr = closed_listener
+            .local_addr()
+            .expect("local addr")
+            .to_string();
+        drop(closed_listener);
+        let unreachable_cfg = LsClientConfig {
+            address: closed_addr,
+            csrf_token: "tok-cache".to_string(),
+            use_https: true,
+        };
+        let transport_err = call_ls_rpc_curl(
+            &unreachable_cfg,
+            "CancelCascadeInvocation",
+            &json!({ "cascadeId": "conv-unreachable" }),
+        )
+        .expect_err("closed loopback port should fail");
+        assert!(matches!(transport_err, CoreError::Ls(_)));
+
+        let refreshed = discover_language_servers_with(None, None, || {
+            probe_calls += 1;
+            vec![LsClientConfig {
+                address: "127.0.0.1:42001".to_string(),
+                csrf_token: "tok-refreshed".to_string(),
+                use_https: true,
+            }]
+        });
+        assert_eq!(probe_calls, 2);
+        assert_eq!(refreshed[0].address, "127.0.0.1:42001");
+        invalidate_ls_discovery_cache();
     }
 }
