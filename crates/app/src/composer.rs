@@ -586,6 +586,10 @@ impl ComposerView {
         &self.focus_handle
     }
 
+    pub fn is_composing_ime(&self) -> bool {
+        self.state.is_composing_ime()
+    }
+
     fn byte_index_for_point(&self, target: Point<Pixels>) -> Option<usize> {
         let bounds = self.last_bounds?;
         if !bounds.contains(&target) {
