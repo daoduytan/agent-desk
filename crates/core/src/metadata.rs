@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,10 +7,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::branch::normalize_branch_snapshot;
 pub use crate::hub_reader::SessionProjectOverride;
 use crate::hub_reader::{clean_unix_path, dedupe_trimmed_non_empty, path_basename, read_hub_data};
 use crate::models::{
-    CoreError, Project, Session, SessionLabel, SessionLifecycleState, WorkspaceSnapshot,
+    ChatMessage, CoreError, Project, Session, SessionBranchOrigin, SessionGroup, SessionLabel,
+    SessionLifecycleState, WorkspaceSnapshot,
 };
 use crate::settings_store::{SettingsStore, SettingsTx};
 use crate::workspace::{WorkspacePaths, compare_name_then_id, workspace_basename};
@@ -26,6 +28,9 @@ pub const MAX_SESSION_TITLE_CHARS: usize = 200;
 /// Maximum number of Unicode scalar values allowed in a label name.
 pub const MAX_LABEL_NAME_CHARS: usize = 32;
 
+/// Maximum number of Unicode scalar values allowed in a session group name.
+pub const MAX_GROUP_NAME_CHARS: usize = 48;
+
 /// Maximum number of labels that may be assigned to a single session.
 pub const MAX_LABELS_PER_SESSION: usize = 10;
 
@@ -40,6 +45,11 @@ const BUCKET_DELETED_LABEL: &str = "deleted_label";
 const BUCKET_SESSION_LABELS: &str = "session_labels";
 const BUCKET_SESSION_PROJECT: &str = "session_project";
 const BUCKET_DELETED_SESSION: &str = "deleted_session";
+const BUCKET_SESSION_GROUP_DEF: &str = "session_group_def";
+const BUCKET_DELETED_GROUP: &str = "deleted_group";
+const BUCKET_SESSION_GROUP: &str = "session_group";
+const BUCKET_SESSION_PARENT: &str = "session_parent";
+const BUCKET_SESSION_BRANCH: &str = "session_branch";
 
 const DEFAULT_SEED_LABELS: [(&str, &str); 4] = [
     ("Work", "blue"),
@@ -49,6 +59,7 @@ const DEFAULT_SEED_LABELS: [(&str, &str); 4] = [
 ];
 
 static LABEL_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+static GROUP_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Errors returned by writable metadata CRUD operations backed by `state.db`.
 #[derive(Debug)]
@@ -104,7 +115,7 @@ pub enum TitleOverride {
     Cleared,
 }
 
-/// Writable session/label overrides and tombstones read from `state.db`.
+/// Writable session/label/group/hierarchy overrides and tombstones read from `state.db`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StateOverrides {
     pub session_titles: HashMap<String, TitleOverride>,
@@ -115,11 +126,17 @@ pub struct StateOverrides {
     pub session_labels: HashMap<String, Vec<String>>,
     pub session_projects: HashMap<String, SessionProjectOverride>,
     pub deleted_sessions: HashSet<String>,
+    pub groups: HashMap<String, SessionGroup>,
+    pub deleted_groups: HashSet<String>,
+    pub session_groups: HashMap<String, Option<String>>,
+    pub session_parents: HashMap<String, Option<String>>,
+    pub session_branch_origins: HashMap<String, SessionBranchOrigin>,
 }
 
 struct ParsedStateOverrides {
     overrides: StateOverrides,
     label_created_at: HashMap<String, i64>,
+    group_created_at: HashMap<String, i64>,
     warnings: Vec<String>,
 }
 
@@ -189,11 +206,29 @@ pub fn apply_state_overrides_to_session(
     }
     filter_and_dedupe_session_labels(&mut sess.label_ids, valid_label_ids);
 
+    if let Some(group_override) = overrides.session_groups.get(&sess.id) {
+        match group_override {
+            Some(gid) => sess.group_id = gid.trim().to_string(),
+            None => sess.group_id.clear(),
+        }
+    }
+
+    if let Some(parent_override) = overrides.session_parents.get(&sess.id) {
+        match parent_override {
+            Some(pid) => sess.parent_session_id = pid.trim().to_string(),
+            None => sess.parent_session_id.clear(),
+        }
+    }
+
     if !sess.parent_session_id.is_empty()
         && (is_deleted_in_state_overrides(overrides, &sess.parent_session_id)
             || sess.parent_session_id == sess.id)
     {
         sess.parent_session_id.clear();
+    }
+
+    if let Some(origin) = overrides.session_branch_origins.get(&sess.id) {
+        sess.branch_origin = Some(origin.clone());
     }
 }
 
@@ -627,7 +662,15 @@ pub fn set_session_project(
         },
         BUCKET_SESSION_PROJECT,
     )?;
-    store.set_kv(BUCKET_SESSION_PROJECT, sid, &payload)?;
+    let clear_group_payload = to_json_string(
+        &SessionGroupAssignRecord { group_id: None },
+        BUCKET_SESSION_GROUP,
+    )?;
+    store.with_transaction(|tx| {
+        tx.set_kv(BUCKET_SESSION_PROJECT, sid, &payload)?;
+        tx.set_kv(BUCKET_SESSION_GROUP, sid, &clear_group_payload)?;
+        Ok(())
+    })?;
 
     Ok(SessionProjectOverride {
         workspace_path: clean_path,
@@ -636,7 +679,7 @@ pub fn set_session_project(
 }
 
 /// Atomically hides/deletes `session_id` via a `deleted_session` tombstone and removes its
-/// five writable override buckets from `state.db` without modifying `hub.db` or Antigravity files.
+/// eight writable override buckets from `state.db` without modifying `hub.db` or Antigravity files.
 pub fn delete_session(
     store: &SettingsStore,
     session_id: &str,
@@ -663,6 +706,9 @@ pub fn delete_session(
             BUCKET_SESSION_LIFECYCLE,
             BUCKET_SESSION_LABELS,
             BUCKET_SESSION_PROJECT,
+            BUCKET_SESSION_GROUP,
+            BUCKET_SESSION_PARENT,
+            BUCKET_SESSION_BRANCH,
         ] {
             tx.delete_kv(bucket, sid)?;
         }
@@ -670,6 +716,976 @@ pub fn delete_session(
     })?;
 
     Ok(())
+}
+
+/// Resolves `session_id` to its root session ID within `sessions`, guarding against cycles
+/// and returning `None` if `session_id` is empty or missing from `sessions`.
+pub fn resolve_root_session_id(sessions: &[Session], session_id: &str) -> Option<String> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+
+    let by_id: HashMap<&str, &Session> = sessions
+        .iter()
+        .filter_map(|sess| {
+            let id = sess.id.trim();
+            (!id.is_empty()).then_some((id, sess))
+        })
+        .collect();
+    if !by_id.contains_key(sid) {
+        return None;
+    }
+
+    let mut visited: HashSet<&str> = HashSet::new();
+    visited.insert(sid);
+    let mut cur = sid;
+    while let Some(sess) = by_id.get(cur) {
+        let parent_id = sess.parent_session_id.trim();
+        if parent_id.is_empty() || visited.contains(parent_id) || !by_id.contains_key(parent_id) {
+            break;
+        }
+        visited.insert(parent_id);
+        cur = parent_id;
+    }
+    Some(cur.to_string())
+}
+
+/// Returns `true` when `sess` belongs to `proj` by matching normalized workspace paths (when
+/// usable) or case-insensitive project names.
+pub fn session_belongs_to_project(sess: &Session, proj: &Project) -> bool {
+    if is_usable_workspace_path(&sess.workspace_path) && is_usable_workspace_path(&proj.path) {
+        return normalize_project_path(&sess.workspace_path) == normalize_project_path(&proj.path);
+    }
+    if is_usable_workspace_path(&sess.workspace_path) && !proj.path.trim().is_empty() {
+        return normalize_project_path(&sess.workspace_path) == normalize_project_path(&proj.path);
+    }
+
+    let sess_name = effective_session_project_name(sess);
+    let proj_name = proj.name.trim();
+    !sess_name.is_empty()
+        && !proj_name.is_empty()
+        && sess_name.to_lowercase() == proj_name.to_lowercase()
+}
+
+/// Enforces the 1-level parent-child invariant and clears invalid, orphaned, child, or
+/// project-mismatched `group_id` assignments across `sessions`.
+pub fn normalize_session_hierarchy_and_groups(
+    sessions: &mut [Session],
+    groups: &[SessionGroup],
+    projects: &[Project],
+) {
+    normalize_parent_links(sessions);
+
+    let group_by_id: HashMap<&str, &SessionGroup> = groups
+        .iter()
+        .filter_map(|grp| {
+            let id = grp.id.trim();
+            (!id.is_empty()).then_some((id, grp))
+        })
+        .collect();
+    let project_by_id: HashMap<&str, &Project> = projects
+        .iter()
+        .filter_map(|proj| {
+            let id = proj.id.trim();
+            (!id.is_empty()).then_some((id, proj))
+        })
+        .collect();
+
+    for sess in sessions.iter_mut() {
+        if !sess.parent_session_id.is_empty() {
+            sess.group_id.clear();
+            continue;
+        }
+        let gid = sess.group_id.trim().to_string();
+        if gid.is_empty() {
+            sess.group_id.clear();
+            continue;
+        }
+        let Some(grp) = group_by_id.get(gid.as_str()) else {
+            sess.group_id.clear();
+            continue;
+        };
+        let Some(proj) = project_by_id.get(grp.project_id.trim()) else {
+            sess.group_id.clear();
+            continue;
+        };
+        if session_belongs_to_project(sess, proj) {
+            sess.group_id = gid;
+        } else {
+            sess.group_id.clear();
+        }
+    }
+}
+
+/// Creates a named session group scoped to `project_id` in `state.db`, optionally assigning
+/// initial member sessions (resolved to root sessions and verified to belong to `project_id`).
+pub fn create_group(
+    store: &SettingsStore,
+    snapshot: &WorkspaceSnapshot,
+    project_id: &str,
+    name: &str,
+    session_ids: &[String],
+    now_ms: i64,
+) -> Result<SessionGroup, MetadataError> {
+    let clean_pid = project_id.trim();
+    if clean_pid.is_empty() {
+        return Err(MetadataError::NotFound {
+            code: "project_not_found",
+            message: "Project not found".to_string(),
+        });
+    }
+    let clean_name = validate_group_name(name)?;
+
+    store.with_transaction(|tx| {
+        let Some(proj) = snapshot.projects.iter().find(|p| p.id.trim() == clean_pid) else {
+            return Ok(Err(MetadataError::NotFound {
+                code: "project_not_found",
+                message: format!("Project '{clean_pid}' not found"),
+            }));
+        };
+
+        let parsed = read_state_overrides_tx(tx)?;
+        let effective_groups = effective_groups_in_tx(snapshot, &parsed.overrides);
+        if has_group_name_conflict(&effective_groups, clean_pid, &clean_name, None) {
+            return Ok(Err(MetadataError::Conflict {
+                code: "duplicate_group",
+                message: format!("Group '{clean_name}' already exists in this project"),
+            }));
+        }
+
+        let effective_sessions =
+            build_effective_sessions_for_tx(&snapshot.sessions, &parsed.overrides);
+        let (resolved_roots, stale_child_keys) =
+            match resolve_group_member_roots(&effective_sessions, proj, session_ids) {
+                Ok(res) => res,
+                Err(err) => return Ok(Err(err)),
+            };
+
+        let mut occupied: HashSet<String> = effective_groups.keys().cloned().collect();
+        occupied.extend(parsed.overrides.groups.keys().cloned());
+        occupied.extend(parsed.overrides.deleted_groups.iter().cloned());
+        let gid = next_group_id(&occupied);
+
+        let rec = SessionGroupDefRecord {
+            id: gid.clone(),
+            project_id: clean_pid.to_string(),
+            name: clean_name.clone(),
+            created_at: now_ms,
+            updated_at: now_ms,
+        };
+        let def_payload = to_json_string(&rec, BUCKET_SESSION_GROUP_DEF)?;
+        tx.set_kv(BUCKET_SESSION_GROUP_DEF, &gid, &def_payload)?;
+        tx.delete_kv(BUCKET_DELETED_GROUP, &gid)?;
+
+        for child_id in stale_child_keys {
+            tx.delete_kv(BUCKET_SESSION_GROUP, &child_id)?;
+        }
+        let assign_payload = to_json_string(
+            &SessionGroupAssignRecord {
+                group_id: Some(gid.clone()),
+            },
+            BUCKET_SESSION_GROUP,
+        )?;
+        for root_id in resolved_roots {
+            tx.set_kv(BUCKET_SESSION_GROUP, &root_id, &assign_payload)?;
+        }
+
+        Ok(Ok(SessionGroup {
+            id: gid,
+            project_id: clean_pid.to_string(),
+            name: clean_name,
+        }))
+    })?
+}
+
+/// Renames an existing session group (originating from either `hub.db` or `state.db`) by
+/// writing its updated definition into `state.db`'s `session_group_def` bucket.
+pub fn rename_group(
+    store: &SettingsStore,
+    snapshot: &WorkspaceSnapshot,
+    group_id: &str,
+    name: &str,
+    now_ms: i64,
+) -> Result<SessionGroup, MetadataError> {
+    let gid = group_id.trim();
+    if gid.is_empty() {
+        return Err(MetadataError::NotFound {
+            code: "group_not_found",
+            message: "Group not found".to_string(),
+        });
+    }
+    let clean_name = validate_group_name(name)?;
+
+    store.with_transaction(|tx| {
+        let parsed = read_state_overrides_tx(tx)?;
+        let effective_groups = effective_groups_in_tx(snapshot, &parsed.overrides);
+        let Some(existing) = effective_groups.get(gid) else {
+            return Ok(Err(MetadataError::NotFound {
+                code: "group_not_found",
+                message: format!("Group '{gid}' not found"),
+            }));
+        };
+        if has_group_name_conflict(
+            &effective_groups,
+            &existing.project_id,
+            &clean_name,
+            Some(gid),
+        ) {
+            return Ok(Err(MetadataError::Conflict {
+                code: "duplicate_group",
+                message: format!("Group '{clean_name}' already exists in this project"),
+            }));
+        }
+
+        let created_at = parsed
+            .group_created_at
+            .get(gid)
+            .copied()
+            .filter(|&ts| ts > 0)
+            .unwrap_or(now_ms);
+        let rec = SessionGroupDefRecord {
+            id: gid.to_string(),
+            project_id: existing.project_id.clone(),
+            name: clean_name.clone(),
+            created_at,
+            updated_at: now_ms,
+        };
+        let payload = to_json_string(&rec, BUCKET_SESSION_GROUP_DEF)?;
+        tx.set_kv(BUCKET_SESSION_GROUP_DEF, gid, &payload)?;
+
+        Ok(Ok(SessionGroup {
+            id: gid.to_string(),
+            project_id: existing.project_id.clone(),
+            name: clean_name,
+        }))
+    })?
+}
+
+/// Atomically deletes a group via `deleted_group/{id}` tombstone and clears `groupId` to `null`
+/// on every member session across `snapshot.sessions` and `state.db`.
+pub fn delete_group(
+    store: &SettingsStore,
+    snapshot: &WorkspaceSnapshot,
+    group_id: &str,
+    now_ms: i64,
+) -> Result<(), MetadataError> {
+    let gid = group_id.trim();
+    if gid.is_empty() {
+        return Err(MetadataError::NotFound {
+            code: "group_not_found",
+            message: "Group not found".to_string(),
+        });
+    }
+
+    store.with_transaction(|tx| {
+        let parsed = read_state_overrides_tx(tx)?;
+        let effective_groups = effective_groups_in_tx(snapshot, &parsed.overrides);
+        if !effective_groups.contains_key(gid) {
+            return Ok(Err(MetadataError::NotFound {
+                code: "group_not_found",
+                message: format!("Group '{gid}' not found"),
+            }));
+        }
+
+        tx.delete_kv(BUCKET_SESSION_GROUP_DEF, gid)?;
+        let tombstone_payload = to_json_string(
+            &DeletedAtRecord { deleted_at: now_ms },
+            BUCKET_DELETED_GROUP,
+        )?;
+        tx.set_kv(BUCKET_DELETED_GROUP, gid, &tombstone_payload)?;
+
+        let affected_sessions =
+            collect_group_member_ids_in_tx(&snapshot.sessions, &parsed.overrides, gid);
+        let clear_payload = to_json_string(
+            &SessionGroupAssignRecord { group_id: None },
+            BUCKET_SESSION_GROUP,
+        )?;
+        for sid in affected_sessions {
+            tx.set_kv(BUCKET_SESSION_GROUP, &sid, &clear_payload)?;
+        }
+
+        Ok(Ok(()))
+    })?
+}
+
+/// Atomically replaces the member sessions of `group_id` in `state.db`, resolving child IDs
+/// to roots and writing `{"groupId": null}` tombstones for removed members.
+pub fn set_group_sessions(
+    store: &SettingsStore,
+    snapshot: &WorkspaceSnapshot,
+    group_id: &str,
+    session_ids: &[String],
+    now_ms: i64,
+) -> Result<SessionGroup, MetadataError> {
+    let _ = now_ms;
+    let gid = group_id.trim();
+    if gid.is_empty() {
+        return Err(MetadataError::NotFound {
+            code: "group_not_found",
+            message: "Group not found".to_string(),
+        });
+    }
+
+    store.with_transaction(|tx| {
+        let parsed = read_state_overrides_tx(tx)?;
+        let effective_groups = effective_groups_in_tx(snapshot, &parsed.overrides);
+        let Some(grp) = effective_groups.get(gid).cloned() else {
+            return Ok(Err(MetadataError::NotFound {
+                code: "group_not_found",
+                message: format!("Group '{gid}' not found"),
+            }));
+        };
+        let Some(proj) = snapshot
+            .projects
+            .iter()
+            .find(|p| p.id.trim() == grp.project_id.trim())
+        else {
+            return Ok(Err(MetadataError::NotFound {
+                code: "project_not_found",
+                message: format!("Project '{}' not found", grp.project_id),
+            }));
+        };
+
+        let effective_sessions =
+            build_effective_sessions_for_tx(&snapshot.sessions, &parsed.overrides);
+        let (desired_roots, stale_child_keys) =
+            match resolve_group_member_roots(&effective_sessions, proj, session_ids) {
+                Ok(res) => res,
+                Err(err) => return Ok(Err(err)),
+            };
+
+        let desired_set: HashSet<&str> = desired_roots.iter().map(String::as_str).collect();
+        let current_members =
+            collect_group_member_ids_in_tx(&snapshot.sessions, &parsed.overrides, gid);
+
+        for child_id in stale_child_keys {
+            tx.delete_kv(BUCKET_SESSION_GROUP, &child_id)?;
+        }
+        let clear_payload = to_json_string(
+            &SessionGroupAssignRecord { group_id: None },
+            BUCKET_SESSION_GROUP,
+        )?;
+        for sid in current_members {
+            if !desired_set.contains(sid.as_str()) {
+                tx.set_kv(BUCKET_SESSION_GROUP, &sid, &clear_payload)?;
+            }
+        }
+        let assign_payload = to_json_string(
+            &SessionGroupAssignRecord {
+                group_id: Some(gid.to_string()),
+            },
+            BUCKET_SESSION_GROUP,
+        )?;
+        for root_id in desired_roots {
+            tx.set_kv(BUCKET_SESSION_GROUP, &root_id, &assign_payload)?;
+        }
+
+        Ok(Ok(grp))
+    })?
+}
+
+/// Assigns or clears the group for `session_id` (automatically resolved to its root session),
+/// returning the effective root session ID that was updated.
+pub fn set_session_group(
+    store: &SettingsStore,
+    snapshot: &WorkspaceSnapshot,
+    session_id: &str,
+    group_id: Option<&str>,
+    now_ms: i64,
+) -> Result<String, MetadataError> {
+    let _ = now_ms;
+    let sid = session_id.trim();
+    if sid.contains('\0') {
+        return Err(MetadataError::InvalidInput {
+            code: "invalid_session_id",
+            message: "Session ID cannot contain NUL bytes".to_string(),
+        });
+    }
+    if sid.is_empty() {
+        return Err(MetadataError::NotFound {
+            code: "session_not_found",
+            message: "Session not found".to_string(),
+        });
+    }
+    let clean_gid = group_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    store.with_transaction(|tx| {
+        let parsed = read_state_overrides_tx(tx)?;
+        let effective_sessions =
+            build_effective_sessions_for_tx(&snapshot.sessions, &parsed.overrides);
+        let Some(root_id) = resolve_root_session_id(&effective_sessions, sid) else {
+            return Ok(Err(MetadataError::NotFound {
+                code: "session_not_found",
+                message: format!("Session '{sid}' not found"),
+            }));
+        };
+
+        if let Some(ref gid) = clean_gid {
+            let effective_groups = effective_groups_in_tx(snapshot, &parsed.overrides);
+            let Some(grp) = effective_groups.get(gid) else {
+                return Ok(Err(MetadataError::NotFound {
+                    code: "group_not_found",
+                    message: format!("Group '{gid}' not found"),
+                }));
+            };
+            let Some(proj) = snapshot
+                .projects
+                .iter()
+                .find(|p| p.id.trim() == grp.project_id.trim())
+            else {
+                return Ok(Err(MetadataError::NotFound {
+                    code: "project_not_found",
+                    message: format!("Project '{}' not found", grp.project_id),
+                }));
+            };
+            let Some(root_sess) = effective_sessions.iter().find(|s| s.id == root_id) else {
+                return Ok(Err(MetadataError::NotFound {
+                    code: "session_not_found",
+                    message: format!("Session '{root_id}' not found"),
+                }));
+            };
+            if !session_belongs_to_project(root_sess, proj) {
+                return Ok(Err(MetadataError::InvalidInput {
+                    code: "session_project_mismatch",
+                    message: format!(
+                        "Session '{root_id}' does not belong to project '{}'",
+                        grp.project_id
+                    ),
+                }));
+            }
+        }
+
+        let payload = to_json_string(
+            &SessionGroupAssignRecord {
+                group_id: clean_gid,
+            },
+            BUCKET_SESSION_GROUP,
+        )?;
+        tx.set_kv(BUCKET_SESSION_GROUP, &root_id, &payload)?;
+        if sid != root_id {
+            tx.delete_kv(BUCKET_SESSION_GROUP, sid)?;
+        }
+
+        Ok(Ok(root_id))
+    })?
+}
+
+/// Attaches `child_id` under `parent_id` (enforcing the 1-level invariant and clearing any
+/// `groupId` on `child_id`), or detaches to an independent root when `parent_id` is `None`/blank.
+pub fn set_session_parent(
+    store: &SettingsStore,
+    snapshot: &WorkspaceSnapshot,
+    child_id: &str,
+    parent_id: Option<&str>,
+    now_ms: i64,
+) -> Result<(), MetadataError> {
+    let _ = now_ms;
+    let cid = child_id.trim();
+    if cid.contains('\0') {
+        return Err(MetadataError::InvalidInput {
+            code: "invalid_session_id",
+            message: "Session ID cannot contain NUL bytes".to_string(),
+        });
+    }
+    if cid.is_empty() {
+        return Err(MetadataError::NotFound {
+            code: "session_not_found",
+            message: "Session not found".to_string(),
+        });
+    }
+    if parent_id.is_some_and(|raw| raw.contains('\0')) {
+        return Err(MetadataError::InvalidInput {
+            code: "invalid_session_parent",
+            message: "Parent session ID cannot contain NUL bytes".to_string(),
+        });
+    }
+    let clean_pid = parent_id.map(str::trim).filter(|s| !s.is_empty());
+
+    store.with_transaction(|tx| {
+        let parsed = read_state_overrides_tx(tx)?;
+        let effective_sessions =
+            build_effective_sessions_for_tx(&snapshot.sessions, &parsed.overrides);
+        if !effective_sessions.iter().any(|s| s.id == cid) {
+            return Ok(Err(MetadataError::NotFound {
+                code: "session_not_found",
+                message: format!("Session '{cid}' not found"),
+            }));
+        }
+
+        let Some(pid) = clean_pid else {
+            let clear_parent_payload = to_json_string(
+                &SessionParentRecord {
+                    parent_session_id: None,
+                },
+                BUCKET_SESSION_PARENT,
+            )?;
+            tx.set_kv(BUCKET_SESSION_PARENT, cid, &clear_parent_payload)?;
+            return Ok(Ok(()));
+        };
+
+        if cid == pid {
+            return Ok(Err(MetadataError::InvalidInput {
+                code: "invalid_session_parent",
+                message: "A session cannot be its own parent".to_string(),
+            }));
+        }
+
+        let Some(parent_sess) = effective_sessions.iter().find(|s| s.id == pid) else {
+            return Ok(Err(MetadataError::NotFound {
+                code: "session_not_found",
+                message: format!("Parent session '{pid}' not found"),
+            }));
+        };
+
+        if !parent_sess.parent_session_id.trim().is_empty() {
+            return Ok(Err(MetadataError::InvalidInput {
+                code: "invalid_session_parent",
+                message: "Cannot nest more than 1 level under a child session".to_string(),
+            }));
+        }
+        if effective_sessions
+            .iter()
+            .any(|s| s.id != cid && s.parent_session_id.trim() == cid)
+        {
+            return Ok(Err(MetadataError::InvalidInput {
+                code: "invalid_session_parent",
+                message: "A session that already has sub-conversations cannot become a child"
+                    .to_string(),
+            }));
+        }
+
+        let parent_payload = to_json_string(
+            &SessionParentRecord {
+                parent_session_id: Some(pid.to_string()),
+            },
+            BUCKET_SESSION_PARENT,
+        )?;
+        let clear_group_payload = to_json_string(
+            &SessionGroupAssignRecord { group_id: None },
+            BUCKET_SESSION_GROUP,
+        )?;
+        tx.set_kv(BUCKET_SESSION_PARENT, cid, &parent_payload)?;
+        tx.set_kv(BUCKET_SESSION_GROUP, cid, &clear_group_payload)?;
+
+        Ok(Ok(()))
+    })?
+}
+
+/// Persists `session_parent/{child_id}` and clears `session_group/{child_id}` in `state.db`
+/// for a brand-new session whose parent was already validated before ACP dispatch.
+pub fn link_new_session_parent_raw(
+    store: &SettingsStore,
+    child_id: &str,
+    parent_id: &str,
+    now_ms: i64,
+) -> Result<(), CoreError> {
+    let _ = now_ms;
+    let cid = child_id.trim();
+    let pid = parent_id.trim();
+    if cid.is_empty() || pid.is_empty() || cid == pid {
+        return Err(CoreError::Parse(
+            "invalid child_id or parent_id for new session link".to_string(),
+        ));
+    }
+
+    let parent_payload = to_json_string(
+        &SessionParentRecord {
+            parent_session_id: Some(pid.to_string()),
+        },
+        BUCKET_SESSION_PARENT,
+    )?;
+    let clear_group_payload = to_json_string(
+        &SessionGroupAssignRecord { group_id: None },
+        BUCKET_SESSION_GROUP,
+    )?;
+    store.with_transaction(|tx| {
+        tx.set_kv(BUCKET_SESSION_PARENT, cid, &parent_payload)?;
+        tx.set_kv(BUCKET_SESSION_GROUP, cid, &clear_group_payload)?;
+        Ok(())
+    })
+}
+
+/// Persists `session_group/{session_id}` in `state.db` for a brand-new root session whose
+/// group and project membership were already validated before ACP dispatch.
+pub fn link_new_session_group_raw(
+    store: &SettingsStore,
+    session_id: &str,
+    group_id: &str,
+    now_ms: i64,
+) -> Result<(), CoreError> {
+    let _ = now_ms;
+    let sid = session_id.trim();
+    let gid = group_id.trim();
+    if sid.is_empty() || gid.is_empty() {
+        return Err(CoreError::Parse(
+            "invalid session_id or group_id for new session link".to_string(),
+        ));
+    }
+
+    let payload = to_json_string(
+        &SessionGroupAssignRecord {
+            group_id: Some(gid.to_string()),
+        },
+        BUCKET_SESSION_GROUP,
+    )?;
+    store.set_kv(BUCKET_SESSION_GROUP, sid, &payload)
+}
+
+/// Atomically normalizes and writes `session_branch/{new_session_id}`,
+/// `session_parent/{new_session_id}`, and `session_group/{new_session_id} = null` into `state.db`.
+pub fn save_session_branch_and_parent(
+    store: &SettingsStore,
+    new_session_id: &str,
+    parent_session_id: &str,
+    origin: SessionBranchOrigin,
+    snapshot_messages: &[ChatMessage],
+    now_ms: i64,
+) -> Result<(), CoreError> {
+    let new_sid = new_session_id.trim();
+    let parent_sid = parent_session_id.trim();
+    if new_sid.is_empty() || parent_sid.is_empty() || new_sid == parent_sid {
+        return Err(CoreError::Parse(
+            "invalid new_session_id or parent_session_id for branch persistence".to_string(),
+        ));
+    }
+
+    let normalized_msgs = normalize_branch_snapshot(new_sid, snapshot_messages);
+    let mut norm_origin = origin;
+    norm_origin.source_session_id = norm_origin.source_session_id.trim().to_string();
+    norm_origin.source_session_title = norm_origin.source_session_title.trim().to_string();
+    norm_origin.snapshot_count = normalized_msgs.len();
+    if norm_origin.created_at_ms <= 0 {
+        norm_origin.created_at_ms = now_ms.max(1);
+    }
+
+    let branch_payload = to_json_string(
+        &SessionBranchFullRecord {
+            origin: Some(norm_origin),
+            snapshot_messages: normalized_msgs,
+        },
+        BUCKET_SESSION_BRANCH,
+    )?;
+    let parent_payload = to_json_string(
+        &SessionParentRecord {
+            parent_session_id: Some(parent_sid.to_string()),
+        },
+        BUCKET_SESSION_PARENT,
+    )?;
+    let clear_group_payload = to_json_string(
+        &SessionGroupAssignRecord { group_id: None },
+        BUCKET_SESSION_GROUP,
+    )?;
+
+    store.with_transaction(|tx| {
+        tx.set_kv(BUCKET_SESSION_BRANCH, new_sid, &branch_payload)?;
+        tx.set_kv(BUCKET_SESSION_PARENT, new_sid, &parent_payload)?;
+        tx.set_kv(BUCKET_SESSION_GROUP, new_sid, &clear_group_payload)?;
+        Ok(())
+    })
+}
+
+/// Lazily reads and sorts `snapshotMessages` from `state.db`'s `session_branch` bucket for
+/// `session_id`, returning `Ok(None)` when no valid record is stored in `state.db`.
+pub fn load_state_branch_snapshots(
+    store: &SettingsStore,
+    session_id: &str,
+) -> Result<Option<Vec<ChatMessage>>, CoreError> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return Ok(None);
+    }
+    let Some(raw) = store.get_kv(BUCKET_SESSION_BRANCH, sid)? else {
+        return Ok(None);
+    };
+    let Ok(mut branch) = serde_json::from_str::<SessionBranchFullRecord>(&raw) else {
+        return Ok(None);
+    };
+
+    for msg in &mut branch.snapshot_messages {
+        msg.is_branch_context = true;
+    }
+    branch.snapshot_messages.sort_by(|a, b| {
+        a.step_index
+            .cmp(&b.step_index)
+            .then_with(|| a.created_at_ms.cmp(&b.created_at_ms))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(Some(branch.snapshot_messages))
+}
+
+pub(crate) fn merge_effective_groups(
+    mut hub_groups: HashMap<String, SessionGroup>,
+    overrides: &StateOverrides,
+    projects: &[Project],
+) -> Vec<SessionGroup> {
+    for (id, grp) in &overrides.groups {
+        hub_groups.insert(id.clone(), grp.clone());
+    }
+    for deleted_id in &overrides.deleted_groups {
+        hub_groups.remove(deleted_id);
+    }
+
+    let (project_ids, managed_by_name_key) = build_project_lookup_maps(projects);
+    let mut groups: Vec<SessionGroup> = hub_groups
+        .into_values()
+        .filter_map(|mut grp| {
+            grp.id = grp.id.trim().to_string();
+            grp.name = grp.name.trim().to_string();
+            grp.project_id =
+                remap_inferred_project_id(&grp.project_id, &project_ids, &managed_by_name_key);
+            if grp.id.is_empty()
+                || grp.name.is_empty()
+                || !project_ids.contains(grp.project_id.trim())
+            {
+                return None;
+            }
+            Some(grp)
+        })
+        .collect();
+
+    groups.sort_by(|a, b| {
+        a.project_id
+            .cmp(&b.project_id)
+            .then_with(|| compare_name_then_id(&a.name, &a.id, &b.name, &b.id))
+    });
+    groups
+}
+
+fn build_project_lookup_maps(projects: &[Project]) -> (HashSet<&str>, HashMap<String, &str>) {
+    let mut project_ids = HashSet::with_capacity(projects.len());
+    let mut managed_by_name_key: HashMap<String, &str> = HashMap::new();
+
+    for proj in projects {
+        let pid = proj.id.trim();
+        if pid.is_empty() {
+            continue;
+        }
+        project_ids.insert(pid);
+        if !pid.starts_with("inferred:") && proj.source.trim() != "inferred" {
+            let name_key = proj.name.trim().to_lowercase();
+            if !name_key.is_empty() {
+                managed_by_name_key.entry(name_key).or_insert(pid);
+            }
+        }
+    }
+
+    (project_ids, managed_by_name_key)
+}
+
+fn remap_inferred_project_id(
+    raw_project_id: &str,
+    project_ids: &HashSet<&str>,
+    managed_by_name_key: &HashMap<String, &str>,
+) -> String {
+    let pid = raw_project_id.trim();
+    if !project_ids.contains(pid)
+        && let Some(raw_key) = pid.strip_prefix("inferred:")
+    {
+        let name_key = raw_key.trim().to_lowercase();
+        if let Some(&managed_id) = managed_by_name_key.get(&name_key) {
+            return managed_id.to_string();
+        }
+    }
+    pid.to_string()
+}
+
+fn effective_groups_in_tx(
+    snapshot: &WorkspaceSnapshot,
+    overrides: &StateOverrides,
+) -> HashMap<String, SessionGroup> {
+    let (project_ids, managed_by_name_key) = build_project_lookup_maps(&snapshot.projects);
+    let mut effective: HashMap<String, SessionGroup> = snapshot
+        .groups
+        .iter()
+        .map(|g| (g.id.clone(), g.clone()))
+        .collect();
+
+    for (id, grp) in &overrides.groups {
+        let mut adjusted = grp.clone();
+        adjusted.project_id =
+            remap_inferred_project_id(&adjusted.project_id, &project_ids, &managed_by_name_key);
+        if project_ids.contains(adjusted.project_id.trim()) {
+            effective.insert(id.clone(), adjusted);
+        }
+    }
+    for deleted_id in &overrides.deleted_groups {
+        effective.remove(deleted_id);
+    }
+    effective
+}
+
+fn build_effective_sessions_for_tx(
+    snapshot_sessions: &[Session],
+    overrides: &StateOverrides,
+) -> Vec<Session> {
+    let mut sessions: Vec<Session> = snapshot_sessions
+        .iter()
+        .filter(|sess| !is_deleted_in_state_overrides(overrides, &sess.id))
+        .cloned()
+        .collect();
+
+    for sess in &mut sessions {
+        if let Some(proj_override) = overrides.session_projects.get(&sess.id) {
+            sess.workspace_path = proj_override.workspace_path.clone();
+            sess.project_name = proj_override.project_name.clone();
+            sess.group_id.clear();
+        }
+        if let Some(group_override) = overrides.session_groups.get(&sess.id) {
+            match group_override {
+                Some(gid) => sess.group_id = gid.trim().to_string(),
+                None => sess.group_id.clear(),
+            }
+        }
+        if let Some(parent_override) = overrides.session_parents.get(&sess.id) {
+            match parent_override {
+                Some(pid) => sess.parent_session_id = pid.trim().to_string(),
+                None => sess.parent_session_id.clear(),
+            }
+        }
+    }
+
+    normalize_parent_links(&mut sessions);
+    sessions
+}
+
+fn normalize_parent_links(sessions: &mut [Session]) {
+    let valid_ids: HashSet<String> = sessions
+        .iter()
+        .filter_map(|sess| {
+            let id = sess.id.trim();
+            (!id.is_empty()).then(|| id.to_string())
+        })
+        .collect();
+
+    let raw_parents: HashMap<String, String> = sessions
+        .iter()
+        .filter_map(|sess| {
+            let id = sess.id.trim();
+            let pid = sess.parent_session_id.trim();
+            if id.is_empty() || pid.is_empty() || pid == id || !valid_ids.contains(pid) {
+                None
+            } else {
+                Some((id.to_string(), pid.to_string()))
+            }
+        })
+        .collect();
+
+    for sess in sessions.iter_mut() {
+        let sid = sess.id.trim();
+        if sid.is_empty() {
+            sess.parent_session_id.clear();
+            continue;
+        }
+        let mut visited: HashSet<&str> = HashSet::new();
+        visited.insert(sid);
+        let mut cur = sid;
+        let mut hit_cycle = false;
+        while let Some(next_parent) = raw_parents.get(cur) {
+            if !visited.insert(next_parent.as_str()) {
+                hit_cycle = true;
+                break;
+            }
+            cur = next_parent.as_str();
+        }
+
+        if hit_cycle || cur == sid {
+            sess.parent_session_id.clear();
+        } else {
+            sess.parent_session_id = cur.to_string();
+        }
+    }
+}
+
+fn resolve_group_member_roots(
+    sessions: &[Session],
+    proj: &Project,
+    session_ids: &[String],
+) -> Result<(Vec<String>, Vec<String>), MetadataError> {
+    let by_id: HashMap<&str, &Session> = sessions
+        .iter()
+        .filter_map(|sess| {
+            let id = sess.id.trim();
+            (!id.is_empty()).then_some((id, sess))
+        })
+        .collect();
+
+    let mut seen_roots = HashSet::with_capacity(session_ids.len());
+    let mut resolved_roots = Vec::with_capacity(session_ids.len());
+    let mut seen_stale_children = HashSet::new();
+    let mut stale_child_keys = Vec::new();
+
+    for raw_sid in session_ids {
+        let sid = raw_sid.trim();
+        if sid.is_empty() {
+            continue;
+        }
+        let Some(root_id) = resolve_root_session_id(sessions, sid) else {
+            return Err(MetadataError::NotFound {
+                code: "session_not_found",
+                message: format!("Session '{sid}' not found"),
+            });
+        };
+        let Some(root_sess) = by_id.get(root_id.as_str()) else {
+            return Err(MetadataError::NotFound {
+                code: "session_not_found",
+                message: format!("Session '{root_id}' not found"),
+            });
+        };
+        if !session_belongs_to_project(root_sess, proj) {
+            return Err(MetadataError::InvalidInput {
+                code: "session_project_mismatch",
+                message: format!(
+                    "Session '{root_id}' does not belong to project '{}'",
+                    proj.id
+                ),
+            });
+        }
+        if sid != root_id && seen_stale_children.insert(sid.to_string()) {
+            stale_child_keys.push(sid.to_string());
+        }
+        if seen_roots.insert(root_id.clone()) {
+            resolved_roots.push(root_id);
+        }
+    }
+
+    Ok((resolved_roots, stale_child_keys))
+}
+
+fn collect_group_member_ids_in_tx(
+    snapshot_sessions: &[Session],
+    overrides: &StateOverrides,
+    group_id: &str,
+) -> BTreeSet<String> {
+    let mut members = BTreeSet::new();
+    for sess in snapshot_sessions {
+        if overrides.deleted_sessions.contains(&sess.id) {
+            continue;
+        }
+        let effective_gid = match overrides.session_groups.get(&sess.id) {
+            Some(Some(gid)) => Some(gid.trim()),
+            Some(None) => None,
+            None => {
+                let g = sess.group_id.trim();
+                (!g.is_empty()).then_some(g)
+            }
+        };
+        if effective_gid == Some(group_id) {
+            members.insert(sess.id.clone());
+        }
+    }
+    for (sid, group_opt) in &overrides.session_groups {
+        if overrides.deleted_sessions.contains(sid) {
+            continue;
+        }
+        if group_opt.as_deref().map(str::trim) == Some(group_id) {
+            members.insert(sid.clone());
+        }
+    }
+    members
 }
 
 pub(crate) fn merge_effective_labels_map(
@@ -719,6 +1735,7 @@ fn load_effective_labels_tx(
 fn read_state_overrides_tx(tx: &SettingsTx<'_>) -> Result<ParsedStateOverrides, CoreError> {
     let mut overrides = StateOverrides::default();
     let mut label_created_at = HashMap::new();
+    let mut group_created_at = HashMap::new();
     let mut warnings = Vec::new();
 
     read_label_defs_bucket(
@@ -733,11 +1750,26 @@ fn read_state_overrides_tx(tx: &SettingsTx<'_>) -> Result<ParsedStateOverrides, 
         &mut overrides.deleted_labels,
         &mut warnings,
     )?;
+    read_group_defs_bucket(
+        tx,
+        &mut overrides.groups,
+        &mut group_created_at,
+        &mut warnings,
+    )?;
+    read_deleted_tombstone_bucket(
+        tx,
+        BUCKET_DELETED_GROUP,
+        &mut overrides.deleted_groups,
+        &mut warnings,
+    )?;
     read_session_titles_bucket(tx, &mut overrides.session_titles, &mut warnings)?;
     read_session_pins_bucket(tx, &mut overrides.session_pins, &mut warnings)?;
     read_session_lifecycles_bucket(tx, &mut overrides.session_lifecycles, &mut warnings)?;
     read_session_labels_bucket(tx, &mut overrides.session_labels, &mut warnings)?;
     read_session_projects_bucket(tx, &mut overrides.session_projects, &mut warnings)?;
+    read_session_groups_bucket(tx, &mut overrides.session_groups, &mut warnings)?;
+    read_session_parents_bucket(tx, &mut overrides.session_parents, &mut warnings)?;
+    read_session_branch_origins_bucket(tx, &mut overrides.session_branch_origins, &mut warnings)?;
     read_deleted_tombstone_bucket(
         tx,
         BUCKET_DELETED_SESSION,
@@ -748,6 +1780,7 @@ fn read_state_overrides_tx(tx: &SettingsTx<'_>) -> Result<ParsedStateOverrides, 
     Ok(ParsedStateOverrides {
         overrides,
         label_created_at,
+        group_created_at,
         warnings,
     })
 }
@@ -976,6 +2009,134 @@ fn read_session_projects_bucket(
     Ok(())
 }
 
+fn read_group_defs_bucket(
+    tx: &SettingsTx<'_>,
+    groups: &mut HashMap<String, SessionGroup>,
+    group_created_at: &mut HashMap<String, i64>,
+    warnings: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    for (raw_id, payload) in tx.list_bucket(BUCKET_SESSION_GROUP_DEF)? {
+        let Some(rec) = parse_state_row::<SessionGroupDefRecord>(
+            warnings,
+            BUCKET_SESSION_GROUP_DEF,
+            &raw_id,
+            &payload,
+        ) else {
+            continue;
+        };
+        let gid = rec.id.trim().to_string();
+        let project_id = rec.project_id.trim().to_string();
+        let name = rec.name.trim().to_string();
+        if gid.is_empty() || project_id.is_empty() || name.is_empty() {
+            warnings.push(format!(
+                "incomplete group definition in state.db bucket '{BUCKET_SESSION_GROUP_DEF}' id '{raw_id}'"
+            ));
+            continue;
+        }
+        if rec.created_at > 0 {
+            group_created_at.insert(gid.clone(), rec.created_at);
+        }
+        groups.insert(
+            gid.clone(),
+            SessionGroup {
+                id: gid,
+                project_id,
+                name,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn read_session_groups_bucket(
+    tx: &SettingsTx<'_>,
+    target: &mut HashMap<String, Option<String>>,
+    warnings: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    for (raw_id, payload) in tx.list_bucket(BUCKET_SESSION_GROUP)? {
+        let trimmed_id = raw_id.trim();
+        if trimmed_id.is_empty() {
+            continue;
+        }
+        let Some(rec) = parse_state_row::<SessionGroupAssignRecord>(
+            warnings,
+            BUCKET_SESSION_GROUP,
+            &raw_id,
+            &payload,
+        ) else {
+            continue;
+        };
+        let normalized = rec
+            .group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        target.insert(trimmed_id.to_string(), normalized);
+    }
+    Ok(())
+}
+
+fn read_session_parents_bucket(
+    tx: &SettingsTx<'_>,
+    target: &mut HashMap<String, Option<String>>,
+    warnings: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    for (raw_id, payload) in tx.list_bucket(BUCKET_SESSION_PARENT)? {
+        let trimmed_id = raw_id.trim();
+        if trimmed_id.is_empty() {
+            continue;
+        }
+        let Some(rec) = parse_state_row::<SessionParentRecord>(
+            warnings,
+            BUCKET_SESSION_PARENT,
+            &raw_id,
+            &payload,
+        ) else {
+            continue;
+        };
+        let normalized = rec
+            .parent_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != trimmed_id)
+            .map(str::to_string);
+        target.insert(trimmed_id.to_string(), normalized);
+    }
+    Ok(())
+}
+
+fn read_session_branch_origins_bucket(
+    tx: &SettingsTx<'_>,
+    target: &mut HashMap<String, SessionBranchOrigin>,
+    warnings: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    for (raw_id, payload) in tx.list_bucket(BUCKET_SESSION_BRANCH)? {
+        let trimmed_id = raw_id.trim();
+        if trimmed_id.is_empty() {
+            continue;
+        }
+        let Some(rec) = parse_state_row::<SessionBranchOriginOnlyRecord>(
+            warnings,
+            BUCKET_SESSION_BRANCH,
+            &raw_id,
+            &payload,
+        ) else {
+            continue;
+        };
+        let Some(mut origin) = rec.origin else {
+            continue;
+        };
+        origin.source_session_id = origin.source_session_id.trim().to_string();
+        origin.source_session_title = origin.source_session_title.trim().to_string();
+        if origin.source_session_id.is_empty() {
+            continue;
+        }
+        target.insert(trimmed_id.to_string(), origin);
+    }
+    Ok(())
+}
+
 fn parse_state_row<T: DeserializeOwned>(
     warnings: &mut Vec<String>,
     bucket: &str,
@@ -1093,24 +2254,87 @@ fn collect_occupied_label_ids(
     occupied
 }
 
+fn validate_group_name(raw: &str) -> Result<String, MetadataError> {
+    if raw.contains('\0') {
+        return Err(MetadataError::InvalidInput {
+            code: "invalid_group",
+            message: "Group name cannot contain NUL bytes".to_string(),
+        });
+    }
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    if count == 0 || count > MAX_GROUP_NAME_CHARS {
+        return Err(MetadataError::InvalidInput {
+            code: "invalid_group",
+            message: format!("Group name must be 1..={MAX_GROUP_NAME_CHARS} characters"),
+        });
+    }
+    Ok(trimmed.to_string())
+}
+
+fn has_group_name_conflict(
+    effective: &HashMap<String, SessionGroup>,
+    project_id: &str,
+    candidate_name: &str,
+    ignore_id: Option<&str>,
+) -> bool {
+    let needle = candidate_name.to_lowercase();
+    effective.iter().any(|(id, grp)| {
+        ignore_id != Some(id.as_str())
+            && grp.project_id.trim() == project_id.trim()
+            && grp.name.trim().to_lowercase() == needle
+    })
+}
+
+fn effective_session_project_name(sess: &Session) -> String {
+    let pn = sess.project_name.trim();
+    if !pn.is_empty() {
+        pn.to_string()
+    } else {
+        workspace_basename(&sess.workspace_path)
+    }
+}
+
+fn is_usable_workspace_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let clean = clean_unix_path(trimmed);
+    if clean.is_empty() || clean == "." || clean == "/" || clean == "~" {
+        return false;
+    }
+    clean.starts_with('/')
+        || clean.starts_with("~/")
+        || clean.as_bytes().get(1).is_some_and(|&b| b == b':')
+}
+
+fn next_group_id(occupied: &HashSet<String>) -> String {
+    next_prefixed_id("grp_", &GROUP_ID_SEQ, occupied)
+}
+
 fn next_label_id(occupied: &HashSet<String>) -> String {
+    next_prefixed_id("lbl_", &LABEL_ID_SEQ, occupied)
+}
+
+fn next_prefixed_id(prefix: &str, seq_counter: &AtomicU64, occupied: &HashSet<String>) -> String {
     for _ in 0..64 {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         let pid = u64::from(std::process::id());
-        let seq = LABEL_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
         let seed = nanos ^ pid.rotate_left(21) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let hex48 = splitmix64(seed) & 0x0000_FFFF_FFFF_FFFF;
-        let candidate = format!("lbl_{hex48:012x}");
+        let candidate = format!("{prefix}{hex48:012x}");
         if !occupied.contains(&candidate) {
             return candidate;
         }
     }
 
-    let seq = LABEL_ID_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("lbl_{:012x}", splitmix64(seq) & 0x0000_FFFF_FFFF_FFFF)
+    let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}{:012x}", splitmix64(seq) & 0x0000_FFFF_FFFF_FFFF)
 }
 
 fn splitmix64(mut x: u64) -> u64 {
@@ -1225,6 +2449,46 @@ struct SessionProjectRecord {
 #[serde(rename_all = "camelCase")]
 struct DeletedAtRecord {
     deleted_at: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionGroupDefRecord {
+    id: String,
+    project_id: String,
+    name: String,
+    #[serde(default)]
+    created_at: i64,
+    #[serde(default)]
+    updated_at: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionGroupAssignRecord {
+    group_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionParentRecord {
+    parent_session_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionBranchOriginOnlyRecord {
+    #[serde(default)]
+    origin: Option<SessionBranchOrigin>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionBranchFullRecord {
+    #[serde(default)]
+    origin: Option<SessionBranchOrigin>,
+    #[serde(default)]
+    snapshot_messages: Vec<ChatMessage>,
 }
 
 #[cfg(test)]
@@ -2116,5 +3380,610 @@ mod tests {
         assert!(warnings.is_empty());
         assert_eq!(overrides.session_pins.get("s-zero"), Some(&Some(1)));
         assert_eq!(overrides.session_pins.get("s-neg"), Some(&Some(1)));
+    }
+
+    #[test]
+    fn group_crud_validates_bounds_duplicates_project_mismatch_and_shadows_hub_db() {
+        let env = TempEnv::new("group-crud");
+        let paths = env.paths();
+        let store = env.open_store();
+
+        let dir_alpha = env.create_dir("repos/alpha");
+        let dir_beta = env.create_dir("repos/beta");
+        let dir_inferred = env.create_dir("repos/inferred-proj");
+
+        {
+            let conn = create_hub_db(&paths.hub_db);
+            insert_kv(
+                &conn,
+                "project",
+                "p-alpha",
+                &format!(
+                    r#"{{"id":"p-alpha","name":"Alpha","path":"{}","nodeId":"n1","source":"local"}}"#,
+                    dir_alpha.display()
+                ),
+            );
+            insert_kv(
+                &conn,
+                "project",
+                "p-beta",
+                &format!(
+                    r#"{{"id":"p-beta","name":"Beta","path":"{}","nodeId":"n1","source":"local"}}"#,
+                    dir_beta.display()
+                ),
+            );
+            insert_kv(
+                &conn,
+                "session_group_def",
+                "grp_hub_1",
+                r#"{"id":"grp_hub_1","projectId":"p-alpha","name":"Hub Sprint"}"#,
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-alpha-1",
+                &format!(
+                    r#"{{"id":"s-alpha-1","agentType":"opencode","workspacePath":"{}","projectName":"Alpha","title":"Alpha 1","updatedAt":1796815800}}"#,
+                    dir_alpha.display()
+                ),
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-alpha-2",
+                &format!(
+                    r#"{{"id":"s-alpha-2","agentType":"opencode","workspacePath":"{}","projectName":"Alpha","title":"Alpha 2","updatedAt":1796815750}}"#,
+                    dir_alpha.display()
+                ),
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-alpha-child",
+                &format!(
+                    r#"{{"id":"s-alpha-child","agentType":"opencode","workspacePath":"{}","projectName":"Alpha","title":"Alpha Child","updatedAt":1796815700}}"#,
+                    dir_alpha.display()
+                ),
+            );
+            insert_kv(
+                &conn,
+                "session_parent",
+                "s-alpha-child",
+                r#"{"parentSessionId":"s-alpha-1"}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_group",
+                "s-alpha-1",
+                r#"{"groupId":"grp_hub_1"}"#,
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-beta-1",
+                &format!(
+                    r#"{{"id":"s-beta-1","agentType":"opencode","workspacePath":"{}","projectName":"Beta","title":"Beta 1","updatedAt":1796815600}}"#,
+                    dir_beta.display()
+                ),
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-inferred-1",
+                &format!(
+                    r#"{{"id":"s-inferred-1","agentType":"opencode","workspacePath":"{}","projectName":"InferredProj","title":"Inferred 1","updatedAt":1796815500}}"#,
+                    dir_inferred.display()
+                ),
+            );
+        }
+
+        let hub_bytes_before = std::fs::read(&paths.hub_db).unwrap();
+        let hub_mtime_before = std::fs::metadata(&paths.hub_db)
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        let snap =
+            load_workspace_snapshot_with_store(&paths, Some(&store), 1_796_816_200_000).unwrap();
+
+        // Bounds & validation checks.
+        assert_eq!(
+            create_group(&store, &snap, "p-alpha", "   ", &[], 1000)
+                .unwrap_err()
+                .code(),
+            Some("invalid_group")
+        );
+        let too_long = "ă".repeat(MAX_GROUP_NAME_CHARS + 1);
+        assert_eq!(
+            create_group(&store, &snap, "p-alpha", &too_long, &[], 1000)
+                .unwrap_err()
+                .code(),
+            Some("invalid_group")
+        );
+        assert_eq!(
+            create_group(&store, &snap, "p-alpha", "Bad\0Group", &[], 1000)
+                .unwrap_err()
+                .code(),
+            Some("invalid_group")
+        );
+        assert_eq!(
+            create_group(&store, &snap, "p-missing", "Backend", &[], 1000)
+                .unwrap_err()
+                .code(),
+            Some("project_not_found")
+        );
+        assert_eq!(
+            create_group(&store, &snap, "p-alpha", "hub sprint", &[], 1000)
+                .unwrap_err()
+                .code(),
+            Some("duplicate_group")
+        );
+        assert_eq!(
+            create_group(
+                &store,
+                &snap,
+                "p-alpha",
+                "Mismatch",
+                &["s-beta-1".to_string()],
+                1000
+            )
+            .unwrap_err()
+            .code(),
+            Some("session_project_mismatch")
+        );
+        assert_eq!(
+            create_group(
+                &store,
+                &snap,
+                "p-alpha",
+                "MissingSess",
+                &["s-nonexistent".to_string()],
+                1000
+            )
+            .unwrap_err()
+            .code(),
+            Some("session_not_found")
+        );
+
+        // Exactly 48 Unicode chars succeeds; ID format is grp_<12hex>.
+        let exact_48 = "ă".repeat(MAX_GROUP_NAME_CHARS);
+        let created_alpha = create_group(
+            &store,
+            &snap,
+            "p-alpha",
+            &format!("  {exact_48}  "),
+            &["s-alpha-child".to_string()],
+            1001,
+        )
+        .unwrap();
+        assert!(created_alpha.id.starts_with("grp_"));
+        assert_eq!(created_alpha.id.len(), 16);
+        assert!(
+            created_alpha.id[4..]
+                .chars()
+                .all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+        );
+        assert_eq!(created_alpha.name, exact_48);
+        assert_eq!(created_alpha.project_id, "p-alpha");
+
+        // Passing child session resolved to root s-alpha-1.
+        let snap_after_create =
+            load_workspace_snapshot_with_store(&paths, Some(&store), 1_796_816_200_000).unwrap();
+        assert_eq!(
+            snap_after_create
+                .sessions
+                .iter()
+                .find(|s| s.id == "s-alpha-1")
+                .unwrap()
+                .group_id,
+            created_alpha.id
+        );
+        assert!(
+            snap_after_create
+                .sessions
+                .iter()
+                .find(|s| s.id == "s-alpha-child")
+                .unwrap()
+                .group_id
+                .is_empty()
+        );
+
+        // Same name allowed in different project & on inferred:* project.
+        let created_beta =
+            create_group(&store, &snap_after_create, "p-beta", &exact_48, &[], 1002).unwrap();
+        assert_eq!(created_beta.project_id, "p-beta");
+        let created_inferred = create_group(
+            &store,
+            &snap_after_create,
+            "inferred:inferredproj",
+            "Hub Sprint",
+            &["s-inferred-1".to_string()],
+            1003,
+        )
+        .unwrap();
+        assert_eq!(created_inferred.project_id, "inferred:inferredproj");
+
+        // Duplicate name detected across sequential calls without reloading snapshot.
+        assert_eq!(
+            create_group(&store, &snap_after_create, "p-beta", &exact_48, &[], 1004)
+                .unwrap_err()
+                .code(),
+            Some("duplicate_group")
+        );
+
+        // set_group_sessions replaces members and rejects mismatch; set_session_group resolves child -> root.
+        let snap2 =
+            load_workspace_snapshot_with_store(&paths, Some(&store), 1_796_816_200_000).unwrap();
+        assert_eq!(
+            set_group_sessions(
+                &store,
+                &snap2,
+                &created_alpha.id,
+                &["s-beta-1".to_string()],
+                1005
+            )
+            .unwrap_err()
+            .code(),
+            Some("session_project_mismatch")
+        );
+        set_group_sessions(
+            &store,
+            &snap2,
+            &created_alpha.id,
+            &["s-alpha-2".to_string()],
+            1006,
+        )
+        .unwrap();
+        let snap3 =
+            load_workspace_snapshot_with_store(&paths, Some(&store), 1_796_816_200_000).unwrap();
+        assert!(
+            snap3
+                .sessions
+                .iter()
+                .find(|s| s.id == "s-alpha-1")
+                .unwrap()
+                .group_id
+                .is_empty()
+        );
+        assert_eq!(
+            snap3
+                .sessions
+                .iter()
+                .find(|s| s.id == "s-alpha-2")
+                .unwrap()
+                .group_id,
+            created_alpha.id
+        );
+
+        let updated_root =
+            set_session_group(&store, &snap3, "s-alpha-child", Some("grp_hub_1"), 1007).unwrap();
+        assert_eq!(updated_root, "s-alpha-1");
+        assert_eq!(
+            set_session_group(&store, &snap3, "s-beta-1", Some("grp_hub_1"), 1008)
+                .unwrap_err()
+                .code(),
+            Some("session_project_mismatch")
+        );
+
+        // Rename & delete a hub.db group via state.db override/tombstone.
+        let snap4 =
+            load_workspace_snapshot_with_store(&paths, Some(&store), 1_796_816_200_000).unwrap();
+        let renamed_hub = rename_group(&store, &snap4, "grp_hub_1", "Hub Renamed", 1009).unwrap();
+        assert_eq!(renamed_hub.id, "grp_hub_1");
+        assert_eq!(renamed_hub.name, "Hub Renamed");
+        assert_eq!(
+            rename_group(&store, &snap4, "grp_hub_1", &exact_48, 1010)
+                .unwrap_err()
+                .code(),
+            Some("duplicate_group")
+        );
+
+        let snap5 =
+            load_workspace_snapshot_with_store(&paths, Some(&store), 1_796_816_200_000).unwrap();
+        delete_group(&store, &snap5, "grp_hub_1", 1011).unwrap();
+        assert_eq!(
+            delete_group(&store, &snap5, "grp_hub_1", 1012)
+                .unwrap_err()
+                .code(),
+            Some("group_not_found")
+        );
+        assert!(
+            store
+                .get_kv("deleted_group", "grp_hub_1")
+                .unwrap()
+                .is_some()
+        );
+        let cleared_payload = store.get_kv("session_group", "s-alpha-1").unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&cleared_payload).unwrap(),
+            serde_json::json!({ "groupId": null })
+        );
+
+        // set_session_project writes session_group = null tombstone clearing hub.db group.
+        set_session_project(
+            &store,
+            &snap5,
+            "s-alpha-2",
+            Some("p-beta"),
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        let moved_group_payload = store.get_kv("session_group", "s-alpha-2").unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&moved_group_payload).unwrap(),
+            serde_json::json!({ "groupId": null })
+        );
+
+        let snap_final =
+            load_workspace_snapshot_with_store(&paths, Some(&store), 1_796_816_200_000).unwrap();
+        assert!(snap_final.groups.iter().all(|g| g.id != "grp_hub_1"));
+        assert!(
+            snap_final
+                .sessions
+                .iter()
+                .find(|s| s.id == "s-alpha-1")
+                .unwrap()
+                .group_id
+                .is_empty()
+        );
+        assert!(
+            snap_final
+                .sessions
+                .iter()
+                .find(|s| s.id == "s-alpha-2")
+                .unwrap()
+                .group_id
+                .is_empty()
+        );
+
+        // hub.db remained completely untouched on disk.
+        assert_eq!(std::fs::read(&paths.hub_db).unwrap(), hub_bytes_before);
+        assert_eq!(
+            std::fs::metadata(&paths.hub_db)
+                .unwrap()
+                .modified()
+                .unwrap(),
+            hub_mtime_before
+        );
+    }
+
+    #[test]
+    fn session_parent_enforces_one_level_invariant_clears_group_and_detaches_on_parent_delete() {
+        let env = TempEnv::new("parent-branch");
+        let paths = env.paths();
+        let store = env.open_store();
+        let dir_alpha = env.create_dir("repos/alpha");
+
+        {
+            let conn = create_hub_db(&paths.hub_db);
+            insert_kv(
+                &conn,
+                "project",
+                "p-alpha",
+                &format!(
+                    r#"{{"id":"p-alpha","name":"Alpha","path":"{}","nodeId":"n1","source":"local"}}"#,
+                    dir_alpha.display()
+                ),
+            );
+            insert_kv(
+                &conn,
+                "session_group_def",
+                "grp_1",
+                r#"{"id":"grp_1","projectId":"p-alpha","name":"Core"}"#,
+            );
+            for (id, title) in [
+                ("s-root", "Root"),
+                ("s-hub-child", "Hub Child"),
+                ("s-free", "Free"),
+                ("s-free-2", "Free 2"),
+            ] {
+                insert_kv(
+                    &conn,
+                    "session",
+                    id,
+                    &format!(
+                        r#"{{"id":"{id}","agentType":"opencode","workspacePath":"{}","projectName":"Alpha","title":"{title}","updatedAt":1796815800}}"#,
+                        dir_alpha.display()
+                    ),
+                );
+            }
+            insert_kv(
+                &conn,
+                "session_parent",
+                "s-hub-child",
+                r#"{"parentSessionId":"s-root"}"#,
+            );
+            insert_kv(&conn, "session_group", "s-free", r#"{"groupId":"grp_1"}"#);
+        }
+
+        let hub_bytes_before = std::fs::read(&paths.hub_db).unwrap();
+        let snap =
+            load_workspace_snapshot_with_store(&paths, Some(&store), 1_796_816_200_000).unwrap();
+
+        // Missing IDs -> session_not_found.
+        assert_eq!(
+            set_session_parent(&store, &snap, "", Some("s-root"), 1000)
+                .unwrap_err()
+                .code(),
+            Some("session_not_found")
+        );
+        assert_eq!(
+            set_session_parent(&store, &snap, "s-missing", Some("s-root"), 1000)
+                .unwrap_err()
+                .code(),
+            Some("session_not_found")
+        );
+        assert_eq!(
+            set_session_parent(&store, &snap, "s-free", Some("s-missing"), 1000)
+                .unwrap_err()
+                .code(),
+            Some("session_not_found")
+        );
+
+        // 1-level invariant rejections -> invalid_session_parent.
+        assert_eq!(
+            set_session_parent(&store, &snap, "s-free", Some("s-free"), 1000)
+                .unwrap_err()
+                .code(),
+            Some("invalid_session_parent")
+        );
+        // Target parent is already a child (s-hub-child -> s-root).
+        assert_eq!(
+            set_session_parent(&store, &snap, "s-free", Some("s-hub-child"), 1000)
+                .unwrap_err()
+                .code(),
+            Some("invalid_session_parent")
+        );
+        // Child already has children (s-root has s-hub-child).
+        assert_eq!(
+            set_session_parent(&store, &snap, "s-root", Some("s-free"), 1000)
+                .unwrap_err()
+                .code(),
+            Some("invalid_session_parent")
+        );
+
+        // Attach s-free under s-root -> sets session_parent = Some(s-root) and clears session_group = null.
+        set_session_parent(&store, &snap, "s-free", Some("s-root"), 1001).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &store.get_kv("session_parent", "s-free").unwrap().unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({ "parentSessionId": "s-root" })
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &store.get_kv("session_group", "s-free").unwrap().unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({ "groupId": null })
+        );
+
+        // Sequential attach onto newly attached s-free rejected without reloading snapshot.
+        assert_eq!(
+            set_session_parent(&store, &snap, "s-free-2", Some("s-free"), 1002)
+                .unwrap_err()
+                .code(),
+            Some("invalid_session_parent")
+        );
+
+        // Detach hub.db parent via None / "".
+        set_session_parent(&store, &snap, "s-hub-child", Some(""), 1003).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &store
+                    .get_kv("session_parent", "s-hub-child")
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({ "parentSessionId": null })
+        );
+
+        let snap_after_parent =
+            load_workspace_snapshot_with_store(&paths, Some(&store), 1_796_816_200_000).unwrap();
+        let s_free = snap_after_parent
+            .sessions
+            .iter()
+            .find(|s| s.id == "s-free")
+            .unwrap();
+        assert_eq!(s_free.parent_session_id, "s-root");
+        assert!(s_free.group_id.is_empty());
+        let s_hub_child = snap_after_parent
+            .sessions
+            .iter()
+            .find(|s| s.id == "s-hub-child")
+            .unwrap();
+        assert!(s_hub_child.parent_session_id.is_empty());
+
+        // Raw link helpers and save_session_branch_and_parent atomic write + lazy load.
+        link_new_session_group_raw(&store, "s-new-grp", "grp_1", 1004).unwrap();
+        link_new_session_parent_raw(&store, "s-new-sub", "s-root", 1005).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                &store.get_kv("session_group", "s-new-sub").unwrap().unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({ "groupId": null })
+        );
+
+        let origin = crate::models::SessionBranchOrigin {
+            source_session_id: "s-free".to_string(),
+            source_session_title: "Free".to_string(),
+            source_step_index: 2,
+            snapshot_count: 99,
+            created_at_ms: 0,
+        };
+        let raw_msgs = vec![
+            crate::models::ChatMessage {
+                id: "m1".to_string(),
+                session_id: "s-free".to_string(),
+                step_index: 1,
+                role: "user".to_string(),
+                content: "branch q".to_string(),
+                ..Default::default()
+            },
+            crate::models::ChatMessage {
+                id: "m2".to_string(),
+                session_id: "s-free".to_string(),
+                step_index: 2,
+                role: "assistant".to_string(),
+                content: "branch a".to_string(),
+                ..Default::default()
+            },
+        ];
+        save_session_branch_and_parent(
+            &store,
+            "s-branched",
+            "s-root",
+            origin,
+            &raw_msgs,
+            1_796_816_500_000,
+        )
+        .unwrap();
+
+        let loaded_snaps = load_state_branch_snapshots(&store, "s-branched")
+            .unwrap()
+            .expect("branch snapshots present");
+        assert_eq!(loaded_snaps.len(), 2);
+        assert_eq!(loaded_snaps[0].id, "s-branched:branch:0");
+        assert_eq!(loaded_snaps[0].step_index, -2);
+        assert!(loaded_snaps[0].is_branch_context);
+        assert_eq!(loaded_snaps[1].id, "s-branched:branch:1");
+        assert_eq!(loaded_snaps[1].step_index, -1);
+        assert!(loaded_snaps[1].is_branch_context);
+
+        let (overrides, warnings) = read_state_overrides(&store).unwrap();
+        assert!(warnings.is_empty());
+        let saved_origin = overrides
+            .session_branch_origins
+            .get("s-branched")
+            .expect("origin loaded");
+        assert_eq!(saved_origin.snapshot_count, 2);
+        assert_eq!(saved_origin.created_at_ms, 1_796_816_500_000);
+
+        // delete_session removes session_group, session_parent, session_branch; deleting parent detaches child.
+        delete_session(&store, "s-branched", false, 1006).unwrap();
+        assert_eq!(store.get_kv("session_group", "s-branched").unwrap(), None);
+        assert_eq!(store.get_kv("session_parent", "s-branched").unwrap(), None);
+        assert_eq!(store.get_kv("session_branch", "s-branched").unwrap(), None);
+        assert_eq!(
+            load_state_branch_snapshots(&store, "s-branched").unwrap(),
+            None
+        );
+
+        delete_session(&store, "s-root", false, 1007).unwrap();
+        let snap_after_parent_del =
+            load_workspace_snapshot_with_store(&paths, Some(&store), 1_796_816_200_000).unwrap();
+        let detached_free = snap_after_parent_del
+            .sessions
+            .iter()
+            .find(|s| s.id == "s-free")
+            .unwrap();
+        assert!(detached_free.parent_session_id.is_empty());
+
+        assert_eq!(std::fs::read(&paths.hub_db).unwrap(), hub_bytes_before);
     }
 }
