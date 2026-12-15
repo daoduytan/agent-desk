@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
 use agent_desk_core::AppInfo;
-use agent_desk_core::acp::{AcpConfig, AcpManager, AcpStarter, AcpTransport};
+use agent_desk_core::acp::{
+    AcpConfig, AcpManager, AcpStarter, AcpTransport, PendingPermissionInfo,
+};
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use agent_desk_core::keepawake::{KeepAwakeManager, SleepInhibitor};
 use agent_desk_core::models::CoreError;
@@ -6628,6 +6630,78 @@ async fn pre_tool_use_subagent_hook_inherits_parent_auto_approve_checks_deleted_
     let _ = read_ws_until(&mut ws, |v| v["type"] == "autoApproveChanged").await;
     let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
+    // Minor 2: Explicit `session_project` override in `state.db` must always be consulted and
+    // preferred over `workspacePaths` in the PreToolUse payload for Project auto-approve.
+    let proj_moved = temp.path().join("repos").join("ProjMoved");
+    std::fs::create_dir_all(&proj_moved).unwrap();
+    store
+        .set_kv(
+            "session_project",
+            "parent-acp",
+            &json!({
+                "workspacePath": proj_moved.display().to_string(),
+                "projectName": "ProjMoved"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            "/api/settings/auto-approve",
+            &[auth_header, json_ct],
+            Some(r#"{"scope":"project","target":"ProjMoved","enabled":true}"#),
+        )
+        .await
+        .status,
+        200
+    );
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "autoApproveChanged").await;
+    let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let moved_proj_aa = send_http(
+        addr,
+        "POST",
+        "/hook/PreToolUse",
+        &[json_ct],
+        Some(
+            &json!({
+                "conversationId": "sub-hook-1",
+                "hookEventName": "PreToolUse",
+                "workspacePaths": [proj_dir.display().to_string()],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": { "BypassSandbox": true, "CommandLine": "git status" }
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(moved_proj_aa.status, 200);
+    assert_eq!(moved_proj_aa.json()["decision"], "allow");
+    assert_eq!(
+        moved_proj_aa.json()["reason"],
+        "Auto-approved by Agent Desk"
+    );
+
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            "/api/settings/auto-approve",
+            &[auth_header, json_ct],
+            Some(r#"{"scope":"project","target":"ProjMoved","enabled":false}"#),
+        )
+        .await
+        .status,
+        200
+    );
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "autoApproveChanged").await;
+    let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    store.delete_kv("session_project", "parent-acp").unwrap();
+
     assert_eq!(
         send_http(
             addr,
@@ -7001,6 +7075,384 @@ async fn acp_subagent_permission_wired_by_start_inner_resyncs_on_decide() {
             && v["event"]["data"]["sessionId"] == "acp-parent-live"
     })
     .await;
+
+    drop(ws);
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() {
+    let _env_lock = LS_ENV_LOCK.lock().await;
+    let closed_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let _ls_guard = LsEnvGuard::set(&format!("127.0.0.1:{closed_port}"), "unused-csrf");
+
+    let temp = TempDir::new("sync-clear-acp-perms");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj_dir = temp.path().join("repos").join("ProjSyncClear");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let ws_uri = serde_json::to_string(&vec![format!("file://{}", proj_dir.display())]).unwrap();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let sql = format!(
+        "INSERT INTO conversation_summaries VALUES ('parent-race-1', 'Parent Race 1', '{ws_uri}', 'CASCADE_RUN_STATUS_IDLE', 'p1', '', 0, 1, 0, {now_ms});\n\
+         INSERT INTO conversation_summaries VALUES ('sub-race-1', 'Sub Race 1', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', 'parent-race-1', 1, 0, 0, {now_ms});\n\
+         INSERT INTO conversation_summaries VALUES ('parent-race-2', 'Parent Race 2', '{ws_uri}', 'CASCADE_RUN_STATUS_IDLE', 'p1', '', 0, 1, 0, {});\n\
+         INSERT INTO conversation_summaries VALUES ('sub-race-2', 'Sub Race 2', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', 'parent-race-2', 1, 0, 0, {});\n",
+        now_ms - 50,
+        now_ms - 50,
+    );
+    seed_antigravity_summaries_db(&paths.antigravity_summaries_db, &sql);
+
+    let store =
+        Arc::new(SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap());
+    let acp = make_fake_acp("s-race", "noop");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let live = Arc::new(RwLock::new(ServerLiveState::default()));
+    {
+        let mut guard = live.write().unwrap();
+        guard.pending_permissions.insert(
+            "acp-perm-1".to_string(),
+            PendingPermissionInfo {
+                id: "acp-perm-1".to_string(),
+                session_id: "sub-race-1".to_string(),
+                tool_name: "run_command".to_string(),
+                summary: "cargo check".to_string(),
+                args_json: r#"{"command":"cargo check"}"#.to_string(),
+                created_at_ms: now_ms,
+                questions: Vec::new(),
+                parent_session_id: Some("parent-race-1".to_string()),
+                subagent_name: Some("Sub Race 1".to_string()),
+            },
+        );
+        guard.pending_permissions.insert(
+            "acp-perm-2".to_string(),
+            PendingPermissionInfo {
+                id: "acp-perm-2".to_string(),
+                session_id: "sub-race-2".to_string(),
+                tool_name: "run_command".to_string(),
+                summary: "cargo test".to_string(),
+                args_json: r#"{"command":"cargo test"}"#.to_string(),
+                created_at_ms: now_ms,
+                questions: Vec::new(),
+                parent_session_id: Some("parent-race-2".to_string()),
+                subagent_name: Some("Sub Race 2".to_string()),
+            },
+        );
+    }
+
+    let (ws_tx, _) = broadcast::channel::<WsServerMessage>(16);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("sync-clear-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let state = Arc::new(AppServerState {
+        config: cfg,
+        paths,
+        acp: Arc::clone(&acp),
+        app_info: AppInfo::default(),
+        live: Arc::clone(&live),
+        ws_tx,
+        shutdown_rx,
+        keep_awake,
+        settings_store: Some(Arc::clone(&store)),
+        access_urls: Arc::new(RwLock::new(Vec::new())),
+        ui_event_tx: Arc::new(Mutex::new(Vec::new())),
+        push: None,
+        push_tx: None,
+        hook_bridge: Arc::new(HookBridge::new(true)),
+        auto_approve: make_default_auto_approve(),
+        queued_sessions: Arc::new(RwLock::new(HashSet::new())),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = build_router(state);
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let auth_header = ("Authorization", "Bearer sync-clear-pin");
+
+    // Before stopping, both parents surface `waiting_permission` and reject DELETE with 409.
+    let initial_state = send_http(addr, "GET", "/api/state", &[auth_header], None)
+        .await
+        .json();
+    let parent1_before = initial_state["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "parent-race-1")
+        .unwrap();
+    assert_eq!(parent1_before["status"], "waiting_permission");
+    assert_eq!(parent1_before["waitingSubagents"], true);
+
+    let del1_before = send_http(
+        addr,
+        "DELETE",
+        "/api/sessions/parent-race-1",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(del1_before.status, 409);
+    assert_eq!(del1_before.json()["code"], "session_active");
+
+    let del2_before = send_http(
+        addr,
+        "DELETE",
+        "/api/sessions/parent-race-2",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(del2_before.status, 409);
+    assert_eq!(del2_before.json()["code"], "session_active");
+
+    // Stop sub-race-1 directly (without any PermissionResolved event arriving):
+    // live.pending_permissions must clear synchronously so GET /api/state -> idle and DELETE -> 200.
+    let stop_sub = send_http(
+        addr,
+        "POST",
+        "/api/sessions/parent-race-1/subagents/sub-race-1/stop",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(stop_sub.status, 200, "body={}", stop_sub.body);
+    assert_eq!(stop_sub.json()["lsCancelled"], false);
+
+    let state_after_sub = send_http(addr, "GET", "/api/state", &[auth_header], None)
+        .await
+        .json();
+    let parent1_after = state_after_sub["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "parent-race-1")
+        .unwrap();
+    assert_eq!(parent1_after["status"], "idle");
+    assert_ne!(parent1_after["waitingSubagents"], true);
+    assert_eq!(parent1_after["subagents"][0]["status"], "idle");
+    assert_ne!(parent1_after["subagents"][0]["hasPendingPermission"], true);
+
+    let sub_msgs = send_http(
+        addr,
+        "GET",
+        "/api/sessions/parent-race-1/subagents/sub-race-1/messages",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(sub_msgs.status, 200, "body={}", sub_msgs.body);
+    let sub_msgs_json = sub_msgs.json();
+    assert_eq!(sub_msgs_json["subagent"]["status"], "idle");
+    assert_ne!(sub_msgs_json["subagent"]["hasPendingPermission"], true);
+    assert_eq!(sub_msgs_json["parentSession"]["status"], "idle");
+    assert_ne!(sub_msgs_json["parentSession"]["waitingSubagents"], true);
+
+    let del1_after = send_http(
+        addr,
+        "DELETE",
+        "/api/sessions/parent-race-1",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(del1_after.status, 200, "body={}", del1_after.body);
+
+    // Stop parent-race-2 directly: child ACP pending permission clears synchronously too.
+    let stop_parent = send_http(
+        addr,
+        "POST",
+        "/api/sessions/parent-race-2/stop",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(stop_parent.status, 200, "body={}", stop_parent.body);
+
+    let state_after_parent = send_http(addr, "GET", "/api/state", &[auth_header], None)
+        .await
+        .json();
+    let parent2_after = state_after_parent["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "parent-race-2")
+        .unwrap();
+    assert_eq!(parent2_after["status"], "idle");
+    assert_ne!(parent2_after["waitingSubagents"], true);
+    assert_eq!(parent2_after["subagents"][0]["status"], "idle");
+    assert_ne!(parent2_after["subagents"][0]["hasPendingPermission"], true);
+
+    let del2_after = send_http(
+        addr,
+        "DELETE",
+        "/api/sessions/parent-race-2",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(del2_after.status, 200, "body={}", del2_after.body);
+    assert!(live.read().unwrap().pending_permissions.is_empty());
+
+    server_task.abort();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn sweep_auto_approve_acp_subagent_permission_emits_resync() {
+    let _env_lock = LS_ENV_LOCK.lock().await;
+    let closed_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let _ls_guard = LsEnvGuard::set(&format!("127.0.0.1:{closed_port}"), "unused-csrf");
+
+    let temp = TempDir::new("sweep-acp-subagent-resync");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj_dir = temp.path().join("repos").join("ProjAcpSubSweep");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let ws_uri = serde_json::to_string(&vec![format!("file://{}", proj_dir.display())]).unwrap();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let sql = format!(
+        "INSERT INTO conversation_summaries VALUES ('acp-parent-live', 'ACP Parent', '{ws_uri}', 'CASCADE_RUN_STATUS_IDLE', 'p1', '', 0, 1, 0, {now_ms});\n\
+         INSERT INTO conversation_summaries VALUES ('acp-sub-live', 'ACP Worker', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', 'acp-parent-live', 1, 0, 0, {now_ms});\n",
+    );
+    seed_antigravity_summaries_db(&paths.antigravity_summaries_db, &sql);
+
+    let acp_cfg = AcpConfig {
+        binary_path: Some(PathBuf::from("fake-agy")),
+        app_data_dir: "antigravity".to_string(),
+        disable_sandbox: true,
+        starter: Arc::new(SubagentAcpPermissionStarter),
+    };
+    let (acp, _rx) = AcpManager::new(acp_cfg);
+    let acp = Arc::new(acp);
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("acp-sweep-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        None,
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer acp-sweep-pin");
+    let json_ct = ("Content-Type", "application/json");
+    let ui_rx = handle.subscribe_ui_events();
+
+    let mut ws = RawWsClient::connect(addr, "/ws?token=acp-sweep-pin")
+        .await
+        .expect("ws connect");
+    let _hello = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .unwrap();
+
+    let start_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": proj_dir.display().to_string(),
+                "prompt": "Trigger ACP subagent permission sweep"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(start_resp.status, 202);
+
+    let perm_ws = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent" && v["event"]["kind"] == "permissionRequested"
+    })
+    .await;
+    let perm_id = perm_ws["event"]["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(perm_ws["event"]["data"]["sessionId"], "acp-sub-live");
+    assert_eq!(
+        perm_ws["event"]["data"]["parentSessionId"],
+        "acp-parent-live"
+    );
+
+    // Enabling session auto-approve on parent sweeps the ACP subagent permission and must emit
+    // WsServerMessage::Resync + ServerUiEvent::WorkspaceMetadataChanged alongside AutoApproveChanged.
+    let aa_resp = send_http(
+        addr,
+        "POST",
+        "/api/settings/auto-approve",
+        &[auth_header, json_ct],
+        Some(r#"{"scope":"session","target":"acp-parent-live","enabled":true}"#),
+    )
+    .await;
+    assert_eq!(aa_resp.status, 200);
+
+    let mut saw_resync = false;
+    let mut saw_aa_ws = false;
+    let mut saw_perm_resolved = false;
+    let mut saw_turn_completed = false;
+    let _ = read_ws_until(&mut ws, |v| {
+        if v["type"] == "resync" {
+            saw_resync = true;
+        } else if v["type"] == "autoApproveChanged" {
+            saw_aa_ws = true;
+        } else if v["type"] == "acpEvent"
+            && v["event"]["kind"] == "permissionResolved"
+            && v["event"]["data"]["permId"] == perm_id
+        {
+            saw_perm_resolved = true;
+        } else if v["type"] == "acpEvent"
+            && v["event"]["kind"] == "turnCompleted"
+            && v["event"]["data"]["sessionId"] == "acp-parent-live"
+        {
+            saw_turn_completed = true;
+        }
+        saw_resync && saw_aa_ws && saw_perm_resolved && saw_turn_completed
+    })
+    .await;
+
+    let mut saw_meta_ui = false;
+    let mut saw_aa_ui = false;
+    while !(saw_meta_ui && saw_aa_ui) {
+        match ui_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("expected WorkspaceMetadataChanged + AutoApproveChanged UI events")
+        {
+            ServerUiEvent::WorkspaceMetadataChanged => saw_meta_ui = true,
+            ServerUiEvent::AutoApproveChanged(_) => saw_aa_ui = true,
+            _ => {}
+        }
+    }
 
     drop(ws);
     handle.shutdown();

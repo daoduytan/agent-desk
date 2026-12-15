@@ -562,22 +562,63 @@ pub(crate) fn sweep_pending_permissions_for_auto_approve(
     cfg: &AutoApproveConfig,
     session_projects: &HashMap<String, String>,
 ) -> usize {
+    let pre_subagent_acp_perm_ids: HashSet<String> = {
+        let live_guard = read_unpoisoned(live);
+        live_guard
+            .pending_permissions
+            .iter()
+            .filter(|(id, perm)| {
+                !id.starts_with(crate::hook_bridge::HOOK_PERM_ID_PREFIX)
+                    && perm.parent_session_id.is_some()
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    let acp_rx = (!pre_subagent_acp_perm_ids.is_empty()).then(|| acp.subscribe());
     let acp_count = acp.sweep_auto_approve_pending(cfg, session_projects);
+
+    let mut resolved_acp_ids = Vec::new();
+    if let Some(rx) = acp_rx {
+        while let Ok(event) = rx.try_recv() {
+            if let AcpEvent::PermissionResolved { perm_id, .. } = event {
+                resolved_acp_ids.push(perm_id);
+            }
+        }
+    }
+
+    let mut swept_subagent = false;
     let hook_count = {
         let mut live_guard = write_unpoisoned(live);
+        for perm_id in resolved_acp_ids {
+            let removed = live_guard.pending_permissions.remove(&perm_id);
+            if pre_subagent_acp_perm_ids.contains(&perm_id)
+                || removed
+                    .as_ref()
+                    .is_some_and(|info| info.parent_session_id.is_some())
+            {
+                swept_subagent = true;
+            }
+        }
         let resolved_hooks = hook_bridge.sweep_auto_approve_pending(cfg, session_projects);
         let count = resolved_hooks.len();
         for info in resolved_hooks {
-            resolve_hook_permission_in_live(
+            if info.parent_session_id.is_some() {
+                swept_subagent = true;
+            }
+            resolve_hook_permission_in_live_inner(
                 &mut live_guard,
                 ws_tx,
                 ui_event_tx,
                 &info.id,
                 info.session_id,
+                false,
             );
         }
         count
     };
+    if swept_subagent {
+        emit_metadata_resync_parts(ws_tx, ui_event_tx);
+    }
     acp_count.saturating_add(hook_count)
 }
 
@@ -1954,7 +1995,7 @@ async fn get_subagent_messages(
     let limit = parse_limit_param(raw_query.limit.as_deref())?;
     let before_step = parse_before_step_param(raw_query.before_step.as_deref())?;
 
-    let (mut parent_session, base_status, has_waiting_hint) =
+    let (parent_session, base_status, has_waiting_hint) =
         resolve_session_with_meta(&state, &session_id).await?;
     let sub_id = subagent_id.trim().to_string();
     if subagent_transcript_path(&state.paths, &sub_id).is_none() || sub_id.contains('\0') {
@@ -1984,21 +2025,12 @@ async fn get_subagent_messages(
     };
 
     let sync_now_ms = now_epoch_ms();
-    let (synced_parent, synced_sub) = {
+    let synced_sub = {
         let live = read_unpoisoned(&state.live);
         let pending_refs: Vec<&PendingPermissionInfo> = live.pending_permissions.values().collect();
-        apply_live_subagent_overlay(
-            &mut parent_session,
-            base_status,
-            has_waiting_hint,
-            &pending_refs,
-            &live.stopped_subagents,
-            sync_now_ms,
-        );
-        parent_session.status = live.effective_status(&parent_session);
-
         // Apply live overlay on a single-item holder so fallback-lineage subagents outside the
-        // top-10 idle cap still reflect pending permissions and active stop guards.
+        // top-10 idle cap still reflect pending permissions and active stop guards without
+        // re-applying the overlay onto `parent_session`.
         let mut sub_holder = Session {
             id: parent_session.id.clone(),
             subagents: vec![sub_info.clone()],
@@ -2012,19 +2044,18 @@ async fn get_subagent_messages(
             &live.stopped_subagents,
             sync_now_ms,
         );
-        let synced_sub = sub_holder
+        sub_holder
             .subagents
             .into_iter()
             .find(|s| s.id == sub_info.id)
-            .unwrap_or(sub_info);
-        (parent_session, synced_sub)
+            .unwrap_or(sub_info)
     };
 
     let (messages, has_more, next_before_step) =
         paginate_messages_tail(raw_messages, limit, before_step);
 
     Ok(Json(SubagentMessagesResponse {
-        parent_session: synced_parent,
+        parent_session,
         subagent: synced_sub,
         messages,
         has_more,
@@ -2110,19 +2141,22 @@ async fn stop_session_coordinated(
     state: &Arc<AppServerState>,
     session_id: &str,
 ) -> Result<(), ApiError> {
+    let sid = session_id.trim().to_string();
+    let pre_acp_child_sub_ids = snapshot_live_child_subagent_ids(&state.live, &sid);
+
     state
         .acp
         .cancel_session(session_id)
         .map_err(map_acp_error)?;
 
-    let sid = session_id.trim().to_string();
-    let (had_denied_hooks, denied_child_sub_ids) = deny_session_hooks_and_collect_children(
+    let (had_denied_hooks, mut denied_child_sub_ids) = deny_session_hooks_and_collect_children(
         &state.live,
         &state.hook_bridge,
         &state.ws_tx,
         &state.ui_event_tx,
         &sid,
     );
+    denied_child_sub_ids.extend(pre_acp_child_sub_ids);
 
     let parent_opt = load_merged_snapshot(state)
         .await
@@ -2395,7 +2429,6 @@ async fn handle_pre_tool_use_hook(
     let paths = state.paths.clone();
     let settings_store = state.settings_store.clone();
     let raw_sid_for_lookup = raw_sid.clone();
-    let need_store_project = path_project_name.is_none();
     let (subagent_parent, is_deleted, override_project_name) =
         tokio::task::spawn_blocking(move || {
             let resolved = resolve_subagent_parent_with_name(&paths, &raw_sid_for_lookup)
@@ -2410,7 +2443,7 @@ async fn handle_pre_tool_use_hook(
                     || (effective_sid != raw_sid_for_lookup
                         && is_session_deleted_in_store(store, effective_sid))
             });
-            let store_proj = if !deleted && need_store_project {
+            let store_proj = if !deleted {
                 settings_store
                     .as_deref()
                     .and_then(|store| read_session_project_name_in_store(store, effective_sid))
@@ -2439,7 +2472,7 @@ async fn handle_pre_tool_use_hook(
         let is_acp_parent = parent_session_id
             .as_deref()
             .is_some_and(|pid| live.streaming_turns.contains_key(pid));
-        let synth_proj = if path_project_name.is_none() && override_project_name.is_none() {
+        let synth_proj = if override_project_name.is_none() && path_project_name.is_none() {
             live.synthetic_sessions
                 .get(effective_sid)
                 .map(|s| s.project_name.trim().to_string())
@@ -2449,8 +2482,8 @@ async fn handle_pre_tool_use_hook(
         };
         (is_acp_direct, is_acp_parent, synth_proj)
     };
-    let mut project_name = path_project_name
-        .or(override_project_name)
+    let mut project_name = override_project_name
+        .or(path_project_name)
         .or(synth_project_name);
     if project_name.is_none() && !auto_cfg.projects.is_empty() {
         let paths = state.paths.clone();
@@ -2890,6 +2923,28 @@ pub(crate) fn verify_subagent_ownership_blocking(
     Ok(lineage.root_parent_id == parent_session.id)
 }
 
+pub(crate) fn snapshot_live_child_subagent_ids(
+    live: &RwLock<ServerLiveState>,
+    parent_sid: &str,
+) -> Vec<String> {
+    let sid = parent_sid.trim();
+    if sid.is_empty() {
+        return Vec::new();
+    }
+    let live_guard = read_unpoisoned(live);
+    let mut child_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for perm in live_guard.pending_permissions.values() {
+        if perm.parent_session_id.as_deref().map(str::trim) == Some(sid)
+            && perm.session_id != sid
+            && seen.insert(perm.session_id.clone())
+        {
+            child_ids.push(perm.session_id.clone());
+        }
+    }
+    child_ids
+}
+
 pub(crate) fn record_stop_and_deny_subagent_hooks(
     live: &RwLock<ServerLiveState>,
     hook_bridge: &HookBridge,
@@ -2911,6 +2966,11 @@ pub(crate) fn record_stop_and_deny_subagent_hooks(
             false,
         );
     }
+    // Synchronously clear any remaining (e.g. ACP) live permissions for this subagent so
+    // immediate /api/state or DELETE checks never race ahead of `agent-desk-acp-bridge`.
+    live_guard
+        .pending_permissions
+        .retain(|_, perm| !perm.belongs_to_session(sub_id));
 }
 
 pub(crate) fn cancel_subagent_ls_if_eligible(
@@ -2936,7 +2996,7 @@ pub(crate) fn deny_session_hooks_and_collect_children(
 ) -> (bool, Vec<String>) {
     let mut live_guard = write_unpoisoned(live);
     let denied = hook_bridge.deny_all_for_session(parent_sid, "Stopped by user");
-    let had_denied = !denied.is_empty();
+    let mut had_cleared = !denied.is_empty();
     let mut child_sub_ids = Vec::new();
     for info in denied {
         if info.parent_session_id.as_deref().map(str::trim) == Some(parent_sid)
@@ -2953,7 +3013,20 @@ pub(crate) fn deny_session_hooks_and_collect_children(
             false,
         );
     }
-    (had_denied, child_sub_ids)
+    live_guard.pending_permissions.retain(|_, perm| {
+        if perm.belongs_to_session(parent_sid) {
+            had_cleared = true;
+            if perm.parent_session_id.as_deref().map(str::trim) == Some(parent_sid)
+                && perm.session_id != parent_sid
+            {
+                child_sub_ids.push(perm.session_id.clone());
+            }
+            false
+        } else {
+            true
+        }
+    });
+    (had_cleared, child_sub_ids)
 }
 
 pub(crate) fn collect_active_subagents_for_parent_stop(
