@@ -4143,3 +4143,1307 @@ async fn metadata_routes_require_auth_and_return_503_without_store() {
     handle.shutdown();
     acp.shutdown();
 }
+
+type RecordedPrompts = Arc<Mutex<Vec<(String, String)>>>;
+
+struct RecordingAcpStarter {
+    session_prefix: String,
+    reply_text: String,
+    recorded_prompts: RecordedPrompts,
+}
+
+impl RecordingAcpStarter {
+    fn new(session_prefix: &str, reply_text: &str) -> (Self, RecordedPrompts) {
+        let recorded_prompts = Arc::new(Mutex::new(Vec::new()));
+        let starter = Self {
+            session_prefix: session_prefix.to_string(),
+            reply_text: reply_text.to_string(),
+            recorded_prompts: Arc::clone(&recorded_prompts),
+        };
+        (starter, recorded_prompts)
+    }
+}
+
+impl AcpStarter for RecordingAcpStarter {
+    fn start(&self, _binary: &str, _args: &[String]) -> Result<AcpTransport, CoreError> {
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+        let session_prefix = self.session_prefix.clone();
+        let reply_text = self.reply_text.clone();
+        let recorded_prompts = Arc::clone(&self.recorded_prompts);
+        let out_tx_shutdown = out_tx.clone();
+        let shutdown_guard: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> =
+            Arc::new(Mutex::new(Some(out_tx_shutdown)));
+        let shutdown_guard_for_cb = Arc::clone(&shutdown_guard);
+        let next_session_seq = AtomicUsize::new(0);
+
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(PipeReader::new(in_rx));
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = msg.get("id").cloned();
+
+                match method {
+                    "initialize" => {
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "protocolVersion": 1 }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    "session/new" => {
+                        if let Some(id) = id {
+                            let seq = next_session_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                            let issued_sid = format!("{session_prefix}-{seq}");
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "sessionId": issued_sid,
+                                    "models": {
+                                        "availableModels": [
+                                            { "modelId": "claude-sonnet", "name": "Claude Sonnet" }
+                                        ],
+                                        "currentModelId": "claude-sonnet"
+                                    }
+                                }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    "session/prompt" => {
+                        let sid = msg
+                            .pointer("/params/sessionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let prompt_text = msg
+                            .pointer("/params/prompt")
+                            .and_then(Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|item| item.get("text").and_then(Value::as_str))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .unwrap_or_default();
+                        recorded_prompts
+                            .lock()
+                            .unwrap()
+                            .push((sid.clone(), prompt_text));
+
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": reply_text }
+                                }
+                            }
+                        });
+                        let _ = out_tx.send(format!("{notif}\n").into_bytes());
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    _ => {
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {}
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                }
+            }
+            if let Ok(mut guard) = shutdown_guard.lock() {
+                guard.take();
+            }
+        });
+
+        Ok(AcpTransport {
+            stdin: Box::new(PipeWriter { tx: in_tx }),
+            stdout: Box::new(PipeReader::new(out_rx)),
+            stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            shutdown: Box::new(move || {
+                if let Ok(mut guard) = shutdown_guard_for_cb.lock() {
+                    guard.take();
+                }
+            }),
+        })
+    }
+}
+
+fn make_recording_acp(
+    session_prefix: &str,
+    reply_text: &str,
+) -> (Arc<AcpManager>, RecordedPrompts) {
+    let (starter, recorded_prompts) = RecordingAcpStarter::new(session_prefix, reply_text);
+    let cfg = AcpConfig {
+        binary_path: Some(PathBuf::from("fake-agy")),
+        app_data_dir: "antigravity".to_string(),
+        disable_sandbox: true,
+        starter: Arc::new(starter),
+    };
+    let (mgr, _rx) = AcpManager::new(cfg);
+    (Arc::new(mgr), recorded_prompts)
+}
+
+#[tokio::test]
+async fn groups_and_parent_routes_enforce_auth_503_validation_and_emit_resync() {
+    // 1. Verify all 7 new routes return 401 without PIN and 503 when settings_store is None.
+    let temp_503 = TempDir::new("groups-auth-503");
+    let paths_503 = WorkspacePaths::from_home(temp_503.path());
+    let acp_503 = make_fake_acp("s-503-grp", "noop");
+    let (keep_awake_503, _) = make_fake_keep_awake();
+    let cfg_503 = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("grp-pin-503".to_string()),
+        home_dir: Some(temp_503.path().to_path_buf()),
+        ..Default::default()
+    };
+    let handle_503 = start_embedded_server_on_ephemeral_port(
+        cfg_503,
+        paths_503,
+        Arc::clone(&acp_503),
+        AppInfo::default(),
+        keep_awake_503,
+        None,
+        make_default_auto_approve(),
+    )
+    .expect("503 test server should start");
+    let addr_503 = handle_503.local_addr();
+    let auth_503 = ("Authorization", "Bearer grp-pin-503");
+    let json_ct = ("Content-Type", "application/json");
+
+    let cases: [(&str, &str, Option<&str>); 7] = [
+        ("GET", "/api/groups", None),
+        (
+            "POST",
+            "/api/groups",
+            Some(r#"{"projectId":"p-a","name":"Sprint"}"#),
+        ),
+        ("PUT", "/api/groups/grp_1", Some(r#"{"name":"Renamed"}"#)),
+        ("DELETE", "/api/groups/grp_1", None),
+        (
+            "PUT",
+            "/api/groups/grp_1/sessions",
+            Some(r#"{"sessionIds":["s-1"]}"#),
+        ),
+        (
+            "PUT",
+            "/api/sessions/s-1/group",
+            Some(r#"{"groupId":"grp_1"}"#),
+        ),
+        (
+            "PUT",
+            "/api/sessions/s-1/parent",
+            Some(r#"{"parentSessionId":"s-2"}"#),
+        ),
+    ];
+
+    for (method, path, body) in cases {
+        let headers_no_auth: Vec<(&str, &str)> = if body.is_some() {
+            vec![json_ct]
+        } else {
+            vec![]
+        };
+        let unauth = send_http(addr_503, method, path, &headers_no_auth, body).await;
+        assert_eq!(
+            unauth.status, 401,
+            "expected 401 without PIN for {method} {path}"
+        );
+
+        let headers_auth: Vec<(&str, &str)> = if body.is_some() {
+            vec![auth_503, json_ct]
+        } else {
+            vec![auth_503]
+        };
+        let no_store = send_http(addr_503, method, path, &headers_auth, body).await;
+        assert_eq!(
+            no_store.status, 503,
+            "expected 503 without settings_store for {method} {path}"
+        );
+    }
+
+    for payload in [
+        r#"{"branchFromSessionId":"s-1","branchFromStepIndex":1,"prompt":"Branch"}"#,
+        r#"{"workspacePath":"/tmp","parentSessionId":"s-1","prompt":"Child"}"#,
+        r#"{"workspacePath":"/tmp","groupId":"grp_1","prompt":"Grouped"}"#,
+    ] {
+        let no_store = send_http(
+            addr_503,
+            "POST",
+            "/api/sessions",
+            &[auth_503, json_ct],
+            Some(payload),
+        )
+        .await;
+        assert_eq!(
+            no_store.status, 503,
+            "expected 503 without settings_store for POST /api/sessions {payload}"
+        );
+    }
+
+    handle_503.shutdown();
+    acp_503.shutdown();
+
+    // 2. Full CRUD, 1-level hierarchy validation, synthetic session support, Resync + UI event, and read-only hub.db.
+    let temp = TempDir::new("groups-parent-crud");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj_a = temp.path().join("repos").join("ProjA");
+    let proj_b = temp.path().join("repos").join("ProjB");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+
+    {
+        let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
+        hub_store
+            .set_kv(
+                "project",
+                "p-a",
+                &json!({
+                    "id": "p-a",
+                    "name": "ProjA",
+                    "path": proj_a.display().to_string(),
+                    "nodeId": "n1",
+                    "source": "local"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        hub_store
+            .set_kv(
+                "project",
+                "p-b",
+                &json!({
+                    "id": "p-b",
+                    "name": "ProjB",
+                    "path": proj_b.display().to_string(),
+                    "nodeId": "n1",
+                    "source": "local"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        hub_store
+            .set_kv(
+                "session_group_def",
+                "grp-hub",
+                &json!({
+                    "id": "grp-hub",
+                    "projectId": "p-a",
+                    "name": "Hub Group"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        for (sid, pname, ws, title, ts) in [
+            (
+                "s-root-a",
+                "ProjA",
+                proj_a.display().to_string(),
+                "Root A",
+                1_796_815_800i64,
+            ),
+            (
+                "s-hub-child",
+                "ProjA",
+                proj_a.display().to_string(),
+                "Hub Child A",
+                1_796_815_810i64,
+            ),
+            (
+                "s-other-a",
+                "ProjA",
+                proj_a.display().to_string(),
+                "Other A",
+                1_796_815_820i64,
+            ),
+            (
+                "s-b",
+                "ProjB",
+                proj_b.display().to_string(),
+                "Session B",
+                1_796_815_830i64,
+            ),
+        ] {
+            hub_store
+                .set_kv(
+                    "session",
+                    sid,
+                    &json!({
+                        "id": sid,
+                        "agentType": "opencode",
+                        "workspacePath": ws,
+                        "projectName": pname,
+                        "title": title,
+                        "updatedAt": ts
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+        }
+        hub_store
+            .set_kv(
+                "session_parent",
+                "s-hub-child",
+                r#"{"parentSessionId":"s-root-a"}"#,
+            )
+            .unwrap();
+        hub_store
+            .set_kv("session_group", "s-other-a", r#"{"groupId":"grp-hub"}"#)
+            .unwrap();
+    }
+
+    let hub_bytes_before = std::fs::read(&paths.hub_db).unwrap();
+    let hub_mtime_before = std::fs::metadata(&paths.hub_db)
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+    let (acp, _) = make_recording_acp("s-synth-grp", "ok");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("grp-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths.clone(),
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer grp-pin");
+    let ui_rx = handle.subscribe_ui_events();
+
+    let mut ws = RawWsClient::connect(addr, "/ws?token=grp-pin")
+        .await
+        .expect("ws handshake should succeed");
+    let _hello = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for hello");
+
+    // Create a synthetic session in ProjA so we verify group/parent APIs also work seamlessly with synthetic sessions.
+    let create_synth = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": proj_a.display().to_string(),
+                "prompt": "Synthetic A"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(create_synth.status, 202);
+    let _ = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent"
+            && v["event"]["kind"] == "turnCompleted"
+            && v["event"]["data"]["sessionId"] == "s-synth-grp-1"
+    })
+    .await;
+
+    // GET /api/groups & GET /api/state expose hub.db groups.
+    let initial_groups = send_http(addr, "GET", "/api/groups", &[auth_header], None).await;
+    assert_eq!(initial_groups.status, 200);
+    assert_eq!(
+        initial_groups.json()["groups"],
+        json!([{ "id": "grp-hub", "projectId": "p-a", "name": "Hub Group" }])
+    );
+
+    let initial_state = send_http(addr, "GET", "/api/state", &[auth_header], None).await;
+    assert_eq!(initial_state.status, 200);
+    assert_eq!(
+        initial_state.json()["groups"],
+        initial_groups.json()["groups"]
+    );
+
+    // POST /api/groups creates a group, resolves child `s-hub-child` -> root `s-root-a`, assigns synthetic session, and emits Resync + UI event.
+    let create_grp = send_http(
+        addr,
+        "POST",
+        "/api/groups",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "projectId": "p-a",
+                "name": "  Sprint 1  ",
+                "sessionIds": ["s-hub-child", "s-synth-grp-1"]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(create_grp.status, 201);
+    let grp_json = create_grp.json();
+    let gid = grp_json["id"].as_str().unwrap().to_string();
+    assert!(gid.starts_with("grp_"));
+    assert_eq!(grp_json["projectId"], "p-a");
+    assert_eq!(grp_json["name"], "Sprint 1");
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    let after_create_state = send_http(addr, "GET", "/api/state", &[auth_header], None)
+        .await
+        .json();
+    let sessions_arr = after_create_state["sessions"].as_array().unwrap();
+    let find_sess = |sid: &str| {
+        sessions_arr
+            .iter()
+            .find(|s| s["id"] == sid)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(find_sess("s-root-a")["groupId"], gid);
+    assert_eq!(find_sess("s-hub-child")["groupId"], "");
+    assert_eq!(find_sess("s-synth-grp-1")["groupId"], gid);
+
+    // Validation errors on POST /api/groups.
+    let dup_grp = send_http(
+        addr,
+        "POST",
+        "/api/groups",
+        &[auth_header, json_ct],
+        Some(r#"{"projectId":"p-a","name":"sprint 1"}"#),
+    )
+    .await;
+    assert_eq!(dup_grp.status, 409);
+    assert_eq!(dup_grp.json()["code"], "duplicate_group");
+
+    let mismatch_grp = send_http(
+        addr,
+        "POST",
+        "/api/groups",
+        &[auth_header, json_ct],
+        Some(r#"{"projectId":"p-a","name":"Wrong Proj","sessionIds":["s-b"]}"#),
+    )
+    .await;
+    assert_eq!(mismatch_grp.status, 400);
+    assert_eq!(mismatch_grp.json()["code"], "session_project_mismatch");
+
+    let too_long_name = "x".repeat(49);
+    let bad_name_grp = send_http(
+        addr,
+        "POST",
+        "/api/groups",
+        &[auth_header, json_ct],
+        Some(&json!({ "projectId": "p-a", "name": too_long_name }).to_string()),
+    )
+    .await;
+    assert_eq!(bad_name_grp.status, 400);
+    assert_eq!(bad_name_grp.json()["code"], "invalid_group");
+
+    // PUT /api/groups/{id} renames even hub.db group and emits Resync + UI event.
+    let rename_hub_grp = send_http(
+        addr,
+        "PUT",
+        "/api/groups/grp-hub",
+        &[auth_header, json_ct],
+        Some(r#"{"name":"Renamed Hub Group"}"#),
+    )
+    .await;
+    assert_eq!(rename_hub_grp.status, 200);
+    assert_eq!(rename_hub_grp.json()["name"], "Renamed Hub Group");
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    // PUT /api/groups/{id}/sessions replaces membership and blocks project mismatch.
+    let bad_members = send_http(
+        addr,
+        "PUT",
+        &format!("/api/groups/{gid}/sessions"),
+        &[auth_header, json_ct],
+        Some(r#"{"sessionIds":["s-b"]}"#),
+    )
+    .await;
+    assert_eq!(bad_members.status, 400);
+    assert_eq!(bad_members.json()["code"], "session_project_mismatch");
+
+    let set_members = send_http(
+        addr,
+        "PUT",
+        &format!("/api/groups/{gid}/sessions"),
+        &[auth_header, json_ct],
+        Some(r#"{"sessionIds":["s-root-a"]}"#),
+    )
+    .await;
+    assert_eq!(set_members.status, 200);
+    assert_eq!(set_members.json()["group"]["id"], gid);
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    // PUT /api/sessions/{id}/group resolves child `s-hub-child` -> returns updated root `s-root-a` `Session`.
+    let clear_via_child = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-hub-child/group",
+        &[auth_header, json_ct],
+        Some(r#"{"groupId":""}"#),
+    )
+    .await;
+    assert_eq!(clear_via_child.status, 200);
+    assert_eq!(clear_via_child.json()["id"], "s-root-a");
+    assert_eq!(clear_via_child.json()["groupId"], "");
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    let assign_synth = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-synth-grp-1/group",
+        &[auth_header, json_ct],
+        Some(&json!({ "groupId": gid }).to_string()),
+    )
+    .await;
+    assert_eq!(assign_synth.status, 200);
+    assert_eq!(assign_synth.json()["id"], "s-synth-grp-1");
+    assert_eq!(assign_synth.json()["groupId"], gid);
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    let mismatch_assign = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-b/group",
+        &[auth_header, json_ct],
+        Some(&json!({ "groupId": gid }).to_string()),
+    )
+    .await;
+    assert_eq!(mismatch_assign.status, 400);
+    assert_eq!(mismatch_assign.json()["code"], "session_project_mismatch");
+
+    // PUT /api/sessions/{id}/parent enforces 1-level invariant (self, under child, parent-with-children).
+    let self_parent = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-other-a/parent",
+        &[auth_header, json_ct],
+        Some(r#"{"parentSessionId":"s-other-a"}"#),
+    )
+    .await;
+    assert_eq!(self_parent.status, 400);
+    assert_eq!(self_parent.json()["code"], "invalid_session_parent");
+
+    let two_level_under_child = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-other-a/parent",
+        &[auth_header, json_ct],
+        Some(r#"{"parentSessionId":"s-hub-child"}"#),
+    )
+    .await;
+    assert_eq!(two_level_under_child.status, 400);
+    assert_eq!(
+        two_level_under_child.json()["code"],
+        "invalid_session_parent"
+    );
+
+    let attach_parent_with_children = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-root-a/parent",
+        &[auth_header, json_ct],
+        Some(r#"{"parentSessionId":"s-other-a"}"#),
+    )
+    .await;
+    assert_eq!(attach_parent_with_children.status, 400);
+    assert_eq!(
+        attach_parent_with_children.json()["code"],
+        "invalid_session_parent"
+    );
+
+    // Attaching `s-synth-a` under `s-root-a` clears its `groupId`.
+    let attach_synth = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-synth-grp-1/parent",
+        &[auth_header, json_ct],
+        Some(r#"{"parentSessionId":"s-root-a"}"#),
+    )
+    .await;
+    assert_eq!(attach_synth.status, 200);
+    assert_eq!(attach_synth.json()["parentSessionId"], "s-root-a");
+    assert_eq!(attach_synth.json()["groupId"], "");
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    // Detaching `hub.db` child `s-hub-child` shadows `hub.db` with `parentSessionId: ""`.
+    let detach_hub_child = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-hub-child/parent",
+        &[auth_header, json_ct],
+        Some(r#"{"parentSessionId":""}"#),
+    )
+    .await;
+    assert_eq!(detach_hub_child.status, 200);
+    assert_eq!(detach_hub_child.json()["parentSessionId"], "");
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    // DELETE /api/groups/{id} deletes `grp-hub` (from hub.db) and clears member `s-other-a`.
+    let del_hub_grp = send_http(addr, "DELETE", "/api/groups/grp-hub", &[auth_header], None).await;
+    assert_eq!(del_hub_grp.status, 200);
+    assert_eq!(del_hub_grp.json()["ok"], true);
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    let final_state = send_http(addr, "GET", "/api/state", &[auth_header], None)
+        .await
+        .json();
+    assert_eq!(
+        final_state["groups"],
+        json!([{ "id": gid, "projectId": "p-a", "name": "Sprint 1" }])
+    );
+    let final_other = final_state["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "s-other-a")
+        .unwrap();
+    assert_eq!(final_other["groupId"], "");
+
+    // Original hub.db remained completely untouched on disk.
+    assert_eq!(std::fs::read(&paths.hub_db).unwrap(), hub_bytes_before);
+    assert_eq!(
+        std::fs::metadata(&paths.hub_db)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        hub_mtime_before
+    );
+
+    drop(ws);
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn create_session_supports_subconversation_group_and_branching_with_state_db_snapshots() {
+    let temp = TempDir::new("create-session-branch");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj_a = temp.path().join("repos").join("ProjA");
+    let proj_b = temp.path().join("repos").join("ProjB");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+
+    {
+        let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
+        hub_store
+            .set_kv(
+                "project",
+                "p-a",
+                &json!({
+                    "id": "p-a",
+                    "name": "ProjA",
+                    "path": proj_a.display().to_string(),
+                    "nodeId": "n1",
+                    "source": "local"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        hub_store
+            .set_kv(
+                "project",
+                "p-b",
+                &json!({
+                    "id": "p-b",
+                    "name": "ProjB",
+                    "path": proj_b.display().to_string(),
+                    "nodeId": "n1",
+                    "source": "local"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        hub_store
+            .set_kv(
+                "session_group_def",
+                "grp-a",
+                &json!({
+                    "id": "grp-a",
+                    "projectId": "p-a",
+                    "name": "Feature A"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        hub_store
+            .set_kv(
+                "session",
+                "s-hub-root",
+                &json!({
+                    "id": "s-hub-root",
+                    "agentType": "opencode",
+                    "workspacePath": proj_a.display().to_string(),
+                    "projectName": "ProjA",
+                    "title": "Hub Root",
+                    "updatedAt": 1_796_815_800
+                })
+                .to_string(),
+            )
+            .unwrap();
+        hub_store
+            .set_kv(
+                "session",
+                "s-hub-child",
+                &json!({
+                    "id": "s-hub-child",
+                    "agentType": "opencode",
+                    "workspacePath": proj_a.display().to_string(),
+                    "projectName": "ProjA",
+                    "title": "Hub Child",
+                    "parentSessionId": "s-hub-root",
+                    "updatedAt": 1_796_815_850
+                })
+                .to_string(),
+            )
+            .unwrap();
+        hub_store
+            .set_kv(
+                "session_parent",
+                "s-hub-child",
+                r#"{"parentSessionId":"s-hub-root"}"#,
+            )
+            .unwrap();
+        hub_store
+            .set_kv(
+                "message",
+                "s-hub-child:1",
+                &json!({
+                    "id": "s-hub-child:1",
+                    "sessionId": "s-hub-child",
+                    "stepIndex": 1,
+                    "role": "user",
+                    "agentType": "opencode",
+                    "content": "Phân tích module cũ tiếng Việt",
+                    "createdAt": 1_796_815_851
+                })
+                .to_string(),
+            )
+            .unwrap();
+        hub_store
+            .set_kv(
+                "message",
+                "s-hub-child:2",
+                &json!({
+                    "id": "s-hub-child:2",
+                    "sessionId": "s-hub-child",
+                    "stepIndex": 2,
+                    "role": "assistant",
+                    "agentType": "opencode",
+                    "content": "Tin nhắn bước 2 không nằm trong nhánh bước 1",
+                    "toolName": "edit_file",
+                    "toolArgs": "{\"Path\":\"src/main.rs\"}",
+                    "createdAt": 1_796_815_852
+                })
+                .to_string(),
+            )
+            .unwrap();
+    }
+
+    let hub_bytes_before = std::fs::read(&paths.hub_db).unwrap();
+    let hub_mtime_before = std::fs::metadata(&paths.hub_db)
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+    let (acp, recorded_prompts) = make_recording_acp("s-br", "Branch reply");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("br-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths.clone(),
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer br-pin");
+    let json_ct = ("Content-Type", "application/json");
+    let ui_rx = handle.subscribe_ui_events();
+
+    let mut ws = RawWsClient::connect(addr, "/ws?token=br-pin")
+        .await
+        .expect("ws handshake should succeed");
+    let _hello = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for hello");
+
+    // 1. Validation rejections on POST /api/sessions
+    let missing_step = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(r#"{"branchFromSessionId":"s-hub-child","prompt":"Branch without step"}"#),
+    )
+    .await;
+    assert_eq!(missing_step.status, 400);
+    assert_eq!(missing_step.json()["code"], "invalid_branch");
+
+    let unsupported_agent = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": proj_a.display().to_string(),
+                "prompt": "Try opencode",
+                "agentType": "opencode"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(unsupported_agent.status, 400);
+    assert_eq!(unsupported_agent.json()["code"], "unsupported_agent");
+
+    let empty_snapshot = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "branchFromSessionId": "s-hub-child",
+                "branchFromStepIndex": 0,
+                "prompt": "No messages at step 0"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(empty_snapshot.status, 400);
+    assert_eq!(empty_snapshot.json()["code"], "empty_branch_snapshot");
+
+    let wrong_ws_branch = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": proj_b.display().to_string(),
+                "branchFromSessionId": "s-hub-child",
+                "branchFromStepIndex": 1,
+                "prompt": "Mismatched workspace"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(wrong_ws_branch.status, 400);
+    assert_eq!(wrong_ws_branch.json()["code"], "invalid_project");
+
+    let mismatch_group = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": proj_b.display().to_string(),
+                "groupId": "grp-a",
+                "prompt": "Wrong workspace for group"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(mismatch_group.status, 400);
+    assert_eq!(mismatch_group.json()["code"], "session_project_mismatch");
+
+    let missing_branch_src = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(r#"{"branchFromSessionId":"s-missing","branchFromStepIndex":1,"prompt":"Branch"}"#),
+    )
+    .await;
+    assert_eq!(missing_branch_src.status, 404);
+    assert_eq!(missing_branch_src.json()["code"], "session_not_found");
+
+    let missing_parent = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": proj_a.display().to_string(),
+                "parentSessionId": "s-missing",
+                "prompt": "Sub"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(missing_parent.status, 404);
+    assert_eq!(missing_parent.json()["code"], "session_not_found");
+
+    let missing_group = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": proj_a.display().to_string(),
+                "groupId": "grp_missing",
+                "prompt": "Grouped"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(missing_group.status, 404);
+    assert_eq!(missing_group.json()["code"], "group_not_found");
+
+    let branch_unsupported_agent = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            r#"{"branchFromSessionId":"s-hub-child","branchFromStepIndex":1,"agentType":"opencode","prompt":"Branch"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(branch_unsupported_agent.status, 400);
+    assert_eq!(branch_unsupported_agent.json()["code"], "unsupported_agent");
+
+    // 2. Valid branch from `s-hub-child` (whose root is `s-hub-root`) at step 1
+    let clean_prompt = "Thử hướng tiếp cận mới";
+    let branch_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "branchFromSessionId": "s-hub-child",
+                "branchFromStepIndex": 1,
+                "prompt": clean_prompt
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(branch_resp.status, 202);
+    assert_eq!(branch_resp.json()["accepted"], true);
+
+    let mut saw_resync = false;
+    let mut saw_session_created = false;
+    let mut saw_turn_completed = false;
+    while !(saw_resync && saw_session_created && saw_turn_completed) {
+        let frame = read_ws_until(&mut ws, |_| true).await;
+        match frame["type"].as_str() {
+            Some("resync") => saw_resync = true,
+            Some("acpEvent") if frame["event"]["kind"] == "sessionCreated" => {
+                assert_eq!(frame["event"]["data"]["sessionId"], "s-br-1");
+                assert_eq!(frame["event"]["data"]["prompt"], clean_prompt);
+                assert!(
+                    !frame["event"]["data"]["prompt"]
+                        .as_str()
+                        .unwrap()
+                        .contains("[AGENT_MANAGER_HANDOFF_START]")
+                );
+                saw_session_created = true;
+            }
+            Some("acpEvent")
+                if frame["event"]["kind"] == "turnCompleted"
+                    && frame["event"]["data"]["sessionId"] == "s-br-1" =>
+            {
+                saw_turn_completed = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    // Fake ACP subprocess received handoff context in dispatched_prompt.
+    {
+        let prompts = recorded_prompts.lock().unwrap();
+        let (sid, sent_prompt) = prompts
+            .iter()
+            .find(|(sid, _)| sid == "s-br-1")
+            .expect("recorded ACP prompt for s-br-1");
+        assert_eq!(sid, "s-br-1");
+        assert!(sent_prompt.contains("[AGENT_MANAGER_HANDOFF_START]"));
+        assert!(sent_prompt.contains("[AGENT_MANAGER_HANDOFF_END]"));
+        assert!(sent_prompt.contains("Phân tích module cũ tiếng Việt"));
+        assert!(!sent_prompt.contains("Tin nhắn bước 2 không nằm trong nhánh bước 1"));
+        assert!(sent_prompt.contains(clean_prompt));
+    }
+
+    // GET /api/state shows s-br-1 with parentSessionId = s-hub-root and branchOrigin.
+    let state_after_branch = send_http(addr, "GET", "/api/state", &[auth_header], None)
+        .await
+        .json();
+    let branch_sess = state_after_branch["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "s-br-1")
+        .expect("s-br-1 should be present in /api/state");
+    assert_eq!(branch_sess["parentSessionId"], "s-hub-root");
+    assert_eq!(branch_sess["groupId"], "");
+    assert_eq!(
+        branch_sess["branchOrigin"]["sourceSessionId"],
+        "s-hub-child"
+    );
+    assert_eq!(branch_sess["branchOrigin"]["sourceStepIndex"], 1);
+    assert_eq!(branch_sess["branchOrigin"]["snapshotCount"], 1);
+
+    // GET /api/sessions/s-br-1/messages immediately returns state.db branch snapshots without transcript.jsonl.
+    let branch_msgs_resp = send_http(
+        addr,
+        "GET",
+        "/api/sessions/s-br-1/messages",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(branch_msgs_resp.status, 200);
+    let branch_msgs_json = branch_msgs_resp.json();
+    assert_eq!(branch_msgs_json["session"]["id"], "s-br-1");
+    let msgs_arr = branch_msgs_json["messages"].as_array().unwrap();
+    assert_eq!(msgs_arr.len(), 1);
+    assert_eq!(msgs_arr[0]["isBranchContext"], true);
+    assert_eq!(msgs_arr[0]["stepIndex"], -1);
+    assert_eq!(msgs_arr[0]["content"], "Phân tích module cũ tiếng Việt");
+
+    // 3. POST /api/sessions with parentSessionId pointing to a child auto-resolves to root `s-hub-root`.
+    let sub_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": proj_a.display().to_string(),
+                "parentSessionId": "s-hub-child",
+                "prompt": "Subconversation prompt"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(sub_resp.status, 202);
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    let _ = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent"
+            && v["event"]["kind"] == "turnCompleted"
+            && v["event"]["data"]["sessionId"] == "s-br-2"
+    })
+    .await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    // 4. POST /api/sessions with groupId attaches new session to `grp-a`.
+    let grp_sess_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": proj_a.display().to_string(),
+                "groupId": "grp-a",
+                "prompt": "Grouped session prompt"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(grp_sess_resp.status, 202);
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    let _ = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent"
+            && v["event"]["kind"] == "turnCompleted"
+            && v["event"]["data"]["sessionId"] == "s-br-3"
+    })
+    .await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    let final_state = send_http(addr, "GET", "/api/state", &[auth_header], None)
+        .await
+        .json();
+    let final_sessions = final_state["sessions"].as_array().unwrap();
+    let sub_sess = final_sessions.iter().find(|s| s["id"] == "s-br-2").unwrap();
+    assert_eq!(sub_sess["parentSessionId"], "s-hub-root");
+    assert_eq!(sub_sess["groupId"], "");
+
+    let grouped_sess = final_sessions.iter().find(|s| s["id"] == "s-br-3").unwrap();
+    assert_eq!(grouped_sess["groupId"], "grp-a");
+    assert_eq!(grouped_sess["parentSessionId"], "");
+
+    // 5. Branching from synthetic branch session `s-br-1` at negative inherited step `-1`
+    //    resolves root to `s-hub-root`, preserves inherited snapshot, and avoids nested markers.
+    let rebranch_prompt = "Nhánh cấp 2 từ synthetic snapshot";
+    let rebranch_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "branchFromSessionId": "s-br-1",
+                "branchFromStepIndex": -1,
+                "prompt": rebranch_prompt
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(rebranch_resp.status, 202);
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    let _ = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent"
+            && v["event"]["kind"] == "turnCompleted"
+            && v["event"]["data"]["sessionId"] == "s-br-4"
+    })
+    .await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    let rebranch_state = send_http(addr, "GET", "/api/state", &[auth_header], None)
+        .await
+        .json();
+    let rebranch_sess = rebranch_state["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "s-br-4")
+        .unwrap();
+    assert_eq!(rebranch_sess["parentSessionId"], "s-hub-root");
+    assert_eq!(rebranch_sess["branchOrigin"]["sourceSessionId"], "s-br-1");
+    assert_eq!(rebranch_sess["branchOrigin"]["sourceStepIndex"], -1);
+    assert_eq!(rebranch_sess["branchOrigin"]["snapshotCount"], 1);
+
+    let rebranch_msgs = send_http(
+        addr,
+        "GET",
+        "/api/sessions/s-br-4/messages",
+        &[auth_header],
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(rebranch_msgs["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(rebranch_msgs["messages"][0]["isBranchContext"], true);
+    assert_eq!(
+        rebranch_msgs["messages"][0]["content"],
+        "Phân tích module cũ tiếng Việt"
+    );
+
+    // Original hub.db remained completely untouched on disk.
+    assert_eq!(std::fs::read(&paths.hub_db).unwrap(), hub_bytes_before);
+    assert_eq!(
+        std::fs::metadata(&paths.hub_db)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        hub_mtime_before
+    );
+
+    drop(ws);
+    handle.shutdown();
+    acp.shutdown();
+}
