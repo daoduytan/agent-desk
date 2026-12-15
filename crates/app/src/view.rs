@@ -968,6 +968,9 @@ impl AgentDeskView {
                 self.sync_wizard_input_to_active_step(cx);
                 cx.notify();
             }
+            ServerUiEvent::WorkspaceMetadataChanged => {
+                self.reload(cx);
+            }
         }
     }
 

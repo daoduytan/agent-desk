@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use aes_gcm::aead::{Aead, KeyInit};
@@ -2045,6 +2045,7 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
         push_tx: None,
         hook_bridge: Arc::new(HookBridge::new(true)),
         auto_approve: make_default_auto_approve(),
+        queued_sessions: Arc::new(RwLock::new(HashSet::new())),
     });
     let bare_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bare_addr = bare_listener.local_addr().unwrap();
@@ -2786,6 +2787,1359 @@ async fn auto_approve_api_persists_handles_recommended_ask_and_sweeps_pending() 
     );
 
     drop(ws);
+    handle.shutdown();
+    acp.shutdown();
+}
+
+struct ControllableAcpHarness {
+    hold_prompt: Arc<(Mutex<bool>, Condvar)>,
+    closed_sessions: Arc<Mutex<Vec<String>>>,
+}
+
+impl ControllableAcpHarness {
+    fn new(initially_held: bool) -> Self {
+        Self {
+            hold_prompt: Arc::new((Mutex::new(initially_held), Condvar::new())),
+            closed_sessions: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn set_held(&self, held: bool) {
+        let (lock, cvar) = &*self.hold_prompt;
+        let mut guard = lock.lock().unwrap();
+        *guard = held;
+        cvar.notify_all();
+    }
+
+    fn closed_sessions(&self) -> Vec<String> {
+        self.closed_sessions.lock().unwrap().clone()
+    }
+}
+
+struct ControllableAcpStarter {
+    session_id: String,
+    reply_text: String,
+    hold_prompt: Arc<(Mutex<bool>, Condvar)>,
+    closed_sessions: Arc<Mutex<Vec<String>>>,
+}
+
+impl AcpStarter for ControllableAcpStarter {
+    fn start(&self, _binary: &str, _args: &[String]) -> Result<AcpTransport, CoreError> {
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+        let session_id = self.session_id.clone();
+        let reply_text = self.reply_text.clone();
+        let hold_prompt = Arc::clone(&self.hold_prompt);
+        let hold_prompt_shutdown = Arc::clone(&self.hold_prompt);
+        let closed_sessions = Arc::clone(&self.closed_sessions);
+        let out_tx_shutdown = out_tx.clone();
+        let shutdown_guard: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> =
+            Arc::new(Mutex::new(Some(out_tx_shutdown)));
+        let shutdown_guard_for_cb = Arc::clone(&shutdown_guard);
+        let next_session_seq = AtomicUsize::new(0);
+
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(PipeReader::new(in_rx));
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = msg.get("id").cloned();
+
+                match method {
+                    "initialize" => {
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "protocolVersion": 1 }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    "session/new" => {
+                        if let Some(id) = id {
+                            let seq = next_session_seq.fetch_add(1, Ordering::Relaxed);
+                            let issued_sid = if seq == 0 {
+                                session_id.clone()
+                            } else {
+                                format!("{session_id}-{}", seq + 1)
+                            };
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "sessionId": issued_sid,
+                                    "models": {
+                                        "availableModels": [
+                                            { "modelId": "claude-sonnet", "name": "Claude Sonnet" }
+                                        ],
+                                        "currentModelId": "claude-sonnet"
+                                    }
+                                }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    "session/prompt" => {
+                        {
+                            let (lock, cvar) = &*hold_prompt;
+                            let mut guard = lock.lock().unwrap();
+                            while *guard {
+                                guard = cvar.wait(guard).unwrap();
+                            }
+                        }
+                        let sid = msg
+                            .pointer("/params/sessionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&session_id);
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": reply_text }
+                                }
+                            }
+                        });
+                        let _ = out_tx.send(format!("{notif}\n").into_bytes());
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    "session/close" => {
+                        if let Some(sid) = msg.pointer("/params/sessionId").and_then(Value::as_str)
+                        {
+                            closed_sessions.lock().unwrap().push(sid.to_string());
+                        }
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {}
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    _ => {
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {}
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                }
+            }
+            if let Ok(mut guard) = shutdown_guard.lock() {
+                guard.take();
+            }
+        });
+
+        Ok(AcpTransport {
+            stdin: Box::new(PipeWriter { tx: in_tx }),
+            stdout: Box::new(PipeReader::new(out_rx)),
+            stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            shutdown: Box::new(move || {
+                let (lock, cvar) = &*hold_prompt_shutdown;
+                if let Ok(mut guard) = lock.lock() {
+                    *guard = false;
+                    cvar.notify_all();
+                }
+                if let Ok(mut guard) = shutdown_guard_for_cb.lock() {
+                    guard.take();
+                }
+            }),
+        })
+    }
+}
+
+fn make_controllable_acp(
+    session_id: &str,
+    reply_text: &str,
+    initially_held: bool,
+) -> (Arc<AcpManager>, Arc<ControllableAcpHarness>) {
+    let harness = Arc::new(ControllableAcpHarness::new(initially_held));
+    let starter = Arc::new(ControllableAcpStarter {
+        session_id: session_id.to_string(),
+        reply_text: reply_text.to_string(),
+        hold_prompt: Arc::clone(&harness.hold_prompt),
+        closed_sessions: Arc::clone(&harness.closed_sessions),
+    });
+    let cfg = AcpConfig {
+        binary_path: Some(PathBuf::from("fake-agy")),
+        app_data_dir: "antigravity".to_string(),
+        disable_sandbox: true,
+        starter,
+    };
+    let (mgr, _rx) = AcpManager::new(cfg);
+    (Arc::new(mgr), harness)
+}
+
+async fn read_ws_until<F>(ws: &mut RawWsClient, mut pred: F) -> Value
+where
+    F: FnMut(&Value) -> bool,
+{
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for expected WS frame"
+        );
+        let raw = tokio::time::timeout(remaining, ws.read_text_frame())
+            .await
+            .expect("timed out reading WS frame");
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        if pred(&parsed) {
+            return parsed;
+        }
+    }
+}
+
+#[tokio::test]
+async fn labels_crud_api_seeds_defaults_enforces_validation_and_cascades_delete() {
+    let temp = TempDir::new("labels-crud-api");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj_dir = temp.path().join("repos").join("Alpha");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    {
+        let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
+        hub_store
+            .set_kv(
+                "project",
+                "p-alpha",
+                &json!({
+                    "id": "p-alpha",
+                    "name": "Alpha",
+                    "path": proj_dir.display().to_string(),
+                    "nodeId": "n1",
+                    "source": "local"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        hub_store
+            .set_kv(
+                "session",
+                "s-label-1",
+                &json!({
+                    "id": "s-label-1",
+                    "agentType": "opencode",
+                    "workspacePath": proj_dir.display().to_string(),
+                    "projectName": "Alpha",
+                    "title": "Label Target Session",
+                    "updatedAt": 1_796_815_800
+                })
+                .to_string(),
+            )
+            .unwrap();
+    }
+
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+    let acp = make_fake_acp("s-unused", "noop");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("lbl-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer lbl-pin");
+    let json_ct = ("Content-Type", "application/json");
+    let ui_rx = handle.subscribe_ui_events();
+
+    let mut ws = RawWsClient::connect(addr, "/ws?token=lbl-pin")
+        .await
+        .expect("ws handshake should succeed");
+    let _hello = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for hello");
+
+    // 1. GET /api/labels and GET /api/state both return the 4 seeded default labels
+    let labels_resp = send_http(addr, "GET", "/api/labels", &[auth_header], None).await;
+    assert_eq!(labels_resp.status, 200);
+    let seeded_labels = labels_resp.json()["labels"].as_array().unwrap().clone();
+    let seeded_names: Vec<&str> = seeded_labels
+        .iter()
+        .map(|l| l["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(seeded_names, vec!["Bug", "Feature", "Research", "Work"]);
+
+    let state_resp = send_http(addr, "GET", "/api/state", &[auth_header], None).await;
+    assert_eq!(state_resp.status, 200);
+    assert_eq!(state_resp.json()["labels"], json!(seeded_labels));
+
+    // 2. POST /api/labels without color auto-picks least-used color ("amber") -> 201 + Resync + UI event
+    let created_resp = send_http(
+        addr,
+        "POST",
+        "/api/labels",
+        &[auth_header, json_ct],
+        Some(r#"{"name":"  Urgent  "}"#),
+    )
+    .await;
+    assert_eq!(created_resp.status, 201);
+    let created = created_resp.json();
+    let created_id = created["id"].as_str().unwrap().to_string();
+    assert!(created_id.starts_with("lbl_"));
+    assert_eq!(created["name"], "Urgent");
+    assert_eq!(created["color"], "amber");
+
+    let ws_resync = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    assert_eq!(ws_resync["type"], "resync");
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    // 3. Validation & duplicate detection
+    let dup_resp = send_http(
+        addr,
+        "POST",
+        "/api/labels",
+        &[auth_header, json_ct],
+        Some(r#"{"name":"urgent","color":"teal"}"#),
+    )
+    .await;
+    assert_eq!(dup_resp.status, 409);
+    assert_eq!(dup_resp.json()["code"], "duplicate_label");
+
+    let bad_color_resp = send_http(
+        addr,
+        "POST",
+        "/api/labels",
+        &[auth_header, json_ct],
+        Some(r#"{"name":"Other","color":"neon"}"#),
+    )
+    .await;
+    assert_eq!(bad_color_resp.status, 400);
+    assert_eq!(bad_color_resp.json()["code"], "invalid_label");
+
+    // 4. PUT /api/labels/{id} updates name and color -> 200 + Resync + UI event
+    let updated_resp = send_http(
+        addr,
+        "PUT",
+        &format!("/api/labels/{created_id}"),
+        &[auth_header, json_ct],
+        Some(r#"{"name":"Hotfix","color":"pink"}"#),
+    )
+    .await;
+    assert_eq!(updated_resp.status, 200);
+    assert_eq!(updated_resp.json()["id"], created_id);
+    assert_eq!(updated_resp.json()["name"], "Hotfix");
+    assert_eq!(updated_resp.json()["color"], "pink");
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    let missing_update = send_http(
+        addr,
+        "PUT",
+        "/api/labels/lbl_missing",
+        &[auth_header, json_ct],
+        Some(r#"{"name":"Missing","color":"blue"}"#),
+    )
+    .await;
+    assert_eq!(missing_update.status, 404);
+    assert_eq!(missing_update.json()["code"], "label_not_found");
+
+    // 5. Assign label to session, then DELETE /api/labels/{id} cascades removal + emits Resync & UI event
+    let assign_resp = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-label-1/labels",
+        &[auth_header, json_ct],
+        Some(&json!({ "labelIds": [created_id] }).to_string()),
+    )
+    .await;
+    assert_eq!(assign_resp.status, 200);
+    assert_eq!(assign_resp.json()["labelIds"], json!([created_id]));
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    let delete_resp = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/labels/{created_id}"),
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(delete_resp.status, 200);
+    assert_eq!(delete_resp.json()["ok"], true);
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    let after_del_state = send_http(addr, "GET", "/api/state", &[auth_header], None).await;
+    assert_eq!(after_del_state.status, 200);
+    let after_json = after_del_state.json();
+    assert!(
+        after_json["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|l| l["id"] != created_id)
+    );
+    let sess = after_json["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "s-label-1")
+        .unwrap();
+    assert_eq!(sess["labelIds"], json!([]));
+
+    drop(ws);
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn session_metadata_apis_persist_to_state_db_sync_synthetic_and_leave_hub_untouched() {
+    let temp = TempDir::new("session-metadata-apis");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj_a = temp.path().join("repos").join("ProjA");
+    let proj_b = temp.path().join("repos").join("ProjB");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+
+    {
+        let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
+        hub_store
+            .set_kv(
+                "project",
+                "p-a",
+                &json!({
+                    "id": "p-a",
+                    "name": "ProjA",
+                    "path": proj_a.display().to_string(),
+                    "nodeId": "n1",
+                    "source": "local"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        hub_store
+            .set_kv(
+                "project",
+                "p-b",
+                &json!({
+                    "id": "p-b",
+                    "name": "ProjB",
+                    "path": proj_b.display().to_string(),
+                    "nodeId": "n1",
+                    "source": "local"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        for i in 1..=11 {
+            hub_store
+                .set_kv(
+                    "session_label_def",
+                    &format!("lbl_{i}"),
+                    &json!({
+                        "id": format!("lbl_{i}"),
+                        "name": format!("Label {i}"),
+                        "color": "blue"
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+        }
+        hub_store
+            .set_kv(
+                "session",
+                "s-hub-1",
+                &json!({
+                    "id": "s-hub-1",
+                    "agentType": "opencode",
+                    "workspacePath": proj_a.display().to_string(),
+                    "projectName": "ProjA",
+                    "title": "Original Hub Base Title",
+                    "updatedAt": 1_796_815_800
+                })
+                .to_string(),
+            )
+            .unwrap();
+        hub_store
+            .set_kv(
+                "session_title",
+                "s-hub-1",
+                r#"{"title":"Hub Override Title"}"#,
+            )
+            .unwrap();
+        hub_store
+            .set_kv("session_pin", "s-hub-1", r#"{"pinnedAt":1796815100}"#)
+            .unwrap();
+        hub_store
+            .set_kv("session_lifecycle", "s-hub-1", r#"{"state":"on_hold"}"#)
+            .unwrap();
+        hub_store
+            .set_kv(
+                "session_labels",
+                "s-hub-1",
+                r#"{"labelIds":["lbl_1","lbl_2"]}"#,
+            )
+            .unwrap();
+        hub_store
+            .set_kv("session_group", "s-hub-1", r#"{"groupId":"grp-1"}"#)
+            .unwrap();
+    }
+
+    let hub_bytes_before = std::fs::read(&paths.hub_db).unwrap();
+    let hub_mtime_before = std::fs::metadata(&paths.hub_db)
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+    let acp = make_fake_acp("s-synth-meta", "synth reply");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("meta-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths.clone(),
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer meta-pin");
+    let json_ct = ("Content-Type", "application/json");
+
+    let mut ws = RawWsClient::connect(addr, "/ws?token=meta-pin")
+        .await
+        .expect("ws handshake should succeed");
+    let _hello = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for hello");
+
+    // 1. Title override + reset with "" restoring base title (not hub override) + >200 char rejection
+    let too_long_title = "x".repeat(201);
+    let long_resp = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-hub-1/title",
+        &[auth_header, json_ct],
+        Some(&json!({ "title": too_long_title }).to_string()),
+    )
+    .await;
+    assert_eq!(long_resp.status, 400);
+    assert_eq!(long_resp.json()["code"], "invalid_title");
+
+    let rename_resp = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-hub-1/title",
+        &[auth_header, json_ct],
+        Some(r#"{"title":"  Custom Rust Title  "}"#),
+    )
+    .await;
+    assert_eq!(rename_resp.status, 200);
+    assert_eq!(rename_resp.json()["title"], "Custom Rust Title");
+
+    let reset_title_resp = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-hub-1/title",
+        &[auth_header, json_ct],
+        Some(r#"{"title":""}"#),
+    )
+    .await;
+    assert_eq!(reset_title_resp.status, 200);
+    assert_eq!(reset_title_resp.json()["title"], "Original Hub Base Title");
+
+    // 2. Pin / unpin + pin idempotency
+    let unpin_resp = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-hub-1/pin",
+        &[auth_header, json_ct],
+        Some(r#"{"pinned":false}"#),
+    )
+    .await;
+    assert_eq!(unpin_resp.status, 200);
+    assert!(unpin_resp.json()["pinnedAt"].is_null());
+
+    let pin_resp = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-hub-1/pin",
+        &[auth_header, json_ct],
+        Some(r#"{"pinned":true}"#),
+    )
+    .await;
+    assert_eq!(pin_resp.status, 200);
+    let first_pin_ts = pin_resp.json()["pinnedAt"].as_i64().unwrap();
+    assert!(first_pin_ts > 0);
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let pin_again_resp = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-hub-1/pin",
+        &[auth_header, json_ct],
+        Some(r#"{"pinned":true}"#),
+    )
+    .await;
+    assert_eq!(pin_again_resp.status, 200);
+    assert_eq!(
+        pin_again_resp.json()["pinnedAt"].as_i64(),
+        Some(first_pin_ts)
+    );
+
+    // 3. Lifecycle validation, update, and "" reset shadowing hub.db
+    let bad_lc = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-hub-1/lifecycle",
+        &[auth_header, json_ct],
+        Some(r#"{"state":"bogus_state"}"#),
+    )
+    .await;
+    assert_eq!(bad_lc.status, 400);
+    assert_eq!(bad_lc.json()["code"], "invalid_lifecycle");
+
+    let complete_lc = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-hub-1/lifecycle",
+        &[auth_header, json_ct],
+        Some(r#"{"state":"complete"}"#),
+    )
+    .await;
+    assert_eq!(complete_lc.status, 200);
+    assert_eq!(complete_lc.json()["lifecycleState"], "complete");
+
+    let reset_lc = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-hub-1/lifecycle",
+        &[auth_header, json_ct],
+        Some(r#"{"state":""}"#),
+    )
+    .await;
+    assert_eq!(reset_lc.status, 200);
+    assert_eq!(reset_lc.json()["lifecycleState"], "active");
+
+    // 4. Labels validation (>10, unknown) & assignment
+    let eleven: Vec<String> = (1..=11).map(|i| format!("lbl_{i}")).collect();
+    let too_many_lbl = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-hub-1/labels",
+        &[auth_header, json_ct],
+        Some(&json!({ "labelIds": eleven }).to_string()),
+    )
+    .await;
+    assert_eq!(too_many_lbl.status, 400);
+    assert_eq!(too_many_lbl.json()["code"], "too_many_labels");
+
+    let unknown_lbl = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-hub-1/labels",
+        &[auth_header, json_ct],
+        Some(r#"{"labelIds":["lbl_does_not_exist"]}"#),
+    )
+    .await;
+    assert_eq!(unknown_lbl.status, 400);
+    assert_eq!(unknown_lbl.json()["code"], "unknown_label");
+
+    let set_lbl = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-hub-1/labels",
+        &[auth_header, json_ct],
+        Some(r#"{"labelIds":["lbl_3","lbl_1","lbl_3"]}"#),
+    )
+    .await;
+    assert_eq!(set_lbl.status, 200);
+    assert_eq!(set_lbl.json()["labelIds"], json!(["lbl_3", "lbl_1"]));
+
+    // 5. Project move (valid & invalid_project)
+    let bad_proj = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-hub-1/project",
+        &[auth_header, json_ct],
+        Some(r#"{"workspacePath":"/definitely/not/a/real/project"}"#),
+    )
+    .await;
+    assert_eq!(bad_proj.status, 400);
+    assert_eq!(bad_proj.json()["code"], "invalid_project");
+
+    let move_proj = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-hub-1/project",
+        &[auth_header, json_ct],
+        Some(&json!({ "workspacePath": proj_b.display().to_string() }).to_string()),
+    )
+    .await;
+    assert_eq!(move_proj.status, 200);
+    assert_eq!(
+        move_proj.json()["workspacePath"],
+        proj_b.display().to_string()
+    );
+    assert_eq!(move_proj.json()["projectName"], "ProjB");
+    assert_eq!(move_proj.json()["groupId"], "");
+
+    // 6. Create a brand new synthetic session and verify state.db overrides apply to it in GET /api/state
+    let create_synth = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": proj_a.display().to_string(),
+                "prompt": "Initial Synth Prompt"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(create_synth.status, 202);
+    let _ = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent"
+            && v["event"]["kind"] == "turnCompleted"
+            && v["event"]["data"]["sessionId"] == "s-synth-meta"
+    })
+    .await;
+
+    assert_eq!(
+        send_http(
+            addr,
+            "PUT",
+            "/api/sessions/s-synth-meta/title",
+            &[auth_header, json_ct],
+            Some(r#"{"title":"Synth Custom"}"#),
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        send_http(
+            addr,
+            "PUT",
+            "/api/sessions/s-synth-meta/pin",
+            &[auth_header, json_ct],
+            Some(r#"{"pinned":true}"#),
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        send_http(
+            addr,
+            "PUT",
+            "/api/sessions/s-synth-meta/lifecycle",
+            &[auth_header, json_ct],
+            Some(r#"{"state":"dropped"}"#),
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        send_http(
+            addr,
+            "PUT",
+            "/api/sessions/s-synth-meta/labels",
+            &[auth_header, json_ct],
+            Some(r#"{"labelIds":["lbl_2"]}"#),
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        send_http(
+            addr,
+            "PUT",
+            "/api/sessions/s-synth-meta/project",
+            &[auth_header, json_ct],
+            Some(r#"{"projectId":"p-b"}"#),
+        )
+        .await
+        .status,
+        200
+    );
+
+    let state_with_synth = send_http(addr, "GET", "/api/state", &[auth_header], None).await;
+    assert_eq!(state_with_synth.status, 200);
+    let state_json = state_with_synth.json();
+    let synth_entry = state_json["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "s-synth-meta")
+        .expect("synthetic session should be returned in /api/state");
+    assert_eq!(synth_entry["title"], "Synth Custom");
+    assert!(synth_entry["pinnedAt"].as_i64().is_some());
+    assert_eq!(synth_entry["lifecycleState"], "dropped");
+    assert_eq!(synth_entry["labelIds"], json!(["lbl_2"]));
+    assert_eq!(synth_entry["workspacePath"], proj_b.display().to_string());
+    assert_eq!(synth_entry["projectName"], "ProjB");
+
+    // Resetting synthetic session title restores original prompt title
+    let reset_synth_title = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-synth-meta/title",
+        &[auth_header, json_ct],
+        Some(r#"{"title":""}"#),
+    )
+    .await;
+    assert_eq!(reset_synth_title.status, 200);
+    assert_eq!(reset_synth_title.json()["title"], "Initial Synth Prompt");
+
+    // 7. Original hub.db remained completely untouched on disk
+    assert_eq!(std::fs::read(&paths.hub_db).unwrap(), hub_bytes_before);
+    assert_eq!(
+        std::fs::metadata(&paths.hub_db)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        hub_mtime_before
+    );
+
+    drop(ws);
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn session_move_project_and_delete_enforce_active_and_queue_blockers_and_cleanup() {
+    let temp = TempDir::new("session-blockers-cleanup");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj_a = temp.path().join("repos").join("ProjA");
+    let proj_b = temp.path().join("repos").join("ProjB");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+
+    {
+        let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
+        hub_store
+            .set_kv(
+                "project",
+                "p-a",
+                &json!({
+                    "id": "p-a",
+                    "name": "ProjA",
+                    "path": proj_a.display().to_string(),
+                    "nodeId": "n1",
+                    "source": "local"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        hub_store
+            .set_kv(
+                "project",
+                "p-b",
+                &json!({
+                    "id": "p-b",
+                    "name": "ProjB",
+                    "path": proj_b.display().to_string(),
+                    "nodeId": "n1",
+                    "source": "local"
+                })
+                .to_string(),
+            )
+            .unwrap();
+    }
+
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+    let (acp, harness) = make_controllable_acp("s-ctrl-1", "done", true);
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("blk-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer blk-pin");
+    let json_ct = ("Content-Type", "application/json");
+    let ui_rx = handle.subscribe_ui_events();
+
+    let mut ws = RawWsClient::connect(addr, "/ws?token=blk-pin")
+        .await
+        .expect("ws handshake should succeed");
+    let _hello = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .expect("timed out waiting for hello");
+
+    // 1. Start a session whose prompt turn stays streaming -> 409 session_active on move & delete
+    let start_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": proj_a.display().to_string(),
+                "prompt": "Streaming turn"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(start_resp.status, 202);
+    let _ = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent"
+            && v["event"]["kind"] == "sessionCreated"
+            && v["event"]["data"]["sessionId"] == "s-ctrl-1"
+    })
+    .await;
+
+    let active_move = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-ctrl-1/project",
+        &[auth_header, json_ct],
+        Some(r#"{"projectId":"p-b"}"#),
+    )
+    .await;
+    assert_eq!(active_move.status, 409);
+    assert_eq!(active_move.json()["code"], "session_active");
+
+    let active_delete = send_http(
+        addr,
+        "DELETE",
+        "/api/sessions/s-ctrl-1",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(active_delete.status, 409);
+    assert_eq!(active_delete.json()["code"], "session_active");
+
+    // Release streaming turn so session returns to Idle
+    harness.set_held(false);
+    let _ = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent"
+            && v["event"]["kind"] == "turnCompleted"
+            && v["event"]["data"]["sessionId"] == "s-ctrl-1"
+    })
+    .await;
+
+    // 2. Enable remoteIntercept and queue a hook permission on s-ctrl-1 -> 409 session_active
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            "/api/settings/remote-intercept",
+            &[auth_header, json_ct],
+            Some(r#"{"enabled":true}"#),
+        )
+        .await
+        .status,
+        200
+    );
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "remoteInterceptChanged").await;
+
+    let hook_payload = json!({
+        "conversationId": "s-ctrl-1",
+        "workspacePaths": [proj_a.display().to_string()],
+        "hookEventName": "PreToolUse",
+        "toolCall": { "name": "run_command", "args": { "BypassSandbox": true, "CommandLine": "ls" } }
+    })
+    .to_string();
+    let hook_task = tokio::spawn(async move {
+        send_http(
+            addr,
+            "POST",
+            "/hook/PreToolUse",
+            &[json_ct],
+            Some(&hook_payload),
+        )
+        .await
+    });
+    let hook_req_ws = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent"
+            && v["event"]["kind"] == "permissionRequested"
+            && v["event"]["data"]["sessionId"] == "s-ctrl-1"
+    })
+    .await;
+    let hook_perm_id = hook_req_ws["event"]["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let hook_active_move = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-ctrl-1/project",
+        &[auth_header, json_ct],
+        Some(r#"{"projectId":"p-b"}"#),
+    )
+    .await;
+    assert_eq!(hook_active_move.status, 409);
+    assert_eq!(hook_active_move.json()["code"], "session_active");
+
+    let hook_active_del = send_http(
+        addr,
+        "DELETE",
+        "/api/sessions/s-ctrl-1",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(hook_active_del.status, 409);
+    assert_eq!(hook_active_del.json()["code"], "session_active");
+
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            &format!("/api/permissions/{hook_perm_id}/decide"),
+            &[auth_header, json_ct],
+            Some(r#"{"allow":true}"#),
+        )
+        .await
+        .status,
+        200
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(2), hook_task)
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent" && v["event"]["kind"] == "permissionResolved"
+    })
+    .await;
+    let _ = ui_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    // 3. Queue blocker via handle.set_queued_sessions -> 409 session_has_queue on move project
+    handle.set_queued_sessions(HashSet::from(["s-ctrl-1".to_string()]));
+    let queued_move = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-ctrl-1/project",
+        &[auth_header, json_ct],
+        Some(r#"{"projectId":"p-b"}"#),
+    )
+    .await;
+    assert_eq!(queued_move.status, 409);
+    assert_eq!(queued_move.json()["code"], "session_has_queue");
+
+    // Clearing queue unblocks move project and invalidates cached ACP session
+    handle.set_queued_sessions(HashSet::new());
+    let move_ok = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-ctrl-1/project",
+        &[auth_header, json_ct],
+        Some(r#"{"projectId":"p-b"}"#),
+    )
+    .await;
+    assert_eq!(move_ok.status, 200);
+    assert_eq!(move_ok.json()["projectName"], "ProjB");
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+    assert!(harness.closed_sessions().contains(&"s-ctrl-1".to_string()));
+
+    // 4. Enable session auto-approve on s-ctrl-1, then DELETE /api/sessions/s-ctrl-1
+    let aa_resp = send_http(
+        addr,
+        "POST",
+        "/api/settings/auto-approve",
+        &[auth_header, json_ct],
+        Some(r#"{"scope":"session","target":"s-ctrl-1","enabled":true}"#),
+    )
+    .await;
+    assert_eq!(aa_resp.status, 200);
+    assert_eq!(aa_resp.json()["autoApprove"]["sessions"]["s-ctrl-1"], true);
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "autoApproveChanged").await;
+    assert!(matches!(
+        ui_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ServerUiEvent::AutoApproveChanged(_)
+    ));
+
+    let del_resp = send_http(
+        addr,
+        "DELETE",
+        "/api/sessions/s-ctrl-1",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(del_resp.status, 200);
+    assert_eq!(del_resp.json()["ok"], true);
+    assert_eq!(del_resp.json()["deletedSessionId"], "s-ctrl-1");
+
+    let mut saw_aa_cleared_ws = false;
+    let mut saw_resync_ws = false;
+    for _ in 0..2 {
+        let frame = read_ws_until(&mut ws, |v| {
+            v["type"] == "autoApproveChanged" || v["type"] == "resync"
+        })
+        .await;
+        match frame["type"].as_str() {
+            Some("autoApproveChanged") => {
+                assert!(frame["autoApprove"]["sessions"]["s-ctrl-1"].is_null());
+                saw_aa_cleared_ws = true;
+            }
+            Some("resync") => saw_resync_ws = true,
+            other => panic!("unexpected ws frame: {other:?}"),
+        }
+    }
+    assert!(saw_aa_cleared_ws && saw_resync_ws);
+
+    let mut saw_aa_cleared_ui = false;
+    let mut saw_meta_changed_ui = false;
+    for _ in 0..2 {
+        match ui_rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            ServerUiEvent::AutoApproveChanged(cfg) => {
+                assert!(!cfg.sessions.contains_key("s-ctrl-1"));
+                saw_aa_cleared_ui = true;
+            }
+            ServerUiEvent::WorkspaceMetadataChanged => saw_meta_changed_ui = true,
+            other => panic!("unexpected UI event: {other:?}"),
+        }
+    }
+    assert!(saw_aa_cleared_ui && saw_meta_changed_ui);
+
+    // Deleted synthetic session and its auto-approve key are gone from state and state.db
+    let state_after = send_http(addr, "GET", "/api/state", &[auth_header], None).await;
+    assert_eq!(state_after.status, 200);
+    let state_json = state_after.json();
+    assert!(
+        state_json["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["id"] != "s-ctrl-1")
+    );
+    assert!(state_json["autoApprove"]["sessions"]["s-ctrl-1"].is_null());
+    assert!(
+        !store
+            .get_auto_approve_config()
+            .unwrap()
+            .sessions
+            .contains_key("s-ctrl-1")
+    );
+
+    // Verify EmbeddedServerHandle::broadcast_resync and prune_deleted_session work end-to-end
+    handle.broadcast_resync();
+    let _ = read_ws_until(&mut ws, |v| v["type"] == "resync").await;
+
+    let synth2_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": proj_a.display().to_string(),
+                "prompt": "Second synthetic session"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(synth2_resp.status, 202);
+    let _ = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent"
+            && v["event"]["kind"] == "turnCompleted"
+            && v["event"]["data"]["sessionId"] == "s-ctrl-1-2"
+    })
+    .await;
+    let before_prune = send_http(addr, "GET", "/api/state", &[auth_header], None)
+        .await
+        .json();
+    assert!(
+        before_prune["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "s-ctrl-1-2")
+    );
+    handle.prune_deleted_session("s-ctrl-1-2");
+    let after_prune = send_http(addr, "GET", "/api/state", &[auth_header], None)
+        .await
+        .json();
+    assert!(
+        after_prune["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["id"] != "s-ctrl-1-2")
+    );
+
+    drop(ws);
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn metadata_routes_require_auth_and_return_503_without_store() {
+    let temp = TempDir::new("metadata-auth-503");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let acp = make_fake_acp("s-503", "noop");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("auth-503-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        None,
+        make_default_auto_approve(),
+    )
+    .expect("server should start without settings store");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer auth-503-pin");
+    let json_ct = ("Content-Type", "application/json");
+
+    let cases: [(&str, &str, Option<&str>); 10] = [
+        ("GET", "/api/labels", None),
+        ("POST", "/api/labels", Some(r#"{"name":"Work"}"#)),
+        (
+            "PUT",
+            "/api/labels/lbl_1",
+            Some(r#"{"name":"Work","color":"blue"}"#),
+        ),
+        ("DELETE", "/api/labels/lbl_1", None),
+        (
+            "PUT",
+            "/api/sessions/s-1/title",
+            Some(r#"{"title":"New Title"}"#),
+        ),
+        ("PUT", "/api/sessions/s-1/pin", Some(r#"{"pinned":true}"#)),
+        (
+            "PUT",
+            "/api/sessions/s-1/lifecycle",
+            Some(r#"{"state":"on_hold"}"#),
+        ),
+        (
+            "PUT",
+            "/api/sessions/s-1/labels",
+            Some(r#"{"labelIds":[]}"#),
+        ),
+        (
+            "PUT",
+            "/api/sessions/s-1/project",
+            Some(r#"{"projectId":"p-1"}"#),
+        ),
+        ("DELETE", "/api/sessions/s-1", None),
+    ];
+
+    for (method, path, body) in cases {
+        let headers_no_auth: Vec<(&str, &str)> = if body.is_some() {
+            vec![json_ct]
+        } else {
+            vec![]
+        };
+        let unauth_resp = send_http(addr, method, path, &headers_no_auth, body).await;
+        assert_eq!(
+            unauth_resp.status, 401,
+            "expected 401 without PIN for {method} {path}"
+        );
+
+        let headers_with_auth: Vec<(&str, &str)> = if body.is_some() {
+            vec![auth_header, json_ct]
+        } else {
+            vec![auth_header]
+        };
+        let no_store_resp = send_http(addr, method, path, &headers_with_auth, body).await;
+        assert_eq!(
+            no_store_resp.status, 503,
+            "expected 503 without settings_store for {method} {path}"
+        );
+    }
+
     handle.shutdown();
     acp.shutdown();
 }

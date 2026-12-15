@@ -227,6 +227,17 @@ impl HookBridge {
         Some(entry.info)
     }
 
+    /// Returns `true` when at least one pending hook permission belongs to `session_id`.
+    pub fn has_pending_for_session(&self, session_id: &str) -> bool {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return false;
+        }
+        self.lock_pending()
+            .values()
+            .any(|entry| entry.info.session_id == sid)
+    }
+
     fn lock_pending(&self) -> MutexGuard<'_, HashMap<String, HookPendingEntry>> {
         self.pending
             .lock()
@@ -520,6 +531,28 @@ mod tests {
         assert_eq!(bridge.cancel_pending(&info.id), None);
         assert_eq!(bridge.decide(&info.id, true), None);
         assert!(rx.await.is_err());
+    }
+
+    #[test]
+    fn has_pending_for_session_tracks_registered_and_resolved_entries() {
+        let bridge = HookBridge::new(true);
+        assert!(!bridge.has_pending_for_session("sess-1"));
+        assert!(!bridge.has_pending_for_session("  "));
+
+        let (info, _rx) = bridge.register_permission(
+            "sess-1".to_string(),
+            None,
+            "run_command".to_string(),
+            "ls".to_string(),
+            "{}".to_string(),
+            Vec::new(),
+            100,
+        );
+        assert!(bridge.has_pending_for_session("sess-1"));
+        assert!(!bridge.has_pending_for_session("sess-2"));
+
+        bridge.decide(&info.id, true);
+        assert!(!bridge.has_pending_for_session("sess-1"));
     }
 
     #[test]
