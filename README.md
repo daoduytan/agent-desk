@@ -118,7 +118,7 @@ agent-desk-with-rust/
 │   ├── core/                  # agent-desk-core: domain models, SQLite, agent runners (không phụ thuộc GPUI/HTTP)
 │   ├── server/                # agent-desk-server: HTTP/WS server, Web Push, CLI hook bridge (chỉ phụ thuộc core)
 │   └── app/                   # agent-desk-app (bin: agent-desk): ứng dụng desktop GPUI + entrypoint chính
-└── web/                       # (Sẽ thêm ở Chặng 3) PWA cho điện thoại, nhúng tĩnh vào crates/server
+└── web/                       # PWA cho điện thoại (React/Vite), nhúng tĩnh vào crates/server
 ```
 
 ---
@@ -128,11 +128,11 @@ agent-desk-with-rust/
 Xem danh sách feature & task đầy đủ đối chiếu từ `agent-manager` tại [docs/superpowers/specs/2026-12-04-workspace-init-and-roadmap-design.md](./docs/superpowers/specs/2026-12-04-workspace-init-and-roadmap-design.md).
 
 - [x] **Chặng 0 — Init tối giản:** Cargo workspace 3 crate (`core`, `server`, `app`), cửa sổ GPUI `0.2.2` đầu tiên với state tương tác và unit tests ([Kế hoạch Chặng 0](./docs/superpowers/plans/2026-12-08-stage0-workspace-init.md)).
-- [ ] **Chặng 1 — Lõi dữ liệu & Khung 3 cột Read-Only:** Đọc SQLite (`~/.agent-manager/hub.db`), đọc brain/transcript Antigravity, giao diện 3 cột GPUI.
-- [ ] **Chặng 2 — Chạy Agent & Tương tác Chat:** Antigravity (ACP, Hooks CLI, Language Server), OpenCode, queue tin nhắn, Permission Card, Question Wizard, Git Diff Viewer.
-- [ ] **Chặng 3 — Thay thế Go Server & Mobile:** Nhúng HTTP/WS (`axum`), PIN auth, phục vụ PWA `web/`, Web Push (VAPID), Keep-Awake, CLI flags.
-- [ ] **Chặng 4 — Workspace nâng cao:** Labels/Pin/Lifecycle, Sub-conversations, Subagents, Kanban Tasks, Workflows nhiều bước, Scheduled Automations.
-- [ ] **Chặng 5 — Tích hợp ngoài & Vận hành:** GitHub/GitLab PR/MR review & merge, Project import/tạo/clone, Error Logs.
+- [x] **Chặng 1 — Lõi dữ liệu & Khung 3 cột Read-Only:** Đọc SQLite read-only (`~/.agent-manager/hub.db`) + lưu state riêng (`~/.agent-desk/state.db`), đọc brain/transcript/skills Antigravity, giao diện 3 cột GPUI ([Kế hoạch Chặng 1](./docs/superpowers/plans/2026-12-13-stage1-data-and-3col-ui.md)).
+- [ ] **Chặng 2 — Chạy Agent & Tương tác Chat *(đang triển khai — đã xong luồng Antigravity)*:** Đã xong Antigravity ACP, Hooks CLI (`hook`, `install-hooks`, `uninstall-hooks`), Message Queue, Model/Skill Picker, Auto-Approve, Remote Intercept, Permission Card, Question Wizard, Git Diff Viewer. *Còn lại:* ACP cho Cline/Cursor/Devin, Language Server client, OpenCode & Codex, Cross-agent handoff, Attachments/`@` mention.
+- [ ] **Chặng 3 — Thay thế Go Server & Mobile *(đang triển khai — gần hoàn tất)*:** Đã xong Axum HTTP/WS, PIN auth, nhúng React Mobile PWA (`web/dist/`), Web Push (VAPID + RFC 8291), phát hiện URL (Tailscale/LAN/Bonjour/Local), macOS Keep-Awake. *Còn lại:* `ngrok`/tunnel, QR code, CLI `up` + flags đầy đủ (`--port`, `--token`, `--roots`, `--name`, `--tunnel`).
+- [ ] **Chặng 4 — Workspace nâng cao *(đang triển khai — đã xong 4A-1 & 4A-2a)*:** Đã xong CRUD metadata Session 2 chiều (đổi tên, ghim, lifecycle, CRUD & gán nhãn, đổi dự án, ẩn/xóa phiên), Spotlight Search (`Cmd+K`) bỏ dấu tiếng Việt ([Kế hoạch 4A-1](./docs/superpowers/plans/2026-12-15-stage4a1-session-metadata-and-spotlight.md)), và Session Groups + Sub-conversations 1 cấp + Branching 2 chiều ([Kế hoạch 4A-2a](./docs/superpowers/plans/2026-12-15-stage4a2a-groups-subconversations-branching.md)). *Còn lại:* Runtime Subagents (4A-2b), Split Panes, Quote Reply, phím tắt tùy chỉnh, Kanban Tasks, Workflows, Scheduled Automations.
+- [ ] **Chặng 5 — Tích hợp ngoài & Vận hành:** GitHub/GitLab PR/MR review & merge, Project import/tạo/clone, Extensions & MCP/Skills management, Error Logs.
 
 ---
 
