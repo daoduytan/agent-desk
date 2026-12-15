@@ -504,8 +504,6 @@ impl ComposerView {
         }
     }
 
-    // Consumed by `view.rs` in Task 5 for single-line Spotlight, inline rename, and label inputs.
-    #[allow(dead_code)]
     pub fn set_single_line(&mut self, single_line: bool) {
         self.single_line = single_line;
         if single_line && self.state.content().contains(['\r', '\n']) {
@@ -514,20 +512,14 @@ impl ComposerView {
         }
     }
 
-    // Consumed by `view.rs` in Task 5.
-    #[allow(dead_code)]
     pub fn set_on_escape(&mut self, cb: impl Fn(&mut Window, &mut App) + 'static) {
         self.on_escape = Some(Rc::new(cb));
     }
 
-    // Consumed by `view.rs` in Task 5.
-    #[allow(dead_code)]
     pub fn set_on_navigate(&mut self, cb: impl Fn(i32, &mut Window, &mut App) + 'static) {
         self.on_navigate = Some(Rc::new(cb));
     }
 
-    // Consumed by `view.rs` in Task 5.
-    #[allow(dead_code)]
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.state.select_all();
         cx.notify();

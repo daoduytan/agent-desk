@@ -194,8 +194,6 @@ pub struct QuestionWizardDraft {
 }
 
 /// Currently open modal dialog in the desktop workspace.
-// Modal variants and pure state helpers below are wired into `view.rs` in Task 5.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ActiveModal {
     #[default]
@@ -211,7 +209,6 @@ pub enum ActiveModal {
 }
 
 /// Currently open session header popover in Column 3.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveHeaderPopover {
     #[default]
@@ -221,7 +218,6 @@ pub enum ActiveHeaderPopover {
 }
 
 /// Quick actions surfaced inside the Spotlight modal (`Cmd+K`).
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpotlightActionKind {
     NewSession,
@@ -232,7 +228,6 @@ pub enum SpotlightActionKind {
 }
 
 /// Typed payload for each selectable row inside Spotlight.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpotlightItemKind {
     Session {
@@ -265,7 +260,6 @@ pub struct SpotlightItem {
     pub score: u32,
 }
 
-#[allow(dead_code)]
 impl SpotlightItem {
     /// Returns a stable key identifying the underlying item across list refreshes.
     pub fn identity_key(&self) -> String {
@@ -281,14 +275,12 @@ impl SpotlightItem {
 }
 
 /// Flattened row entry for Spotlight (`SectionHeader` is skipped by keyboard navigation).
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpotlightRow {
     SectionHeader(String),
     Item(SpotlightItem),
 }
 
-#[allow(dead_code)]
 impl SpotlightRow {
     /// Returns `true` when this row can receive keyboard selection focus.
     pub fn is_selectable(&self) -> bool {
@@ -312,7 +304,6 @@ pub struct SpotlightState {
     pub selected_row_index: Option<usize>,
 }
 
-#[allow(dead_code)]
 impl SpotlightState {
     /// Returns the first selectable row index in `rows`, if any.
     pub fn first_selectable_index(&self) -> Option<usize> {
@@ -385,7 +376,6 @@ pub struct LabelFormState {
     pub submitting: bool,
 }
 
-#[allow(dead_code)]
 impl LabelFormState {
     /// Populates the form to edit an existing label and clears any pending deletion confirmation.
     pub fn start_edit(&mut self, label: &SessionLabel) {
@@ -541,7 +531,6 @@ impl WorkspaceState {
     }
 
     /// Replaces the snapshot while keeping `synthetic_sessions` synchronized with optional `StateOverrides`.
-    #[allow(dead_code)]
     pub fn replace_snapshot_with_overrides(
         &mut self,
         snapshot: WorkspaceSnapshot,
@@ -555,7 +544,6 @@ impl WorkspaceState {
 
     /// Synchronizes live `synthetic_sessions` against `overrides` (applying metadata overrides and
     /// pruning any synthetic session that gained a `deleted_session` tombstone).
-    #[allow(dead_code)]
     pub fn apply_state_overrides_to_synthetics(&mut self, overrides: &StateOverrides) {
         let deleted_synthetics: Vec<String> = self
             .synthetic_sessions
@@ -2161,7 +2149,6 @@ impl WorkspaceState {
     }
 
     /// Opens a modal dialog and closes overlapping composer pickers, header popovers, and inline rename.
-    #[allow(dead_code)]
     pub fn open_modal(&mut self, modal: ActiveModal) {
         if matches!(modal, ActiveModal::None) {
             self.close_modal();
@@ -2188,7 +2175,6 @@ impl WorkspaceState {
     }
 
     /// Toggles a header popover (`Lifecycle` or `Labels`), closing overlapping composer pickers and inline rename.
-    #[allow(dead_code)]
     pub fn toggle_header_popover(&mut self, popover: ActiveHeaderPopover) {
         if popover == ActiveHeaderPopover::None || self.active_header_popover == popover {
             self.active_header_popover = ActiveHeaderPopover::None;
@@ -2201,13 +2187,11 @@ impl WorkspaceState {
     }
 
     /// Closes any open Column 3 header popover.
-    #[allow(dead_code)]
     pub fn close_header_popover(&mut self) {
         self.active_header_popover = ActiveHeaderPopover::None;
     }
 
     /// Recomputes `spotlight.rows` for `query`, keeping selection on a valid `SpotlightRow::Item`.
-    #[allow(dead_code)]
     pub fn refresh_spotlight(
         &mut self,
         keep_awake: bool,
@@ -2239,19 +2223,16 @@ impl WorkspaceState {
     }
 
     /// Moves Spotlight keyboard selection by `delta`, skipping headers and wrapping safely.
-    #[allow(dead_code)]
     pub fn move_spotlight_selection(&mut self, delta: i32) {
         self.spotlight.move_selection(delta);
     }
 
     /// Returns the currently highlighted Spotlight item, if any.
-    #[allow(dead_code)]
     pub fn active_spotlight_item(&self) -> Option<&SpotlightItem> {
         self.spotlight.active_item()
     }
 
     /// Returns the set of session IDs that currently have at least one queued follow-up prompt.
-    #[allow(dead_code)]
     pub fn queued_session_ids(&self) -> HashSet<String> {
         self.queued_prompts
             .iter()
@@ -2262,7 +2243,6 @@ impl WorkspaceState {
 
     /// Removes `session_id` from the in-memory workspace snapshot and clears all per-session caches,
     /// re-selecting the next valid session if the deleted session was active.
-    #[allow(dead_code)]
     pub fn prune_deleted_session(&mut self, session_id: &str) {
         let sid = session_id.trim();
         if sid.is_empty() {
@@ -2315,11 +2295,9 @@ impl WorkspaceState {
     }
 }
 
-#[allow(dead_code)]
 const SPOTLIGHT_EMPTY_BUCKET_CAP: usize = 6;
 
 /// Builds flattened Spotlight rows for either empty-query overview sections or scored search results.
-#[allow(dead_code)]
 pub fn build_spotlight_rows(
     state: &WorkspaceState,
     keep_awake: bool,
@@ -2333,7 +2311,6 @@ pub fn build_spotlight_rows(
     }
 }
 
-#[allow(dead_code)]
 fn build_empty_spotlight_rows(
     state: &WorkspaceState,
     keep_awake: bool,
@@ -2408,7 +2385,6 @@ fn build_empty_spotlight_rows(
     rows
 }
 
-#[allow(dead_code)]
 fn build_search_spotlight_rows(
     state: &WorkspaceState,
     keep_awake: bool,
@@ -2586,7 +2562,6 @@ fn build_search_spotlight_rows(
     rows
 }
 
-#[allow(dead_code)]
 fn spotlight_urgency_rank(status: SessionStatus, is_pinned: bool) -> u8 {
     match status {
         SessionStatus::WaitingPermission => 3,
@@ -2595,7 +2570,6 @@ fn spotlight_urgency_rank(status: SessionStatus, is_pinned: bool) -> u8 {
     }
 }
 
-#[allow(dead_code)]
 fn session_display_title(session: &Session) -> String {
     let trimmed = session.title.trim();
     if trimmed.is_empty() {
@@ -2605,7 +2579,6 @@ fn session_display_title(session: &Session) -> String {
     }
 }
 
-#[allow(dead_code)]
 fn make_session_spotlight_item(
     session: &Session,
     effective_status: SessionStatus,
@@ -2632,7 +2605,6 @@ fn make_session_spotlight_item(
     }
 }
 
-#[allow(dead_code)]
 fn make_project_spotlight_item(entry: ProjectEntry, score: u32) -> SpotlightItem {
     let subtitle = format!("{} phiên", entry.session_count);
     SpotlightItem {
@@ -2646,7 +2618,6 @@ fn make_project_spotlight_item(entry: ProjectEntry, score: u32) -> SpotlightItem
     }
 }
 
-#[allow(dead_code)]
 fn spotlight_quick_actions(
     sidebar_collapsed: bool,
     keep_awake: bool,
