@@ -47,6 +47,33 @@ pub struct SettingsStore {
     conn: Mutex<Connection>,
 }
 
+/// Active SQLite transaction handle for atomic multi-record reads and writes in `state.db`.
+pub struct SettingsTx<'a> {
+    tx: &'a rusqlite::Transaction<'a>,
+}
+
+impl<'a> SettingsTx<'a> {
+    /// Reads the raw payload stored under `(bucket, id)` within this transaction.
+    pub fn get_kv(&self, bucket: &str, id: &str) -> Result<Option<String>, CoreError> {
+        get_kv_conn(self.tx, bucket, id)
+    }
+
+    /// Inserts or updates `(bucket, id)` with `payload` within this transaction.
+    pub fn set_kv(&self, bucket: &str, id: &str, payload: &str) -> Result<(), CoreError> {
+        set_kv_conn(self.tx, bucket, id, payload)
+    }
+
+    /// Deletes the entry at `(bucket, id)` if present within this transaction.
+    pub fn delete_kv(&self, bucket: &str, id: &str) -> Result<(), CoreError> {
+        delete_kv_conn(self.tx, bucket, id)
+    }
+
+    /// Lists all `(id, payload)` entries in `bucket`, ordered by `id ASC`, within this transaction.
+    pub fn list_bucket(&self, bucket: &str) -> Result<Vec<(String, String)>, CoreError> {
+        list_bucket_conn(self.tx, bucket)
+    }
+}
+
 impl SettingsStore {
     /// Opens (or creates) the SQLite settings database at `db_path`, enabling WAL mode.
     pub fn open(db_path: PathBuf) -> Result<Self, CoreError> {
@@ -64,62 +91,43 @@ impl SettingsStore {
         })
     }
 
+    /// Executes `f` inside an atomic SQLite transaction, committing on `Ok` and rolling back on `Err`.
+    pub fn with_transaction<T, F>(&self, f: F) -> Result<T, CoreError>
+    where
+        F: FnOnce(&SettingsTx<'_>) -> Result<T, CoreError>,
+    {
+        let conn = self.lock_conn();
+        let tx = conn.unchecked_transaction().map_err(sqlite_err)?;
+        let out = {
+            let wrapper = SettingsTx { tx: &tx };
+            f(&wrapper)?
+        };
+        tx.commit().map_err(sqlite_err)?;
+        Ok(out)
+    }
+
     /// Reads the raw payload stored under `(bucket, id)`.
     pub fn get_kv(&self, bucket: &str, id: &str) -> Result<Option<String>, CoreError> {
         let conn = self.lock_conn();
-        conn.query_row(
-            "SELECT payload FROM kv_records WHERE bucket = ?1 AND id = ?2",
-            params![bucket, id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .map_err(sqlite_err)
+        get_kv_conn(&conn, bucket, id)
     }
 
     /// Inserts or updates `(bucket, id)` with `payload` and the current epoch millisecond timestamp.
     pub fn set_kv(&self, bucket: &str, id: &str, payload: &str) -> Result<(), CoreError> {
         let conn = self.lock_conn();
-        let updated_at = now_epoch_ms_string();
-        conn.execute(
-            "INSERT INTO kv_records (bucket, id, payload, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(bucket, id) DO UPDATE SET
-                 payload = excluded.payload,
-                 updated_at = excluded.updated_at",
-            params![bucket, id, payload, updated_at],
-        )
-        .map_err(sqlite_err)?;
-        Ok(())
+        set_kv_conn(&conn, bucket, id, payload)
     }
 
     /// Deletes the entry at `(bucket, id)` if present.
     pub fn delete_kv(&self, bucket: &str, id: &str) -> Result<(), CoreError> {
         let conn = self.lock_conn();
-        conn.execute(
-            "DELETE FROM kv_records WHERE bucket = ?1 AND id = ?2",
-            params![bucket, id],
-        )
-        .map_err(sqlite_err)?;
-        Ok(())
+        delete_kv_conn(&conn, bucket, id)
     }
 
     /// Lists all `(id, payload)` entries in `bucket`, ordered by `id ASC`.
     pub fn list_bucket(&self, bucket: &str) -> Result<Vec<(String, String)>, CoreError> {
         let conn = self.lock_conn();
-        let mut stmt = conn
-            .prepare("SELECT id, payload FROM kv_records WHERE bucket = ?1 ORDER BY id ASC")
-            .map_err(sqlite_err)?;
-        let rows = stmt
-            .query_map(params![bucket], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(sqlite_err)?;
-
-        let mut items = Vec::new();
-        for row in rows {
-            items.push(row.map_err(sqlite_err)?);
-        }
-        Ok(items)
+        list_bucket_conn(&conn, bucket)
     }
 
     /// Reads the persisted Keep-Awake flag (`false` when not yet stored).
@@ -178,6 +186,56 @@ impl SettingsStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+fn get_kv_conn(conn: &Connection, bucket: &str, id: &str) -> Result<Option<String>, CoreError> {
+    conn.query_row(
+        "SELECT payload FROM kv_records WHERE bucket = ?1 AND id = ?2",
+        params![bucket, id],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(sqlite_err)
+}
+
+fn set_kv_conn(conn: &Connection, bucket: &str, id: &str, payload: &str) -> Result<(), CoreError> {
+    let updated_at = now_epoch_ms_string();
+    conn.execute(
+        "INSERT INTO kv_records (bucket, id, payload, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(bucket, id) DO UPDATE SET
+             payload = excluded.payload,
+             updated_at = excluded.updated_at",
+        params![bucket, id, payload, updated_at],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
+}
+
+fn delete_kv_conn(conn: &Connection, bucket: &str, id: &str) -> Result<(), CoreError> {
+    conn.execute(
+        "DELETE FROM kv_records WHERE bucket = ?1 AND id = ?2",
+        params![bucket, id],
+    )
+    .map_err(sqlite_err)?;
+    Ok(())
+}
+
+fn list_bucket_conn(conn: &Connection, bucket: &str) -> Result<Vec<(String, String)>, CoreError> {
+    let mut stmt = conn
+        .prepare("SELECT id, payload FROM kv_records WHERE bucket = ?1 ORDER BY id ASC")
+        .map_err(sqlite_err)?;
+    let rows = stmt
+        .query_map(params![bucket], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(sqlite_err)?;
+
+    let mut items = Vec::new();
+    for row in rows {
+        items.push(row.map_err(sqlite_err)?);
+    }
+    Ok(items)
 }
 
 fn sqlite_err(err: rusqlite::Error) -> CoreError {
@@ -432,5 +490,68 @@ mod tests {
                 .unwrap();
             assert!(store.get_auto_approve_config().is_err());
         }
+    }
+
+    #[test]
+    fn with_transaction_commits_and_rolls_back_on_error() {
+        let dir = TempDir::new("with-transaction");
+        let db_path = dir.path().join("state.db");
+        let store = SettingsStore::open(db_path.clone()).unwrap();
+
+        // Seed baseline values before transactions.
+        store.set_kv("tx_bucket", "keep", r#"{"v":1}"#).unwrap();
+        store.set_kv("tx_bucket", "remove", r#"{"v":2}"#).unwrap();
+
+        // Successful transaction commits all writes atomically and sees uncommitted state inside closure.
+        let committed_len = store
+            .with_transaction(|tx| {
+                tx.set_kv("tx_bucket", "added", r#"{"v":3}"#)?;
+                tx.delete_kv("tx_bucket", "remove")?;
+                assert_eq!(
+                    tx.get_kv("tx_bucket", "added")?.as_deref(),
+                    Some(r#"{"v":3}"#)
+                );
+                assert_eq!(tx.get_kv("tx_bucket", "remove")?, None);
+                Ok(tx.list_bucket("tx_bucket")?.len())
+            })
+            .unwrap();
+        assert_eq!(committed_len, 2);
+        assert_eq!(
+            store.list_bucket("tx_bucket").unwrap(),
+            vec![
+                ("added".to_string(), r#"{"v":3}"#.to_string()),
+                ("keep".to_string(), r#"{"v":1}"#.to_string()),
+            ]
+        );
+
+        // Failing transaction must roll back all partial writes and deletes.
+        let err = store
+            .with_transaction(|tx| {
+                tx.set_kv("tx_bucket", "partial", r#"{"v":99}"#)?;
+                tx.set_kv("tx_bucket", "keep", r#"{"v":999}"#)?;
+                tx.delete_kv("tx_bucket", "added")?;
+                Err::<(), CoreError>(CoreError::Parse("simulated tx failure".to_string()))
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated tx failure"));
+
+        assert_eq!(
+            store.list_bucket("tx_bucket").unwrap(),
+            vec![
+                ("added".to_string(), r#"{"v":3}"#.to_string()),
+                ("keep".to_string(), r#"{"v":1}"#.to_string()),
+            ]
+        );
+
+        // Reopen database to verify durability of commit and rollback on disk.
+        drop(store);
+        let reopened = SettingsStore::open(db_path).unwrap();
+        assert_eq!(
+            reopened.list_bucket("tx_bucket").unwrap(),
+            vec![
+                ("added".to_string(), r#"{"v":3}"#.to_string()),
+                ("keep".to_string(), r#"{"v":1}"#.to_string()),
+            ]
+        );
     }
 }

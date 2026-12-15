@@ -5,6 +5,7 @@ pub mod gitdiff;
 pub mod hooks;
 pub mod hub_reader;
 pub mod keepawake;
+pub mod metadata;
 pub mod models;
 pub mod network;
 pub mod questions;

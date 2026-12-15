@@ -516,7 +516,7 @@ fn parse_json_timestamp_ms(val: &serde_json::Value) -> Option<i64> {
     }
 }
 
-fn dedupe_trimmed_non_empty(raw_ids: &[String]) -> Vec<String> {
+pub(crate) fn dedupe_trimmed_non_empty(raw_ids: &[String]) -> Vec<String> {
     let mut seen = HashSet::with_capacity(raw_ids.len());
     let mut out = Vec::with_capacity(raw_ids.len());
     for raw in raw_ids {
@@ -529,7 +529,7 @@ fn dedupe_trimmed_non_empty(raw_ids: &[String]) -> Vec<String> {
     out
 }
 
-fn clean_unix_path(raw: &str) -> String {
+pub(crate) fn clean_unix_path(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -566,7 +566,7 @@ fn clean_unix_path(raw: &str) -> String {
     }
 }
 
-fn path_basename(clean_path: &str) -> String {
+pub(crate) fn path_basename(clean_path: &str) -> String {
     if clean_path.is_empty() {
         return String::new();
     }
