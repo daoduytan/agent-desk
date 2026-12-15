@@ -160,16 +160,21 @@ export function App() {
   const awaitingNewSessionRef = useRef(false);
   const pushEndpointRef = useRef<string | null>(null);
   const sessionsRef = useRef<Session[]>([]);
+  const loadGenRef = useRef(0);
   pushEndpointRef.current = pushEndpoint;
   sessionsRef.current = sessions;
 
   const loadState = useCallback(async () => {
+    const gen = ++loadGenRef.current;
     setLoadingState(true);
     try {
       const state = await getState({
         visible: !document.hidden,
         endpoint: pushEndpointRef.current,
       });
+      if (gen !== loadGenRef.current) {
+        return false;
+      }
       setAppInfo(state.app);
       setSessions(state.sessions);
       setProjects(state.projects);
@@ -189,6 +194,9 @@ export function App() {
       setGlobalError(null);
       return true;
     } catch (err) {
+      if (gen !== loadGenRef.current) {
+        return false;
+      }
       if (err instanceof ApiError && err.status === 401) {
         setAuthRequired(true);
         setAuthenticated(false);
@@ -199,7 +207,9 @@ export function App() {
       );
       return false;
     } finally {
-      setLoadingState(false);
+      if (gen === loadGenRef.current) {
+        setLoadingState(false);
+      }
     }
   }, []);
 
@@ -669,12 +679,56 @@ export function App() {
     setActiveSessionId(null);
   };
 
-  const handleMetadataUpdated = useCallback(() => {
-    void loadState();
+  const handleMetadataUpdated = useCallback(async () => {
+    await loadState();
   }, [loadState]);
 
+  const handleSessionPatched = useCallback((updated: Session) => {
+    loadGenRef.current += 1;
+    setLoadingState(false);
+    setSessions((prev) => {
+      const exists = prev.some((s) => s.id === updated.id);
+      if (!exists) return [updated, ...prev];
+      return prev.map((s) => (s.id === updated.id ? updated : s));
+    });
+  }, []);
+
+  const handleLabelUpserted = useCallback((label: SessionLabel) => {
+    loadGenRef.current += 1;
+    setLoadingState(false);
+    setLabels((prev) => {
+      const exists = prev.some((l) => l.id === label.id);
+      const next = exists
+        ? prev.map((l) => (l.id === label.id ? label : l))
+        : [...prev, label];
+      return [...next].sort(
+        (a, b) =>
+          a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) ||
+          a.id.localeCompare(b.id)
+      );
+    });
+  }, []);
+
+  const handleLabelDeleted = useCallback((deletedLabelId: string) => {
+    loadGenRef.current += 1;
+    setLoadingState(false);
+    setLabels((prev) => prev.filter((l) => l.id !== deletedLabelId));
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.labelIds.includes(deletedLabelId)
+          ? {
+              ...s,
+              labelIds: s.labelIds.filter((id) => id !== deletedLabelId),
+            }
+          : s
+      )
+    );
+  }, []);
+
   const handleSessionDeleted = useCallback(
-    (deletedId: string) => {
+    async (deletedId: string) => {
+      loadGenRef.current += 1;
+      setLoadingState(false);
       setSessions((prev) => prev.filter((s) => s.id !== deletedId));
       setPendingPermissions((prev) =>
         prev.filter((p) => p.sessionId !== deletedId)
@@ -687,7 +741,7 @@ export function App() {
       });
       navigateToHash("#/");
       setActiveSessionId(null);
-      void loadState();
+      await loadState();
     },
     [loadState]
   );
@@ -874,6 +928,8 @@ export function App() {
           onAutoApproveUpdated={(next) =>
             setAutoApprove(normalizeAutoApprove(next))
           }
+          onSessionPatched={handleSessionPatched}
+          onLabelUpserted={handleLabelUpserted}
           onMetadataUpdated={handleMetadataUpdated}
           onSessionDeleted={handleSessionDeleted}
           onBack={handleBackToInbox}
@@ -942,6 +998,8 @@ export function App() {
         onAutoApproveUpdated={(next) =>
           setAutoApprove(normalizeAutoApprove(next))
         }
+        onLabelUpserted={handleLabelUpserted}
+        onLabelDeleted={handleLabelDeleted}
         onMetadataUpdated={handleMetadataUpdated}
         onToggleRemoteIntercept={handleToggleRemoteIntercept}
         onTogglePush={handleTogglePush}
