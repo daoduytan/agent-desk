@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -15,8 +15,21 @@ use crate::time_parse::{epoch_float_to_millis, epoch_int_to_millis, parse_flexib
 /// `not_fully_idle = true` is still considered active (`Running`).
 pub const STALE_NOT_FULLY_IDLE_WINDOW_MS: i64 = 10 * 60 * 1000;
 
-const MODERN_SUMMARIES_SQL: &str = "SELECT conversation_id, title, workspace_uris, status, project_id, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_modified_time FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT ?1";
-const LEGACY_SUMMARIES_SQL: &str = "SELECT conversation_id, title, workspace_uris, status, '' AS project_id, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_modified_time FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT ?1";
+/// Maximum number of subagent rows loaded per refresh from `conversation_summaries.db`.
+pub const DEFAULT_SUBAGENT_SUMMARY_LIMIT: usize = 1000;
+
+const MAX_SUBAGENT_LINEAGE_DEPTH: usize = 10;
+const MAX_SYSTEM_TASK_CHARS: usize = 800;
+const MAX_ACTIVITY_CHARS: usize = 90;
+const MAX_SUMMARY_CHARS: usize = 120;
+
+const MODERN_TOP_LEVEL_SUMMARIES_SQL: &str = "SELECT conversation_id, title, workspace_uris, status, project_id, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_modified_time FROM conversation_summaries WHERE COALESCE(TRIM(parent_conversation_id), '') = '' AND COALESCE(nesting_depth, 0) <= 0 ORDER BY last_modified_time DESC LIMIT ?1";
+const LEGACY_TOP_LEVEL_SUMMARIES_SQL: &str = "SELECT conversation_id, title, workspace_uris, status, '' AS project_id, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_modified_time FROM conversation_summaries WHERE COALESCE(TRIM(parent_conversation_id), '') = '' AND COALESCE(nesting_depth, 0) <= 0 ORDER BY last_modified_time DESC LIMIT ?1";
+const MODERN_SUBAGENT_SUMMARIES_SQL: &str = "SELECT conversation_id, title, workspace_uris, status, project_id, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_modified_time FROM conversation_summaries WHERE COALESCE(TRIM(parent_conversation_id), '') != '' OR COALESCE(nesting_depth, 0) > 0 ORDER BY last_modified_time DESC LIMIT ?1";
+const LEGACY_SUBAGENT_SUMMARIES_SQL: &str = "SELECT conversation_id, title, workspace_uris, status, '' AS project_id, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_modified_time FROM conversation_summaries WHERE COALESCE(TRIM(parent_conversation_id), '') != '' OR COALESCE(nesting_depth, 0) > 0 ORDER BY last_modified_time DESC LIMIT ?1";
+const MODERN_SINGLE_SUMMARY_SQL: &str = "SELECT conversation_id, title, workspace_uris, status, project_id, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_modified_time FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1";
+const LEGACY_SINGLE_SUMMARY_SQL: &str = "SELECT conversation_id, title, workspace_uris, status, '' AS project_id, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_modified_time FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1";
+const LINEAGE_LOOKUP_SQL: &str = "SELECT parent_conversation_id, nesting_depth, title FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1";
 
 pub(crate) const HANDOFF_START_MARKER: &str = "[AGENT_MANAGER_HANDOFF_START]";
 pub(crate) const HANDOFF_END_MARKER: &str = "[AGENT_MANAGER_HANDOFF_END]";
@@ -30,6 +43,52 @@ pub struct ConversationSummary {
     pub primary_project_name: String,
     pub status: SessionStatus,
     pub updated_at_ms: i64,
+    pub raw_status_running: bool,
+    pub waiting_subagents_hint: bool,
+}
+
+/// Raw subagent row loaded read-only from `conversation_summaries.db`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawSubagentSummary {
+    pub conversation_id: String,
+    pub parent_conversation_id: String,
+    pub nesting_depth: usize,
+    pub title: String,
+    pub status: String,
+    pub updated_at_ms: i64,
+    pub derived_status: SessionStatus,
+    pub not_fully_idle: bool,
+}
+
+/// Combined top-level and subagent summary rows read in a single read-only pass.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AntigravitySummariesBundle {
+    pub top_level: Vec<ConversationSummary>,
+    pub subagents: Vec<RawSubagentSummary>,
+}
+
+/// Resolved parent lineage for a runtime subagent in `conversation_summaries.db`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentLineage {
+    pub root_parent_id: String,
+    pub parent_id: String,
+    pub nesting_depth: usize,
+    pub summary_title: String,
+}
+
+/// Subagent display name and role extracted from a parent session's transcript tool calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentHint {
+    pub name: String,
+    pub role: String,
+}
+
+/// Parsed subagent transcript messages alongside latest turn `summary` and `activity`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SubagentTranscriptDetails {
+    pub messages: Vec<ChatMessage>,
+    pub summary: String,
+    pub activity: String,
 }
 
 /// Decodes a JSON array of workspace `file://` URIs into normalized filesystem paths,
@@ -118,24 +177,118 @@ pub fn load_conversation_summaries(
     limit: usize,
     now_ms: i64,
 ) -> Result<Vec<ConversationSummary>, CoreError> {
-    if !db_path.exists() || limit == 0 {
-        return Ok(Vec::new());
+    Ok(load_conversation_summaries_and_subagents(db_path, limit, 0, now_ms)?.top_level)
+}
+
+/// Loads both top-level conversations and runtime subagent summaries in a single
+/// read-only connection to `conversation_summaries.db`.
+pub fn load_conversation_summaries_and_subagents(
+    db_path: &Path,
+    top_level_limit: usize,
+    subagent_limit: usize,
+    now_ms: i64,
+) -> Result<AntigravitySummariesBundle, CoreError> {
+    if !db_path.exists() || (top_level_limit == 0 && subagent_limit == 0) {
+        return Ok(AntigravitySummariesBundle::default());
     }
 
     let conn = open_sqlite_readonly(db_path)?;
-    let mut stmt = match conn.prepare(MODERN_SUMMARIES_SQL) {
-        Ok(stmt) => stmt,
-        Err(err) if is_missing_summaries_table(&err) => return Ok(Vec::new()),
-        Err(err) if is_missing_project_id_column(&err) => {
-            match conn.prepare(LEGACY_SUMMARIES_SQL) {
-                Ok(stmt) => stmt,
-                Err(legacy_err) if is_missing_summaries_table(&legacy_err) => {
-                    return Ok(Vec::new());
-                }
-                Err(legacy_err) => return Err(sqlite_err(legacy_err)),
-            }
-        }
-        Err(err) => return Err(sqlite_err(err)),
+    let mut top_level = if top_level_limit > 0 {
+        query_top_level_summaries(&conn, top_level_limit, now_ms)?
+    } else {
+        Vec::new()
+    };
+    let mut subagents = if subagent_limit > 0 {
+        query_subagent_summaries(&conn, subagent_limit, now_ms)?
+    } else {
+        Vec::new()
+    };
+
+    // Re-sort stably in Rust because mixed SQLite text/integer timestamps may not sort uniformly.
+    top_level.sort_by_key(|summary| std::cmp::Reverse(summary.updated_at_ms));
+    subagents.sort_by_key(|summary| std::cmp::Reverse(summary.updated_at_ms));
+
+    Ok(AntigravitySummariesBundle {
+        top_level,
+        subagents,
+    })
+}
+
+fn prepare_summaries_stmt<'conn>(
+    conn: &'conn rusqlite::Connection,
+    modern_sql: &str,
+    legacy_sql: &str,
+) -> Result<Option<rusqlite::Statement<'conn>>, CoreError> {
+    match conn.prepare(modern_sql) {
+        Ok(stmt) => Ok(Some(stmt)),
+        Err(err) if is_missing_summaries_table(&err) => Ok(None),
+        Err(err) if is_missing_project_id_column(&err) => match conn.prepare(legacy_sql) {
+            Ok(stmt) => Ok(Some(stmt)),
+            Err(legacy_err) if is_missing_summaries_table(&legacy_err) => Ok(None),
+            Err(legacy_err) => Err(sqlite_err(legacy_err)),
+        },
+        Err(err) => Err(sqlite_err(err)),
+    }
+}
+
+struct SummaryDbRow {
+    conversation_id: String,
+    title: String,
+    workspace_uris: String,
+    status_raw: String,
+    parent_conversation_id: String,
+    nesting_depth: i64,
+    not_fully_idle: bool,
+    killed: bool,
+    updated_at_ms: i64,
+}
+
+fn read_summary_db_row(row: &rusqlite::Row<'_>) -> Result<Option<SummaryDbRow>, CoreError> {
+    let conversation_id = value_to_string(row.get_ref(0).map_err(sqlite_err)?)
+        .trim()
+        .to_string();
+    if conversation_id.is_empty() {
+        return Ok(None);
+    }
+    let title = value_to_string(row.get_ref(1).map_err(sqlite_err)?)
+        .trim()
+        .to_string();
+    let workspace_uris = value_to_string(row.get_ref(2).map_err(sqlite_err)?);
+    let status_raw = value_to_string(row.get_ref(3).map_err(sqlite_err)?);
+    let _project_id = value_to_string(row.get_ref(4).map_err(sqlite_err)?);
+    let parent_conversation_id = value_to_string(row.get_ref(5).map_err(sqlite_err)?)
+        .trim()
+        .to_string();
+    let nesting_depth = value_to_i64(row.get_ref(6).map_err(sqlite_err)?);
+    let not_fully_idle = value_to_bool(row.get_ref(7).map_err(sqlite_err)?);
+    let killed = value_to_bool(row.get_ref(8).map_err(sqlite_err)?);
+    let updated_at_ms = value_to_timestamp_ms(row.get_ref(9).map_err(sqlite_err)?);
+
+    Ok(Some(SummaryDbRow {
+        conversation_id,
+        title,
+        workspace_uris,
+        status_raw,
+        parent_conversation_id,
+        nesting_depth,
+        not_fully_idle,
+        killed,
+        updated_at_ms,
+    }))
+}
+
+fn query_top_level_summaries(
+    conn: &rusqlite::Connection,
+    limit: usize,
+    now_ms: i64,
+) -> Result<Vec<ConversationSummary>, CoreError> {
+    let Some(mut stmt) = prepare_summaries_stmt(
+        conn,
+        MODERN_TOP_LEVEL_SUMMARIES_SQL,
+        LEGACY_TOP_LEVEL_SUMMARIES_SQL,
+    )?
+    else {
+        return Ok(Vec::new());
     };
 
     let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
@@ -143,47 +296,357 @@ pub fn load_conversation_summaries(
     let mut summaries = Vec::new();
 
     while let Some(row) = rows.next().map_err(sqlite_err)? {
-        let conversation_id = value_to_string(row.get_ref(0).map_err(sqlite_err)?)
-            .trim()
-            .to_string();
-        if conversation_id.is_empty() {
+        let Some(rec) = read_summary_db_row(row)? else {
+            continue;
+        };
+        if !rec.parent_conversation_id.is_empty() || rec.nesting_depth > 0 {
             continue;
         }
-
-        let parent_conversation_id = value_to_string(row.get_ref(5).map_err(sqlite_err)?);
-        let nesting_depth = value_to_i64(row.get_ref(6).map_err(sqlite_err)?);
-        if !parent_conversation_id.trim().is_empty() || nesting_depth > 0 {
-            continue;
-        }
-
-        let title = value_to_string(row.get_ref(1).map_err(sqlite_err)?)
-            .trim()
-            .to_string();
-        let workspace_uris = value_to_string(row.get_ref(2).map_err(sqlite_err)?);
-        let status_raw = value_to_string(row.get_ref(3).map_err(sqlite_err)?);
-        let _project_id = value_to_string(row.get_ref(4).map_err(sqlite_err)?);
-        let not_fully_idle = value_to_bool(row.get_ref(7).map_err(sqlite_err)?);
-        let killed = value_to_bool(row.get_ref(8).map_err(sqlite_err)?);
-        let updated_at_ms = value_to_timestamp_ms(row.get_ref(9).map_err(sqlite_err)?);
-
         let (_, primary_workspace_path, primary_project_name) =
-            parse_workspace_uris(&workspace_uris);
-        let status =
-            derive_summary_status(&status_raw, not_fully_idle, killed, updated_at_ms, now_ms);
+            parse_workspace_uris(&rec.workspace_uris);
+        let status = derive_summary_status(
+            &rec.status_raw,
+            rec.not_fully_idle,
+            rec.killed,
+            rec.updated_at_ms,
+            now_ms,
+        );
+        let trimmed_status = rec.status_raw.trim();
+        let raw_status_running = !rec.killed && trimmed_status == "CASCADE_RUN_STATUS_RUNNING";
+        let waiting_subagents_hint = !rec.killed
+            && trimmed_status == "CASCADE_RUN_STATUS_IDLE"
+            && rec.not_fully_idle
+            && rec.updated_at_ms > 0
+            && now_ms.saturating_sub(rec.updated_at_ms) < STALE_NOT_FULLY_IDLE_WINDOW_MS;
 
         summaries.push(ConversationSummary {
-            conversation_id,
-            title,
+            conversation_id: rec.conversation_id,
+            title: rec.title,
             primary_workspace_path,
             primary_project_name,
             status,
-            updated_at_ms,
+            updated_at_ms: rec.updated_at_ms,
+            raw_status_running,
+            waiting_subagents_hint,
         });
     }
 
-    // Re-sort stably in Rust because mixed SQLite text/integer timestamps may not sort uniformly.
-    summaries.sort_by_key(|summary| std::cmp::Reverse(summary.updated_at_ms));
     Ok(summaries)
+}
+
+fn query_subagent_summaries(
+    conn: &rusqlite::Connection,
+    limit: usize,
+    now_ms: i64,
+) -> Result<Vec<RawSubagentSummary>, CoreError> {
+    let Some(mut stmt) = prepare_summaries_stmt(
+        conn,
+        MODERN_SUBAGENT_SUMMARIES_SQL,
+        LEGACY_SUBAGENT_SUMMARIES_SQL,
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+
+    let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut rows = stmt.query([sql_limit]).map_err(sqlite_err)?;
+    let mut subagents = Vec::new();
+
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        let Some(rec) = read_summary_db_row(row)? else {
+            continue;
+        };
+        if rec.parent_conversation_id.is_empty() && rec.nesting_depth <= 0 {
+            continue;
+        }
+        subagents.push(raw_subagent_from_db_row(rec, now_ms));
+    }
+
+    Ok(subagents)
+}
+
+fn raw_subagent_from_db_row(rec: SummaryDbRow, now_ms: i64) -> RawSubagentSummary {
+    let derived_status = derive_summary_status(
+        &rec.status_raw,
+        rec.not_fully_idle,
+        rec.killed,
+        rec.updated_at_ms,
+        now_ms,
+    );
+    RawSubagentSummary {
+        conversation_id: rec.conversation_id,
+        parent_conversation_id: rec.parent_conversation_id,
+        nesting_depth: usize::try_from(rec.nesting_depth.max(0)).unwrap_or(0),
+        title: rec.title,
+        status: rec.status_raw.trim().to_string(),
+        updated_at_ms: rec.updated_at_ms,
+        derived_status,
+        not_fully_idle: !rec.killed && rec.not_fully_idle,
+    }
+}
+
+pub(crate) fn load_subagent_summary_by_id(
+    db_path: &Path,
+    conversation_id: &str,
+    now_ms: i64,
+) -> Result<Option<RawSubagentSummary>, CoreError> {
+    let id = conversation_id.trim();
+    if id.is_empty() || !db_path.exists() {
+        return Ok(None);
+    }
+    let conn = open_sqlite_readonly(db_path)?;
+    let Some(mut stmt) =
+        prepare_summaries_stmt(&conn, MODERN_SINGLE_SUMMARY_SQL, LEGACY_SINGLE_SUMMARY_SQL)?
+    else {
+        return Ok(None);
+    };
+    let mut rows = stmt.query([id]).map_err(sqlite_err)?;
+    let Some(row) = rows.next().map_err(sqlite_err)? else {
+        return Ok(None);
+    };
+    let Some(rec) = read_summary_db_row(row)? else {
+        return Ok(None);
+    };
+    Ok(Some(raw_subagent_from_db_row(rec, now_ms)))
+}
+
+/// Walks `parent_links` upward up to `10` hops with cycle detection until reaching
+/// a node with no further parent or an ID in `top_level_ids`.
+pub fn resolve_root_parent_id(
+    start_id: &str,
+    parent_links: &HashMap<String, String>,
+    top_level_ids: &HashSet<String>,
+) -> Option<String> {
+    let mut cur = start_id.trim();
+    if cur.is_empty() {
+        return None;
+    }
+    let mut visited = HashSet::new();
+    for hop in 0..=MAX_SUBAGENT_LINEAGE_DEPTH {
+        if !visited.insert(cur) {
+            return None;
+        }
+        if hop > 0 && top_level_ids.contains(cur) {
+            return Some(cur.to_string());
+        }
+        match parent_links
+            .get(cur)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(parent) => {
+                if hop == MAX_SUBAGENT_LINEAGE_DEPTH {
+                    return None;
+                }
+                cur = parent;
+            }
+            None => {
+                if hop == 0 {
+                    return None;
+                }
+                return Some(cur.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Queries `conversation_summaries.db` directly (up to `10` lookups) to resolve
+/// the direct and root parent lineage of `conversation_id`.
+pub fn resolve_subagent_lineage(
+    db_path: &Path,
+    conversation_id: &str,
+) -> Result<Option<SubagentLineage>, CoreError> {
+    let start_id = conversation_id.trim();
+    if start_id.is_empty() || !db_path.exists() {
+        return Ok(None);
+    }
+
+    let conn = open_sqlite_readonly(db_path)?;
+    let mut stmt = match conn.prepare(LINEAGE_LOOKUP_SQL) {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_summaries_table(&err) => return Ok(None),
+        Err(err) => return Err(sqlite_err(err)),
+    };
+
+    let Some((first_parent, first_depth, first_title)) = query_lineage_row(&mut stmt, start_id)?
+    else {
+        return Ok(None);
+    };
+    let direct_parent = first_parent.trim().to_string();
+    if direct_parent.is_empty() {
+        return Ok(None);
+    }
+    let summary_title = first_title.trim().to_string();
+    let first_nesting_depth = usize::try_from(first_depth.max(0)).unwrap_or(0);
+
+    let mut visited = HashSet::from([start_id.to_string()]);
+    let mut cur = direct_parent.clone();
+    let mut hops = 1usize;
+
+    loop {
+        if !visited.insert(cur.clone()) {
+            return Ok(None);
+        }
+        let Some((next_parent, next_depth, _)) = query_lineage_row(&mut stmt, &cur)? else {
+            return Ok(Some(SubagentLineage {
+                root_parent_id: cur,
+                parent_id: direct_parent,
+                nesting_depth: first_nesting_depth.max(hops),
+                summary_title,
+            }));
+        };
+        let next_trimmed = next_parent.trim();
+        if next_trimmed.is_empty() {
+            if next_depth > 0 {
+                return Ok(None);
+            }
+            return Ok(Some(SubagentLineage {
+                root_parent_id: cur,
+                parent_id: direct_parent,
+                nesting_depth: first_nesting_depth.max(hops),
+                summary_title,
+            }));
+        }
+        if hops >= MAX_SUBAGENT_LINEAGE_DEPTH {
+            return Ok(None);
+        }
+        cur = next_trimmed.to_string();
+        hops = hops.saturating_add(1);
+    }
+}
+
+fn query_lineage_row(
+    stmt: &mut rusqlite::Statement<'_>,
+    conversation_id: &str,
+) -> Result<Option<(String, i64, String)>, CoreError> {
+    let mut rows = stmt.query([conversation_id]).map_err(sqlite_err)?;
+    let Some(row) = rows.next().map_err(sqlite_err)? else {
+        return Ok(None);
+    };
+    let parent = value_to_string(row.get_ref(0).map_err(sqlite_err)?);
+    let depth = value_to_i64(row.get_ref(1).map_err(sqlite_err)?);
+    let title = value_to_string(row.get_ref(2).map_err(sqlite_err)?);
+    Ok(Some((parent, depth, title)))
+}
+
+/// Scans a parent session's `transcript.jsonl` before filtering `GENERIC`/`SYSTEM` steps
+/// to bind `invoke_subagent` and `swarm(action="add")` launch hints FIFO to child UUIDs.
+pub fn extract_parent_subagent_hints(
+    transcript_path: &Path,
+    parent_session_id: &str,
+) -> HashMap<String, SubagentHint> {
+    let mut hints = HashMap::new();
+    if !transcript_path.exists() {
+        return hints;
+    }
+
+    let parent_id = parent_session_id.trim();
+    let mut pending_hints: VecDeque<SubagentHint> = VecDeque::new();
+    let mut seen_hint_steps: HashSet<i64> = HashSet::new();
+
+    let _ = stream_transcript_steps(transcript_path, |effective_step, raw_step| {
+        let calls = extract_all_tool_calls(raw_step.tool_calls.as_ref());
+        if !calls.is_empty() && !seen_hint_steps.contains(&effective_step) {
+            let mut step_hints = Vec::new();
+            for (tool_name, args_opt, _) in calls {
+                let lower = tool_name.trim().to_ascii_lowercase();
+                if lower == "invoke_subagent" {
+                    let role = clean_tool_arg_str(args_opt.as_ref(), "Role");
+                    let type_name = clean_tool_arg_str(args_opt.as_ref(), "TypeName");
+                    let name = if !role.is_empty() {
+                        role
+                    } else {
+                        type_name.clone()
+                    };
+                    if !name.is_empty() {
+                        step_hints.push(SubagentHint {
+                            name,
+                            role: type_name,
+                        });
+                    }
+                } else if lower == "swarm"
+                    && clean_tool_arg_str(args_opt.as_ref(), "action").eq_ignore_ascii_case("add")
+                {
+                    let name = clean_tool_arg_str(args_opt.as_ref(), "name");
+                    if !name.is_empty() {
+                        step_hints.push(SubagentHint {
+                            name,
+                            role: "swarm".to_string(),
+                        });
+                    }
+                }
+            }
+            if !step_hints.is_empty() {
+                seen_hint_steps.insert(effective_step);
+                pending_hints.extend(step_hints);
+            }
+        }
+
+        if pending_hints.is_empty() {
+            return;
+        }
+        let step_type = raw_step.step_type.as_deref().unwrap_or("").trim();
+        let source = raw_step.source.as_deref().unwrap_or("").trim();
+        let content = raw_step.content.as_deref().unwrap_or("");
+        if step_type == "GENERIC"
+            || source == "SYSTEM"
+            || content.contains("conversationId")
+            || content.contains("conversation_id")
+        {
+            let mut candidates = extract_conversation_id_uuids(content);
+            if candidates.is_empty() {
+                candidates = extract_all_uuids(content);
+            }
+            let mut seen_in_step = HashSet::new();
+            for uid in candidates {
+                if uid.is_empty()
+                    || (!parent_id.is_empty() && uid.eq_ignore_ascii_case(parent_id))
+                    || !seen_in_step.insert(uid.clone())
+                    || hints.contains_key(&uid)
+                {
+                    continue;
+                }
+                let Some(hint) = pending_hints.pop_front() else {
+                    break;
+                };
+                hints.insert(uid, hint);
+            }
+        }
+    });
+
+    hints
+}
+
+/// Resolves `(display_name, role)` for a subagent with precedence:
+/// parent transcript hint -> non-empty `summary_title` (if distinct from ID) -> `"Subagent #<8 chars>"`.
+pub fn resolve_subagent_display_name(
+    subagent_id: &str,
+    summary_title: &str,
+    hints: Option<&HashMap<String, SubagentHint>>,
+) -> (String, String) {
+    let trimmed_id = subagent_id.trim();
+    if let Some(hints_map) = hints {
+        let lower_id = trimmed_id.to_ascii_lowercase();
+        if let Some(hint) = hints_map
+            .get(&lower_id)
+            .or_else(|| hints_map.get(trimmed_id))
+        {
+            let name = hint.name.trim();
+            if !name.is_empty() {
+                return (name.to_string(), hint.role.trim().to_string());
+            }
+        }
+    }
+
+    let title = summary_title.trim();
+    if !title.is_empty() && !title.eq_ignore_ascii_case(trimmed_id) {
+        return (title.to_string(), String::new());
+    }
+
+    let short_id: String = trimmed_id.chars().take(8).collect();
+    (format!("Subagent #{short_id}"), String::new())
 }
 
 /// Parses an Antigravity `transcript.jsonl` into ordered [`ChatMessage`] items,
@@ -192,26 +655,130 @@ pub fn parse_transcript(
     transcript_path: &Path,
     session_id: &str,
 ) -> Result<Vec<ChatMessage>, CoreError> {
+    Ok(parse_transcript_internal(transcript_path, session_id, false)?.messages)
+}
+
+/// Parses a runtime subagent `transcript.jsonl` into ordered [`ChatMessage`] items,
+/// keeping the opening `<SYSTEM_MESSAGE>` task as `role = "system"`.
+pub fn parse_subagent_transcript(
+    transcript_path: &Path,
+    subagent_id: &str,
+) -> Result<Vec<ChatMessage>, CoreError> {
+    Ok(parse_subagent_transcript_details(transcript_path, subagent_id)?.messages)
+}
+
+/// Parses a runtime subagent `transcript.jsonl` and extracts messages, latest `summary`,
+/// and current turn `activity`.
+pub fn parse_subagent_transcript_details(
+    transcript_path: &Path,
+    subagent_id: &str,
+) -> Result<SubagentTranscriptDetails, CoreError> {
+    parse_transcript_internal(transcript_path, subagent_id, true)
+}
+
+fn parse_transcript_internal(
+    transcript_path: &Path,
+    session_id: &str,
+    is_subagent: bool,
+) -> Result<SubagentTranscriptDetails, CoreError> {
     if !transcript_path.exists() {
-        return Ok(Vec::new());
+        return Ok(SubagentTranscriptDetails::default());
     }
 
-    let (mut parsed_lines, need_full_content) = read_compact_transcript_lines(transcript_path)?;
+    let (mut parsed_lines, need_full_content) =
+        read_compact_transcript_lines(transcript_path, is_subagent)?;
     if !need_full_content.is_empty() {
         apply_full_transcript_recovery(transcript_path, &need_full_content, &mut parsed_lines);
     }
 
     let mut by_step = BTreeMap::new();
+    let mut subagent_system_step: Option<i64> = None;
+    let mut turn_focus = String::new();
+    let mut turn_step = String::new();
+    let mut last_tool_activity = String::new();
+    let mut last_non_generic_thinking = String::new();
+    let mut last_was_user_prompt = false;
+
     for pl in parsed_lines {
-        if let Some((effective_step, msg)) = build_chat_message(session_id, pl) {
+        let is_user = pl.source.contains("USER") || pl.step_type == "USER_INPUT";
+        if is_user {
+            let stripped = strip_handoff_context(&pl.content);
+            if extract_user_request(&pl.content).is_some() || !stripped.contains("<SYSTEM_MESSAGE>")
+            {
+                turn_focus.clear();
+                turn_step.clear();
+                last_tool_activity.clear();
+                last_was_user_prompt = true;
+            }
+        } else if pl.source != "SYSTEM" {
+            last_was_user_prompt = false;
+            last_non_generic_thinking = pl.thinking.trim().to_string();
+            for (tool_name, args_opt, _) in extract_all_tool_calls(pl.tool_calls.as_ref()) {
+                let lower = tool_name.trim().to_ascii_lowercase();
+                if lower == "update_focus" {
+                    let focus = format_tool_activity(&tool_name, args_opt.as_ref());
+                    if !focus.is_empty() {
+                        turn_focus = focus;
+                    }
+                } else if lower == "update_steps" {
+                    turn_step = format_tool_activity(&tool_name, args_opt.as_ref());
+                } else {
+                    let act = format_tool_activity(&tool_name, args_opt.as_ref());
+                    if !act.is_empty() {
+                        last_tool_activity = act;
+                    }
+                }
+            }
+        }
+
+        if let Some((effective_step, msg)) =
+            build_chat_message(session_id, pl, is_subagent, &mut subagent_system_step)
+        {
             by_step.insert(effective_step, msg);
         }
     }
-    Ok(by_step.into_values().collect())
+
+    let messages: Vec<ChatMessage> = by_step.into_values().collect();
+    let mut summary = String::new();
+    for msg in messages.iter().rev() {
+        let trimmed = msg.content.trim();
+        if trimmed.is_empty() || is_synthetic_tool_summary(trimmed, &msg.tool_name) {
+            continue;
+        }
+        summary = clean_summary_text(trimmed);
+        break;
+    }
+    if summary.is_empty()
+        && let Some(last) = messages.last()
+        && !last.content.trim().is_empty()
+    {
+        summary = clean_summary_text(&last.content);
+    }
+
+    let activity = if !turn_focus.is_empty() {
+        turn_focus
+    } else if !turn_step.is_empty() {
+        turn_step
+    } else if !last_tool_activity.is_empty() {
+        last_tool_activity
+    } else if !last_non_generic_thinking.is_empty() {
+        "Đang suy nghĩ...".to_string()
+    } else if last_was_user_prompt {
+        "Đang phân tích yêu cầu...".to_string()
+    } else {
+        String::new()
+    };
+
+    Ok(SubagentTranscriptDetails {
+        messages,
+        summary,
+        activity,
+    })
 }
 
 fn read_compact_transcript_lines(
     transcript_path: &Path,
+    is_subagent: bool,
 ) -> Result<(Vec<ParsedTranscriptLine>, HashSet<i64>), CoreError> {
     let mut need_full_content = HashSet::new();
     let mut parsed_lines = Vec::new();
@@ -220,7 +787,7 @@ fn read_compact_transcript_lines(
         let step_type = raw_step.step_type.as_deref().unwrap_or("").trim();
         let source = raw_step.source.as_deref().unwrap_or("").trim();
         let is_user = source.contains("USER") || step_type == "USER_INPUT";
-        if step_type == "GENERIC" || (!is_user && source == "SYSTEM") {
+        if step_type == "GENERIC" || (!is_user && source == "SYSTEM" && !is_subagent) {
             return;
         }
 
@@ -228,10 +795,16 @@ fn read_compact_transcript_lines(
         let truncated_fields = raw_step.truncated_field_names();
         let content_truncated = is_truncated_content(&truncated_fields, raw_content);
 
-        if content_truncated {
-            need_full_content.insert(effective_step);
-        } else {
-            need_full_content.remove(&effective_step);
+        let keep_for_recovery = is_user
+            || source != "SYSTEM"
+            || (is_subagent
+                && (step_type == "SYSTEM_MESSAGE" || raw_content.contains("<SYSTEM_MESSAGE>")));
+        if keep_for_recovery {
+            if content_truncated {
+                need_full_content.insert(effective_step);
+            } else {
+                need_full_content.remove(&effective_step);
+            }
         }
 
         parsed_lines.push(ParsedTranscriptLine {
@@ -274,7 +847,12 @@ fn apply_full_transcript_recovery(
     }
 }
 
-fn build_chat_message(session_id: &str, pl: ParsedTranscriptLine) -> Option<(i64, ChatMessage)> {
+fn build_chat_message(
+    session_id: &str,
+    pl: ParsedTranscriptLine,
+    is_subagent: bool,
+    subagent_system_step: &mut Option<i64>,
+) -> Option<(i64, ChatMessage)> {
     let is_user = pl.source.contains("USER") || pl.step_type == "USER_INPUT";
     let (role, content) = if is_user {
         if let Some(inner) = extract_user_request(&pl.content) {
@@ -282,12 +860,37 @@ fn build_chat_message(session_id: &str, pl: ParsedTranscriptLine) -> Option<(i64
         } else {
             let stripped = strip_handoff_context(&pl.content);
             if stripped.contains("<SYSTEM_MESSAGE>") {
-                return None;
+                if is_subagent
+                    && (subagent_system_step.is_none()
+                        || *subagent_system_step == Some(pl.effective_step))
+                {
+                    let task = extract_system_message_task(stripped);
+                    if task.is_empty() {
+                        return None;
+                    }
+                    *subagent_system_step = Some(pl.effective_step);
+                    ("system", task)
+                } else {
+                    return None;
+                }
+            } else {
+                ("user", stripped.trim().to_string())
             }
-            ("user", stripped.trim().to_string())
         }
     } else if pl.source == "SYSTEM" {
-        return None;
+        if is_subagent
+            && (subagent_system_step.is_none() || *subagent_system_step == Some(pl.effective_step))
+            && (pl.step_type == "SYSTEM_MESSAGE" || pl.content.contains("<SYSTEM_MESSAGE>"))
+        {
+            let task = extract_system_message_task(&pl.content);
+            if task.is_empty() {
+                return None;
+            }
+            *subagent_system_step = Some(pl.effective_step);
+            ("system", task)
+        } else {
+            return None;
+        }
     } else {
         ("assistant", pl.content.trim().to_string())
     };
@@ -563,10 +1166,18 @@ pub(crate) fn strip_handoff_context(text: &str) -> &str {
 }
 
 fn extract_first_tool_call(raw: Option<&Value>) -> (String, Option<Value>, String) {
+    extract_all_tool_calls(raw)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| (String::new(), None, String::new()))
+}
+
+fn extract_all_tool_calls(raw: Option<&Value>) -> Vec<(String, Option<Value>, String)> {
     let Some(arr) = raw.and_then(Value::as_array) else {
-        return (String::new(), None, String::new());
+        return Vec::new();
     };
 
+    let mut calls = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(obj) = item.as_object() else {
             continue;
@@ -596,10 +1207,303 @@ fn extract_first_tool_call(raw: Option<&Value>) -> (String, Option<Value>, Strin
             .and_then(|v| serde_json::to_string(v).ok())
             .unwrap_or_default();
 
-        return (name.to_string(), normalized_args, serialized_args);
+        calls.push((name.to_string(), normalized_args, serialized_args));
     }
 
-    (String::new(), None, String::new())
+    calls
+}
+
+fn clean_tool_arg_str(args: Option<&Value>, key: &str) -> String {
+    let Some(obj) = args.and_then(Value::as_object) else {
+        return String::new();
+    };
+    let Some(val) = obj.get(key) else {
+        return String::new();
+    };
+    let raw = match val {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null | Value::Array(_) | Value::Object(_) => return String::new(),
+    };
+    raw.trim().trim_matches('"').trim().to_string()
+}
+
+fn truncate_chars_with_ellipsis(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_string();
+    }
+    if max_chars <= 3 {
+        return input.chars().take(max_chars).collect();
+    }
+    let mut out: String = input.chars().take(max_chars.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
+}
+
+fn collapse_whitespace_and_truncate(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return String::new();
+    }
+    truncate_chars_with_ellipsis(&collapsed, max_chars)
+}
+
+fn extract_system_message_task(raw: &str) -> String {
+    let mut text = raw.trim();
+    if let Some(start_idx) = text.find("<SYSTEM_MESSAGE>") {
+        let after_start = &text[start_idx + "<SYSTEM_MESSAGE>".len()..];
+        text = if let Some(end_rel) = after_start.find("</SYSTEM_MESSAGE>") {
+            after_start[..end_rel].trim()
+        } else {
+            after_start.trim()
+        };
+    }
+
+    if text.starts_with("[Message]") {
+        let header_line = text.split('\n').next().unwrap_or(text);
+        if let Some(content_pos) = header_line.find("content=") {
+            text = text[content_pos + "content=".len()..].trim();
+        }
+    }
+
+    truncate_chars_with_ellipsis(text, MAX_SYSTEM_TASK_CHARS)
+}
+
+#[derive(Deserialize)]
+struct RawStepChecklistItem {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    status: String,
+}
+
+fn extract_active_step_title(raw: Option<&Value>) -> String {
+    let Some(val) = raw else {
+        return String::new();
+    };
+    let items: Vec<RawStepChecklistItem> = match val {
+        Value::Array(_) => serde_json::from_value(val.clone()).unwrap_or_default(),
+        Value::String(s) => serde_json::from_str(s.trim()).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let active = items
+        .iter()
+        .filter(|item| item.status.trim().eq_ignore_ascii_case("in_progress"))
+        .map(|item| item.title.trim())
+        .rfind(|title| !title.is_empty())
+        .unwrap_or("");
+    collapse_whitespace_and_truncate(active, MAX_ACTIVITY_CHARS)
+}
+
+fn format_tool_activity(tool_name: &str, args: Option<&Value>) -> String {
+    let trimmed_name = tool_name.trim();
+    if trimmed_name.is_empty() {
+        return String::new();
+    }
+    match trimmed_name.to_ascii_lowercase().as_str() {
+        "update_focus" => {
+            collapse_whitespace_and_truncate(&clean_tool_arg_str(args, "focus"), MAX_ACTIVITY_CHARS)
+        }
+        "update_steps" => extract_active_step_title(
+            args.and_then(|v| v.as_object())
+                .and_then(|m| m.get("steps")),
+        ),
+        "run_command" => {
+            let summary = collapse_whitespace_and_truncate(
+                &clean_tool_arg_str(args, "toolSummary"),
+                MAX_ACTIVITY_CHARS,
+            );
+            if !summary.is_empty() {
+                return summary;
+            }
+            let cmd =
+                collapse_whitespace_and_truncate(&clean_tool_arg_str(args, "CommandLine"), 64);
+            let cmd = if cmd.is_empty() {
+                collapse_whitespace_and_truncate(&clean_tool_arg_str(args, "command"), 64)
+            } else {
+                cmd
+            };
+            if !cmd.is_empty() {
+                format!("Đang chạy: {cmd}")
+            } else {
+                "Đang chạy lệnh...".to_string()
+            }
+        }
+        "read_file" | "edit_file" | "write_file" => {
+            let path = clean_tool_arg_str(args, "Path");
+            let path = if path.is_empty() {
+                clean_tool_arg_str(args, "path")
+            } else {
+                path
+            };
+            if !path.is_empty() {
+                format!("{trimmed_name}: {}", path_basename(&path))
+            } else {
+                trimmed_name.to_string()
+            }
+        }
+        "search_web" => {
+            let q = collapse_whitespace_and_truncate(&clean_tool_arg_str(args, "query"), 56);
+            if !q.is_empty() {
+                format!("Đang tìm web: {q}")
+            } else {
+                "Đang tìm web...".to_string()
+            }
+        }
+        "invoke_subagent" => {
+            let role = clean_tool_arg_str(args, "Role");
+            let role = if role.is_empty() {
+                clean_tool_arg_str(args, "TypeName")
+            } else {
+                role
+            };
+            let role = collapse_whitespace_and_truncate(&role, 56);
+            if !role.is_empty() {
+                format!("Đang gọi subagent: {role}")
+            } else {
+                "Đang gọi subagent...".to_string()
+            }
+        }
+        "run_workflow" => {
+            let desc =
+                collapse_whitespace_and_truncate(&clean_tool_arg_str(args, "Description"), 64);
+            if !desc.is_empty() {
+                format!("Đang chạy workflow: {desc}")
+            } else {
+                "Đang chạy workflow...".to_string()
+            }
+        }
+        "swarm" => "Đang điều phối swarm...".to_string(),
+        "ask_question" => "Đang chờ trả lời".to_string(),
+        _ => {
+            let path = clean_tool_arg_str(args, "Path");
+            let path = if path.is_empty() {
+                clean_tool_arg_str(args, "path")
+            } else {
+                path
+            };
+            if !path.is_empty() {
+                format!("{trimmed_name}: {}", path_basename(&path))
+            } else {
+                format!("Đang chạy {trimmed_name}")
+            }
+        }
+    }
+}
+
+fn is_synthetic_tool_summary(content: &str, tool_name: &str) -> bool {
+    if tool_name.trim().is_empty() {
+        return false;
+    }
+    content.starts_with("Running command:")
+        || content.starts_with("Tool:")
+        || content.starts_with("Chạy lệnh:")
+        || content.starts_with("Công cụ:")
+        || content.starts_with(&format!("{tool_name}:"))
+}
+
+fn clean_summary_text(content: &str) -> String {
+    let first_line = content
+        .trim()
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    truncate_chars_with_ellipsis(first_line, MAX_SUMMARY_CHARS)
+}
+
+fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_uuid_8_4_4_4_12(bytes: &[u8]) -> bool {
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_uuid_boundary_pair(bytes: &[u8], start: usize) -> bool {
+    let end = start + 36;
+    if end > bytes.len() || !is_uuid_8_4_4_4_12(&bytes[start..end]) {
+        return false;
+    }
+    let left_ok = start == 0 || !is_ascii_word_byte(bytes[start - 1]);
+    let right_ok = end == bytes.len() || !is_ascii_word_byte(bytes[end]);
+    left_ok && right_ok
+}
+
+fn extract_conversation_id_uuids(content: &str) -> Vec<String> {
+    let bytes = content.as_bytes();
+    let mut matches = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let key_len = if bytes[i..].len() >= 15
+            && bytes[i..i + 15].eq_ignore_ascii_case(b"conversation_id")
+        {
+            15
+        } else if bytes[i..].len() >= 14 && bytes[i..i + 14].eq_ignore_ascii_case(b"conversationid")
+        {
+            14
+        } else {
+            0
+        };
+
+        if key_len > 0 && (i == 0 || !is_ascii_word_byte(bytes[i - 1])) {
+            let mut pos = i + key_len;
+            let sep_start = pos;
+            while pos < bytes.len()
+                && matches!(
+                    bytes[pos],
+                    b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n' | b':' | b'='
+                )
+            {
+                pos += 1;
+            }
+            if pos > sep_start
+                && pos + 36 <= bytes.len()
+                && is_uuid_8_4_4_4_12(&bytes[pos..pos + 36])
+                && (pos + 36 == bytes.len() || !is_ascii_word_byte(bytes[pos + 36]))
+            {
+                if let Ok(uuid_str) = std::str::from_utf8(&bytes[pos..pos + 36]) {
+                    matches.push(uuid_str.to_ascii_lowercase());
+                }
+                i = pos + 36;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    matches
+}
+
+fn extract_all_uuids(content: &str) -> Vec<String> {
+    let bytes = content.as_bytes();
+    let mut matches = Vec::new();
+    let mut i = 0usize;
+    while i + 36 <= bytes.len() {
+        if is_uuid_boundary_pair(bytes, i) {
+            if let Ok(uuid_str) = std::str::from_utf8(&bytes[i..i + 36]) {
+                matches.push(uuid_str.to_ascii_lowercase());
+            }
+            i += 36;
+        } else {
+            i += 1;
+        }
+    }
+    matches
 }
 
 fn normalize_tool_args(raw: Option<&Value>) -> Option<Value> {
@@ -1259,5 +2163,368 @@ mod tests {
         // Passing transcript_full.jsonl itself does not recurse or fail.
         let self_msgs = parse_transcript(&full_path, "sess-full").unwrap();
         assert_eq!(self_msgs.len(), 2);
+    }
+
+    #[test]
+    fn load_conversation_summaries_top_level_not_starved_by_newer_subagents() {
+        let dir = TempDir::new("top-level-starvation");
+        let now_ms: i64 = 1_796_816_200_000;
+
+        let modern_db = dir.path().join("modern.db");
+        {
+            let conn = Connection::open(&modern_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    workspace_uris TEXT,
+                    status TEXT,
+                    project_id TEXT,
+                    parent_conversation_id TEXT,
+                    nesting_depth INTEGER,
+                    not_fully_idle INTEGER,
+                    killed INTEGER,
+                    last_modified_time
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                (
+                    "top-1",
+                    "Top One",
+                    r#"["file:///ws/repo"]"#,
+                    "CASCADE_RUN_STATUS_RUNNING",
+                    "p1",
+                    "",
+                    0_i64,
+                    0_i64,
+                    0_i64,
+                    1_796_815_100_000_i64,
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                (
+                    "top-2",
+                    "Top Two",
+                    r#"["file:///ws/repo"]"#,
+                    "CASCADE_RUN_STATUS_IDLE",
+                    "p1",
+                    "",
+                    0_i64,
+                    1_i64,
+                    0_i64,
+                    1_796_816_000_000_i64,
+                ),
+            )
+            .unwrap();
+            for i in 1..=5_i64 {
+                let (parent, depth) = if i % 2 == 0 {
+                    ("top-1", 1_i64)
+                } else {
+                    ("", 1_i64)
+                };
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    (
+                        format!("sub-newer-{i}"),
+                        format!("Sub {i}"),
+                        "[]",
+                        "CASCADE_RUN_STATUS_RUNNING",
+                        "p1",
+                        parent,
+                        depth,
+                        0_i64,
+                        0_i64,
+                        1_796_816_100_000_i64 + i * 1_000,
+                    ),
+                )
+                .unwrap();
+            }
+        }
+
+        let top = load_conversation_summaries(&modern_db, 2, now_ms).unwrap();
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].conversation_id, "top-2");
+        assert!(!top[0].raw_status_running);
+        assert!(top[0].waiting_subagents_hint);
+        assert_eq!(top[1].conversation_id, "top-1");
+        assert!(top[1].raw_status_running);
+        assert!(!top[1].waiting_subagents_hint);
+
+        let bundle = load_conversation_summaries_and_subagents(
+            &modern_db,
+            2,
+            DEFAULT_SUBAGENT_SUMMARY_LIMIT,
+            now_ms,
+        )
+        .unwrap();
+        assert_eq!(bundle.top_level.len(), 2);
+        assert_eq!(bundle.subagents.len(), 5);
+
+        let legacy_db = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&legacy_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    workspace_uris TEXT,
+                    status TEXT,
+                    parent_conversation_id TEXT,
+                    nesting_depth INTEGER,
+                    not_fully_idle INTEGER,
+                    killed INTEGER,
+                    last_modified_time INTEGER
+                );",
+            )
+            .unwrap();
+            for (id, parent, depth, ts) in [
+                ("leg-top-1", "", 0_i64, 1_796_815_100_000_i64),
+                ("leg-top-2", "", 0_i64, 1_796_815_200_000_i64),
+                ("leg-sub-1", "leg-top-1", 1_i64, 1_796_816_001_000_i64),
+                ("leg-sub-2", "leg-top-1", 1_i64, 1_796_816_002_000_i64),
+                ("leg-sub-3", "", 2_i64, 1_796_816_003_000_i64),
+                ("leg-sub-4", "leg-top-2", 0_i64, 1_796_816_004_000_i64),
+                ("leg-sub-5", "leg-top-2", 1_i64, 1_796_816_005_000_i64),
+            ] {
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, 'T', '[]', 'CASCADE_RUN_STATUS_IDLE', ?2, ?3, 0, 0, ?4)",
+                    (id, parent, depth, ts),
+                )
+                .unwrap();
+            }
+        }
+        let legacy_top = load_conversation_summaries(&legacy_db, 2, now_ms).unwrap();
+        assert_eq!(legacy_top.len(), 2);
+        assert_eq!(legacy_top[0].conversation_id, "leg-top-2");
+        assert_eq!(legacy_top[1].conversation_id, "leg-top-1");
+
+        let legacy_bundle =
+            load_conversation_summaries_and_subagents(&legacy_db, 2, 10, now_ms).unwrap();
+        assert_eq!(legacy_bundle.top_level.len(), 2);
+        assert_eq!(legacy_bundle.subagents.len(), 5);
+    }
+
+    #[test]
+    fn load_bundle_resolves_nested_lineage_cycles_and_parent_hints() {
+        let mut links = std::collections::HashMap::new();
+        links.insert("sub-1".to_string(), "root".to_string());
+        links.insert("sub-2".to_string(), "sub-1".to_string());
+        links.insert("sub-3".to_string(), "sub-2".to_string());
+        links.insert("cyc-a".to_string(), "cyc-b".to_string());
+        links.insert("cyc-b".to_string(), "cyc-a".to_string());
+        for i in 1..=12_usize {
+            let parent = if i == 1 {
+                "root".to_string()
+            } else {
+                format!("chain-{}", i - 1)
+            };
+            links.insert(format!("chain-{i}"), parent);
+        }
+        let top_ids = HashSet::from(["root".to_string()]);
+
+        assert_eq!(
+            resolve_root_parent_id("sub-2", &links, &top_ids).as_deref(),
+            Some("root")
+        );
+        assert_eq!(
+            resolve_root_parent_id("sub-3", &links, &top_ids).as_deref(),
+            Some("root")
+        );
+        assert_eq!(resolve_root_parent_id("cyc-a", &links, &top_ids), None);
+        assert_eq!(
+            resolve_root_parent_id("chain-10", &links, &top_ids).as_deref(),
+            Some("root")
+        );
+        assert_eq!(resolve_root_parent_id("chain-11", &links, &top_ids), None);
+        assert_eq!(resolve_root_parent_id("chain-12", &links, &top_ids), None);
+
+        let dir = TempDir::new("lineage-and-hints");
+        let db_path = dir.path().join("summaries.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    workspace_uris TEXT,
+                    status TEXT,
+                    project_id TEXT,
+                    parent_conversation_id TEXT,
+                    nesting_depth INTEGER,
+                    not_fully_idle INTEGER,
+                    killed INTEGER,
+                    last_modified_time INTEGER
+                );",
+            )
+            .unwrap();
+            for (id, title, parent, depth) in [
+                ("root", "Root", "", 0_i64),
+                ("sub-1", "Level 1", "root", 1_i64),
+                ("sub-2", "Level 2", "sub-1", 2_i64),
+                ("sub-3", "Level 3", "sub-2", 3_i64),
+                ("cyc-a", "Cycle A", "cyc-b", 1_i64),
+                ("cyc-b", "Cycle B", "cyc-a", 1_i64),
+            ] {
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, '[]', 'CASCADE_RUN_STATUS_IDLE', 'p1', ?3, ?4, 0, 0, 1796816000000)",
+                    (id, title, parent, depth),
+                )
+                .unwrap();
+            }
+            for i in 1..=11_i64 {
+                let parent = if i == 1 {
+                    "root".to_string()
+                } else {
+                    format!("deep-{}", i - 1)
+                };
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, 'Deep', '[]', 'CASCADE_RUN_STATUS_IDLE', 'p1', ?2, ?3, 0, 0, 1796816000000)",
+                    (format!("deep-{i}"), parent, i),
+                )
+                .unwrap();
+            }
+        }
+
+        let lin2 = resolve_subagent_lineage(&db_path, "sub-2")
+            .unwrap()
+            .expect("2-level lineage");
+        assert_eq!(lin2.root_parent_id, "root");
+        assert_eq!(lin2.parent_id, "sub-1");
+        assert_eq!(lin2.nesting_depth, 2);
+
+        let lin3 = resolve_subagent_lineage(&db_path, "sub-3")
+            .unwrap()
+            .expect("3-level lineage");
+        assert_eq!(lin3.root_parent_id, "root");
+        assert_eq!(lin3.parent_id, "sub-2");
+        assert_eq!(lin3.nesting_depth, 3);
+
+        assert_eq!(resolve_subagent_lineage(&db_path, "cyc-a").unwrap(), None);
+        assert_eq!(resolve_subagent_lineage(&db_path, "deep-11").unwrap(), None);
+        assert_eq!(resolve_subagent_lineage(&db_path, "root").unwrap(), None);
+
+        let parent_tx = dir.path().join("parent.jsonl");
+        let lines = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>Audit</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Launching","tool_calls":[{"name":"invoke_subagent","args":{"Role":"Codebase Researcher","TypeName":"research"}},{"name":"invoke_subagent","args":{"Role":"  ","TypeName":"browser"}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","content":"{\"requestId\":\"99999999-9999-9999-9999-999999999999\",\"conversationId\":\"11111111-1111-1111-1111-111111111111\"}"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","content":"Previous 11111111-1111-1111-1111-111111111111; spawned {\"conversationId\":\"22222222-2222-2222-2222-222222222222\"}"}"#,
+            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Swarm","tool_calls":[{"name":"swarm","args":{"action":"ADD","name":"worker-1"}}]}"#,
+            r#"{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"Spawned 33333333-3333-3333-3333-333333333333 under 00000000-0000-0000-0000-000000000000"}"#,
+        ]
+        .join("\n");
+        std::fs::write(&parent_tx, lines).unwrap();
+
+        let hints =
+            extract_parent_subagent_hints(&parent_tx, "00000000-0000-0000-0000-000000000000");
+        assert_eq!(
+            hints.get("11111111-1111-1111-1111-111111111111"),
+            Some(&SubagentHint {
+                name: "Codebase Researcher".to_string(),
+                role: "research".to_string(),
+            })
+        );
+        assert_eq!(
+            hints.get("22222222-2222-2222-2222-222222222222"),
+            Some(&SubagentHint {
+                name: "browser".to_string(),
+                role: "browser".to_string(),
+            })
+        );
+        assert_eq!(
+            hints.get("33333333-3333-3333-3333-333333333333"),
+            Some(&SubagentHint {
+                name: "worker-1".to_string(),
+                role: "swarm".to_string(),
+            })
+        );
+        assert!(!hints.contains_key("99999999-9999-9999-9999-999999999999"));
+        assert!(!hints.contains_key("00000000-0000-0000-0000-000000000000"));
+
+        assert_eq!(
+            resolve_subagent_display_name(
+                "11111111-1111-1111-1111-111111111111",
+                "Summary Ignored",
+                Some(&hints),
+            ),
+            ("Codebase Researcher".to_string(), "research".to_string())
+        );
+        assert_eq!(
+            resolve_subagent_display_name(
+                "44444444-4444-4444-4444-444444444444",
+                "Custom Title",
+                Some(&hints),
+            ),
+            ("Custom Title".to_string(), String::new())
+        );
+        assert_eq!(
+            resolve_subagent_display_name("phở-1234567890", "phở-1234567890", Some(&hints),),
+            ("Subagent #phở-1234".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn parse_subagent_transcript_details_keeps_first_system_task_and_recovers_full() {
+        let dir = TempDir::new("subagent-transcript");
+        let tx_path = dir.path().join("transcript.jsonl");
+        let full_path = dir.path().join("transcript_full.jsonl");
+
+        let long_vn_task = format!(
+            "[Message] timestamp=2026-12-15T10:00:00Z sender=root priority=HIGH content={}",
+            "Kiểm tra tiếng Việt có dấu để đảm bảo cắt biên ký tự an toàn. ".repeat(20)
+        );
+        let full_sys = format!("<SYSTEM_MESSAGE>\n{long_vn_task}\n</SYSTEM_MESSAGE>");
+        let compact = [
+            r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n<truncated 4000 bytes>","truncated_fields":["content"]}"#,
+            r#"{"step_index":1,"source":"USER","type":"USER_INPUT","status":"DONE","content":"<SYSTEM_MESSAGE>\nSecond system message must be dropped\n</SYSTEM_MESSAGE>"}"#,
+            r#"{"step_index":2,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\nThird system message must be dropped\n</SYSTEM_MESSAGE>"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Đang đọc file cấu hình...","tool_calls":[{"name":"read_file","args":{"Path":"/repo/crates/core/src/lib.rs"}}]}"#,
+            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"","tool_calls":[{"name":"update_focus","args":{"focus":"Phân tích cấu trúc module"}},{"name":"run_command","args":{"CommandLine":"cargo check"}}]}"#,
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"partial...\n<truncated 200 bytes>","truncated_fields":["content"]}"#,
+        ]
+        .join("\n");
+        let full = [
+            serde_json::json!({
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": full_sys,
+            })
+            .to_string(),
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Đã xác định xong ranh giới crate."}"#.to_string(),
+        ]
+        .join("\n");
+
+        std::fs::write(&tx_path, compact).unwrap();
+        std::fs::write(&full_path, full).unwrap();
+
+        let details = parse_subagent_transcript_details(&tx_path, "sub-1").unwrap();
+        assert_eq!(details.messages.len(), 4);
+        assert_eq!(details.messages[0].role, "system");
+        assert!(
+            details.messages[0]
+                .content
+                .starts_with("Kiểm tra tiếng Việt có dấu")
+        );
+        assert!(details.messages[0].content.chars().count() <= 800);
+        assert!(!details.messages[0].content.contains("<SYSTEM_MESSAGE>"));
+        assert!(!details.messages[0].content.contains("timestamp="));
+
+        assert_eq!(details.messages[1].role, "assistant");
+        assert_eq!(details.messages[2].tool_name, "update_focus");
+        assert_eq!(
+            details.messages[3].content,
+            "Đã xác định xong ranh giới crate."
+        );
+        assert_eq!(details.summary, "Đã xác định xong ranh giới crate.");
+        assert_eq!(details.activity, "Phân tích cấu trúc module");
+
+        let msgs_only = parse_subagent_transcript(&tx_path, "sub-1").unwrap();
+        assert_eq!(msgs_only, details.messages);
     }
 }

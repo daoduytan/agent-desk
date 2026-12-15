@@ -221,6 +221,37 @@ pub struct PendingPermissionInfo {
     pub created_at_ms: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<AskQuestionItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_name: Option<String>,
+}
+
+impl PendingPermissionInfo {
+    /// Returns the root parent session ID when this permission originated from a subagent,
+    /// otherwise returning `self.session_id`.
+    pub fn effective_session_id(&self) -> &str {
+        self.parent_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.session_id)
+    }
+
+    /// Returns `true` when this permission targets `session_id` directly or via `parent_session_id`.
+    pub fn belongs_to_session(&self, session_id: &str) -> bool {
+        let target = session_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        self.session_id == target
+            || self
+                .parent_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|parent| parent == target)
+    }
 }
 
 /// Model metadata advertised by an ACP server in `session/new` or `session/load`.
@@ -1237,6 +1268,8 @@ mod tests {
             args_json: "{}".to_string(),
             created_at_ms: 100,
             questions: Vec::new(),
+            parent_session_id: None,
+            subagent_name: None,
         };
         let empty_json = serde_json::to_value(&empty).expect("serialize empty questions");
         assert!(empty_json.get("questions").is_none());
@@ -1253,6 +1286,8 @@ mod tests {
                 options: vec!["SQLite".to_string()],
                 is_multi_select: true,
             }],
+            parent_session_id: None,
+            subagent_name: None,
         };
         let q_json = serde_json::to_value(&with_q).expect("serialize with questions");
         assert_eq!(
@@ -1431,5 +1466,51 @@ mod tests {
                 "modelId": "gemini-2.5-pro"
             })
         );
+    }
+
+    #[test]
+    fn pending_permission_info_routes_effective_session_and_ownership() {
+        let direct = PendingPermissionInfo {
+            id: "perm-direct".to_string(),
+            session_id: "sub".to_string(),
+            tool_name: "run_command".to_string(),
+            summary: "cargo test".to_string(),
+            args_json: "{}".to_string(),
+            created_at_ms: 100,
+            questions: Vec::new(),
+            parent_session_id: None,
+            subagent_name: None,
+        };
+        let direct_json = serde_json::to_value(&direct).expect("serialize direct perm");
+        assert!(direct_json.get("parentSessionId").is_none());
+        assert!(direct_json.get("subagentName").is_none());
+        assert_eq!(direct.effective_session_id(), "sub");
+        assert!(direct.belongs_to_session("sub"));
+        assert!(!direct.belongs_to_session("root"));
+
+        let subagent_perm = PendingPermissionInfo {
+            id: "perm-sub".to_string(),
+            session_id: "sub".to_string(),
+            tool_name: "run_command".to_string(),
+            summary: "ls".to_string(),
+            args_json: "{}".to_string(),
+            created_at_ms: 200,
+            questions: Vec::new(),
+            parent_session_id: Some("root".to_string()),
+            subagent_name: Some("Codebase Researcher".to_string()),
+        };
+        let sub_json = serde_json::to_value(&subagent_perm).expect("serialize sub perm");
+        assert_eq!(sub_json["parentSessionId"], "root");
+        assert_eq!(sub_json["subagentName"], "Codebase Researcher");
+        assert_eq!(subagent_perm.effective_session_id(), "root");
+        assert!(subagent_perm.belongs_to_session("sub"));
+        assert!(subagent_perm.belongs_to_session("root"));
+        assert!(!subagent_perm.belongs_to_session("other"));
+
+        let blank_parent = PendingPermissionInfo {
+            parent_session_id: Some("   ".to_string()),
+            ..subagent_perm
+        };
+        assert_eq!(blank_parent.effective_session_id(), "sub");
     }
 }

@@ -4425,6 +4425,8 @@ mod tests {
                 args_json: "{}".into(),
                 created_at_ms: 1100,
                 questions: Vec::new(),
+                parent_session_id: None,
+                subagent_name: None,
             },
         );
         assert_eq!(
@@ -4607,6 +4609,8 @@ mod tests {
             args_json: "{}".into(),
             created_at_ms: 2300,
             questions: Vec::new(),
+            parent_session_id: None,
+            subagent_name: None,
         };
         let perm_a = PendingPermissionInfo {
             id: "perm-a".into(),
@@ -4616,6 +4620,8 @@ mod tests {
             args_json: "{}".into(),
             created_at_ms: 2300,
             questions: Vec::new(),
+            parent_session_id: None,
+            subagent_name: None,
         };
         let perm_early = PendingPermissionInfo {
             id: "perm-z".into(),
@@ -4625,6 +4631,8 @@ mod tests {
             args_json: "{}".into(),
             created_at_ms: 2290,
             questions: Vec::new(),
+            parent_session_id: None,
+            subagent_name: None,
         };
         let perm_other = PendingPermissionInfo {
             id: "perm-other".into(),
@@ -4634,6 +4642,8 @@ mod tests {
             args_json: "{}".into(),
             created_at_ms: 2200,
             questions: Vec::new(),
+            parent_session_id: None,
+            subagent_name: None,
         };
 
         for perm in [perm_b, perm_a, perm_early, perm_other] {
@@ -4853,6 +4863,8 @@ mod tests {
                 args_json: "{}".into(),
                 created_at_ms: 5100,
                 questions: Vec::new(),
+                parent_session_id: None,
+                subagent_name: None,
             }),
             5100,
         );
@@ -7826,6 +7838,8 @@ mod tests {
             args_json: "{}".to_string(),
             created_at_ms: 1000,
             questions: Vec::new(),
+            parent_session_id: None,
+            subagent_name: None,
         };
 
         // Known snapshot and synthetic sessions do NOT trigger unknown-session reload.
@@ -8251,6 +8265,8 @@ mod tests {
                 args_json: "{}".into(),
                 created_at_ms: 100,
                 questions: Vec::new(),
+                parent_session_id: None,
+                subagent_name: None,
             },
         );
         state.pending_permissions.insert(
@@ -8263,6 +8279,8 @@ mod tests {
                 args_json: "{}".into(),
                 created_at_ms: 100,
                 questions: Vec::new(),
+                parent_session_id: None,
+                subagent_name: None,
             },
         );
         state.toggle_question_option("perm-1", 0, "A", false);
@@ -8568,6 +8586,8 @@ mod tests {
                 args_json: "{}".into(),
                 created_at_ms: 100,
                 questions: Vec::new(),
+                parent_session_id: None,
+                subagent_name: None,
             },
         );
         state.pending_permissions.insert(
@@ -8580,6 +8600,8 @@ mod tests {
                 args_json: "{}".into(),
                 created_at_ms: 100,
                 questions: Vec::new(),
+                parent_session_id: None,
+                subagent_name: None,
             },
         );
         state.toggle_question_option("perm-d1", 0, "Yes", false);

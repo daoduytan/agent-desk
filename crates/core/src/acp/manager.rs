@@ -1380,6 +1380,8 @@ fn handle_server_request(
                     args_json: parsed.args_json,
                     created_at_ms,
                     questions: parsed.questions,
+                    parent_session_id: None,
+                    subagent_name: None,
                 }));
                 PermissionRequestAction::Pending
             }
@@ -3867,6 +3869,8 @@ mod tests {
             args_json: r#"{"cmd":"cargo test"}"#.to_string(),
             created_at_ms: 1_700_000_000_123,
             questions: Vec::new(),
+            parent_session_id: None,
+            subagent_name: None,
         };
         let perm_json =
             serde_json::to_value(&perm).expect("PendingPermissionInfo should serialize");

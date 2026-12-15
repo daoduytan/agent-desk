@@ -2,7 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::AppInfo;
-use crate::antigravity::{ConversationSummary, load_conversation_summaries, parse_transcript};
+use crate::acp::PendingPermissionInfo;
+use crate::antigravity::{
+    AntigravitySummariesBundle, ConversationSummary, DEFAULT_SUBAGENT_SUMMARY_LIMIT,
+    RawSubagentSummary, extract_parent_subagent_hints, load_conversation_summaries_and_subagents,
+    load_subagent_summary_by_id, parse_subagent_transcript_details, parse_transcript,
+    resolve_root_parent_id, resolve_subagent_display_name, resolve_subagent_lineage,
+};
 use crate::hub_reader::{HubData, load_hub_branch_snapshots, load_hub_messages, read_hub_data};
 pub use crate::metadata::{
     StateOverrides, TitleOverride, apply_state_overrides_to_session, is_deleted_in_state_overrides,
@@ -13,12 +19,27 @@ use crate::metadata::{
     resolve_base_title_or_fallback,
 };
 use crate::models::{
-    AgentType, ChatMessage, CoreError, Project, Session, SessionLifecycleState, WorkspaceSnapshot,
+    AgentType, ChatMessage, CoreError, Project, Session, SessionLifecycleState, SessionStatus,
+    SubagentInfo, WorkspaceSnapshot,
 };
 use crate::settings_store::SettingsStore;
 
 /// Maximum number of top-level Antigravity conversation summaries loaded per refresh.
 pub const DEFAULT_SUMMARY_LIMIT: usize = 300;
+
+/// Maximum number of idle runtime subagents retained per root session.
+pub const MAX_IDLE_SUBAGENTS_PER_SESSION: usize = 10;
+
+/// Optimistic stop guard window (in ms) after stopping a runtime subagent.
+pub const SUBAGENT_STOP_GUARD_MS: i64 = 8_000;
+
+/// Workspace snapshot paired with pre-rollup base statuses and waiting-subagent hints.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceSnapshotWithMeta {
+    pub snapshot: WorkspaceSnapshot,
+    pub base_statuses: HashMap<String, SessionStatus>,
+    pub waiting_subagents_hints: HashSet<String>,
+}
 
 /// Filesystem locations for the read-only desktop workspace databases and transcripts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +76,16 @@ pub fn load_workspace_snapshot_with_store(
     store: Option<&SettingsStore>,
     now_ms: i64,
 ) -> Result<WorkspaceSnapshot, CoreError> {
+    Ok(load_workspace_snapshot_with_meta(paths, store, now_ms)?.snapshot)
+}
+
+/// Loads the merged workspace snapshot along with pre-rollup `base_statuses` and
+/// `waiting_subagents_hints` for downstream live overlay reconciliation.
+pub fn load_workspace_snapshot_with_meta(
+    paths: &WorkspacePaths,
+    store: Option<&SettingsStore>,
+    now_ms: i64,
+) -> Result<WorkspaceSnapshotWithMeta, CoreError> {
     let mut hub_data = read_hub_data(&paths.hub_db)?;
     let mut warnings = std::mem::take(&mut hub_data.warnings);
 
@@ -69,13 +100,23 @@ pub fn load_workspace_snapshot_with_store(
     let labels = merge_effective_labels(std::mem::take(&mut hub_data.labels), &local_overrides);
     let valid_label_ids: HashSet<String> = labels.iter().map(|l| l.id.clone()).collect();
 
-    let (summaries, summaries_available) =
-        load_summaries_with_fallback(&paths.antigravity_summaries_db, now_ms, &mut warnings);
+    let (bundle, summaries_available) =
+        load_summaries_bundle_with_fallback(&paths.antigravity_summaries_db, now_ms, &mut warnings);
+    let mut summary_meta_by_id: HashMap<String, (bool, bool)> =
+        HashMap::with_capacity(bundle.top_level.len());
+    let mut top_level_ids: HashSet<String> = HashSet::with_capacity(bundle.top_level.len());
+    for summary in &bundle.top_level {
+        top_level_ids.insert(summary.conversation_id.clone());
+        summary_meta_by_id.insert(
+            summary.conversation_id.clone(),
+            (summary.raw_status_running, summary.waiting_subagents_hint),
+        );
+    }
 
     let mut merged = merge_sessions(
         &hub_data,
         &local_overrides.deleted_sessions,
-        summaries,
+        bundle.top_level,
         summaries_available,
     );
     for sess in merged.values_mut() {
@@ -102,6 +143,49 @@ pub fn load_workspace_snapshot_with_store(
             .then_with(|| a.id.cmp(&b.id))
     });
 
+    let mut base_statuses = HashMap::with_capacity(sessions.len());
+    let mut waiting_subagents_hints = HashSet::new();
+    for sess in &sessions {
+        let summary_meta = if sess.agent_type == AgentType::Antigravity
+            && !sess.is_multi_agent
+            && summaries_available
+        {
+            summary_meta_by_id.get(&sess.id).copied()
+        } else {
+            None
+        };
+        let base_status = match summary_meta {
+            Some((raw_running, _)) => {
+                if raw_running {
+                    SessionStatus::Running
+                } else if sess.status == SessionStatus::Error {
+                    SessionStatus::Error
+                } else {
+                    SessionStatus::Idle
+                }
+            }
+            None => sess.status,
+        };
+        base_statuses.insert(sess.id.clone(), base_status);
+        if let Some((_, waiting_hint)) = summary_meta
+            && waiting_hint
+            && base_status == SessionStatus::Idle
+        {
+            waiting_subagents_hints.insert(sess.id.clone());
+        }
+    }
+
+    attach_discovered_subagents(
+        paths,
+        &hub_data,
+        &local_overrides.deleted_sessions,
+        &bundle.subagents,
+        &top_level_ids,
+        &base_statuses,
+        &waiting_subagents_hints,
+        &mut sessions,
+    );
+
     let projects = collect_projects(
         std::mem::take(&mut hub_data.projects),
         &hub_data.hidden_projects,
@@ -115,13 +199,347 @@ pub fn load_workspace_snapshot_with_store(
     );
     normalize_session_hierarchy_and_groups(&mut sessions, &groups, &projects);
 
-    Ok(WorkspaceSnapshot {
-        projects,
-        labels,
-        groups,
-        sessions,
-        warnings,
+    Ok(WorkspaceSnapshotWithMeta {
+        snapshot: WorkspaceSnapshot {
+            projects,
+            labels,
+            groups,
+            sessions,
+            warnings,
+        },
+        base_statuses,
+        waiting_subagents_hints,
     })
+}
+
+/// Returns the safe `transcript.jsonl` path for `subagent_id` beneath `paths.antigravity_brain_dir`,
+/// or `None` if `subagent_id` fails path-traversal validation.
+pub fn subagent_transcript_path(paths: &WorkspacePaths, subagent_id: &str) -> Option<PathBuf> {
+    let sub_id = subagent_id.trim();
+    if !is_safe_brain_dir_component(sub_id) {
+        return None;
+    }
+    Some(
+        paths
+            .antigravity_brain_dir
+            .join(sub_id)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl"),
+    )
+}
+
+fn subagent_status_priority(sub: &SubagentInfo) -> u8 {
+    if sub.has_pending_permission || sub.status == SessionStatus::WaitingPermission {
+        0
+    } else if sub.status == SessionStatus::Running {
+        1
+    } else if sub.status == SessionStatus::Error {
+        2
+    } else {
+        3
+    }
+}
+
+/// Sorts subagents (`WaitingPermission` -> `Running` -> `Error` -> `Idle`, `updated_at_ms DESC`, `id ASC`)
+/// and retains all non-idle subagents plus up to `MAX_IDLE_SUBAGENTS_PER_SESSION` (10) most recent idle ones.
+pub fn sort_and_cap_subagents(subagents: &mut Vec<SubagentInfo>) {
+    subagents.sort_by(|a, b| {
+        subagent_status_priority(a)
+            .cmp(&subagent_status_priority(b))
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut idle_kept = 0usize;
+    subagents.retain(|item| {
+        let is_idle = item.status == SessionStatus::Idle && !item.has_pending_permission;
+        if !is_idle {
+            return true;
+        }
+        if idle_kept < MAX_IDLE_SUBAGENTS_PER_SESSION {
+            idle_kept = idle_kept.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    });
+}
+
+/// Reconciles `sess.status`, `sess.waiting_subagents`, and fallback `sess.activity` from attached subagents,
+/// `base_status`, `has_waiting_hint`, and `had_recently_stopped_subagent`.
+pub fn reconcile_parent_subagent_rollup(
+    sess: &mut Session,
+    base_status: SessionStatus,
+    has_waiting_hint: bool,
+    had_recently_stopped_subagent: bool,
+) {
+    let any_waiting_perm = sess
+        .subagents
+        .iter()
+        .any(|sub| sub.has_pending_permission || sub.status == SessionStatus::WaitingPermission);
+    if any_waiting_perm {
+        sess.waiting_subagents = true;
+        sess.status = SessionStatus::WaitingPermission;
+        return;
+    }
+
+    let first_running_activity = sess
+        .subagents
+        .iter()
+        .find(|sub| sub.status == SessionStatus::Running && !sub.activity.trim().is_empty())
+        .map(|sub| format!("{}: {}", sub.name, sub.activity.trim()));
+    let any_running = sess
+        .subagents
+        .iter()
+        .any(|sub| sub.status == SessionStatus::Running);
+    if any_running {
+        sess.waiting_subagents = true;
+        sess.status = if base_status == SessionStatus::WaitingPermission {
+            SessionStatus::WaitingPermission
+        } else {
+            SessionStatus::Running
+        };
+        if sess.activity.trim().is_empty()
+            && let Some(sub_activity) = first_running_activity
+        {
+            sess.activity = sub_activity;
+        }
+        return;
+    }
+
+    if has_waiting_hint && !had_recently_stopped_subagent && base_status == SessionStatus::Idle {
+        sess.waiting_subagents = true;
+        sess.status = SessionStatus::Running;
+        return;
+    }
+
+    sess.waiting_subagents = false;
+    sess.status = base_status;
+    if !matches!(
+        sess.status,
+        SessionStatus::Running | SessionStatus::WaitingPermission
+    ) {
+        sess.activity.clear();
+    }
+}
+
+/// Applies live pending permissions and active `stopped_subagents` guards (within `8s`)
+/// to a root session and reconciles its rolled-up status.
+pub fn apply_live_subagent_overlay(
+    session: &mut Session,
+    base_status: SessionStatus,
+    has_waiting_hint: bool,
+    pending_permissions: &[&PendingPermissionInfo],
+    stopped_subagents: &HashMap<String, i64>,
+    now_ms: i64,
+) {
+    let active_stopped_ids: HashSet<&str> = stopped_subagents
+        .iter()
+        .filter(|(_, stopped_at)| now_ms.saturating_sub(**stopped_at) < SUBAGENT_STOP_GUARD_MS)
+        .map(|(id, _)| id.as_str())
+        .collect();
+
+    let mut had_recently_stopped_subagent = false;
+    for sub in &mut session.subagents {
+        if active_stopped_ids.contains(sub.id.as_str()) {
+            sub.status = SessionStatus::Idle;
+            sub.has_pending_permission = false;
+            sub.summary = "Đã dừng bởi người dùng".to_string();
+            sub.activity.clear();
+            had_recently_stopped_subagent = true;
+        }
+    }
+
+    let mut first_waiting_summary: Option<(String, String)> = None;
+    for perm in pending_permissions {
+        if perm.parent_session_id.as_deref().map(str::trim) != Some(session.id.as_str()) {
+            continue;
+        }
+        if active_stopped_ids.contains(perm.session_id.as_str()) {
+            had_recently_stopped_subagent = true;
+            continue;
+        }
+
+        let perm_sub_name = perm
+            .subagent_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let perm_summary_trimmed = perm.summary.trim();
+        let perm_display_summary = if perm_summary_trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("Chờ duyệt: {perm_summary_trimmed}")
+        };
+
+        if let Some(existing) = session
+            .subagents
+            .iter_mut()
+            .find(|sub| sub.id == perm.session_id)
+        {
+            existing.has_pending_permission = true;
+            existing.status = SessionStatus::WaitingPermission;
+            existing.activity.clear();
+            if let Some(name) = &perm_sub_name
+                && (existing.name.trim().is_empty() || existing.name.starts_with("Subagent #"))
+            {
+                existing.name = name.clone();
+            }
+            if !perm_display_summary.is_empty() {
+                existing.summary = perm_display_summary.clone();
+            }
+            if perm.created_at_ms > existing.updated_at_ms {
+                existing.updated_at_ms = perm.created_at_ms;
+            }
+            if first_waiting_summary.is_none() && !perm_summary_trimmed.is_empty() {
+                first_waiting_summary =
+                    Some((existing.name.clone(), perm_summary_trimmed.to_string()));
+            }
+        } else {
+            let fallback_name = perm_sub_name.unwrap_or_else(|| {
+                let short_id: String = perm.session_id.chars().take(8).collect();
+                format!("Subagent #{short_id}")
+            });
+            if first_waiting_summary.is_none() && !perm_summary_trimmed.is_empty() {
+                first_waiting_summary =
+                    Some((fallback_name.clone(), perm_summary_trimmed.to_string()));
+            }
+            session.subagents.push(SubagentInfo {
+                id: perm.session_id.clone(),
+                parent_id: session.id.clone(),
+                name: fallback_name,
+                role: String::new(),
+                status: SessionStatus::WaitingPermission,
+                summary: perm_display_summary,
+                activity: String::new(),
+                nesting_depth: 1,
+                has_pending_permission: true,
+                updated_at_ms: perm.created_at_ms,
+            });
+        }
+    }
+
+    sort_and_cap_subagents(&mut session.subagents);
+    reconcile_parent_subagent_rollup(
+        session,
+        base_status,
+        has_waiting_hint,
+        had_recently_stopped_subagent,
+    );
+
+    if session.status == SessionStatus::WaitingPermission
+        && session.summary.trim().is_empty()
+        && let Some((sub_name, perm_summary)) = first_waiting_summary
+    {
+        session.summary = if sub_name.is_empty() {
+            format!("Chờ duyệt: {perm_summary}")
+        } else {
+            format!("Chờ duyệt ({sub_name}): {perm_summary}")
+        };
+    }
+}
+
+/// Loads transcript messages for `subagent_id` after verifying that it belongs to `parent_session`
+/// and passes safe brain directory validation (returning `Ok(None)` otherwise).
+pub fn load_subagent_messages_for_parent(
+    paths: &WorkspacePaths,
+    parent_session: &Session,
+    subagent_id: &str,
+    now_ms: i64,
+) -> Result<Option<(SubagentInfo, Vec<ChatMessage>)>, CoreError> {
+    let sub_id = subagent_id.trim();
+    let Some(tx_path) = subagent_transcript_path(paths, sub_id) else {
+        return Ok(None);
+    };
+
+    let mut sub_info =
+        if let Some(existing) = parent_session.subagents.iter().find(|s| s.id == sub_id) {
+            existing.clone()
+        } else {
+            let Some(lineage) = resolve_subagent_lineage(&paths.antigravity_summaries_db, sub_id)?
+            else {
+                return Ok(None);
+            };
+            if lineage.root_parent_id != parent_session.id {
+                return Ok(None);
+            }
+            let hints = subagent_transcript_path(paths, &parent_session.id)
+                .filter(|p| p.exists())
+                .map(|p| extract_parent_subagent_hints(&p, &parent_session.id));
+            let (name, role) =
+                resolve_subagent_display_name(sub_id, &lineage.summary_title, hints.as_ref());
+            let raw_summary =
+                load_subagent_summary_by_id(&paths.antigravity_summaries_db, sub_id, now_ms)?;
+            let (status, updated_at_ms, summary) = match raw_summary {
+                Some(raw) => {
+                    let fallback_summary = if !raw.title.trim().is_empty()
+                        && !raw.title.trim().eq_ignore_ascii_case(&name)
+                        && !raw.title.trim().eq_ignore_ascii_case(sub_id)
+                    {
+                        raw.title.trim().to_string()
+                    } else {
+                        String::new()
+                    };
+                    (raw.derived_status, raw.updated_at_ms, fallback_summary)
+                }
+                None => (SessionStatus::Idle, 0, String::new()),
+            };
+
+            SubagentInfo {
+                id: sub_id.to_string(),
+                parent_id: parent_session.id.clone(),
+                name,
+                role,
+                status,
+                summary,
+                activity: String::new(),
+                nesting_depth: lineage.nesting_depth,
+                has_pending_permission: false,
+                updated_at_ms,
+            }
+        };
+
+    if !tx_path.exists() {
+        return Ok(Some((sub_info, Vec::new())));
+    }
+
+    let details = parse_subagent_transcript_details(&tx_path, sub_id)?;
+    if !details.summary.trim().is_empty() && sub_info.summary != "Đã dừng bởi người dùng"
+    {
+        sub_info.summary = details.summary;
+    }
+    if matches!(
+        sub_info.status,
+        SessionStatus::Running | SessionStatus::WaitingPermission
+    ) && !details.activity.trim().is_empty()
+    {
+        sub_info.activity = details.activity;
+    }
+
+    Ok(Some((sub_info, details.messages)))
+}
+
+/// Resolves `(root_parent_id, subagent_display_name)` for a runtime subagent `conversation_id`,
+/// returning `Ok(None)` for top-level or unknown conversations.
+pub fn resolve_subagent_parent_with_name(
+    paths: &WorkspacePaths,
+    conversation_id: &str,
+) -> Result<Option<(String, String)>, CoreError> {
+    let sub_id = conversation_id.trim();
+    if sub_id.is_empty() {
+        return Ok(None);
+    }
+    let Some(lineage) = resolve_subagent_lineage(&paths.antigravity_summaries_db, sub_id)? else {
+        return Ok(None);
+    };
+    let hints = subagent_transcript_path(paths, &lineage.root_parent_id)
+        .filter(|p| p.exists())
+        .map(|p| extract_parent_subagent_hints(&p, &lineage.root_parent_id));
+    let (display_name, _) =
+        resolve_subagent_display_name(sub_id, &lineage.summary_title, hints.as_ref());
+    Ok(Some((lineage.root_parent_id, display_name)))
 }
 
 /// Lazily loads chat history for a single session, routing multi-agent sessions to `hub.db`
@@ -149,13 +567,9 @@ pub fn load_session_messages_with_store(
         return load_hub_messages(&paths.hub_db, sid);
     }
 
-    if session.agent_type == AgentType::Antigravity && is_safe_brain_dir_component(sid) {
-        let tx_path = paths
-            .antigravity_brain_dir
-            .join(sid)
-            .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl");
+    if session.agent_type == AgentType::Antigravity
+        && let Some(tx_path) = subagent_transcript_path(paths, sid)
+    {
         let tx_msgs = if tx_path.exists() {
             parse_transcript(&tx_path, sid)?
         } else {
@@ -189,28 +603,162 @@ fn is_safe_brain_dir_component(session_id: &str) -> bool {
         && !session_id.contains('\\')
 }
 
-fn load_summaries_with_fallback(
+fn load_summaries_bundle_with_fallback(
     db_path: &Path,
     now_ms: i64,
     warnings: &mut Vec<String>,
-) -> (Vec<ConversationSummary>, bool) {
+) -> (AntigravitySummariesBundle, bool) {
     if !db_path.exists() {
         warnings.push(format!(
             "antigravity conversation_summaries.db not found at {}",
             db_path.display()
         ));
-        return (Vec::new(), false);
+        return (AntigravitySummariesBundle::default(), false);
     }
 
-    match load_conversation_summaries(db_path, DEFAULT_SUMMARY_LIMIT, now_ms) {
-        Ok(items) => (items, true),
+    match load_conversation_summaries_and_subagents(
+        db_path,
+        DEFAULT_SUMMARY_LIMIT,
+        DEFAULT_SUBAGENT_SUMMARY_LIMIT,
+        now_ms,
+    ) {
+        Ok(bundle) => (bundle, true),
         Err(err) => {
             warnings.push(format!(
                 "failed to read antigravity conversation_summaries.db at {}: {err}",
                 db_path.display()
             ));
-            (Vec::new(), false)
+            (AntigravitySummariesBundle::default(), false)
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_discovered_subagents(
+    paths: &WorkspacePaths,
+    hub_data: &HubData,
+    local_deleted: &HashSet<String>,
+    raw_subagents: &[RawSubagentSummary],
+    top_level_ids: &HashSet<String>,
+    base_statuses: &HashMap<String, SessionStatus>,
+    waiting_subagents_hints: &HashSet<String>,
+    sessions: &mut [Session],
+) {
+    let visible_ids: HashSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
+    let mut parent_links: HashMap<String, String> = HashMap::with_capacity(raw_subagents.len());
+    for raw in raw_subagents {
+        let parent = raw.parent_conversation_id.trim();
+        if !parent.is_empty() {
+            parent_links.insert(raw.conversation_id.clone(), parent.to_string());
+        }
+    }
+
+    let mut running_sub_ids: HashSet<String> = raw_subagents
+        .iter()
+        .filter(|raw| raw.derived_status == SessionStatus::Running)
+        .map(|raw| raw.conversation_id.clone())
+        .collect();
+    let mut active_subagent_parents: HashSet<String> = HashSet::new();
+    for _ in 0..10 {
+        let mut changed = false;
+        for raw in raw_subagents {
+            let parent = raw.parent_conversation_id.trim();
+            if !parent.is_empty() && running_sub_ids.contains(&raw.conversation_id) {
+                active_subagent_parents.insert(parent.to_string());
+            }
+            if raw.status == "CASCADE_RUN_STATUS_IDLE"
+                && raw.not_fully_idle
+                && active_subagent_parents.contains(&raw.conversation_id)
+                && running_sub_ids.insert(raw.conversation_id.clone())
+            {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut grouped: HashMap<String, Vec<&RawSubagentSummary>> = HashMap::new();
+    for raw in raw_subagents {
+        if is_excluded_session_id(hub_data, local_deleted, &raw.conversation_id) {
+            continue;
+        }
+        let Some(root_id) =
+            resolve_root_parent_id(&raw.conversation_id, &parent_links, top_level_ids)
+        else {
+            continue;
+        };
+        if !visible_ids.contains(&root_id) {
+            continue;
+        }
+        grouped.entry(root_id).or_default().push(raw);
+    }
+
+    for sess in sessions.iter_mut() {
+        if let Some(raw_subs) = grouped.remove(&sess.id) {
+            let hints = subagent_transcript_path(paths, &sess.id)
+                .filter(|p| p.exists())
+                .map(|p| extract_parent_subagent_hints(&p, &sess.id));
+
+            let mut subs = Vec::with_capacity(raw_subs.len());
+            for raw in raw_subs {
+                let (name, role) =
+                    resolve_subagent_display_name(&raw.conversation_id, &raw.title, hints.as_ref());
+                let status = if raw.derived_status == SessionStatus::Idle
+                    && raw.status == "CASCADE_RUN_STATUS_IDLE"
+                    && raw.not_fully_idle
+                    && active_subagent_parents.contains(&raw.conversation_id)
+                {
+                    SessionStatus::Running
+                } else {
+                    raw.derived_status
+                };
+
+                let mut summary = String::new();
+                let mut activity = String::new();
+                if matches!(
+                    status,
+                    SessionStatus::Running | SessionStatus::WaitingPermission
+                ) && let Some(tx_path) = subagent_transcript_path(paths, &raw.conversation_id)
+                    && tx_path.exists()
+                    && let Ok(details) =
+                        parse_subagent_transcript_details(&tx_path, &raw.conversation_id)
+                {
+                    summary = details.summary.trim().to_string();
+                    activity = details.activity.trim().to_string();
+                }
+
+                let raw_title = raw.title.trim();
+                if summary.is_empty()
+                    && !raw_title.is_empty()
+                    && !raw_title.eq_ignore_ascii_case(&name)
+                    && !raw_title.eq_ignore_ascii_case(&raw.conversation_id)
+                {
+                    summary = raw_title.to_string();
+                }
+
+                subs.push(SubagentInfo {
+                    id: raw.conversation_id.clone(),
+                    parent_id: sess.id.clone(),
+                    name,
+                    role,
+                    status,
+                    summary,
+                    activity,
+                    nesting_depth: raw.nesting_depth,
+                    has_pending_permission: false,
+                    updated_at_ms: raw.updated_at_ms,
+                });
+            }
+
+            sort_and_cap_subagents(&mut subs);
+            sess.subagents = subs;
+        }
+
+        let base_status = base_statuses.get(&sess.id).copied().unwrap_or(sess.status);
+        let has_waiting_hint = waiting_subagents_hints.contains(&sess.id);
+        reconcile_parent_subagent_rollup(sess, base_status, has_waiting_hint, false);
     }
 }
 
@@ -1827,5 +2375,411 @@ mod tests {
         // load_session_messages delegates cleanly with store = None.
         let via_legacy = load_session_messages(&paths, &hub_sess).unwrap();
         assert_eq!(via_legacy, hub_msgs);
+    }
+
+    #[test]
+    fn snapshot_with_meta_enriches_active_subagents_caps_idle_at_10_and_isolates_orphans() {
+        let home = TempHome::new("subagent-snapshot-meta");
+        let paths = WorkspacePaths::from_home(home.path());
+        let now_ms: i64 = 1_796_816_200_000;
+
+        {
+            let conn = create_hub_db(&paths.hub_db);
+            insert_kv(&conn, "hidden_project", "secret-repo", "true");
+            insert_kv(
+                &conn,
+                "deleted_session",
+                "root-del",
+                r#"{"deletedAt":1796815000}"#,
+            );
+        }
+
+        {
+            let conn = create_summaries_db(&paths.antigravity_summaries_db);
+            // Root waiting on subagents (CASCADE_RUN_STATUS_IDLE + not_fully_idle = 1).
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, 'p1', '', 0, ?5, 0, ?6)",
+                (
+                    "root-wait",
+                    "Root Waiting",
+                    r#"["file:///ws/repo"]"#,
+                    "CASCADE_RUN_STATUS_IDLE",
+                    1_i64,
+                    now_ms - 10_000,
+                ),
+            )
+            .unwrap();
+            // Root running directly (CASCADE_RUN_STATUS_RUNNING).
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, 'p1', '', 0, ?5, 0, ?6)",
+                (
+                    "root-run",
+                    "Root Running",
+                    r#"["file:///ws/repo"]"#,
+                    "CASCADE_RUN_STATUS_RUNNING",
+                    0_i64,
+                    now_ms - 20_000,
+                ),
+            )
+            .unwrap();
+            // Deleted & hidden roots.
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, 'CASCADE_RUN_STATUS_IDLE', 'p1', '', 0, 0, 0, ?4)",
+                ("root-del", "Deleted", r#"["file:///ws/repo"]"#, now_ms - 30_000),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, 'CASCADE_RUN_STATUS_IDLE', 'p1', '', 0, 0, 0, ?4)",
+                ("root-hidden", "Hidden", r#"["file:///ws/secret-repo"]"#, now_ms - 30_000),
+            )
+            .unwrap();
+
+            // 1 active running subagent under root-wait (nested depth 2 via intermediate idle parent).
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', ?3, 2, 0, 0, ?4)",
+                ("sub-run-nested", "Nested Runner", "sub-idle-01", now_ms - 1_000),
+            )
+            .unwrap();
+            // 12 idle subagents under root-wait. sub-idle-01 has not_fully_idle=0 so stays Idle; others are plain Idle.
+            for idx in 1..=12_i64 {
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, '[]', 'CASCADE_RUN_STATUS_IDLE', 'p1', 'root-wait', 1, 0, 0, ?3)",
+                    (
+                        format!("sub-idle-{idx:02}"),
+                        format!("Idle {idx:02}"),
+                        now_ms - (idx * 10_000),
+                    ),
+                )
+                .unwrap();
+            }
+            // Orphan subagents under deleted/hidden roots must be ignored.
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('sub-orphan-del', 'Orphan Del', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', 'root-del', 1, 0, 0, ?1)",
+                [now_ms - 500],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('sub-orphan-hid', 'Orphan Hid', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', 'root-hidden', 1, 0, 0, ?1)",
+                [now_ms - 500],
+            )
+            .unwrap();
+        }
+
+        // Parent hint for sub-run-nested.
+        let parent_tx_dir = paths
+            .antigravity_brain_dir
+            .join("root-wait")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&parent_tx_dir).unwrap();
+        std::fs::write(
+            parent_tx_dir.join("transcript.jsonl"),
+            [
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Spawn","tool_calls":[{"name":"invoke_subagent","args":{"Role":"Active Researcher","TypeName":"research"}}]}"#,
+                r#"{"step_index":2,"source":"MODEL","type":"GENERIC","content":"{\"conversationId\":\"sub-run-nested\"}"}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        // Active subagent transcript (must be read).
+        let active_tx_dir = paths
+            .antigravity_brain_dir
+            .join("sub-run-nested")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&active_tx_dir).unwrap();
+        std::fs::write(
+            active_tx_dir.join("transcript.jsonl"),
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Đang rà soát API","tool_calls":[{"name":"read_file","args":{"Path":"/repo/src/lib.rs"}}]}"#,
+        )
+        .unwrap();
+
+        // Idle subagent decoy transcript (must NOT be read during snapshot load).
+        let idle_tx_dir = paths
+            .antigravity_brain_dir
+            .join("sub-idle-01")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&idle_tx_dir).unwrap();
+        std::fs::write(
+            idle_tx_dir.join("transcript.jsonl"),
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"DECOY SUMMARY SHOULD NOT BE READ","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo decoy"}}]}"#,
+        )
+        .unwrap();
+
+        let meta = load_workspace_snapshot_with_meta(&paths, None, now_ms).unwrap();
+        assert_eq!(
+            meta.base_statuses.get("root-wait").copied(),
+            Some(SessionStatus::Idle)
+        );
+        assert!(meta.waiting_subagents_hints.contains("root-wait"));
+        assert_eq!(
+            meta.base_statuses.get("root-run").copied(),
+            Some(SessionStatus::Running)
+        );
+        assert!(!meta.waiting_subagents_hints.contains("root-run"));
+
+        let sessions_by_id: HashMap<&str, &Session> = meta
+            .snapshot
+            .sessions
+            .iter()
+            .map(|s| (s.id.as_str(), s))
+            .collect();
+        assert!(!sessions_by_id.contains_key("root-del"));
+        assert!(!sessions_by_id.contains_key("root-hidden"));
+        assert!(!sessions_by_id.contains_key("sub-orphan-del"));
+        assert!(!sessions_by_id.contains_key("sub-orphan-hid"));
+
+        let root_wait = sessions_by_id["root-wait"];
+        assert_eq!(root_wait.status, SessionStatus::Running);
+        assert!(root_wait.waiting_subagents);
+        assert_eq!(root_wait.subagents.len(), 11);
+        assert_eq!(root_wait.subagents[0].id, "sub-run-nested");
+        assert_eq!(root_wait.subagents[0].status, SessionStatus::Running);
+        assert_eq!(root_wait.subagents[0].activity, "read_file: lib.rs");
+        assert_eq!(root_wait.subagents[0].summary, "Đang rà soát API");
+        assert_eq!(root_wait.subagents[1].id, "sub-idle-01");
+        assert!(root_wait.subagents[1].activity.is_empty());
+        assert_ne!(
+            root_wait.subagents[1].summary,
+            "DECOY SUMMARY SHOULD NOT BE READ"
+        );
+        assert!(!root_wait.subagents.iter().any(|s| s.id == "sub-idle-11"));
+        assert!(!root_wait.subagents.iter().any(|s| s.id == "sub-idle-12"));
+
+        // Direct sort_and_cap_subagents check with 12 idle + 1 running + 1 waiting -> 10 idle + 2 active.
+        let mut mixed = Vec::new();
+        for idx in 1..=12_i64 {
+            mixed.push(crate::models::SubagentInfo {
+                id: format!("idle-{idx:02}"),
+                parent_id: "root".to_string(),
+                name: format!("Idle {idx}"),
+                status: SessionStatus::Idle,
+                updated_at_ms: 1_000 + idx,
+                ..Default::default()
+            });
+        }
+        mixed.push(crate::models::SubagentInfo {
+            id: "run-1".to_string(),
+            parent_id: "root".to_string(),
+            name: "Runner".to_string(),
+            status: SessionStatus::Running,
+            updated_at_ms: 500,
+            ..Default::default()
+        });
+        mixed.push(crate::models::SubagentInfo {
+            id: "wait-1".to_string(),
+            parent_id: "root".to_string(),
+            name: "Waiter".to_string(),
+            status: SessionStatus::WaitingPermission,
+            has_pending_permission: true,
+            updated_at_ms: 400,
+            ..Default::default()
+        });
+        sort_and_cap_subagents(&mut mixed);
+        assert_eq!(mixed.len(), 12);
+        assert_eq!(mixed[0].id, "wait-1");
+        assert_eq!(mixed[1].id, "run-1");
+        assert_eq!(mixed[2].id, "idle-12");
+        assert_eq!(mixed[11].id, "idle-03");
+    }
+
+    #[test]
+    fn apply_live_subagent_overlay_demotes_parent_when_last_subagent_stopped_within_8s() {
+        let now_ms: i64 = 1_796_816_200_000;
+        let sub_running = crate::models::SubagentInfo {
+            id: "sub-1".to_string(),
+            parent_id: "root-wait".to_string(),
+            name: "Researcher".to_string(),
+            status: SessionStatus::Running,
+            activity: "Đang đọc file".to_string(),
+            summary: "Đang phân tích".to_string(),
+            updated_at_ms: now_ms - 1_000,
+            ..Default::default()
+        };
+
+        let mut stopped = HashMap::new();
+        stopped.insert("sub-1".to_string(), now_ms - 3_000);
+
+        // Parent with base_status=Idle + waiting hint demotes cleanly to Idle when sub-1 stopped within 8s.
+        let mut parent_wait = Session {
+            id: "root-wait".to_string(),
+            status: SessionStatus::Running,
+            waiting_subagents: true,
+            subagents: vec![sub_running.clone()],
+            ..Default::default()
+        };
+        apply_live_subagent_overlay(
+            &mut parent_wait,
+            SessionStatus::Idle,
+            true,
+            &[],
+            &stopped,
+            now_ms,
+        );
+        assert_eq!(parent_wait.status, SessionStatus::Idle);
+        assert!(!parent_wait.waiting_subagents);
+        assert_eq!(parent_wait.subagents[0].status, SessionStatus::Idle);
+        assert!(!parent_wait.subagents[0].has_pending_permission);
+        assert_eq!(parent_wait.subagents[0].summary, "Đã dừng bởi người dùng");
+        assert!(parent_wait.subagents[0].activity.is_empty());
+
+        // Parent with base_status=Running keeps Running even after its last subagent stopped.
+        let mut parent_run = Session {
+            id: "root-run".to_string(),
+            status: SessionStatus::Running,
+            waiting_subagents: true,
+            subagents: vec![crate::models::SubagentInfo {
+                parent_id: "root-run".to_string(),
+                ..sub_running
+            }],
+            ..Default::default()
+        };
+        apply_live_subagent_overlay(
+            &mut parent_run,
+            SessionStatus::Running,
+            false,
+            &[],
+            &stopped,
+            now_ms,
+        );
+        assert_eq!(parent_run.status, SessionStatus::Running);
+        assert!(!parent_run.waiting_subagents);
+        assert_eq!(parent_run.subagents[0].status, SessionStatus::Idle);
+
+        // Pending permission belonging to an un-flushed subagent synthesizes SubagentInfo & elevates parent.
+        let perm = crate::acp::PendingPermissionInfo {
+            id: "perm-sub".to_string(),
+            session_id: "sub-perm".to_string(),
+            tool_name: "run_command".to_string(),
+            summary: "cargo test".to_string(),
+            args_json: "{}".to_string(),
+            created_at_ms: now_ms - 200,
+            questions: Vec::new(),
+            parent_session_id: Some("root-wait".to_string()),
+            subagent_name: Some("Tester".to_string()),
+        };
+        let mut parent_perm = Session {
+            id: "root-wait".to_string(),
+            status: SessionStatus::Idle,
+            ..Default::default()
+        };
+        apply_live_subagent_overlay(
+            &mut parent_perm,
+            SessionStatus::Idle,
+            false,
+            &[&perm],
+            &HashMap::new(),
+            now_ms,
+        );
+        assert_eq!(parent_perm.status, SessionStatus::WaitingPermission);
+        assert!(parent_perm.waiting_subagents);
+        assert_eq!(parent_perm.subagents.len(), 1);
+        assert_eq!(parent_perm.subagents[0].id, "sub-perm");
+        assert_eq!(parent_perm.subagents[0].name, "Tester");
+        assert_eq!(
+            parent_perm.subagents[0].status,
+            SessionStatus::WaitingPermission
+        );
+        assert!(parent_perm.subagents[0].has_pending_permission);
+    }
+
+    #[test]
+    fn load_subagent_messages_for_parent_enforces_ownership_and_handles_missing_transcript() {
+        let home = TempHome::new("subagent-messages-idor");
+        let paths = WorkspacePaths::from_home(home.path());
+        let now_ms: i64 = 1_796_816_200_000;
+
+        {
+            let conn = create_summaries_db(&paths.antigravity_summaries_db);
+            for (id, title, parent, depth) in [
+                ("root-a", "Root A", "", 0_i64),
+                ("root-b", "Root B", "", 0_i64),
+                ("sub-a-capped", "Capped Idle Sub", "root-a", 1_i64),
+                ("sub-a-no-tx", "No Transcript Sub", "root-a", 1_i64),
+                ("sub-b-other", "Other Parent Sub", "root-b", 1_i64),
+            ] {
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, '[]', 'CASCADE_RUN_STATUS_IDLE', 'p1', ?3, ?4, 0, 0, ?5)",
+                    (id, title, parent, depth, now_ms - 5_000),
+                )
+                .unwrap();
+            }
+        }
+
+        let capped_tx_dir = paths
+            .antigravity_brain_dir
+            .join("sub-a-capped")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&capped_tx_dir).unwrap();
+        std::fs::write(
+            capped_tx_dir.join("transcript.jsonl"),
+            [
+                r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>Verify A</SYSTEM_MESSAGE>"}"#,
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Verified A"}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let other_tx_dir = paths
+            .antigravity_brain_dir
+            .join("sub-b-other")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&other_tx_dir).unwrap();
+        std::fs::write(
+            other_tx_dir.join("transcript.jsonl"),
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Secret B"}"#,
+        )
+        .unwrap();
+
+        let parent_a = Session {
+            id: "root-a".to_string(),
+            agent_type: AgentType::Antigravity,
+            ..Default::default()
+        };
+
+        // IDOR & path traversal rejected cleanly.
+        assert_eq!(
+            load_subagent_messages_for_parent(&paths, &parent_a, "sub-b-other", now_ms).unwrap(),
+            None
+        );
+        assert_eq!(
+            load_subagent_messages_for_parent(&paths, &parent_a, "../sub-b-other", now_ms).unwrap(),
+            None
+        );
+
+        // Idle subagent outside top-10 still resolves via resolve_subagent_lineage.
+        let (capped_info, capped_msgs) =
+            load_subagent_messages_for_parent(&paths, &parent_a, "sub-a-capped", now_ms)
+                .unwrap()
+                .expect("owned off-list subagent must load");
+        assert_eq!(capped_info.id, "sub-a-capped");
+        assert_eq!(capped_info.parent_id, "root-a");
+        assert_eq!(capped_info.name, "Capped Idle Sub");
+        assert_eq!(capped_msgs.len(), 2);
+        assert_eq!(capped_msgs[0].role, "system");
+        assert_eq!(capped_msgs[1].content, "Verified A");
+
+        // Missing transcript.jsonl returns empty Vec instead of error/None.
+        let (no_tx_info, no_tx_msgs) =
+            load_subagent_messages_for_parent(&paths, &parent_a, "sub-a-no-tx", now_ms)
+                .unwrap()
+                .expect("owned subagent without transcript must return empty msgs");
+        assert_eq!(no_tx_info.id, "sub-a-no-tx");
+        assert!(no_tx_msgs.is_empty());
+
+        // resolve_subagent_parent_with_name resolves (root_id, name).
+        assert_eq!(
+            resolve_subagent_parent_with_name(&paths, "sub-a-capped").unwrap(),
+            Some(("root-a".to_string(), "Capped Idle Sub".to_string()))
+        );
+        assert_eq!(
+            resolve_subagent_parent_with_name(&paths, "root-a").unwrap(),
+            None
+        );
     }
 }
