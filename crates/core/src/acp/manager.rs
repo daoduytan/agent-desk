@@ -130,6 +130,7 @@ struct PendingPermission {
     proc: Arc<AcpProcess>,
     req_id: Value,
     session_id: String,
+    parent_session_id: Option<String>,
     tool_name: String,
     questions: Vec<AskQuestionItem>,
     allow_option_id: String,
@@ -154,10 +155,12 @@ struct ManagerState {
 struct ManagerInner {
     cfg: AcpConfig,
     auto_approve: Option<Arc<AutoApproveManager>>,
+    // Strict lock ordering: always acquire `subagent_resolver` -> `auto_approve` -> `init_mu` -> `state` -> `subscribers`.
+    // Never hold `subagent_resolver` while invoking the resolver callback or locking `state`.
+    subagent_resolver: Mutex<Option<SubagentParentResolver>>,
     // Strict leaf lock: never acquire `state` or `init_mu` and never invoke callbacks while held.
     subscribers: Mutex<Vec<mpsc::Sender<AcpEvent>>>,
     // Serializes subprocess spawning and `initialize` so concurrent turns share one `agy acp` child.
-    // Lock ordering: always acquire `AutoApproveManager` -> `init_mu` -> `state` -> `subscribers`.
     init_mu: Mutex<()>,
     shutting_down: AtomicBool,
     next_seq: AtomicU64,
@@ -171,6 +174,16 @@ impl ManagerInner {
         subs.retain(|tx| tx.send(event.clone()).is_ok());
     }
 }
+
+/// Parent session attribution resolved for an incoming subagent permission request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSubagentParent {
+    pub parent_session_id: String,
+    pub subagent_name: String,
+}
+
+/// Callback resolving a subagent `session_id` to its root parent session and display name.
+pub type SubagentParentResolver = Arc<dyn Fn(&str) -> Option<ResolvedSubagentParent> + Send + Sync>;
 
 /// Callback invoked on the session startup worker after `session/new` succeeds and registers,
 /// outside the internal state lock and before [`AcpEvent::SessionCreated`] is emitted.
@@ -227,6 +240,7 @@ impl AcpManager {
         let inner = Arc::new(ManagerInner {
             cfg,
             auto_approve,
+            subagent_resolver: Mutex::new(None),
             subscribers: Mutex::new(vec![event_tx]),
             init_mu: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
@@ -235,6 +249,12 @@ impl AcpManager {
             closing_cv: Condvar::new(),
         });
         (Self { inner }, event_rx)
+    }
+
+    /// Registers a resolver mapping subagent `session_id`s to their root parent session
+    /// and display name for turn liveness, auto-approve inheritance, and cancellation routing.
+    pub fn set_subagent_resolver(&self, resolver: SubagentParentResolver) {
+        *lock_unpoisoned(&self.inner.subagent_resolver) = Some(resolver);
     }
 
     /// Subscribes an additional receiver to the [`AcpEvent`] stream.
@@ -472,11 +492,9 @@ impl AcpManager {
                     "session `{sid}` already has an active turn"
                 )));
             }
-            if state
-                .pending_permissions
-                .values()
-                .any(|perm| perm.session_id == sid)
-            {
+            if state.pending_permissions.values().any(|perm| {
+                perm.session_id == sid || perm.parent_session_id.as_deref() == Some(sid)
+            }) {
                 return Err(CoreError::Acp(format!(
                     "session `{sid}` has pending permissions"
                 )));
@@ -580,11 +598,28 @@ impl AcpManager {
                 .pending_permissions
                 .iter()
                 .filter(|&(_, perm)| {
+                    let effective_sid = perm
+                        .parent_session_id
+                        .as_deref()
+                        .unwrap_or(&perm.session_id);
                     let project_name = session_projects
-                        .get(&perm.session_id)
+                        .get(effective_sid)
                         .map(String::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            session_projects
+                                .get(&perm.session_id)
+                                .map(String::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .or_else(|| {
+                            state
+                                .session_projects
+                                .get(effective_sid)
+                                .map(String::as_str)
+                        })
                         .or_else(|| {
                             state
                                 .session_projects
@@ -593,7 +628,7 @@ impl AcpManager {
                         });
                     resolve_auto_approve_option_id(
                         cfg,
-                        &perm.session_id,
+                        effective_sid,
                         project_name,
                         &perm.tool_name,
                         &perm.questions,
@@ -1313,6 +1348,25 @@ fn handle_server_request(
         format!("perm-{}-acp-{perm_seq}", parsed.session_id)
     };
     let created_at_ms = current_epoch_ms();
+    // Strict lock ordering: resolve parent OUTSIDE `subagent_resolver`, `auto_approve`, and `inner.state`.
+    let resolved_parent = if parsed.session_id.is_empty() {
+        None
+    } else {
+        let resolver = lock_unpoisoned(&inner.subagent_resolver).clone();
+        resolver
+            .and_then(|r| r(&parsed.session_id))
+            .and_then(|res| {
+                let parent_session_id = res.parent_session_id.trim().to_string();
+                if parent_session_id.is_empty() || parent_session_id == parsed.session_id {
+                    None
+                } else {
+                    Some(ResolvedSubagentParent {
+                        parent_session_id,
+                        subagent_name: res.subagent_name.trim().to_string(),
+                    })
+                }
+            })
+    };
     // Strict lock ordering: snapshot AutoApproveManager BEFORE locking `inner.state`.
     let auto_approve_cfg = inner.auto_approve.as_ref().map(|mgr| mgr.snapshot());
 
@@ -1334,6 +1388,12 @@ fn handle_server_request(
                 .active_turns
                 .get(&parsed.session_id)
                 .is_some_and(|t| !t.cancel_flag.load(Ordering::Acquire))
+                || resolved_parent.as_ref().is_some_and(|parent| {
+                    state
+                        .active_turns
+                        .get(&parent.parent_session_id)
+                        .is_some_and(|t| !t.cancel_flag.load(Ordering::Acquire))
+                })
         };
         if state.closed
             || inner.shutting_down.load(Ordering::Acquire)
@@ -1341,14 +1401,23 @@ fn handle_server_request(
         {
             PermissionRequestAction::AutoCancel
         } else {
+            let effective_sid = resolved_parent
+                .as_ref()
+                .map_or(parsed.session_id.as_str(), |p| p.parent_session_id.as_str());
             let project_name = state
                 .session_projects
-                .get(&parsed.session_id)
-                .map(String::as_str);
+                .get(effective_sid)
+                .map(String::as_str)
+                .or_else(|| {
+                    state
+                        .session_projects
+                        .get(&parsed.session_id)
+                        .map(String::as_str)
+                });
             if let Some(cfg) = auto_approve_cfg.as_ref()
                 && let Some(option_id) = resolve_auto_approve_option_id(
                     cfg,
-                    &parsed.session_id,
+                    effective_sid,
                     project_name,
                     &parsed.tool_name,
                     &parsed.questions,
@@ -1357,6 +1426,11 @@ fn handle_server_request(
             {
                 PermissionRequestAction::AutoApprove(option_id.to_string())
             } else {
+                let parent_session_id = resolved_parent
+                    .as_ref()
+                    .map(|p| p.parent_session_id.clone());
+                let subagent_name = resolved_parent
+                    .and_then(|p| (!p.subagent_name.is_empty()).then_some(p.subagent_name));
                 state.pending_permissions.insert(
                     perm_id.clone(),
                     PendingPermission {
@@ -1364,6 +1438,7 @@ fn handle_server_request(
                         proc: Arc::clone(proc),
                         req_id: id.clone(),
                         session_id: parsed.session_id.clone(),
+                        parent_session_id: parent_session_id.clone(),
                         tool_name: parsed.tool_name.clone(),
                         questions: parsed.questions.clone(),
                         allow_option_id: parsed.allow_option_id,
@@ -1380,8 +1455,8 @@ fn handle_server_request(
                     args_json: parsed.args_json,
                     created_at_ms,
                     questions: parsed.questions,
-                    parent_session_id: None,
-                    subagent_name: None,
+                    parent_session_id,
+                    subagent_name,
                 }));
                 PermissionRequestAction::Pending
             }
@@ -1464,7 +1539,9 @@ fn drain_session_permissions(
     state: &mut ManagerState,
     session_id: &str,
 ) -> Vec<(String, PendingPermission)> {
-    drain_matching_permissions(state, |p| p.session_id == session_id)
+    drain_matching_permissions(state, |p| {
+        p.session_id == session_id || p.parent_session_id.as_deref() == Some(session_id)
+    })
 }
 
 fn drain_matching_permissions<F>(
@@ -4753,6 +4830,7 @@ mod tests {
                     proc,
                     req_id: json!(999),
                     session_id: "sess-busy".to_string(),
+                    parent_session_id: None,
                     tool_name: "run_command".to_string(),
                     questions: Vec::new(),
                     allow_option_id: "allow".to_string(),
@@ -5380,6 +5458,301 @@ mod tests {
             .expect("SessionCreated emitted");
         assert_eq!(created, ("sess-branch-1", display_prompt.as_str()));
         assert!(!created.1.contains("[AGENT_MANAGER_HANDOFF_START]"));
+
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn subagent_permission_inherits_parent_turn_liveness_auto_approve_and_parent_cancel() {
+        use crate::acp::{ResolvedSubagentParent, SubagentParentResolver};
+        use crate::auto_approve::{AutoApproveConfig, AutoApproveManager, AutoApproveScope};
+
+        let auto_approve = Arc::new(AutoApproveManager::new(AutoApproveConfig::default()));
+
+        let starter = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+
+                let load_req = read_json_line(&mut reader).expect("session/load");
+                assert_eq!(load_req["params"]["sessionId"], "sess-root");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": load_req["id"],
+                        "result": {}
+                    }),
+                );
+
+                let prompt_req = read_json_line(&mut reader).expect("session/prompt");
+
+                // 1. Subagent permission while manual -> NOT auto-cancelled, approved via decide_permission.
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 1001,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sub-1",
+                            "toolCall": {
+                                "toolCallId": "tc-sub-1",
+                                "kind": "run_command",
+                                "title": "",
+                                "rawInput": { "CommandLine": "cargo test" }
+                            },
+                            "options": [
+                                { "optionId": "allow-sub-1", "name": "Allow once", "kind": "allow_once" },
+                                { "optionId": "deny-sub-1", "name": "Reject once", "kind": "reject_once" }
+                            ]
+                        }
+                    }),
+                );
+                let resp_1 = read_json_line(&mut reader).expect("resp 1001");
+                assert_eq!(resp_1["id"], 1001);
+                assert_eq!(
+                    resp_1["result"],
+                    json!({ "outcome": { "outcome": "selected", "optionId": "allow-sub-1" } })
+                );
+
+                // 2. Subagent permission queued while manual, then swept via sweep_auto_approve_pending.
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 1002,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sub-1",
+                            "toolCall": {
+                                "toolCallId": "tc-sub-2",
+                                "kind": "run_command",
+                                "title": "",
+                                "rawInput": { "CommandLine": "git status" }
+                            },
+                            "options": [
+                                { "optionId": "allow-sub-2", "name": "Allow once", "kind": "allow_once" }
+                            ]
+                        }
+                    }),
+                );
+                let resp_2 = read_json_line(&mut reader).expect("resp 1002");
+                assert_eq!(resp_2["id"], 1002);
+                assert_eq!(
+                    resp_2["result"],
+                    json!({ "outcome": { "outcome": "selected", "optionId": "allow-sub-2" } })
+                );
+
+                // 3. AutoApprove Session on sess-root is now enabled -> immediate auto-approve.
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 1003,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sub-1",
+                            "toolCall": {
+                                "toolCallId": "tc-sub-3",
+                                "kind": "run_command",
+                                "title": "",
+                                "rawInput": { "CommandLine": "ls -la" }
+                            },
+                            "options": [
+                                { "optionId": "allow-sub-3", "name": "Allow once", "kind": "allow_once" }
+                            ]
+                        }
+                    }),
+                );
+                let resp_3 = read_json_line(&mut reader).expect("resp 1003");
+                assert_eq!(resp_3["id"], 1003);
+                assert_eq!(
+                    resp_3["result"],
+                    json!({ "outcome": { "outcome": "selected", "optionId": "allow-sub-3" } })
+                );
+
+                // 4. Manual ask_question on sub-1 -> cancelled when parent sess-root is cancelled.
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 1004,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sub-1",
+                            "toolCall": {
+                                "toolCallId": "tc-sub-4",
+                                "kind": "ask_question",
+                                "title": "Ask Question",
+                                "rawInput": {
+                                    "questions": [
+                                        {
+                                            "question": "Pick manually?",
+                                            "options": ["Alpha", "Beta"]
+                                        }
+                                    ]
+                                }
+                            },
+                            "options": [
+                                { "optionId": "allow-sub-4", "name": "Allow once", "kind": "allow_once" }
+                            ]
+                        }
+                    }),
+                );
+
+                let mut saw_perm_cancelled = false;
+                let mut saw_parent_cancel = false;
+                while !(saw_perm_cancelled && saw_parent_cancel) {
+                    let Some(msg) = read_json_line(&mut reader) else {
+                        break;
+                    };
+                    if msg.get("id") == Some(&json!(1004))
+                        && msg["result"]["outcome"]["outcome"] == "cancelled"
+                    {
+                        saw_perm_cancelled = true;
+                    }
+                    if msg.get("method") == Some(&json!("session/cancel"))
+                        && msg["params"]["sessionId"] == "sess-root"
+                    {
+                        saw_parent_cancel = true;
+                    }
+                }
+                assert!(saw_perm_cancelled);
+                assert!(saw_parent_cancel);
+
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt_req["id"],
+                        "result": { "stopReason": "cancelled" }
+                    }),
+                );
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+
+        let (manager, rx) = AcpManager::with_auto_approve(
+            AcpConfig {
+                binary_path: Some(PathBuf::from("/fake/agy")),
+                app_data_dir: "antigravity".to_string(),
+                disable_sandbox: false,
+                starter: starter.clone(),
+            },
+            Some(Arc::clone(&auto_approve)),
+        );
+        let manager = Arc::new(manager);
+        let mgr_weak = Arc::downgrade(&manager);
+        let aa_probe = Arc::clone(&auto_approve);
+        let resolver: SubagentParentResolver = Arc::new(move |sid| {
+            // Prove lock ordering: neither AutoApproveManager nor inner.state is held here.
+            let _ = aa_probe.snapshot();
+            if let Some(mgr) = mgr_weak.upgrade() {
+                let _ = mgr.invalidate_idle_session("probe-unloaded-session");
+            }
+            (sid == "sub-1").then(|| ResolvedSubagentParent {
+                parent_session_id: "sess-root".to_string(),
+                subagent_name: "Code Auditor".to_string(),
+            })
+        });
+        manager.set_subagent_resolver(resolver);
+
+        manager
+            .send_prompt(
+                "sess-root".to_string(),
+                "/ws/proj-sub".to_string(),
+                "run audit".to_string(),
+            )
+            .expect("send_prompt starts parent turn");
+
+        // Step 1: manual subagent permission arrives with parent attribution.
+        let ev1 = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::PermissionRequested(_))
+        });
+        let perm1 = ev1
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::PermissionRequested(info) => Some(info.clone()),
+                _ => None,
+            })
+            .expect("PermissionRequested for sub-1 #1");
+        assert_eq!(perm1.session_id, "sub-1");
+        assert_eq!(perm1.parent_session_id.as_deref(), Some("sess-root"));
+        assert_eq!(perm1.subagent_name.as_deref(), Some("Code Auditor"));
+        assert_eq!(perm1.effective_session_id(), "sess-root");
+        assert!(perm1.belongs_to_session("sess-root"));
+        assert!(perm1.belongs_to_session("sub-1"));
+
+        manager
+            .decide_permission(&perm1.id, true)
+            .expect("decide_permission for sub-1");
+
+        // Step 2: queued manual permission swept once parent Session AutoApprove turns on.
+        let ev2 = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::PermissionRequested(_))
+        });
+        let perm2 = ev2
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::PermissionRequested(info) => Some(info.clone()),
+                _ => None,
+            })
+            .expect("PermissionRequested for sub-1 #2");
+        assert_eq!(perm2.session_id, "sub-1");
+        assert_eq!(perm2.parent_session_id.as_deref(), Some("sess-root"));
+
+        let next_cfg = auto_approve
+            .set_scope_persisted(AutoApproveScope::Session, Some("sess-root"), true, None)
+            .expect("enable parent session auto-approve");
+        assert_eq!(
+            manager.sweep_auto_approve_pending(&next_cfg, &HashMap::new()),
+            1
+        );
+
+        // Step 3 (auto-approved 1003 without PermissionRequested) -> Step 4 (manual ask 1004).
+        let ev4 = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::PermissionRequested(_))
+        });
+        assert!(
+            !ev4.iter()
+                .any(|ev| matches!(ev, AcpEvent::PermissionRequested(p) if p.summary == "ls -la")),
+            "1003 should have been auto-approved without PermissionRequested: {ev4:?}"
+        );
+        let perm4 = ev4
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::PermissionRequested(info) => Some(info.clone()),
+                _ => None,
+            })
+            .expect("PermissionRequested for sub-1 #4");
+        assert_eq!(perm4.session_id, "sub-1");
+        assert_eq!(perm4.parent_session_id.as_deref(), Some("sess-root"));
+
+        manager
+            .cancel_session("sess-root")
+            .expect("cancel_session on parent");
+
+        let done_events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(done_events.contains(&AcpEvent::PermissionResolved {
+            perm_id: perm4.id,
+            session_id: "sub-1".to_string(),
+        }));
+        assert!(done_events.contains(&AcpEvent::TurnCompleted {
+            session_id: "sess-root".to_string(),
+            cancelled: true,
+            error: None,
+        }));
 
         manager.shutdown();
         starter.join_servers();
