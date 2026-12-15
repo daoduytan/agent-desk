@@ -2603,6 +2603,17 @@ fn merge_live_sessions_with_overrides_aligned(
         merged.push(overlaid);
     }
 
+    for sess in &mut merged {
+        if sess.parent_session_id.trim().is_empty()
+            && let Some(Some(pid)) = overrides.session_parents.get(&sess.id)
+        {
+            let trimmed_pid = pid.trim();
+            if !trimmed_pid.is_empty() {
+                sess.parent_session_id = trimmed_pid.to_string();
+            }
+        }
+    }
+
     normalize_session_hierarchy_and_groups(&mut merged, groups, projects);
 
     for session in &mut merged {
@@ -3237,6 +3248,81 @@ mod tests {
         assert_eq!(synth.workspace_path, "/ws/new");
         assert_eq!(synth.project_name, "New");
         assert_eq!(synth.group_id, "grp-new");
+    }
+
+    #[test]
+    fn merge_live_sessions_with_overrides_restores_disk_parent_pointing_to_synthetic_session() {
+        let mut live = ServerLiveState::default();
+        live.synthetic_sessions.insert(
+            "s-synth-root".to_string(),
+            Session {
+                id: "s-synth-root".to_string(),
+                title: "Synth Root".to_string(),
+                workspace_path: "/ws/a".to_string(),
+                project_name: "ProjA".to_string(),
+                updated_at_ms: 300,
+                ..Session::default()
+            },
+        );
+
+        let mut overrides = StateOverrides::default();
+        overrides
+            .session_parents
+            .insert("s-disk".to_string(), Some("s-synth-root".to_string()));
+        overrides
+            .session_parents
+            .insert("s-disk-detached".to_string(), None);
+
+        // Simulate `load_workspace_snapshot_with_store` having cleared `s-disk.parent_session_id`
+        // before `s-synth-root` was merged in.
+        let disk_sessions = vec![
+            Session {
+                id: "s-disk".to_string(),
+                title: "Disk Child".to_string(),
+                workspace_path: "/ws/a".to_string(),
+                project_name: "ProjA".to_string(),
+                group_id: "grp-a".to_string(),
+                parent_session_id: String::new(),
+                updated_at_ms: 200,
+                ..Session::default()
+            },
+            Session {
+                id: "s-disk-detached".to_string(),
+                title: "Disk Detached".to_string(),
+                workspace_path: "/ws/a".to_string(),
+                project_name: "ProjA".to_string(),
+                parent_session_id: String::new(),
+                updated_at_ms: 150,
+                ..Session::default()
+            },
+        ];
+        let projects = vec![Project {
+            id: "p-a".to_string(),
+            name: "ProjA".to_string(),
+            path: "/ws/a".to_string(),
+            ..Project::default()
+        }];
+        let groups = vec![SessionGroup {
+            id: "grp-a".to_string(),
+            project_id: "p-a".to_string(),
+            name: "Sprint".to_string(),
+        }];
+
+        let merged = merge_live_sessions_with_overrides(
+            &live,
+            disk_sessions,
+            &overrides,
+            &HashSet::new(),
+            &groups,
+            &projects,
+        );
+
+        let disk_child = merged.iter().find(|s| s.id == "s-disk").unwrap();
+        assert_eq!(disk_child.parent_session_id, "s-synth-root");
+        assert!(disk_child.group_id.is_empty());
+
+        let disk_detached = merged.iter().find(|s| s.id == "s-disk-detached").unwrap();
+        assert!(disk_detached.parent_session_id.is_empty());
     }
 
     #[test]
