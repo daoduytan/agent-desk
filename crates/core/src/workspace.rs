@@ -341,14 +341,28 @@ pub fn apply_live_subagent_overlay(
         .collect();
 
     let mut had_recently_stopped_subagent = false;
+    let mut stopped_activity_matched = false;
     for sub in &mut session.subagents {
         if active_stopped_ids.contains(sub.id.as_str()) {
+            let parent_act = session.activity.trim();
+            if !parent_act.is_empty() {
+                let sub_name = sub.name.trim();
+                let prev_sub_act = sub.activity.trim();
+                if (!sub_name.is_empty() && parent_act.starts_with(&format!("{sub_name}: ")))
+                    || (!prev_sub_act.is_empty() && parent_act == prev_sub_act)
+                {
+                    stopped_activity_matched = true;
+                }
+            }
             sub.status = SessionStatus::Idle;
             sub.has_pending_permission = false;
             sub.summary = "Đã dừng bởi người dùng".to_string();
             sub.activity.clear();
             had_recently_stopped_subagent = true;
         }
+    }
+    if stopped_activity_matched {
+        session.activity.clear();
     }
 
     let mut first_waiting_summary: Option<(String, String)> = None;
@@ -663,8 +677,11 @@ fn attach_discovered_subagents(
         let mut changed = false;
         for raw in raw_subagents {
             let parent = raw.parent_conversation_id.trim();
-            if !parent.is_empty() && running_sub_ids.contains(&raw.conversation_id) {
-                active_subagent_parents.insert(parent.to_string());
+            if !parent.is_empty()
+                && running_sub_ids.contains(&raw.conversation_id)
+                && active_subagent_parents.insert(parent.to_string())
+            {
+                changed = true;
             }
             if raw.status == "CASCADE_RUN_STATUS_IDLE"
                 && raw.not_fully_idle
@@ -2437,7 +2454,12 @@ mod tests {
             // 1 active running subagent under root-wait (nested depth 2 via intermediate idle parent).
             conn.execute(
                 "INSERT INTO conversation_summaries VALUES (?1, ?2, '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', ?3, 2, 0, 0, ?4)",
-                ("sub-run-nested", "Nested Runner", "sub-idle-01", now_ms - 1_000),
+                (
+                    "11111111-1111-1111-1111-111111111111",
+                    "Nested Runner",
+                    "sub-idle-01",
+                    now_ms - 1_000,
+                ),
             )
             .unwrap();
             // 12 idle subagents under root-wait. sub-idle-01 has not_fully_idle=0 so stays Idle; others are plain Idle.
@@ -2465,7 +2487,7 @@ mod tests {
             .unwrap();
         }
 
-        // Parent hint for sub-run-nested.
+        // Parent hint for 11111111-1111-1111-1111-111111111111.
         let parent_tx_dir = paths
             .antigravity_brain_dir
             .join("root-wait")
@@ -2476,7 +2498,7 @@ mod tests {
             parent_tx_dir.join("transcript.jsonl"),
             [
                 r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Spawn","tool_calls":[{"name":"invoke_subagent","args":{"Role":"Active Researcher","TypeName":"research"}}]}"#,
-                r#"{"step_index":2,"source":"MODEL","type":"GENERIC","content":"{\"conversationId\":\"sub-run-nested\"}"}"#,
+                r#"{"step_index":2,"source":"MODEL","type":"GENERIC","content":"{\"conversationId\":\"11111111-1111-1111-1111-111111111111\"}"}"#,
             ]
             .join("\n"),
         )
@@ -2485,7 +2507,7 @@ mod tests {
         // Active subagent transcript (must be read).
         let active_tx_dir = paths
             .antigravity_brain_dir
-            .join("sub-run-nested")
+            .join("11111111-1111-1111-1111-111111111111")
             .join(".system_generated")
             .join("logs");
         std::fs::create_dir_all(&active_tx_dir).unwrap();
@@ -2535,10 +2557,16 @@ mod tests {
         assert_eq!(root_wait.status, SessionStatus::Running);
         assert!(root_wait.waiting_subagents);
         assert_eq!(root_wait.subagents.len(), 11);
-        assert_eq!(root_wait.subagents[0].id, "sub-run-nested");
+        assert_eq!(
+            root_wait.subagents[0].id,
+            "11111111-1111-1111-1111-111111111111"
+        );
+        assert_eq!(root_wait.subagents[0].name, "Active Researcher");
+        assert_eq!(root_wait.subagents[0].role, "research");
         assert_eq!(root_wait.subagents[0].status, SessionStatus::Running);
         assert_eq!(root_wait.subagents[0].activity, "read_file: lib.rs");
         assert_eq!(root_wait.subagents[0].summary, "Đang rà soát API");
+        assert_eq!(root_wait.activity, "Active Researcher: read_file: lib.rs");
         assert_eq!(root_wait.subagents[1].id, "sub-idle-01");
         assert!(root_wait.subagents[1].activity.is_empty());
         assert_ne!(
@@ -2583,6 +2611,65 @@ mod tests {
         assert_eq!(mixed[1].id, "run-1");
         assert_eq!(mixed[2].id, "idle-12");
         assert_eq!(mixed[11].id, "idle-03");
+    }
+
+    #[test]
+    fn snapshot_with_meta_propagates_running_from_older_child_to_newer_not_fully_idle_ancestors() {
+        let home = TempHome::new("subagent-reverse-order-propagation");
+        let paths = WorkspacePaths::from_home(home.path());
+        let now_ms: i64 = 1_796_816_200_000;
+        let stale_window = crate::antigravity::STALE_NOT_FULLY_IDLE_WINDOW_MS;
+
+        {
+            let conn = create_summaries_db(&paths.antigravity_summaries_db);
+            // Root itself is IDLE with not_fully_idle=0 (status depends strictly on rolled-up subagents).
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, 'CASCADE_RUN_STATUS_IDLE', 'p1', '', 0, 0, 0, ?4)",
+                (
+                    "root-nested",
+                    "Root Nested",
+                    r#"["file:///ws/repo"]"#,
+                    now_ms - 5_000,
+                ),
+            )
+            .unwrap();
+            // Stale-timestamp (>= 10 min) intermediate parents with not_fully_idle=1 ordered BEFORE the older Running leaf child.
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('mid-1', 'Mid 1', '[]', 'CASCADE_RUN_STATUS_IDLE', 'p1', 'root-nested', 1, 1, 0, ?1)",
+                [now_ms - stale_window - 1_000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('mid-2', 'Mid 2', '[]', 'CASCADE_RUN_STATUS_IDLE', 'p1', 'mid-1', 2, 1, 0, ?1)",
+                [now_ms - stale_window - 2_000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('leaf-3', 'Leaf 3', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', 'mid-2', 3, 0, 0, ?1)",
+                [now_ms - stale_window - 5_000],
+            )
+            .unwrap();
+        }
+
+        let meta = load_workspace_snapshot_with_meta(&paths, None, now_ms).unwrap();
+        assert_eq!(
+            meta.base_statuses.get("root-nested").copied(),
+            Some(SessionStatus::Idle)
+        );
+        let root = meta
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "root-nested")
+            .expect("root-nested session present");
+        assert_eq!(root.status, SessionStatus::Running);
+        assert!(root.waiting_subagents);
+
+        let subs_by_id: HashMap<&str, &crate::models::SubagentInfo> =
+            root.subagents.iter().map(|s| (s.id.as_str(), s)).collect();
+        assert_eq!(subs_by_id["leaf-3"].status, SessionStatus::Running);
+        assert_eq!(subs_by_id["mid-2"].status, SessionStatus::Running);
+        assert_eq!(subs_by_id["mid-1"].status, SessionStatus::Running);
     }
 
     #[test]
@@ -2683,6 +2770,74 @@ mod tests {
             SessionStatus::WaitingPermission
         );
         assert!(parent_perm.subagents[0].has_pending_permission);
+
+        // Stopping sub-1 clears parent's stale activity from sub-1 so active sibling sub-2 activity surfaces.
+        let sub_sibling = crate::models::SubagentInfo {
+            id: "sub-2".to_string(),
+            parent_id: "root-siblings".to_string(),
+            name: "Tester".to_string(),
+            status: SessionStatus::Running,
+            activity: "Đang chạy cargo test".to_string(),
+            updated_at_ms: now_ms - 500,
+            ..Default::default()
+        };
+        let mut parent_with_sibling = Session {
+            id: "root-siblings".to_string(),
+            status: SessionStatus::Running,
+            waiting_subagents: true,
+            activity: "Researcher: Đang đọc file".to_string(),
+            subagents: vec![
+                crate::models::SubagentInfo {
+                    id: "sub-1".to_string(),
+                    parent_id: "root-siblings".to_string(),
+                    name: "Researcher".to_string(),
+                    status: SessionStatus::Running,
+                    activity: "Đang đọc file".to_string(),
+                    updated_at_ms: now_ms - 1_000,
+                    ..Default::default()
+                },
+                sub_sibling,
+            ],
+            ..Default::default()
+        };
+        apply_live_subagent_overlay(
+            &mut parent_with_sibling,
+            SessionStatus::Idle,
+            false,
+            &[],
+            &stopped,
+            now_ms,
+        );
+        assert_eq!(parent_with_sibling.status, SessionStatus::Running);
+        assert!(parent_with_sibling.waiting_subagents);
+        assert_eq!(parent_with_sibling.activity, "Tester: Đang chạy cargo test");
+
+        // Parent's own unrelated activity is preserved when sub-1 is stopped.
+        let mut parent_own_activity = Session {
+            id: "root-own".to_string(),
+            status: SessionStatus::Running,
+            activity: "Đang sửa composer".to_string(),
+            subagents: vec![crate::models::SubagentInfo {
+                id: "sub-1".to_string(),
+                parent_id: "root-own".to_string(),
+                name: "Researcher".to_string(),
+                status: SessionStatus::Running,
+                activity: "Đang đọc file".to_string(),
+                updated_at_ms: now_ms - 1_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        apply_live_subagent_overlay(
+            &mut parent_own_activity,
+            SessionStatus::Running,
+            false,
+            &[],
+            &stopped,
+            now_ms,
+        );
+        assert_eq!(parent_own_activity.status, SessionStatus::Running);
+        assert_eq!(parent_own_activity.activity, "Đang sửa composer");
     }
 
     #[test]
