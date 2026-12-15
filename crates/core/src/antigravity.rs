@@ -18,8 +18,8 @@ pub const STALE_NOT_FULLY_IDLE_WINDOW_MS: i64 = 10 * 60 * 1000;
 const MODERN_SUMMARIES_SQL: &str = "SELECT conversation_id, title, workspace_uris, status, project_id, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_modified_time FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT ?1";
 const LEGACY_SUMMARIES_SQL: &str = "SELECT conversation_id, title, workspace_uris, status, '' AS project_id, parent_conversation_id, nesting_depth, not_fully_idle, killed, last_modified_time FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT ?1";
 
-const HANDOFF_START_MARKER: &str = "[AGENT_MANAGER_HANDOFF_START]";
-const HANDOFF_END_MARKER: &str = "[AGENT_MANAGER_HANDOFF_END]";
+pub(crate) const HANDOFF_START_MARKER: &str = "[AGENT_MANAGER_HANDOFF_START]";
+pub(crate) const HANDOFF_END_MARKER: &str = "[AGENT_MANAGER_HANDOFF_END]";
 
 /// Normalized top-level conversation summary loaded read-only from `conversation_summaries.db`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -543,7 +543,7 @@ fn extract_user_request(raw: &str) -> Option<String> {
     Some(raw[inner_start..inner_start + rel_end].trim().to_string())
 }
 
-fn strip_handoff_context(text: &str) -> &str {
+pub(crate) fn strip_handoff_context(text: &str) -> &str {
     let trimmed_left = text.trim_start_matches([' ', '\t', '\r', '\n']);
     let Some(rest) = trimmed_left.strip_prefix(HANDOFF_START_MARKER) else {
         return text;
