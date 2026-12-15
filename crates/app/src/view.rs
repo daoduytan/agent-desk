@@ -36,7 +36,13 @@ use crate::state::{
 
 gpui::actions!(
     agent_desk,
-    [Quit, CloseWindow, ReloadWorkspace, ToggleSidebar]
+    [
+        Quit,
+        CloseWindow,
+        ReloadWorkspace,
+        ToggleSidebar,
+        ToggleSpotlight
+    ]
 );
 
 const TOOL_SUMMARY_MAX_CHARS: usize = 80;
@@ -6571,9 +6577,10 @@ mod tests {
             CloseWindow::name_for_type(),
             ReloadWorkspace::name_for_type(),
             ToggleSidebar::name_for_type(),
+            ToggleSpotlight::name_for_type(),
         ];
         let unique: HashSet<&str> = names.into_iter().collect();
-        assert_eq!(unique.len(), 4);
+        assert_eq!(unique.len(), 5);
         for name in names {
             assert!(
                 name.starts_with("agent_desk::"),

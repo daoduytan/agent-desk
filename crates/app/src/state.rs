@@ -6,6 +6,9 @@ use std::path::Path;
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveScope};
 use agent_desk_core::gitdiff::{DiffFileSummary, SessionDiffSummary, SessionFileDiff};
+use agent_desk_core::metadata::{
+    StateOverrides, apply_state_overrides_to_session, is_deleted_in_state_overrides,
+};
 use agent_desk_core::models::{
     AgentType, ChatMessage, Session, SessionLabel, SessionLifecycleState, SessionStatus,
     WorkspaceSnapshot,
@@ -14,6 +17,7 @@ use agent_desk_core::questions::{
     AskQuestionAnswer, AskQuestionItem, format_ask_question_answers_summary,
 };
 use agent_desk_core::skills::{SkillInfo, skills_for_workspace};
+use agent_desk_core::spotlight::{normalize_search_text, score_spotlight_match};
 use agent_desk_server::HOOK_PERM_ID_PREFIX;
 
 /// Default number of most recent messages displayed per session before pagination.
@@ -189,6 +193,224 @@ pub struct QuestionWizardDraft {
     pub custom_texts: HashMap<usize, String>,
 }
 
+/// Currently open modal dialog in the desktop workspace.
+// Modal variants and pure state helpers below are wired into `view.rs` in Task 5.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ActiveModal {
+    #[default]
+    None,
+    Spotlight,
+    LabelManager,
+    MoveProject {
+        session_id: String,
+    },
+    DeleteSessionConfirm {
+        session_id: String,
+    },
+}
+
+/// Currently open session header popover in Column 3.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveHeaderPopover {
+    #[default]
+    None,
+    Lifecycle,
+    Labels,
+}
+
+/// Quick actions surfaced inside the Spotlight modal (`Cmd+K`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotlightActionKind {
+    NewSession,
+    ReloadWorkspace,
+    ToggleSidebar,
+    ToggleKeepAwake,
+    ToggleGlobalAutoApprove,
+}
+
+/// Typed payload for each selectable row inside Spotlight.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpotlightItemKind {
+    Session {
+        session_id: String,
+        is_pinned: bool,
+        status: SessionStatus,
+        lifecycle_state: SessionLifecycleState,
+        label_ids: Vec<String>,
+    },
+    Project {
+        project_name: String,
+        session_count: usize,
+    },
+    Label {
+        label_id: String,
+        color: String,
+        session_count: usize,
+    },
+    Action {
+        action: SpotlightActionKind,
+    },
+}
+
+/// Selectable entry displayed in the Spotlight result list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotlightItem {
+    pub kind: SpotlightItemKind,
+    pub title: String,
+    pub subtitle: String,
+    pub score: u32,
+}
+
+#[allow(dead_code)]
+impl SpotlightItem {
+    /// Returns a stable key identifying the underlying item across list refreshes.
+    pub fn identity_key(&self) -> String {
+        match &self.kind {
+            SpotlightItemKind::Session { session_id, .. } => format!("session:{session_id}"),
+            SpotlightItemKind::Project { project_name, .. } => {
+                format!("project:{}", normalize_project_key(project_name))
+            }
+            SpotlightItemKind::Label { label_id, .. } => format!("label:{label_id}"),
+            SpotlightItemKind::Action { action } => format!("action:{action:?}"),
+        }
+    }
+}
+
+/// Flattened row entry for Spotlight (`SectionHeader` is skipped by keyboard navigation).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpotlightRow {
+    SectionHeader(String),
+    Item(SpotlightItem),
+}
+
+#[allow(dead_code)]
+impl SpotlightRow {
+    /// Returns `true` when this row can receive keyboard selection focus.
+    pub fn is_selectable(&self) -> bool {
+        matches!(self, Self::Item(_))
+    }
+
+    /// Returns the inner [`SpotlightItem`] when this row is selectable.
+    pub fn as_item(&self) -> Option<&SpotlightItem> {
+        match self {
+            Self::Item(item) => Some(item),
+            Self::SectionHeader(_) => None,
+        }
+    }
+}
+
+/// Pure, GPU-free state for the Spotlight search modal.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SpotlightState {
+    pub query: String,
+    pub rows: Vec<SpotlightRow>,
+    pub selected_row_index: Option<usize>,
+}
+
+#[allow(dead_code)]
+impl SpotlightState {
+    /// Returns the first selectable row index in `rows`, if any.
+    pub fn first_selectable_index(&self) -> Option<usize> {
+        self.rows.iter().position(SpotlightRow::is_selectable)
+    }
+
+    /// Returns the currently highlighted [`SpotlightItem`], if any.
+    pub fn active_item(&self) -> Option<&SpotlightItem> {
+        self.selected_row_index
+            .and_then(|idx| self.rows.get(idx))
+            .and_then(SpotlightRow::as_item)
+    }
+
+    /// Moves selection by `delta`, skipping `SectionHeader` rows and wrapping safely across ends.
+    pub fn move_selection(&mut self, delta: i32) {
+        let item_indices: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, row)| row.is_selectable().then_some(idx))
+            .collect();
+        if item_indices.is_empty() {
+            self.selected_row_index = None;
+            return;
+        }
+
+        let current_pos = self
+            .selected_row_index
+            .and_then(|cur| item_indices.iter().position(|&idx| idx == cur));
+
+        let next_pos = match current_pos {
+            Some(pos) => {
+                let len = item_indices.len();
+                if delta > 0 {
+                    let step = (delta as usize) % len;
+                    (pos + step) % len
+                } else if delta < 0 {
+                    let step = (delta.unsigned_abs() as usize) % len;
+                    (pos + len - step) % len
+                } else {
+                    pos
+                }
+            }
+            None => {
+                if delta < 0 {
+                    item_indices.len().saturating_sub(1)
+                } else {
+                    0
+                }
+            }
+        };
+
+        self.selected_row_index = item_indices.get(next_pos).copied();
+    }
+}
+
+/// Pure state for inline session title editing in Column 3 header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineRenameState {
+    pub session_id: String,
+    pub submitting: bool,
+}
+
+/// Pure state for creating, editing, and two-step deleting labels inside `LabelManager`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LabelFormState {
+    pub editing_label_id: Option<String>,
+    pub color: Option<String>,
+    pub pending_delete_label_id: Option<String>,
+    pub submitting: bool,
+}
+
+#[allow(dead_code)]
+impl LabelFormState {
+    /// Populates the form to edit an existing label and clears any pending deletion confirmation.
+    pub fn start_edit(&mut self, label: &SessionLabel) {
+        self.editing_label_id = Some(label.id.clone());
+        self.color = Some(label.color.clone());
+        self.pending_delete_label_id = None;
+        self.submitting = false;
+    }
+
+    /// Arms two-step delete confirmation for `label_id` without modifying the edit target.
+    pub fn request_delete(&mut self, label_id: String) {
+        self.pending_delete_label_id = Some(label_id);
+    }
+
+    /// Cancels two-step delete confirmation.
+    pub fn cancel_delete(&mut self) {
+        self.pending_delete_label_id = None;
+    }
+
+    /// Resets the form back to create-new mode.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Pure, GPU-free UI state for the 3-column desktop workspace.
 #[derive(Debug, Clone)]
 pub struct WorkspaceState {
@@ -223,6 +445,14 @@ pub struct WorkspaceState {
     pub installed_skills: Vec<SkillInfo>,
     pub model_picker_open: bool,
     pub skill_picker_open: bool,
+    pub active_modal: ActiveModal,
+    pub active_header_popover: ActiveHeaderPopover,
+    pub spotlight: SpotlightState,
+    pub inline_rename: Option<InlineRenameState>,
+    pub label_form: LabelFormState,
+    pub metadata_error: Option<String>,
+    pub metadata_pending: bool,
+    synthetic_base_titles: HashMap<String, String>,
 }
 
 impl WorkspaceState {
@@ -271,11 +501,20 @@ impl WorkspaceState {
             installed_skills: Vec::new(),
             model_picker_open: false,
             skill_picker_open: false,
+            active_modal: ActiveModal::None,
+            active_header_popover: ActiveHeaderPopover::None,
+            spotlight: SpotlightState::default(),
+            inline_rename: None,
+            label_form: LabelFormState::default(),
+            metadata_error: None,
+            metadata_pending: false,
+            synthetic_base_titles: HashMap::new(),
         }
     }
 
     /// Replaces the snapshot, preserves live ACP state and undiscovered synthetic sessions,
-    /// clears cached messages and load errors, and reconciles selection.
+    /// clears stale label/modal state when entities disappear, clears cached messages and load errors,
+    /// and reconciles selection.
     pub fn replace_snapshot(&mut self, mut snapshot: WorkspaceSnapshot) {
         let disk_ids: HashSet<String> = snapshot
             .sessions
@@ -283,6 +522,8 @@ impl WorkspaceState {
             .map(|session| session.id.clone())
             .collect();
         self.synthetic_sessions
+            .retain(|id, _| !disk_ids.contains(id));
+        self.synthetic_base_titles
             .retain(|id, _| !disk_ids.contains(id));
 
         if !self.synthetic_sessions.is_empty() {
@@ -295,7 +536,123 @@ impl WorkspaceState {
         self.snapshot = snapshot;
         self.messages_by_session.clear();
         self.load_error = None;
+        self.reconcile_removed_entities();
         self.select_default_session();
+    }
+
+    /// Replaces the snapshot while keeping `synthetic_sessions` synchronized with optional `StateOverrides`.
+    #[allow(dead_code)]
+    pub fn replace_snapshot_with_overrides(
+        &mut self,
+        snapshot: WorkspaceSnapshot,
+        overrides: Option<&StateOverrides>,
+    ) {
+        self.replace_snapshot(snapshot);
+        if let Some(ov) = overrides {
+            self.apply_state_overrides_to_synthetics(ov);
+        }
+    }
+
+    /// Synchronizes live `synthetic_sessions` against `overrides` (applying metadata overrides and
+    /// pruning any synthetic session that gained a `deleted_session` tombstone).
+    #[allow(dead_code)]
+    pub fn apply_state_overrides_to_synthetics(&mut self, overrides: &StateOverrides) {
+        let deleted_synthetics: Vec<String> = self
+            .synthetic_sessions
+            .keys()
+            .filter(|id| is_deleted_in_state_overrides(overrides, id))
+            .cloned()
+            .collect();
+        for deleted_id in deleted_synthetics {
+            self.prune_deleted_session(&deleted_id);
+        }
+
+        if self.synthetic_sessions.is_empty() {
+            return;
+        }
+
+        let mut valid_label_ids: HashSet<String> = self
+            .snapshot
+            .labels
+            .iter()
+            .map(|label| label.id.clone())
+            .collect();
+        for id in overrides.labels.keys() {
+            valid_label_ids.insert(id.clone());
+        }
+        for deleted in &overrides.deleted_labels {
+            valid_label_ids.remove(deleted);
+        }
+
+        for (id, synth) in &mut self.synthetic_sessions {
+            let base_title = self
+                .synthetic_base_titles
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| synth.title.clone());
+            apply_state_overrides_to_session(synth, &base_title, overrides, &valid_label_ids);
+            if let Some(snap_session) = self
+                .snapshot
+                .sessions
+                .iter_mut()
+                .find(|session| session.id == *id)
+            {
+                *snap_session = synth.clone();
+            } else {
+                self.snapshot.sessions.push(synth.clone());
+            }
+        }
+        self.snapshot.sessions.sort_by(compare_updated_desc_then_id);
+        self.select_default_session();
+    }
+
+    fn reconcile_removed_entities(&mut self) {
+        let valid_label_ids: HashSet<&str> = self
+            .snapshot
+            .labels
+            .iter()
+            .map(|label| label.id.as_str())
+            .collect();
+
+        if let Some(selected_label) = self.selected_label_id.as_deref()
+            && !valid_label_ids.contains(selected_label)
+        {
+            self.selected_label_id = None;
+        }
+        if let Some(editing_id) = self.label_form.editing_label_id.as_deref()
+            && !valid_label_ids.contains(editing_id)
+        {
+            self.label_form.editing_label_id = None;
+        }
+        if let Some(pending_del_id) = self.label_form.pending_delete_label_id.as_deref()
+            && !valid_label_ids.contains(pending_del_id)
+        {
+            self.label_form.pending_delete_label_id = None;
+        }
+
+        let close_stale_modal = match &self.active_modal {
+            ActiveModal::MoveProject { session_id }
+            | ActiveModal::DeleteSessionConfirm { session_id } => !self
+                .snapshot
+                .sessions
+                .iter()
+                .any(|session| session.id == *session_id),
+            _ => false,
+        };
+        let clear_stale_rename = self.inline_rename.as_ref().is_some_and(|rename| {
+            !self
+                .snapshot
+                .sessions
+                .iter()
+                .any(|session| session.id == rename.session_id)
+        });
+
+        if close_stale_modal {
+            self.close_modal();
+        }
+        if clear_stale_rename {
+            self.inline_rename = None;
+        }
     }
 
     /// Returns all known projects plus non-empty session project names, sorted case-insensitively.
@@ -479,6 +836,8 @@ impl WorkspaceState {
             self.selected_session_id = next_id;
             self.visible_message_limit = DEFAULT_VISIBLE_MESSAGES;
             self.close_composer_pickers();
+            self.active_header_popover = ActiveHeaderPopover::None;
+            self.inline_rename = None;
         }
     }
 
@@ -491,6 +850,9 @@ impl WorkspaceState {
         }
         self.selected_session_id = Some(session_id);
         self.visible_message_limit = DEFAULT_VISIBLE_MESSAGES;
+        self.active_header_popover = ActiveHeaderPopover::None;
+        self.inline_rename = None;
+        self.metadata_error = None;
     }
 
     /// Computes live display status with priority: `WaitingPermission` > local `Running` > `Error` > disk status.
@@ -732,6 +1094,8 @@ impl WorkspaceState {
         });
         self.chat_view_mode = ChatViewMode::Chat;
         self.close_composer_pickers();
+        self.active_header_popover = ActiveHeaderPopover::None;
+        self.inline_rename = None;
         Ok(())
     }
 
@@ -986,6 +1350,8 @@ impl WorkspaceState {
                         .insert(session_id.clone(), model_id);
                 }
 
+                self.synthetic_base_titles
+                    .insert(session_id.clone(), synthetic.title.clone());
                 self.synthetic_sessions
                     .insert(session_id.clone(), synthetic.clone());
                 if !self
@@ -1770,19 +2136,21 @@ impl WorkspaceState {
         skills_for_workspace(&self.installed_skills, workspace_path)
     }
 
-    /// Toggles the model picker popover, closing the skill picker when opening.
+    /// Toggles the model picker popover, closing the skill picker and header popovers when opening.
     pub fn toggle_model_picker(&mut self) {
         self.model_picker_open = !self.model_picker_open;
         if self.model_picker_open {
             self.skill_picker_open = false;
+            self.active_header_popover = ActiveHeaderPopover::None;
         }
     }
 
-    /// Toggles the skill picker popover, closing the model picker when opening.
+    /// Toggles the skill picker popover, closing the model picker and header popovers when opening.
     pub fn toggle_skill_picker(&mut self) {
         self.skill_picker_open = !self.skill_picker_open;
         if self.skill_picker_open {
             self.model_picker_open = false;
+            self.active_header_popover = ActiveHeaderPopover::None;
         }
     }
 
@@ -1791,6 +2159,551 @@ impl WorkspaceState {
         self.model_picker_open = false;
         self.skill_picker_open = false;
     }
+
+    /// Opens a modal dialog and closes overlapping composer pickers, header popovers, and inline rename.
+    #[allow(dead_code)]
+    pub fn open_modal(&mut self, modal: ActiveModal) {
+        if matches!(modal, ActiveModal::None) {
+            self.close_modal();
+            return;
+        }
+        self.active_modal = modal;
+        self.close_composer_pickers();
+        self.active_header_popover = ActiveHeaderPopover::None;
+        self.inline_rename = None;
+        self.metadata_error = None;
+        self.metadata_pending = false;
+        if matches!(self.active_modal, ActiveModal::LabelManager) {
+            self.label_form.reset();
+        }
+    }
+
+    /// Closes the active modal dialog and clears transient modal form/error state.
+    pub fn close_modal(&mut self) {
+        self.active_modal = ActiveModal::None;
+        self.spotlight = SpotlightState::default();
+        self.label_form.reset();
+        self.metadata_error = None;
+        self.metadata_pending = false;
+    }
+
+    /// Toggles a header popover (`Lifecycle` or `Labels`), closing overlapping composer pickers and inline rename.
+    #[allow(dead_code)]
+    pub fn toggle_header_popover(&mut self, popover: ActiveHeaderPopover) {
+        if popover == ActiveHeaderPopover::None || self.active_header_popover == popover {
+            self.active_header_popover = ActiveHeaderPopover::None;
+        } else {
+            self.active_header_popover = popover;
+            self.close_composer_pickers();
+            self.inline_rename = None;
+            self.metadata_error = None;
+        }
+    }
+
+    /// Closes any open Column 3 header popover.
+    #[allow(dead_code)]
+    pub fn close_header_popover(&mut self) {
+        self.active_header_popover = ActiveHeaderPopover::None;
+    }
+
+    /// Recomputes `spotlight.rows` for `query`, keeping selection on a valid `SpotlightRow::Item`.
+    #[allow(dead_code)]
+    pub fn refresh_spotlight(
+        &mut self,
+        keep_awake: bool,
+        global_auto_approve: bool,
+        query: impl Into<String>,
+    ) {
+        let next_query = query.into();
+        let query_changed =
+            normalize_search_text(&self.spotlight.query) != normalize_search_text(&next_query);
+        let prev_identity = if !query_changed {
+            self.spotlight
+                .active_item()
+                .map(SpotlightItem::identity_key)
+        } else {
+            None
+        };
+
+        self.spotlight.query = next_query;
+        self.spotlight.rows =
+            build_spotlight_rows(self, keep_awake, global_auto_approve, &self.spotlight.query);
+        self.spotlight.selected_row_index = prev_identity
+            .and_then(|key| {
+                self.spotlight
+                    .rows
+                    .iter()
+                    .position(|row| row.as_item().is_some_and(|item| item.identity_key() == key))
+            })
+            .or_else(|| self.spotlight.first_selectable_index());
+    }
+
+    /// Moves Spotlight keyboard selection by `delta`, skipping headers and wrapping safely.
+    #[allow(dead_code)]
+    pub fn move_spotlight_selection(&mut self, delta: i32) {
+        self.spotlight.move_selection(delta);
+    }
+
+    /// Returns the currently highlighted Spotlight item, if any.
+    #[allow(dead_code)]
+    pub fn active_spotlight_item(&self) -> Option<&SpotlightItem> {
+        self.spotlight.active_item()
+    }
+
+    /// Returns the set of session IDs that currently have at least one queued follow-up prompt.
+    #[allow(dead_code)]
+    pub fn queued_session_ids(&self) -> HashSet<String> {
+        self.queued_prompts
+            .iter()
+            .filter(|(_, queue)| !queue.is_empty())
+            .map(|(session_id, _)| session_id.clone())
+            .collect()
+    }
+
+    /// Removes `session_id` from the in-memory workspace snapshot and clears all per-session caches,
+    /// re-selecting the next valid session if the deleted session was active.
+    #[allow(dead_code)]
+    pub fn prune_deleted_session(&mut self, session_id: &str) {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+
+        self.snapshot.sessions.retain(|session| session.id != sid);
+        self.synthetic_sessions.remove(sid);
+        self.synthetic_base_titles.remove(sid);
+        self.messages_by_session.remove(sid);
+        self.diff_by_session.remove(sid);
+        self.queued_prompts.remove(sid);
+        self.session_errors.remove(sid);
+        self.selected_model_by_session.remove(sid);
+        self.streaming_turns.remove(sid);
+
+        let perm_ids: Vec<String> = self
+            .pending_permissions
+            .iter()
+            .filter(|(_, perm)| perm.session_id == sid)
+            .map(|(perm_id, _)| perm_id.clone())
+            .collect();
+        for perm_id in perm_ids {
+            self.pending_permissions.remove(&perm_id);
+            self.question_drafts.remove(&perm_id);
+        }
+        self.question_drafts.remove(sid);
+
+        if self
+            .inline_rename
+            .as_ref()
+            .is_some_and(|rename| rename.session_id == sid)
+        {
+            self.inline_rename = None;
+        }
+        if matches!(
+            &self.active_modal,
+            ActiveModal::MoveProject { session_id: modal_sid }
+                | ActiveModal::DeleteSessionConfirm { session_id: modal_sid }
+                if modal_sid == sid
+        ) {
+            self.close_modal();
+        }
+        if self.selected_session_id.as_deref() == Some(sid) {
+            self.selected_session_id = None;
+            self.active_header_popover = ActiveHeaderPopover::None;
+            self.metadata_error = None;
+        }
+        self.select_default_session();
+    }
+}
+
+#[allow(dead_code)]
+const SPOTLIGHT_EMPTY_BUCKET_CAP: usize = 6;
+
+/// Builds flattened Spotlight rows for either empty-query overview sections or scored search results.
+#[allow(dead_code)]
+pub fn build_spotlight_rows(
+    state: &WorkspaceState,
+    keep_awake: bool,
+    global_auto_approve: bool,
+    query: &str,
+) -> Vec<SpotlightRow> {
+    if normalize_search_text(query).is_empty() {
+        build_empty_spotlight_rows(state, keep_awake, global_auto_approve)
+    } else {
+        build_search_spotlight_rows(state, keep_awake, global_auto_approve, query)
+    }
+}
+
+#[allow(dead_code)]
+fn build_empty_spotlight_rows(
+    state: &WorkspaceState,
+    keep_awake: bool,
+    global_auto_approve: bool,
+) -> Vec<SpotlightRow> {
+    let mut active_or_pinned: Vec<(&Session, SessionStatus, u8)> = Vec::new();
+    let mut recent: Vec<(&Session, SessionStatus)> = Vec::new();
+
+    for session in &state.snapshot.sessions {
+        let eff_status = state.effective_session_status(session);
+        let urgency = spotlight_urgency_rank(eff_status, session.pinned_at_ms.is_some());
+        if urgency > 0 {
+            active_or_pinned.push((session, eff_status, urgency));
+        } else {
+            recent.push((session, eff_status));
+        }
+    }
+
+    active_or_pinned.sort_by(|(a, _, urg_a), (b, _, urg_b)| {
+        urg_b
+            .cmp(urg_a)
+            .then_with(|| b.pinned_at_ms.cmp(&a.pinned_at_ms))
+            .then_with(|| compare_updated_desc_then_id(a, b))
+    });
+    recent.sort_by(|(a, _), (b, _)| compare_updated_desc_then_id(a, b));
+
+    let mut rows = Vec::new();
+
+    if !active_or_pinned.is_empty() {
+        rows.push(SpotlightRow::SectionHeader(
+            "Đang hoạt động & Đã ghim".to_string(),
+        ));
+        for (session, eff_status, _) in active_or_pinned
+            .into_iter()
+            .take(SPOTLIGHT_EMPTY_BUCKET_CAP)
+        {
+            rows.push(SpotlightRow::Item(make_session_spotlight_item(
+                session, eff_status, 0,
+            )));
+        }
+    }
+
+    if !recent.is_empty() {
+        rows.push(SpotlightRow::SectionHeader("Gần đây".to_string()));
+        for (session, eff_status) in recent.into_iter().take(SPOTLIGHT_EMPTY_BUCKET_CAP) {
+            rows.push(SpotlightRow::Item(make_session_spotlight_item(
+                session, eff_status, 0,
+            )));
+        }
+    }
+
+    let projects = state.project_entries();
+    if !projects.is_empty() {
+        rows.push(SpotlightRow::SectionHeader("Dự án".to_string()));
+        for entry in projects.into_iter().take(SPOTLIGHT_EMPTY_BUCKET_CAP) {
+            rows.push(SpotlightRow::Item(make_project_spotlight_item(entry, 0)));
+        }
+    }
+
+    rows.push(SpotlightRow::SectionHeader("Lệnh nhanh".to_string()));
+    for (action, title, subtitle, _) in
+        spotlight_quick_actions(state.sidebar_collapsed, keep_awake, global_auto_approve)
+    {
+        rows.push(SpotlightRow::Item(SpotlightItem {
+            kind: SpotlightItemKind::Action { action },
+            title,
+            subtitle,
+            score: 0,
+        }));
+    }
+
+    rows
+}
+
+#[allow(dead_code)]
+fn build_search_spotlight_rows(
+    state: &WorkspaceState,
+    keep_awake: bool,
+    global_auto_approve: bool,
+    query: &str,
+) -> Vec<SpotlightRow> {
+    let label_name_by_id: HashMap<&str, &str> = state
+        .snapshot
+        .labels
+        .iter()
+        .map(|label| (label.id.as_str(), label.name.as_str()))
+        .collect();
+    let group_name_by_id: HashMap<&str, &str> = state
+        .snapshot
+        .groups
+        .iter()
+        .map(|group| (group.id.as_str(), group.name.as_str()))
+        .collect();
+    let project_basename_by_key: HashMap<String, String> = state
+        .snapshot
+        .projects
+        .iter()
+        .filter_map(|proj| {
+            let key = normalize_project_key(&proj.name);
+            let folder = Path::new(proj.path.trim())
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::trim)
+                .filter(|name| !name.is_empty())?;
+            (!key.is_empty()).then_some((key, folder.to_string()))
+        })
+        .collect();
+
+    let mut label_session_counts: HashMap<&str, usize> = HashMap::new();
+    for session in &state.snapshot.sessions {
+        let mut seen = HashSet::new();
+        for label_id in &session.label_ids {
+            if seen.insert(label_id.as_str()) {
+                let count = label_session_counts.entry(label_id.as_str()).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+
+    let mut scored: Vec<(SpotlightItem, u8, i64)> = Vec::new();
+
+    for session in &state.snapshot.sessions {
+        let title = session_display_title(session);
+        let mut secondaries: Vec<&str> = Vec::new();
+        let project = session.project_name.trim();
+        if !project.is_empty() {
+            secondaries.push(project);
+        }
+        let summary = session.summary.trim();
+        if !summary.is_empty() {
+            secondaries.push(summary);
+        }
+        let activity = session.activity.trim();
+        if !activity.is_empty() {
+            secondaries.push(activity);
+        }
+        if let Some(&group_name) = group_name_by_id.get(session.group_id.as_str()) {
+            let clean = group_name.trim();
+            if !clean.is_empty() {
+                secondaries.push(clean);
+            }
+        }
+        for label_id in &session.label_ids {
+            if let Some(&label_name) = label_name_by_id.get(label_id.as_str()) {
+                let clean = label_name.trim();
+                if !clean.is_empty() {
+                    secondaries.push(clean);
+                }
+            }
+        }
+        secondaries.push(session.agent_type.display_name());
+        secondaries.push(session.agent_type.as_str());
+        let model = session.model.trim();
+        if !model.is_empty() {
+            secondaries.push(model);
+        }
+
+        if let Some(score) = score_spotlight_match(query, &title, &secondaries) {
+            let eff_status = state.effective_session_status(session);
+            let urgency = spotlight_urgency_rank(eff_status, session.pinned_at_ms.is_some());
+            scored.push((
+                make_session_spotlight_item(session, eff_status, score),
+                urgency,
+                session.updated_at_ms,
+            ));
+        }
+    }
+
+    for entry in state.project_entries() {
+        let key = normalize_project_key(&entry.name);
+        let mut secondaries: Vec<&str> = Vec::new();
+        if let Some(folder) = project_basename_by_key.get(&key)
+            && !folder.eq_ignore_ascii_case(entry.name.trim())
+        {
+            secondaries.push(folder.as_str());
+        }
+        if let Some(score) = score_spotlight_match(query, &entry.name, &secondaries) {
+            scored.push((make_project_spotlight_item(entry, score), 0, 0));
+        }
+    }
+
+    for label in &state.snapshot.labels {
+        if let Some(score) = score_spotlight_match(query, &label.name, &[]) {
+            let session_count = label_session_counts
+                .get(label.id.as_str())
+                .copied()
+                .unwrap_or(0);
+            scored.push((
+                SpotlightItem {
+                    kind: SpotlightItemKind::Label {
+                        label_id: label.id.clone(),
+                        color: label.color.clone(),
+                        session_count,
+                    },
+                    title: label.name.clone(),
+                    subtitle: format!("{session_count} phiên"),
+                    score,
+                },
+                0,
+                0,
+            ));
+        }
+    }
+
+    for (action, title, subtitle, secondaries) in
+        spotlight_quick_actions(state.sidebar_collapsed, keep_awake, global_auto_approve)
+    {
+        if let Some(score) = score_spotlight_match(query, &title, secondaries) {
+            scored.push((
+                SpotlightItem {
+                    kind: SpotlightItemKind::Action { action },
+                    title,
+                    subtitle,
+                    score,
+                },
+                0,
+                0,
+            ));
+        }
+    }
+
+    if scored.is_empty() {
+        return Vec::new();
+    }
+
+    scored.sort_by(|(item_a, urg_a, upd_a), (item_b, urg_b, upd_b)| {
+        item_b
+            .score
+            .cmp(&item_a.score)
+            .then_with(|| urg_b.cmp(urg_a))
+            .then_with(|| upd_b.cmp(upd_a))
+            .then_with(|| {
+                item_a
+                    .title
+                    .to_lowercase()
+                    .cmp(&item_b.title.to_lowercase())
+            })
+            .then_with(|| item_a.title.cmp(&item_b.title))
+            .then_with(|| item_a.identity_key().cmp(&item_b.identity_key()))
+    });
+
+    let mut rows = Vec::with_capacity(scored.len().saturating_add(1));
+    rows.push(SpotlightRow::SectionHeader(format!(
+        "Kết quả ({})",
+        scored.len()
+    )));
+    for (item, _, _) in scored {
+        rows.push(SpotlightRow::Item(item));
+    }
+    rows
+}
+
+#[allow(dead_code)]
+fn spotlight_urgency_rank(status: SessionStatus, is_pinned: bool) -> u8 {
+    match status {
+        SessionStatus::WaitingPermission => 3,
+        SessionStatus::Running => 2,
+        SessionStatus::Idle | SessionStatus::Error => u8::from(is_pinned),
+    }
+}
+
+#[allow(dead_code)]
+fn session_display_title(session: &Session) -> String {
+    let trimmed = session.title.trim();
+    if trimmed.is_empty() {
+        session.id.clone()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[allow(dead_code)]
+fn make_session_spotlight_item(
+    session: &Session,
+    effective_status: SessionStatus,
+    score: u32,
+) -> SpotlightItem {
+    let project = session.project_name.trim();
+    let agent = session.agent_type.display_name();
+    let subtitle = if project.is_empty() {
+        agent.to_string()
+    } else {
+        format!("{project} · {agent}")
+    };
+    SpotlightItem {
+        kind: SpotlightItemKind::Session {
+            session_id: session.id.clone(),
+            is_pinned: session.pinned_at_ms.is_some(),
+            status: effective_status,
+            lifecycle_state: session.lifecycle_state,
+            label_ids: session.label_ids.clone(),
+        },
+        title: session_display_title(session),
+        subtitle,
+        score,
+    }
+}
+
+#[allow(dead_code)]
+fn make_project_spotlight_item(entry: ProjectEntry, score: u32) -> SpotlightItem {
+    let subtitle = format!("{} phiên", entry.session_count);
+    SpotlightItem {
+        kind: SpotlightItemKind::Project {
+            project_name: entry.name.clone(),
+            session_count: entry.session_count,
+        },
+        title: entry.name,
+        subtitle,
+        score,
+    }
+}
+
+#[allow(dead_code)]
+fn spotlight_quick_actions(
+    sidebar_collapsed: bool,
+    keep_awake: bool,
+    global_auto_approve: bool,
+) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 5] {
+    [
+        (
+            SpotlightActionKind::NewSession,
+            "Tạo phiên mới".to_string(),
+            "Mở bản nháp phiên Antigravity mới".to_string(),
+            &["new session"],
+        ),
+        (
+            SpotlightActionKind::ReloadWorkspace,
+            "Tải lại workspace".to_string(),
+            "Đồng bộ lại phiên, dự án và nhãn".to_string(),
+            &["reload", "refresh"],
+        ),
+        (
+            SpotlightActionKind::ToggleSidebar,
+            if sidebar_collapsed {
+                "Hiện thanh bên".to_string()
+            } else {
+                "Ẩn thanh bên".to_string()
+            },
+            "Ẩn/Hiện thanh bên (Cmd+B)".to_string(),
+            &["ẩn/hiện thanh bên", "sidebar"],
+        ),
+        (
+            SpotlightActionKind::ToggleKeepAwake,
+            if keep_awake {
+                "Tắt Giữ thức".to_string()
+            } else {
+                "Bật Giữ thức".to_string()
+            },
+            if keep_awake {
+                "Đang bật · Ngăn macOS ngủ khi agent chạy".to_string()
+            } else {
+                "Đang tắt · Cho phép macOS ngủ".to_string()
+            },
+            &["bật/tắt giữ thức", "keep awake"],
+        ),
+        (
+            SpotlightActionKind::ToggleGlobalAutoApprove,
+            if global_auto_approve {
+                "Tắt Tự duyệt toàn cục".to_string()
+            } else {
+                "Bật Tự duyệt toàn cục".to_string()
+            },
+            if global_auto_approve {
+                "Đang bật · Tự duyệt tool toàn cục".to_string()
+            } else {
+                "Đang tắt · Cần duyệt thủ công".to_string()
+            },
+            &["bật/tắt tự duyệt toàn cục", "auto approve"],
+        ),
+    ]
 }
 
 fn reset_session_diff_cache(diff: &mut SessionDiffState) {
@@ -6036,5 +6949,489 @@ mod tests {
             state.effective_auto_approve_source("s-other", Some("Gamma")),
             None
         );
+    }
+
+    #[test]
+    fn build_spotlight_rows_builds_empty_sections_and_ranks_vietnamese_queries() {
+        use agent_desk_core::metadata::{StateOverrides, TitleOverride};
+
+        let label_work = SessionLabel {
+            id: "lbl-work".into(),
+            name: "Công việc".into(),
+            color: "blue".into(),
+        };
+        let label_bug = SessionLabel {
+            id: "lbl-bug".into(),
+            name: "Lỗi gấp".into(),
+            color: "red".into(),
+        };
+
+        let mut sessions = Vec::new();
+        for idx in 0..8 {
+            let mut s = make_session(&format!("act-{idx}"));
+            s.title = format!("Active {idx}");
+            s.project_name = format!("Project {idx}");
+            s.updated_at_ms = 2_000 + i64::from(idx);
+            if idx == 0 {
+                s.status = SessionStatus::WaitingPermission;
+            } else if idx < 4 {
+                s.status = SessionStatus::Running;
+            } else {
+                s.pinned_at_ms = Some(1_000 + i64::from(idx));
+            }
+            sessions.push(s);
+        }
+        for idx in 0..8 {
+            let mut s = make_session(&format!("rec-{idx}"));
+            s.title = if idx == 0 {
+                "Dự án Alpha".into()
+            } else {
+                format!("Recent {idx}")
+            };
+            s.project_name = if idx == 0 {
+                "Alpha".into()
+            } else {
+                format!("Project {idx}")
+            };
+            if idx == 0 {
+                s.label_ids = vec!["lbl-work".into()];
+            }
+            s.status = SessionStatus::Idle;
+            s.updated_at_ms = 1_000 + i64::from(idx);
+            sessions.push(s);
+        }
+
+        let projects: Vec<Project> = (0..8)
+            .map(|idx| Project {
+                id: format!("p-{idx}"),
+                name: format!("Project {idx}"),
+                path: format!("/tmp/p-{idx}"),
+                ..Project::default()
+            })
+            .collect();
+
+        let state = WorkspaceState::new(WorkspaceSnapshot {
+            projects,
+            labels: vec![label_work, label_bug],
+            sessions,
+            ..WorkspaceSnapshot::default()
+        });
+
+        let empty_rows = build_spotlight_rows(&state, false, true, "   ");
+        let headers: Vec<&str> = empty_rows
+            .iter()
+            .filter_map(|row| match row {
+                SpotlightRow::SectionHeader(title) => Some(title.as_str()),
+                SpotlightRow::Item(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            headers,
+            vec!["Đang hoạt động & Đã ghim", "Gần đây", "Dự án", "Lệnh nhanh",]
+        );
+
+        let mut counts_by_section: Vec<usize> = Vec::new();
+        for row in &empty_rows {
+            match row {
+                SpotlightRow::SectionHeader(_) => counts_by_section.push(0),
+                SpotlightRow::Item(_) => {
+                    if let Some(last) = counts_by_section.last_mut() {
+                        *last += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(counts_by_section, vec![6, 6, 6, 5]);
+
+        // Ensure quick actions contain all 5 expected SpotlightActionKind variants.
+        let action_kinds: Vec<SpotlightActionKind> = empty_rows
+            .iter()
+            .filter_map(|row| match row.as_item() {
+                Some(SpotlightItem {
+                    kind: SpotlightItemKind::Action { action },
+                    ..
+                }) => Some(*action),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            action_kinds,
+            vec![
+                SpotlightActionKind::NewSession,
+                SpotlightActionKind::ReloadWorkspace,
+                SpotlightActionKind::ToggleSidebar,
+                SpotlightActionKind::ToggleKeepAwake,
+                SpotlightActionKind::ToggleGlobalAutoApprove,
+            ]
+        );
+
+        // Query "du an" matches Vietnamese session "Dự án Alpha".
+        let du_an_rows = build_spotlight_rows(&state, false, false, "du an");
+        assert!(du_an_rows.iter().any(|row| matches!(
+            row.as_item(),
+            Some(SpotlightItem {
+                kind: SpotlightItemKind::Session { session_id, .. },
+                ..
+            }) if session_id == "rec-0"
+        )));
+
+        // Query "cong viec" matches BOTH Label("Công việc") and Session("Dự án Alpha") attached to it,
+        // sorted descending by Spotlight score (direct Label match ranks above secondary Session label match).
+        let label_rows = build_spotlight_rows(&state, false, false, "cong viec");
+        let matched_items: Vec<&SpotlightItem> = label_rows
+            .iter()
+            .filter_map(SpotlightRow::as_item)
+            .collect();
+        assert!(matched_items.iter().any(|item| matches!(
+            &item.kind,
+            SpotlightItemKind::Label { label_id, .. } if label_id == "lbl-work"
+        )));
+        assert!(matched_items.iter().any(|item| matches!(
+            &item.kind,
+            SpotlightItemKind::Session { session_id, .. } if session_id == "rec-0"
+        )));
+        for pair in matched_items.windows(2) {
+            assert!(
+                pair[0].score >= pair[1].score,
+                "expected descending scores: {} >= {}",
+                pair[0].score,
+                pair[1].score
+            );
+        }
+        assert!(matches!(
+            matched_items[0].kind,
+            SpotlightItemKind::Label { ref label_id, .. } if label_id == "lbl-work"
+        ));
+
+        let _unused = (StateOverrides::default(), TitleOverride::Cleared);
+    }
+
+    #[test]
+    fn spotlight_selection_skips_headers_and_modals_close_popovers() {
+        let mut s1 = make_session("s1");
+        s1.title = "Active".into();
+        s1.status = SessionStatus::Running;
+        let mut s2 = make_session("s2");
+        s2.title = "Recent".into();
+        s2.status = SessionStatus::Idle;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![Project {
+                id: "p1".into(),
+                name: "Alpha".into(),
+                ..Project::default()
+            }],
+            sessions: vec![s1, s2],
+            ..WorkspaceSnapshot::default()
+        });
+
+        state.model_picker_open = true;
+        state.skill_picker_open = true;
+        state.toggle_header_popover(ActiveHeaderPopover::Lifecycle);
+        assert_eq!(state.active_header_popover, ActiveHeaderPopover::Lifecycle);
+        assert!(!state.model_picker_open);
+        assert!(!state.skill_picker_open);
+        state.close_header_popover();
+        assert_eq!(state.active_header_popover, ActiveHeaderPopover::None);
+
+        state.toggle_header_popover(ActiveHeaderPopover::Labels);
+        assert_eq!(state.active_header_popover, ActiveHeaderPopover::Labels);
+
+        // LabelManager modal resets LabelFormState and allows edit + two-step delete transitions.
+        let sample_label = SessionLabel {
+            id: "lbl-1".into(),
+            name: "Bug".into(),
+            color: "red".into(),
+        };
+        state.open_modal(ActiveModal::LabelManager);
+        assert_eq!(state.active_modal, ActiveModal::LabelManager);
+        assert_eq!(state.active_header_popover, ActiveHeaderPopover::None);
+        state.label_form.start_edit(&sample_label);
+        assert_eq!(state.label_form.editing_label_id.as_deref(), Some("lbl-1"));
+        assert_eq!(state.label_form.color.as_deref(), Some("red"));
+        state.label_form.request_delete("lbl-1".into());
+        assert_eq!(
+            state.label_form.pending_delete_label_id.as_deref(),
+            Some("lbl-1")
+        );
+        state.label_form.cancel_delete();
+        assert_eq!(state.label_form.pending_delete_label_id, None);
+
+        state.model_picker_open = true;
+        state.skill_picker_open = true;
+        state.open_modal(ActiveModal::Spotlight);
+        assert_eq!(state.active_modal, ActiveModal::Spotlight);
+        assert!(!state.model_picker_open);
+        assert!(!state.skill_picker_open);
+        assert_eq!(state.active_header_popover, ActiveHeaderPopover::None);
+
+        state.refresh_spotlight(false, false, "");
+        let first_idx = state
+            .spotlight
+            .selected_row_index
+            .expect("first selectable item");
+        assert!(matches!(
+            state.spotlight.rows[first_idx],
+            SpotlightRow::Item(_)
+        ));
+        assert!(state.active_spotlight_item().is_some());
+
+        let selectable_count = state
+            .spotlight
+            .rows
+            .iter()
+            .filter(|row| row.is_selectable())
+            .count();
+        assert!(selectable_count >= 3);
+
+        // Wrapping backwards from the first item jumps directly to the last selectable item.
+        state.move_spotlight_selection(-1);
+        let last_idx = state
+            .spotlight
+            .selected_row_index
+            .expect("wrapped to last item");
+        assert!(last_idx > first_idx);
+        assert!(matches!(
+            state.spotlight.rows[last_idx],
+            SpotlightRow::Item(_)
+        ));
+
+        // Wrapping forward from last returns to first, skipping all section headers along the way.
+        state.move_spotlight_selection(1);
+        assert_eq!(state.spotlight.selected_row_index, Some(first_idx));
+
+        for _ in 0..selectable_count {
+            state.move_spotlight_selection(1);
+            let idx = state
+                .spotlight
+                .selected_row_index
+                .expect("selection stays on an Item");
+            assert!(
+                matches!(state.spotlight.rows[idx], SpotlightRow::Item(_)),
+                "selection landed on SectionHeader at index {idx}"
+            );
+        }
+        assert_eq!(state.spotlight.selected_row_index, Some(first_idx));
+
+        // Empty search results clear selection safely.
+        state.refresh_spotlight(false, false, "khong-khop-ket-qua-nao");
+        assert_eq!(state.spotlight.selected_row_index, None);
+        assert!(state.active_spotlight_item().is_none());
+        state.move_spotlight_selection(1);
+        state.move_spotlight_selection(-1);
+        assert_eq!(state.spotlight.selected_row_index, None);
+
+        state.close_modal();
+        assert_eq!(state.active_modal, ActiveModal::None);
+    }
+
+    #[test]
+    fn prune_deleted_session_clears_all_session_caches_and_reselects_next() {
+        let mut s1 = make_session("s1");
+        s1.title = "Session 1".into();
+        s1.updated_at_ms = 200;
+        let mut s2 = make_session("s2");
+        s2.title = "Session 2".into();
+        s2.updated_at_ms = 100;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s1.clone(), s2],
+            ..WorkspaceSnapshot::default()
+        });
+        assert_eq!(state.selected_session_id.as_deref(), Some("s1"));
+
+        state.synthetic_sessions.insert("s1".into(), s1);
+        state.set_messages("s1".into(), vec![make_message("m1", "s1", 1)]);
+        state.set_messages("s2".into(), vec![make_message("m2", "s2", 1)]);
+        state.begin_diff_summary_load("s1");
+        state.begin_diff_summary_load("s2");
+        state.enqueue_prompt("s1", "q1".into(), None);
+        state.enqueue_prompt("s2", "q2".into(), None);
+        assert_eq!(
+            state.queued_session_ids(),
+            HashSet::from(["s1".to_string(), "s2".to_string()])
+        );
+
+        state.pending_permissions.insert(
+            "perm-1".into(),
+            PendingPermissionInfo {
+                id: "perm-1".into(),
+                session_id: "s1".into(),
+                tool_name: "bash".into(),
+                summary: "ls".into(),
+                args_json: "{}".into(),
+                created_at_ms: 100,
+                questions: Vec::new(),
+            },
+        );
+        state.pending_permissions.insert(
+            "perm-2".into(),
+            PendingPermissionInfo {
+                id: "perm-2".into(),
+                session_id: "s2".into(),
+                tool_name: "bash".into(),
+                summary: "pwd".into(),
+                args_json: "{}".into(),
+                created_at_ms: 100,
+                questions: Vec::new(),
+            },
+        );
+        state.toggle_question_option("perm-1", 0, "A", false);
+        state.toggle_question_option("perm-2", 0, "B", false);
+        state.session_errors.insert("s1".into(), "err1".into());
+        state.session_errors.insert("s2".into(), "err2".into());
+        state
+            .selected_model_by_session
+            .insert("s1".into(), "m-a".into());
+        state
+            .selected_model_by_session
+            .insert("s2".into(), "m-b".into());
+        state.inline_rename = Some(InlineRenameState {
+            session_id: "s1".into(),
+            submitting: false,
+        });
+        state.open_modal(ActiveModal::DeleteSessionConfirm {
+            session_id: "s1".into(),
+        });
+
+        state.prune_deleted_session("s1");
+
+        assert!(!state.snapshot.sessions.iter().any(|s| s.id == "s1"));
+        assert!(!state.synthetic_sessions.contains_key("s1"));
+        assert!(!state.messages_by_session.contains_key("s1"));
+        assert!(!state.diff_by_session.contains_key("s1"));
+        assert!(!state.queued_prompts.contains_key("s1"));
+        assert!(!state.pending_permissions.contains_key("perm-1"));
+        assert!(!state.question_drafts.contains_key("perm-1"));
+        assert!(!state.session_errors.contains_key("s1"));
+        assert!(!state.selected_model_by_session.contains_key("s1"));
+        assert_eq!(state.inline_rename, None);
+        assert_eq!(state.active_modal, ActiveModal::None);
+        assert_eq!(state.selected_session_id.as_deref(), Some("s2"));
+        assert_eq!(
+            state.queued_session_ids(),
+            HashSet::from(["s2".to_string()])
+        );
+
+        // Unrelated session caches remain intact.
+        assert!(state.messages_by_session.contains_key("s2"));
+        assert!(state.diff_by_session.contains_key("s2"));
+        assert!(state.queued_prompts.contains_key("s2"));
+        assert!(state.pending_permissions.contains_key("perm-2"));
+        assert!(state.question_drafts.contains_key("perm-2"));
+        assert!(state.session_errors.contains_key("s2"));
+        assert!(state.selected_model_by_session.contains_key("s2"));
+    }
+
+    #[test]
+    fn replace_snapshot_clears_removed_selected_label_and_applies_synthetic_overrides() {
+        use agent_desk_core::metadata::{StateOverrides, TitleOverride};
+
+        let label_one = SessionLabel {
+            id: "lbl-1".into(),
+            name: "Nhãn 1".into(),
+            color: "blue".into(),
+        };
+        let label_two = SessionLabel {
+            id: "lbl-2".into(),
+            name: "Nhãn 2".into(),
+            color: "green".into(),
+        };
+
+        let mut s1 = make_session("s1");
+        s1.label_ids = vec!["lbl-1".into()];
+        let mut s2 = make_session("s2");
+        s2.label_ids = vec!["lbl-2".into()];
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            labels: vec![label_one, label_two.clone()],
+            sessions: vec![s1, s2.clone()],
+            ..WorkspaceSnapshot::default()
+        });
+        state.toggle_label("lbl-1".into());
+        assert_eq!(state.selected_label_id.as_deref(), Some("lbl-1"));
+        state.open_modal(ActiveModal::MoveProject {
+            session_id: "s1".into(),
+        });
+
+        // Snapshot reload without lbl-1 or s1 clears selected_label_id and closes stale session modal.
+        state.replace_snapshot(WorkspaceSnapshot {
+            labels: vec![label_two],
+            sessions: vec![s2],
+            ..WorkspaceSnapshot::default()
+        });
+        assert_eq!(state.selected_label_id, None);
+        assert_eq!(state.active_modal, ActiveModal::None);
+        assert_eq!(state.selected_session_id.as_deref(), Some("s2"));
+
+        // Create a synthetic session via ACP and apply StateOverrides directly.
+        let _ = state.apply_acp_event(
+            AcpEvent::SessionCreated {
+                session_id: "s-synth".into(),
+                workspace_path: "/tmp/alpha".into(),
+                project_name: "Alpha".into(),
+                prompt: "Tiêu đề gốc".into(),
+            },
+            5000,
+        );
+        let mut overrides = StateOverrides::default();
+        overrides
+            .session_titles
+            .insert("s-synth".into(), TitleOverride::Set("Tiêu đề mới".into()));
+        overrides.session_pins.insert("s-synth".into(), Some(7777));
+        overrides
+            .session_lifecycles
+            .insert("s-synth".into(), Some(SessionLifecycleState::OnHold));
+        overrides
+            .session_labels
+            .insert("s-synth".into(), vec!["lbl-2".into(), "lbl-deleted".into()]);
+
+        state.apply_state_overrides_to_synthetics(&overrides);
+        let synth = state
+            .synthetic_sessions
+            .get("s-synth")
+            .expect("synthetic session exists");
+        assert_eq!(synth.title, "Tiêu đề mới");
+        assert_eq!(synth.pinned_at_ms, Some(7777));
+        assert_eq!(synth.lifecycle_state, SessionLifecycleState::OnHold);
+        assert_eq!(synth.label_ids, vec!["lbl-2".to_string()]);
+        let snap_synth = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "s-synth")
+            .expect("snapshot contains updated synthetic");
+        assert_eq!(snap_synth.title, "Tiêu đề mới");
+        assert_eq!(snap_synth.pinned_at_ms, Some(7777));
+        assert_eq!(snap_synth.lifecycle_state, SessionLifecycleState::OnHold);
+        assert_eq!(snap_synth.label_ids, vec!["lbl-2".to_string()]);
+
+        // Clearing title override restores original synthetic base title.
+        overrides
+            .session_titles
+            .insert("s-synth".into(), TitleOverride::Cleared);
+        state.apply_state_overrides_to_synthetics(&overrides);
+        assert_eq!(
+            state.synthetic_sessions["s-synth"].title,
+            "Tiêu đề gốc".to_string()
+        );
+
+        // Tombstone in deleted_sessions removes synthetic session completely via replace_snapshot_with_overrides.
+        overrides.deleted_sessions.insert("s-synth".into());
+        state.replace_snapshot_with_overrides(
+            WorkspaceSnapshot {
+                labels: vec![SessionLabel {
+                    id: "lbl-2".into(),
+                    name: "Nhãn 2".into(),
+                    color: "green".into(),
+                }],
+                sessions: vec![make_session("s2")],
+                ..WorkspaceSnapshot::default()
+            },
+            Some(&overrides),
+        );
+        assert!(!state.synthetic_sessions.contains_key("s-synth"));
+        assert!(!state.snapshot.sessions.iter().any(|s| s.id == "s-synth"));
+        assert_eq!(state.selected_session_id.as_deref(), Some("s2"));
     }
 }

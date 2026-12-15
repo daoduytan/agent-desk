@@ -5,6 +5,7 @@ mod view;
 use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpConfig, AcpManager};
@@ -14,6 +15,7 @@ use agent_desk_core::hooks::{
     resolve_hook_node_url, run_hook_cli, uninstall_antigravity_hooks,
 };
 use agent_desk_core::keepawake::KeepAwakeManager;
+use agent_desk_core::metadata::ensure_default_labels_seeded;
 use agent_desk_core::settings_store::{SettingsStore, default_state_db_path};
 use agent_desk_core::workspace::WorkspacePaths;
 use agent_desk_server::{ServerConfig, ServerRuntimeStatus, start_embedded_server};
@@ -21,7 +23,7 @@ use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
     WindowBounds, WindowOptions, px, size,
 };
-use view::{AgentDeskView, CloseWindow, Quit, ReloadWorkspace, ToggleSidebar};
+use view::{AgentDeskView, CloseWindow, Quit, ReloadWorkspace, ToggleSidebar, ToggleSpotlight};
 
 fn app_keybindings() -> Vec<KeyBinding> {
     vec![
@@ -29,6 +31,7 @@ fn app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-r", ReloadWorkspace, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-k", ToggleSpotlight, None),
     ]
 }
 
@@ -38,6 +41,7 @@ fn app_menus() -> Vec<Menu> {
         items: vec![
             MenuItem::action("Reload Workspace", ReloadWorkspace),
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
+            MenuItem::action("Tìm kiếm nhanh (Spotlight)", ToggleSpotlight),
             MenuItem::separator(),
             MenuItem::action("Close Window", CloseWindow),
             MenuItem::action("Quit Agent Desk", Quit),
@@ -146,6 +150,14 @@ fn cli_usage() -> &'static str {
   agent-desk --help                   Show this help message"
 }
 
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
 fn resolve_home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -244,6 +256,11 @@ fn run_gui_app() {
         let settings_store = SettingsStore::open(default_state_db_path(&home_dir))
             .ok()
             .map(Arc::new);
+        if let Some(store) = settings_store.as_deref()
+            && let Err(err) = ensure_default_labels_seeded(store, &paths, now_epoch_ms())
+        {
+            eprintln!("warning: failed to seed default labels: {err}");
+        }
         let initial_auto_approve = settings_store
             .as_deref()
             .and_then(|store| store.get_auto_approve_config().ok())
@@ -338,13 +355,14 @@ mod tests {
     use gpui::{Action, Keystroke};
 
     #[test]
-    fn app_keybindings_register_all_four_global_shortcuts() {
+    fn app_keybindings_register_all_five_global_shortcuts() {
         let bindings = app_keybindings();
         let expected = [
             ("cmd-q", Quit::name_for_type()),
             ("cmd-w", CloseWindow::name_for_type()),
             ("cmd-r", ReloadWorkspace::name_for_type()),
             ("cmd-b", ToggleSidebar::name_for_type()),
+            ("cmd-k", ToggleSpotlight::name_for_type()),
         ];
 
         assert_eq!(bindings.len(), expected.len());
@@ -372,6 +390,10 @@ mod tests {
         let expected = [
             Some(("Reload Workspace", ReloadWorkspace::name_for_type())),
             Some(("Toggle Sidebar", ToggleSidebar::name_for_type())),
+            Some((
+                "Tìm kiếm nhanh (Spotlight)",
+                ToggleSpotlight::name_for_type(),
+            )),
             None,
             Some(("Close Window", CloseWindow::name_for_type())),
             Some(("Quit Agent Desk", Quit::name_for_type())),
