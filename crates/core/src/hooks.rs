@@ -971,13 +971,40 @@ mod tests {
         assert!(parse_http_target("http://127.0.0.1:7420", "").is_none());
     }
 
+    fn accept_with_timeout(
+        listener: &TcpListener,
+        timeout: Duration,
+    ) -> std::io::Result<std::net::TcpStream> {
+        listener.set_nonblocking(true)?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    return Ok(stream);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out waiting for client connection",
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     fn spawn_single_response_server(
         raw_response: &'static str,
     ) -> (String, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = accept_with_timeout(&listener, Duration::from_secs(5))
+                .expect("accept hook CLI client within 5s");
             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let mut req_buf = Vec::new();
             let mut tmp = [0u8; 1024];
@@ -1033,13 +1060,13 @@ mod tests {
     #[test]
     fn run_hook_cli_connects_to_ipv4_listener_via_localhost_dual_stack() {
         let (v4_url, handle) = spawn_single_response_server(
-            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
         );
         let port = v4_url.rsplit(':').next().unwrap();
         let localhost_url = format!("http://localhost:{port}");
 
         let out = run_hook_cli("PostToolUse", b"{}", &localhost_url, Duration::from_secs(5));
-        assert_eq!(out, "{}");
+        assert_eq!(out, r#"{"ok":true}"#);
         let received = handle.join().unwrap();
         assert!(received.starts_with("POST /hook/PostToolUse HTTP/1.1\r\n"));
     }
