@@ -27,8 +27,8 @@ use crate::routes::{
     emit_ui_event_to, finalize_subagent_stop_and_resync, load_merged_snapshot_blocking,
     now_epoch_ms, read_unpoisoned, record_stop_and_deny_subagent_hooks,
     record_subagents_stopped_batch, resolve_hook_permission_in_live,
-    sweep_pending_permissions_for_auto_approve, verify_subagent_ownership_blocking,
-    wait_for_shutdown, write_unpoisoned,
+    snapshot_live_child_subagent_ids, sweep_pending_permissions_for_auto_approve,
+    verify_subagent_ownership_blocking, wait_for_shutdown, write_unpoisoned,
 };
 use crate::{ServerConfig, ServerRuntimeStatus};
 
@@ -264,18 +264,21 @@ impl EmbeddedServerHandle {
     /// matching `belongs_to_session`, and stops active Antigravity subagents without LS-cancelling
     /// the parent session itself.
     pub fn stop_session(&self, session_id: &str) -> Result<(), String> {
+        let sid = session_id.trim();
+        let pre_acp_child_sub_ids = snapshot_live_child_subagent_ids(&self.live, sid);
+
         self.acp
             .cancel_session(session_id)
             .map_err(|err| err.to_string())?;
 
-        let sid = session_id.trim();
-        let (had_denied_hooks, denied_child_sub_ids) = deny_session_hooks_and_collect_children(
+        let (had_denied_hooks, mut denied_child_sub_ids) = deny_session_hooks_and_collect_children(
             &self.live,
             &self.hook_bridge,
             &self.ws_tx,
             &self.ui_event_tx,
             sid,
         );
+        denied_child_sub_ids.extend(pre_acp_child_sub_ids);
 
         let parent_opt = load_merged_snapshot_blocking(
             &self.paths,
