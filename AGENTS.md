@@ -73,6 +73,9 @@ agent-desk-app (GPUI binary: agent-desk)
    cargo build --bin agent-desk
    ```
    *(Lưu ý trên macOS: nếu `xcode-select` đang trỏ vào `CommandLineTools`, thêm `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer` trước lệnh `cargo`.)*
+   - **Test socket & sandbox guard:**
+     - Mọi mock TCP server dùng `TcpListener::accept()` trong unit test phải đặt timeout giới hạn (`set_nonblocking(true)` + deadline) thay vì block vô thời hạn, và trả body khác giá trị fallback để fail nhanh khi kết nối bị chặn.
+     - Mọi lệnh chạy test socket (`agent-desk-core`, `agent-desk-server`, `--workspace`) hoặc `git`/`cargo` trên macOS cần đặt `NotificationTimeoutSeconds` (60–120s) và chạy lại với `BypassSandbox: true` nếu sandbox chặn localhost TCP hoặc `/var/db/xcode_select_link`.
 
 ---
 
