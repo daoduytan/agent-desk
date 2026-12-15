@@ -5,11 +5,13 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::AppInfo;
+use agent_desk_core::acp::manager::{SessionCreatedCallback, StartSessionOptions};
 use agent_desk_core::acp::{AcpEvent, AcpManager, AgentModelInfo, PendingPermissionInfo};
 use agent_desk_core::auto_approve::{
     AutoApproveConfig, AutoApproveManager, AutoApproveScope, AutoApproveVerdict,
     evaluate_auto_approve,
 };
+use agent_desk_core::branch::{build_branch_handoff_prompt, filter_messages_up_to_step};
 use agent_desk_core::gitdiff::{
     collect_session_diff_scope, compute_workspace_diff_summary, compute_workspace_file_diff,
 };
@@ -18,13 +20,16 @@ use agent_desk_core::hooks::{
 };
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::metadata::{
-    MetadataError, create_label, delete_label, delete_session, list_effective_labels,
-    set_session_labels, set_session_lifecycle, set_session_pin, set_session_project,
-    set_session_title, update_label,
+    MetadataError, create_group, create_label, delete_group, delete_label, delete_session,
+    link_new_session_group_raw, link_new_session_parent_raw, list_effective_labels,
+    normalize_session_hierarchy_and_groups, rename_group, resolve_root_session_id,
+    save_session_branch_and_parent, session_belongs_to_project, set_group_sessions,
+    set_session_group, set_session_labels, set_session_lifecycle, set_session_parent,
+    set_session_pin, set_session_project, set_session_title, update_label,
 };
 use agent_desk_core::models::{
-    AgentType, ChatMessage, CoreError, Project, Session, SessionLabel, SessionStatus,
-    WorkspaceSnapshot,
+    AgentType, ChatMessage, CoreError, Project, Session, SessionBranchOrigin, SessionGroup,
+    SessionLabel, SessionStatus, WorkspaceSnapshot,
 };
 use agent_desk_core::network::AccessEndpoint;
 use agent_desk_core::questions::{
@@ -35,8 +40,8 @@ use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::{SkillInfo, discover_installed_skills, skills_for_workspace};
 use agent_desk_core::workspace::{
     StateOverrides, WorkspacePaths, apply_state_overrides_to_session,
-    is_deleted_in_state_overrides, load_session_messages, load_workspace_snapshot_with_store,
-    read_state_overrides,
+    is_deleted_in_state_overrides, load_session_messages_with_store,
+    load_workspace_snapshot_with_store, read_state_overrides,
 };
 use axum::body::Bytes;
 use axum::extract::rejection::{ExtensionRejection, JsonRejection, QueryRejection};
@@ -123,6 +128,12 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
             "/api/labels/{id}",
             put(update_label_handler).delete(delete_label_handler),
         )
+        .route("/api/groups", get(get_groups).post(create_group_handler))
+        .route(
+            "/api/groups/{id}",
+            put(rename_group_handler).delete(delete_group_handler),
+        )
+        .route("/api/groups/{id}/sessions", put(set_group_sessions_handler))
         .route("/api/skills", get(get_skills))
         .route("/api/settings/keep-awake", post(set_keep_awake))
         .route("/api/settings/remote-intercept", post(set_remote_intercept))
@@ -145,6 +156,8 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
             "/api/sessions/{id}/project",
             put(set_session_project_handler),
         )
+        .route("/api/sessions/{id}/group", put(set_session_group_handler))
+        .route("/api/sessions/{id}/parent", put(set_session_parent_handler))
         .route(
             "/api/sessions/{id}/messages",
             get(get_session_messages).post(send_session_prompt),
@@ -684,6 +697,7 @@ struct StateResponse {
     sessions: Vec<Session>,
     projects: Vec<Project>,
     labels: Vec<SessionLabel>,
+    groups: Vec<SessionGroup>,
     pending_permissions: Vec<PendingPermissionInfo>,
     streaming_turns: Vec<ServerStreamingTurn>,
     available_models: Vec<AgentModelInfo>,
@@ -716,7 +730,7 @@ async fn get_state(
         push.set_client_visibility(endpoint, true);
     }
 
-    let (snapshot, overrides) = load_workspace_snapshot_blocking(
+    let (snapshot, overrides, project_aliases) = load_workspace_snapshot_with_aliases_blocking(
         state.paths.clone(),
         state.settings_store.clone(),
         now_epoch_ms(),
@@ -744,11 +758,14 @@ async fn get_state(
     ) = {
         let mut live = write_unpoisoned(&state.live);
         live.prune_known_sessions(&disk_ids);
-        let sessions = merge_live_sessions_with_overrides(
+        let sessions = merge_live_sessions_with_overrides_aligned(
             &live,
             snapshot.sessions,
             &overrides,
             &valid_label_ids,
+            &snapshot.groups,
+            &snapshot.projects,
+            &project_aliases,
         );
         let pending_permissions = live.sorted_pending_permissions();
         let streaming_turns = live.sorted_streaming_turns();
@@ -776,6 +793,7 @@ async fn get_state(
         sessions,
         projects: snapshot.projects,
         labels: snapshot.labels,
+        groups: snapshot.groups,
         pending_permissions,
         streaming_turns,
         available_models,
@@ -881,6 +899,204 @@ async fn delete_label_handler(
 
     emit_metadata_resync(&state);
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupsResponse {
+    groups: Vec<SessionGroup>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GroupWrapperResponse {
+    group: SessionGroup,
+}
+
+async fn get_groups(
+    State(state): State<Arc<AppServerState>>,
+) -> Result<Json<GroupsResponse>, ApiError> {
+    let store = require_settings_store(&state)?;
+    let (snapshot, _overrides, _aliases) = load_workspace_snapshot_with_aliases_blocking(
+        state.paths.clone(),
+        Some(store),
+        now_epoch_ms(),
+    )
+    .await?;
+    Ok(Json(GroupsResponse {
+        groups: snapshot.groups,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateGroupRequest {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    session_ids: Option<Vec<String>>,
+}
+
+async fn create_group_handler(
+    State(state): State<Arc<AppServerState>>,
+    payload: Result<Json<CreateGroupRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<SessionGroup>), ApiError> {
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let (snapshot, _overrides) = load_merged_snapshot(&state).await?;
+    let project_id = body.project_id.unwrap_or_default();
+    let name = body.name.unwrap_or_default();
+    let session_ids = body.session_ids.unwrap_or_default();
+    let now_ms = now_epoch_ms();
+
+    let created = tokio::task::spawn_blocking(move || {
+        create_group(&store, &snapshot, &project_id, &name, &session_ids, now_ms)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("create group task failed: {err}")))?
+    .map_err(map_metadata_error)?;
+
+    emit_metadata_resync(&state);
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateGroupRequest {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+async fn rename_group_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(group_id): AxumPath<String>,
+    payload: Result<Json<UpdateGroupRequest>, JsonRejection>,
+) -> Result<Json<SessionGroup>, ApiError> {
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let (snapshot, _overrides) = load_merged_snapshot(&state).await?;
+    let name = body.name.unwrap_or_default();
+    let now_ms = now_epoch_ms();
+
+    let updated = tokio::task::spawn_blocking(move || {
+        rename_group(&store, &snapshot, &group_id, &name, now_ms)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("rename group task failed: {err}")))?
+    .map_err(map_metadata_error)?;
+
+    emit_metadata_resync(&state);
+    Ok(Json(updated))
+}
+
+async fn delete_group_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(group_id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = require_settings_store(&state)?;
+    let (snapshot, _overrides) = load_merged_snapshot(&state).await?;
+    let now_ms = now_epoch_ms();
+
+    tokio::task::spawn_blocking(move || delete_group(&store, &snapshot, &group_id, now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("delete group task failed: {err}")))?
+        .map_err(map_metadata_error)?;
+
+    emit_metadata_resync(&state);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetGroupSessionsRequest {
+    #[serde(default)]
+    session_ids: Option<Vec<String>>,
+}
+
+async fn set_group_sessions_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(group_id): AxumPath<String>,
+    payload: Result<Json<SetGroupSessionsRequest>, JsonRejection>,
+) -> Result<Json<GroupWrapperResponse>, ApiError> {
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let (snapshot, _overrides) = load_merged_snapshot(&state).await?;
+    let session_ids = body.session_ids.unwrap_or_default();
+    let now_ms = now_epoch_ms();
+
+    let updated = tokio::task::spawn_blocking(move || {
+        set_group_sessions(&store, &snapshot, &group_id, &session_ids, now_ms)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("set group sessions task failed: {err}")))?
+    .map_err(map_metadata_error)?;
+
+    emit_metadata_resync(&state);
+    Ok(Json(GroupWrapperResponse { group: updated }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetSessionGroupRequest {
+    #[serde(default)]
+    group_id: Option<String>,
+}
+
+async fn set_session_group_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+    payload: Result<Json<SetSessionGroupRequest>, JsonRejection>,
+) -> Result<Json<Session>, ApiError> {
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let (snapshot, _overrides) = load_merged_snapshot(&state).await?;
+    let now_ms = now_epoch_ms();
+
+    let root_id = tokio::task::spawn_blocking(move || {
+        set_session_group(
+            &store,
+            &snapshot,
+            &session_id,
+            body.group_id.as_deref(),
+            now_ms,
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("set session group task failed: {err}")))?
+    .map_err(map_metadata_error)?;
+
+    finish_session_metadata_mutation(&state, &root_id).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetSessionParentRequest {
+    #[serde(default)]
+    parent_session_id: Option<String>,
+}
+
+async fn set_session_parent_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(session_id): AxumPath<String>,
+    payload: Result<Json<SetSessionParentRequest>, JsonRejection>,
+) -> Result<Json<Session>, ApiError> {
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let (snapshot, _overrides) = load_merged_snapshot(&state).await?;
+    let now_ms = now_epoch_ms();
+    let target_sid = session_id.trim().to_string();
+
+    tokio::task::spawn_blocking(move || {
+        set_session_parent(
+            &store,
+            &snapshot,
+            &session_id,
+            body.parent_session_id.as_deref(),
+            now_ms,
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("set session parent task failed: {err}")))?
+    .map_err(map_metadata_error)?;
+
+    finish_session_metadata_mutation(&state, &target_sid).await
 }
 
 fn parse_json_with_store<T>(
@@ -1234,23 +1450,230 @@ async fn get_skills(
 #[serde(rename_all = "camelCase")]
 struct CreateSessionRequest {
     #[serde(default)]
-    workspace_path: String,
+    workspace_path: Option<String>,
     #[serde(default)]
     prompt: String,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    agent_type: Option<String>,
+    #[serde(default)]
+    parent_session_id: Option<String>,
+    #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
+    branch_from_session_id: Option<String>,
+    #[serde(default)]
+    branch_from_step_index: Option<i64>,
+}
+
+struct PreparedSessionLaunch {
+    workspace_path: String,
+    display_prompt: String,
+    options: StartSessionOptions,
 }
 
 async fn create_session(
     State(state): State<Arc<AppServerState>>,
     payload: Result<Json<CreateSessionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let Json(mut body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     if body.prompt.trim().is_empty() {
         return Err(ApiError::bad_request("prompt must not be empty"));
     }
 
-    let raw_ws = body.workspace_path;
+    if let Some(raw_agent) = body
+        .agent_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !raw_agent.eq_ignore_ascii_case("antigravity")
+    {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "unsupported_agent",
+            format!("Agent '{raw_agent}' is not supported; only Antigravity is supported"),
+        ));
+    }
+
+    let normalized_model = body
+        .model
+        .take()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
+
+    let clean_branch_from = body
+        .branch_from_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let launch = if let Some(branch_from_id) = clean_branch_from {
+        prepare_branched_session_launch(&state, branch_from_id, body, normalized_model).await?
+    } else {
+        prepare_standard_session_launch(&state, body, normalized_model).await?
+    };
+
+    state
+        .acp
+        .start_session_with_options(launch.workspace_path, launch.display_prompt, launch.options)
+        .map_err(map_acp_error)?;
+
+    Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))).into_response())
+}
+
+async fn prepare_branched_session_launch(
+    state: &Arc<AppServerState>,
+    branch_from_id: String,
+    body: CreateSessionRequest,
+    normalized_model: Option<String>,
+) -> Result<PreparedSessionLaunch, ApiError> {
+    let Some(branch_step_index) = body.branch_from_step_index else {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "invalid_branch",
+            "branchFromStepIndex is required when branchFromSessionId is provided",
+        ));
+    };
+    let store = require_settings_store(state)?;
+    let (snapshot, _overrides) = load_merged_snapshot(state).await?;
+
+    let source_sess = snapshot
+        .sessions
+        .iter()
+        .find(|s| s.id == branch_from_id)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::with_code(
+                StatusCode::NOT_FOUND,
+                "session_not_found",
+                format!("Source session '{branch_from_id}' not found"),
+            )
+        })?;
+    let effective_parent_id = resolve_root_session_id(&snapshot.sessions, &source_sess.id)
+        .ok_or_else(|| {
+            ApiError::with_code(
+                StatusCode::NOT_FOUND,
+                "session_not_found",
+                format!("Source session '{branch_from_id}' not found"),
+            )
+        })?;
+
+    let allowed_roots = state.config.allowed_roots.clone();
+    let paths = state.paths.clone();
+    let store_for_load = Arc::clone(&store);
+    let req_ws = body.workspace_path.unwrap_or_default();
+    let source_for_load = source_sess.clone();
+
+    let (canonical_ws, snapshot_msgs) = tokio::task::spawn_blocking(move || {
+        let canonical_source_ws =
+            validate_workspace_dir(&source_for_load.workspace_path, allowed_roots.as_deref())
+                .map_err(|err| ApiError::with_code(err.status, "invalid_project", err.message))?;
+        let trimmed_req_ws = req_ws.trim();
+        if !trimmed_req_ws.is_empty() {
+            if trimmed_req_ws.contains('\0') {
+                return Err(ApiError::with_code(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_project",
+                    "workspacePath must not contain NUL bytes",
+                ));
+            }
+            let Ok(canonical_req_ws) = std::fs::canonicalize(Path::new(trimmed_req_ws)) else {
+                return Err(ApiError::with_code(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_project",
+                    "workspacePath does not match source session workspace",
+                ));
+            };
+            if canonical_req_ws != canonical_source_ws {
+                return Err(ApiError::with_code(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_project",
+                    "workspacePath must match source session workspace",
+                ));
+            }
+        }
+
+        let source_msgs =
+            load_session_messages_with_store(&paths, &source_for_load, Some(&store_for_load))
+                .map_err(|err| ApiError::internal(err.to_string()))?;
+        let snapshot_msgs = filter_messages_up_to_step(&source_msgs, branch_step_index);
+        if snapshot_msgs.is_empty() {
+            return Err(ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                "empty_branch_snapshot",
+                "No source messages found up to branchFromStepIndex",
+            ));
+        }
+        Ok((canonical_source_ws, snapshot_msgs))
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("branch preparation task failed: {err}")))??;
+
+    let (dispatched_prompt, _used_handoff) =
+        build_branch_handoff_prompt(AgentType::Antigravity, &snapshot_msgs, &body.prompt);
+    let origin = SessionBranchOrigin {
+        source_session_id: source_sess.id,
+        source_session_title: source_sess.title,
+        source_step_index: branch_step_index,
+        snapshot_count: snapshot_msgs.len(),
+        created_at_ms: now_epoch_ms(),
+    };
+    let store_for_cb = Arc::clone(&store);
+    let state_for_cb = Arc::clone(state);
+    let on_created: SessionCreatedCallback = Box::new(move |new_sid: &str| {
+        if let Err(err) = save_session_branch_and_parent(
+            &store_for_cb,
+            new_sid,
+            &effective_parent_id,
+            origin,
+            &snapshot_msgs,
+            now_epoch_ms(),
+        ) {
+            eprintln!(
+                "[agent-desk-server] warning: failed to save branch metadata for session {new_sid}: {err}"
+            );
+        }
+        emit_metadata_resync(&state_for_cb);
+    });
+
+    Ok(PreparedSessionLaunch {
+        workspace_path: canonical_ws.to_string_lossy().into_owned(),
+        display_prompt: body.prompt,
+        options: StartSessionOptions {
+            model: normalized_model,
+            dispatched_prompt: Some(dispatched_prompt),
+            on_created: Some(on_created),
+        },
+    })
+}
+
+async fn prepare_standard_session_launch(
+    state: &Arc<AppServerState>,
+    body: CreateSessionRequest,
+    normalized_model: Option<String>,
+) -> Result<PreparedSessionLaunch, ApiError> {
+    let clean_parent_id = body
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_group_id = body
+        .group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let store_opt = if clean_parent_id.is_some() || clean_group_id.is_some() {
+        Some(require_settings_store(state)?)
+    } else {
+        None
+    };
+
+    let raw_ws = body.workspace_path.unwrap_or_default();
     let allowed_roots = state.config.allowed_roots.clone();
     let canonical_ws = tokio::task::spawn_blocking(move || {
         validate_workspace_dir(&raw_ws, allowed_roots.as_deref())
@@ -1258,21 +1681,117 @@ async fn create_session(
     .await
     .map_err(|err| ApiError::internal(format!("workspace validation task failed: {err}")))??;
 
-    let normalized_model = body
-        .model
-        .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty());
+    let on_created: Option<SessionCreatedCallback> = if let Some(raw_parent) = clean_parent_id {
+        let store = store_opt
+            .ok_or_else(|| ApiError::service_unavailable("metadata store is unavailable"))?;
+        let (snapshot, _overrides) = load_merged_snapshot(state).await?;
+        let effective_parent_id = resolve_root_session_id(&snapshot.sessions, &raw_parent)
+            .ok_or_else(|| {
+                ApiError::with_code(
+                    StatusCode::NOT_FOUND,
+                    "session_not_found",
+                    format!("Parent session '{raw_parent}' not found"),
+                )
+            })?;
 
-    state
-        .acp
-        .start_session_with_model(
-            canonical_ws.to_string_lossy().into_owned(),
-            body.prompt,
-            normalized_model,
-        )
-        .map_err(map_acp_error)?;
+        let state_for_cb = Arc::clone(state);
+        Some(Box::new(move |new_sid: &str| {
+            if let Err(err) =
+                link_new_session_parent_raw(&store, new_sid, &effective_parent_id, now_epoch_ms())
+            {
+                eprintln!(
+                    "[agent-desk-server] warning: failed to link parent for new session {new_sid}: {err}"
+                );
+            }
+            emit_metadata_resync(&state_for_cb);
+        }))
+    } else if let Some(raw_group) = clean_group_id {
+        let store = store_opt
+            .ok_or_else(|| ApiError::service_unavailable("metadata store is unavailable"))?;
+        let (snapshot, _overrides) = load_merged_snapshot(state).await?;
+        let grp = snapshot
+            .groups
+            .iter()
+            .find(|g| g.id == raw_group)
+            .ok_or_else(|| {
+                ApiError::with_code(
+                    StatusCode::NOT_FOUND,
+                    "group_not_found",
+                    format!("Group '{raw_group}' not found"),
+                )
+            })?;
+        let proj = snapshot
+            .projects
+            .iter()
+            .find(|p| p.id.trim() == grp.project_id.trim())
+            .cloned()
+            .ok_or_else(|| {
+                ApiError::with_code(
+                    StatusCode::NOT_FOUND,
+                    "project_not_found",
+                    format!("Project '{}' not found", grp.project_id),
+                )
+            })?;
+        let canonical_ws_for_check = canonical_ws.clone();
+        let proj_for_check = proj.clone();
+        let matches_project = tokio::task::spawn_blocking(move || {
+            canonical_workspace_matches_project(&canonical_ws_for_check, &proj_for_check)
+        })
+        .await
+        .map_err(|err| ApiError::internal(format!("project match task failed: {err}")))?;
+        if !matches_project {
+            return Err(ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                "session_project_mismatch",
+                format!(
+                    "Session workspace does not belong to project '{}'",
+                    grp.project_id
+                ),
+            ));
+        }
 
-    Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))).into_response())
+        let group_id = grp.id.clone();
+        let state_for_cb = Arc::clone(state);
+        Some(Box::new(move |new_sid: &str| {
+            if let Err(err) = link_new_session_group_raw(&store, new_sid, &group_id, now_epoch_ms())
+            {
+                eprintln!(
+                    "[agent-desk-server] warning: failed to link group for new session {new_sid}: {err}"
+                );
+            }
+            emit_metadata_resync(&state_for_cb);
+        }))
+    } else {
+        None
+    };
+
+    Ok(PreparedSessionLaunch {
+        workspace_path: canonical_ws.to_string_lossy().into_owned(),
+        display_prompt: body.prompt,
+        options: StartSessionOptions {
+            model: normalized_model,
+            dispatched_prompt: None,
+            on_created,
+        },
+    })
+}
+
+fn canonical_workspace_matches_project(canonical_ws: &Path, proj: &Project) -> bool {
+    let raw_proj_path = proj.path.trim();
+    if !raw_proj_path.is_empty()
+        && !raw_proj_path.contains('\0')
+        && let Ok(canon_proj) = std::fs::canonicalize(Path::new(raw_proj_path))
+    {
+        return canon_proj == canonical_ws;
+    }
+
+    let ws_str = canonical_ws.to_string_lossy().into_owned();
+    let probe = Session {
+        project_name: extract_project_name_from_path(&ws_str).unwrap_or_default(),
+        workspace_path: ws_str,
+        ..Session::default()
+    };
+    session_belongs_to_project(&probe, proj)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1302,12 +1821,14 @@ async fn get_session_messages(
 
     let session = resolve_session(&state, &session_id).await?;
     let paths = state.paths.clone();
+    let store = state.settings_store.clone();
     let session_for_load = session.clone();
-    let loaded =
-        tokio::task::spawn_blocking(move || load_session_messages(&paths, &session_for_load))
-            .await
-            .map_err(|err| ApiError::internal(format!("messages task failed: {err}")))?
-            .map_err(|err| ApiError::internal(err.to_string()))?;
+    let loaded = tokio::task::spawn_blocking(move || {
+        load_session_messages_with_store(&paths, &session_for_load, store.as_deref())
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("messages task failed: {err}")))?
+    .map_err(|err| ApiError::internal(err.to_string()))?;
 
     let (messages, has_more, next_before_step) = paginate_messages_tail(loaded, limit, before_step);
 
@@ -1985,24 +2506,77 @@ fn load_snapshot_and_overrides_blocking(
     Ok((snapshot, overrides))
 }
 
-async fn load_workspace_snapshot_blocking(
+type CanonicalProjectAliases = HashMap<String, (String, String)>;
+
+fn build_canonical_project_aliases(projects: &[Project]) -> CanonicalProjectAliases {
+    let mut aliases = HashMap::new();
+    for proj in projects {
+        let raw_path = proj.path.trim();
+        if raw_path.is_empty() || raw_path.contains('\0') {
+            continue;
+        }
+        let Ok(canon) = std::fs::canonicalize(Path::new(raw_path)) else {
+            continue;
+        };
+        let canon_str = canon.to_string_lossy().into_owned();
+        if canon_str != raw_path {
+            let proj_name = if proj.name.trim().is_empty() {
+                extract_project_name_from_path(raw_path).unwrap_or_default()
+            } else {
+                proj.name.trim().to_string()
+            };
+            aliases
+                .entry(canon_str)
+                .or_insert_with(|| (raw_path.to_string(), proj_name));
+        }
+    }
+    aliases
+}
+
+async fn load_workspace_snapshot_with_aliases_blocking(
     paths: WorkspacePaths,
     settings_store: Option<Arc<SettingsStore>>,
     now_ms: i64,
-) -> Result<(WorkspaceSnapshot, StateOverrides), ApiError> {
+) -> Result<(WorkspaceSnapshot, StateOverrides, CanonicalProjectAliases), ApiError> {
     tokio::task::spawn_blocking(move || {
-        load_snapshot_and_overrides_blocking(&paths, settings_store.as_deref(), now_ms)
+        let (snapshot, overrides) =
+            load_snapshot_and_overrides_blocking(&paths, settings_store.as_deref(), now_ms)?;
+        let aliases = build_canonical_project_aliases(&snapshot.projects);
+        Ok::<_, CoreError>((snapshot, overrides, aliases))
     })
     .await
     .map_err(|err| ApiError::internal(format!("snapshot task failed: {err}")))?
     .map_err(|err| ApiError::internal(err.to_string()))
 }
 
+#[cfg(test)]
 fn merge_live_sessions_with_overrides(
     live: &ServerLiveState,
     disk_sessions: Vec<Session>,
     overrides: &StateOverrides,
     valid_label_ids: &HashSet<String>,
+    groups: &[SessionGroup],
+    projects: &[Project],
+) -> Vec<Session> {
+    merge_live_sessions_with_overrides_aligned(
+        live,
+        disk_sessions,
+        overrides,
+        valid_label_ids,
+        groups,
+        projects,
+        &HashMap::new(),
+    )
+}
+
+fn merge_live_sessions_with_overrides_aligned(
+    live: &ServerLiveState,
+    disk_sessions: Vec<Session>,
+    overrides: &StateOverrides,
+    valid_label_ids: &HashSet<String>,
+    groups: &[SessionGroup],
+    projects: &[Project],
+    project_aliases: &CanonicalProjectAliases,
 ) -> Vec<Session> {
     let disk_ids: HashSet<String> = disk_sessions
         .iter()
@@ -2015,10 +2589,21 @@ fn merge_live_sessions_with_overrides(
             continue;
         }
         let mut overlaid = synth.clone();
-        let base_title = synth.title.clone();
+        if !overrides.session_projects.contains_key(id)
+            && let Some((proj_path, proj_name)) =
+                project_aliases.get(overlaid.workspace_path.trim())
+        {
+            overlaid.workspace_path = proj_path.clone();
+            if !proj_name.is_empty() {
+                overlaid.project_name = proj_name.clone();
+            }
+        }
+        let base_title = overlaid.title.clone();
         apply_state_overrides_to_session(&mut overlaid, &base_title, overrides, valid_label_ids);
         merged.push(overlaid);
     }
+
+    normalize_session_hierarchy_and_groups(&mut merged, groups, projects);
 
     for session in &mut merged {
         session.status = live.effective_status(session);
@@ -2030,6 +2615,38 @@ fn merge_live_sessions_with_overrides(
             .then_with(|| a.id.cmp(&b.id))
     });
     merged
+}
+
+async fn load_merged_snapshot(
+    state: &Arc<AppServerState>,
+) -> Result<(WorkspaceSnapshot, StateOverrides), ApiError> {
+    let (mut snapshot, overrides, project_aliases) = load_workspace_snapshot_with_aliases_blocking(
+        state.paths.clone(),
+        state.settings_store.clone(),
+        now_epoch_ms(),
+    )
+    .await?;
+
+    let valid_label_ids: HashSet<String> = snapshot
+        .labels
+        .iter()
+        .map(|label| label.id.clone())
+        .collect();
+    let disk_sessions = std::mem::take(&mut snapshot.sessions);
+    snapshot.sessions = {
+        let live = read_unpoisoned(&state.live);
+        merge_live_sessions_with_overrides_aligned(
+            &live,
+            disk_sessions,
+            &overrides,
+            &valid_label_ids,
+            &snapshot.groups,
+            &snapshot.projects,
+            &project_aliases,
+        )
+    };
+
+    Ok((snapshot, overrides))
 }
 
 async fn resolve_session_with_snapshot(
@@ -2054,31 +2671,13 @@ async fn resolve_session_with_snapshot(
         return Err(not_found());
     }
 
-    let (snapshot, overrides) = load_workspace_snapshot_blocking(
-        state.paths.clone(),
-        state.settings_store.clone(),
-        now_epoch_ms(),
-    )
-    .await?;
+    let (snapshot, _overrides) = load_merged_snapshot(state).await?;
 
-    let valid_label_ids: HashSet<String> = snapshot
-        .labels
+    let session = snapshot
+        .sessions
         .iter()
-        .map(|label| label.id.clone())
-        .collect();
-    let merged = {
-        let live = read_unpoisoned(&state.live);
-        merge_live_sessions_with_overrides(
-            &live,
-            snapshot.sessions.clone(),
-            &overrides,
-            &valid_label_ids,
-        )
-    };
-
-    let session = merged
-        .into_iter()
         .find(|session| session.id == trimmed)
+        .cloned()
         .ok_or_else(not_found)?;
 
     Ok((snapshot, session))
@@ -2470,14 +3069,37 @@ mod tests {
             .status,
             StatusCode::BAD_REQUEST
         );
-        assert_eq!(
-            map_metadata_error(MetadataError::NotFound {
-                code: "label_not_found",
+        for code in [
+            "invalid_group",
+            "session_project_mismatch",
+            "invalid_session_parent",
+        ] {
+            let err = map_metadata_error(MetadataError::InvalidInput {
+                code,
+                message: "bad".to_string(),
+            });
+            assert_eq!(err.status, StatusCode::BAD_REQUEST);
+            assert_eq!(err.code, Some(code));
+        }
+        for code in [
+            "label_not_found",
+            "group_not_found",
+            "project_not_found",
+            "session_not_found",
+        ] {
+            let err = map_metadata_error(MetadataError::NotFound {
+                code,
                 message: "missing".to_string(),
-            })
-            .status,
-            StatusCode::NOT_FOUND
-        );
+            });
+            assert_eq!(err.status, StatusCode::NOT_FOUND);
+            assert_eq!(err.code, Some(code));
+        }
+        let dup_group = map_metadata_error(MetadataError::Conflict {
+            code: "duplicate_group",
+            message: "dup".to_string(),
+        });
+        assert_eq!(dup_group.status, StatusCode::CONFLICT);
+        assert_eq!(dup_group.code, Some("duplicate_group"));
         assert_eq!(
             map_metadata_error(MetadataError::Core(CoreError::Parse("corrupt".to_string()))).status,
             StatusCode::INTERNAL_SERVER_ERROR
@@ -2500,6 +3122,17 @@ mod tests {
                 project_name: "Old".to_string(),
                 group_id: "grp-1".to_string(),
                 updated_at_ms: 200,
+                ..Session::default()
+            },
+        );
+        live.synthetic_sessions.insert(
+            "s-synth-child".to_string(),
+            Session {
+                id: "s-synth-child".to_string(),
+                title: "Child Synth".to_string(),
+                workspace_path: "/ws/new".to_string(),
+                project_name: "New".to_string(),
+                updated_at_ms: 250,
                 ..Session::default()
             },
         );
@@ -2535,6 +3168,38 @@ mod tests {
                 project_name: "New".to_string(),
             },
         );
+        overrides
+            .session_groups
+            .insert("s-synth".to_string(), Some("grp-new".to_string()));
+        // Child sessions must lose any group_id during hierarchy normalization and inherit 1-level root parent.
+        overrides
+            .session_parents
+            .insert("s-synth-child".to_string(), Some("s-synth".to_string()));
+        overrides
+            .session_groups
+            .insert("s-synth-child".to_string(), Some("grp-new".to_string()));
+        overrides.session_branch_origins.insert(
+            "s-synth-child".to_string(),
+            SessionBranchOrigin {
+                source_session_id: "s-synth".to_string(),
+                source_session_title: "Base Synth Title".to_string(),
+                source_step_index: 3,
+                snapshot_count: 2,
+                created_at_ms: 1234,
+            },
+        );
+
+        let projects = vec![Project {
+            id: "p-new".to_string(),
+            name: "New".to_string(),
+            path: "/ws/new".to_string(),
+            ..Project::default()
+        }];
+        let groups = vec![SessionGroup {
+            id: "grp-new".to_string(),
+            project_id: "p-new".to_string(),
+            name: "Sprint".to_string(),
+        }];
 
         let valid_labels: HashSet<String> = ["lbl_keep".to_string()].into_iter().collect();
         let merged = merge_live_sessions_with_overrides(
@@ -2547,18 +3212,31 @@ mod tests {
             }],
             &overrides,
             &valid_labels,
+            &groups,
+            &projects,
         );
 
         let ids: Vec<&str> = merged.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, vec!["s-synth", "s-disk"]);
-        let synth = &merged[0];
+        assert_eq!(ids, vec!["s-synth-child", "s-synth", "s-disk"]);
+        let synth_child = &merged[0];
+        assert_eq!(synth_child.parent_session_id, "s-synth");
+        assert!(synth_child.group_id.is_empty());
+        assert_eq!(
+            synth_child
+                .branch_origin
+                .as_ref()
+                .map(|o| o.source_step_index),
+            Some(3)
+        );
+
+        let synth = &merged[1];
         assert_eq!(synth.title, "Base Synth Title");
         assert_eq!(synth.pinned_at_ms, Some(999));
         assert_eq!(synth.lifecycle_state, SessionLifecycleState::OnHold);
         assert_eq!(synth.label_ids, vec!["lbl_keep"]);
         assert_eq!(synth.workspace_path, "/ws/new");
         assert_eq!(synth.project_name, "New");
-        assert!(synth.group_id.is_empty());
+        assert_eq!(synth.group_id, "grp-new");
     }
 
     #[test]
