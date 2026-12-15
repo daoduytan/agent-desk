@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::AppInfo;
-use agent_desk_core::acp::{AcpConfig, AcpManager};
+use agent_desk_core::acp::{AcpConfig, AcpManager, ResolvedSubagentParent};
 use agent_desk_core::auto_approve::AutoApproveManager;
 use agent_desk_core::hooks::{
     default_antigravity_hooks_path, hook_timeout_for_event, install_antigravity_hooks,
@@ -17,7 +17,7 @@ use agent_desk_core::hooks::{
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::metadata::ensure_default_labels_seeded;
 use agent_desk_core::settings_store::{SettingsStore, default_state_db_path};
-use agent_desk_core::workspace::WorkspacePaths;
+use agent_desk_core::workspace::{WorkspacePaths, resolve_subagent_parent_with_name};
 use agent_desk_server::{ServerConfig, ServerRuntimeStatus, start_embedded_server};
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
@@ -271,6 +271,18 @@ fn run_gui_app() {
             Some(Arc::clone(&auto_approve)),
         );
         let acp_manager = Arc::new(acp_manager);
+        let resolver_paths = paths.clone();
+        acp_manager.set_subagent_resolver(Arc::new(move |conversation_id: &str| {
+            resolve_subagent_parent_with_name(&resolver_paths, conversation_id)
+                .ok()
+                .flatten()
+                .map(
+                    |(parent_session_id, subagent_name)| ResolvedSubagentParent {
+                        parent_session_id,
+                        subagent_name,
+                    },
+                )
+        }));
 
         let mut server_config = ServerConfig::from_env();
         if server_config.home_dir.is_none() {

@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::manager::{SessionCreatedCallback, StartSessionOptions};
 use agent_desk_core::acp::{AcpEvent, AcpManager, PendingPermissionInfo};
+use agent_desk_core::antigravity_ls::cancel_cascade_direct;
 use agent_desk_core::auto_approve::{AutoApproveManager, AutoApproveScope, normalize_project_key};
 use agent_desk_core::branch::{
     build_branch_handoff_prompt, filter_messages_up_to_step, strip_nested_handoff_blocks,
@@ -26,18 +27,19 @@ use agent_desk_core::metadata::{
 };
 use agent_desk_core::models::{
     AgentType, ChatMessage, PromptAttachment, Session, SessionBranchOrigin, SessionGroup,
-    SessionLabel, SessionLifecycleState, SessionStatus, WorkspaceSnapshot,
+    SessionLabel, SessionLifecycleState, SessionStatus, SubagentInfo, WorkspaceSnapshot,
 };
 use agent_desk_core::network::{AccessEndpoint, AccessUrlKind};
 use agent_desk_core::questions::{AskQuestionAnswer, split_recommended_option};
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::discover_installed_skills;
 use agent_desk_core::workspace::{
-    WorkspacePaths, load_session_messages_with_store, load_workspace_snapshot_with_store,
-    read_state_overrides,
+    WorkspacePaths, WorkspaceSnapshotWithMeta, load_session_messages_with_store,
+    load_subagent_messages_for_parent, load_workspace_snapshot_with_meta, read_state_overrides,
 };
 use agent_desk_server::{
     EmbeddedServerHandle, HOOK_PERM_ID_PREFIX, ServerRuntimeStatus, ServerUiEvent,
+    StopSubagentOutcome,
 };
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, FontWeight,
@@ -72,6 +74,8 @@ const PROJECT_AUTO_APPROVE_MAX_CHARS: usize = 20;
 const MAX_DISPLAYED_WARNINGS: usize = 3;
 const MSG_LOAD_ERR_PREFIX: &str = "Không thể tải tin nhắn:";
 const AUTO_APPROVE_ERR_PREFIX: &str = "Auto-Approve lỗi:";
+const SUBAGENT_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const SUBAGENT_STOPPED_SUMMARY: &str = "Đã dừng bởi người dùng";
 
 /// Formats the Global Auto-Approve pill label for the sidebar footer.
 pub fn global_auto_approve_label(enabled: bool) -> &'static str {
@@ -333,6 +337,124 @@ pub fn status_badge_meta(status: &SessionStatus) -> (&'static str, u32) {
     }
 }
 
+/// Returns the Inbox pill label and RGB color, distinguishing `"Chờ subagent"` from direct `"Đang chạy"`.
+pub fn inbox_status_badge_meta(
+    status: &SessionStatus,
+    waiting_subagents: bool,
+) -> (&'static str, u32) {
+    if *status == SessionStatus::Running && waiting_subagents {
+        ("Chờ subagent", 0x06b6d4)
+    } else {
+        status_badge_meta(status)
+    }
+}
+
+fn subagent_status_badge_meta(sub: &SubagentInfo) -> (&'static str, u32) {
+    if sub.has_pending_permission || sub.status == SessionStatus::WaitingPermission {
+        ("Cần duyệt", 0xf59e0b)
+    } else if sub.status == SessionStatus::Running {
+        ("Đang chạy", 0x22c55e)
+    } else if sub.status == SessionStatus::Error {
+        ("Lỗi", 0xef4444)
+    } else {
+        ("Rảnh", 0x71717a)
+    }
+}
+
+fn is_subagent_active(sub: &SubagentInfo) -> bool {
+    sub.has_pending_permission
+        || matches!(
+            sub.status,
+            SessionStatus::Running | SessionStatus::WaitingPermission
+        )
+}
+
+fn truncate_prefix_raw(raw: &str, max_chars: usize) -> String {
+    raw.chars().take(max_chars).collect()
+}
+
+fn subagent_display_name(sub_id: &str, sub: Option<&SubagentInfo>) -> String {
+    if let Some(name) = sub.map(|s| s.name.trim()).filter(|name| !name.is_empty()) {
+        return name.to_string();
+    }
+    let prefix = truncate_prefix_raw(sub_id.trim(), 8);
+    if prefix.is_empty() {
+        "Subagent".to_string()
+    } else {
+        format!("Subagent #{prefix}")
+    }
+}
+
+/// Builds the concise Inbox active-subagent summary line and `has_waiting_permission` indicator color flag.
+pub fn inbox_active_subagents_summary(subagents: &[SubagentInfo]) -> Option<(String, bool)> {
+    let active: Vec<&SubagentInfo> = subagents
+        .iter()
+        .filter(|sub| is_subagent_active(sub))
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+    let has_waiting_perm = active
+        .iter()
+        .any(|sub| sub.has_pending_permission || sub.status == SessionStatus::WaitingPermission);
+    let names: Vec<String> = active
+        .iter()
+        .take(2)
+        .map(|sub| {
+            let trimmed = sub.name.trim();
+            if trimmed.is_empty() {
+                format!("#{}", truncate_prefix_raw(sub.id.trim(), 8))
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .collect();
+    let extra = active.len().saturating_sub(2);
+    let line = if extra > 0 {
+        format!("Subagent: {} (+{extra})", names.join(", "))
+    } else {
+        format!("Subagent: {}", names.join(", "))
+    };
+    Some((line, has_waiting_perm))
+}
+
+fn permission_subagent_badge_label(perm: &PendingPermissionInfo) -> Option<String> {
+    perm.parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let name = perm
+        .subagent_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("#{}", truncate_prefix_raw(perm.session_id.trim(), 8)));
+    Some(format!("Subagent: {name}"))
+}
+
+fn permission_view_subagent_target(
+    perm: &PendingPermissionInfo,
+    chat_view_mode: &ChatViewMode,
+) -> Option<(String, String)> {
+    let parent_id = perm
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let sub_id = perm.session_id.trim();
+    if sub_id.is_empty() {
+        return None;
+    }
+    if matches!(
+        chat_view_mode,
+        ChatViewMode::Subagent { subagent_id, .. } if subagent_id == sub_id
+    ) {
+        return None;
+    }
+    Some((parent_id.to_string(), sub_id.to_string()))
+}
+
 /// Returns the short status badge code and accent RGB color for a Git diff file status.
 pub fn diff_status_badge_meta(status: &DiffFileStatus) -> (&'static str, u32) {
     match status {
@@ -492,8 +614,41 @@ fn should_refresh_diff_after_acp_event(
     active_turn_completed || prev_selected_id != current_selected_id
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootEscapeAction {
+    Ignore,
+    CloseModal,
+    CancelInlineRename,
+    CloseHeaderPopover,
+    CloseSubagent,
+    None,
+}
+
 fn should_handle_root_escape(focused_composing: bool) -> bool {
     !focused_composing
+}
+
+fn resolve_root_escape_action(
+    focused_composing: bool,
+    active_modal: &ActiveModal,
+    has_inline_rename: bool,
+    active_header_popover: ActiveHeaderPopover,
+    chat_view_mode: &ChatViewMode,
+) -> RootEscapeAction {
+    if !should_handle_root_escape(focused_composing) {
+        return RootEscapeAction::Ignore;
+    }
+    if *active_modal != ActiveModal::None {
+        RootEscapeAction::CloseModal
+    } else if has_inline_rename {
+        RootEscapeAction::CancelInlineRename
+    } else if active_header_popover != ActiveHeaderPopover::None {
+        RootEscapeAction::CloseHeaderPopover
+    } else if matches!(chat_view_mode, ChatViewMode::Subagent { .. }) {
+        RootEscapeAction::CloseSubagent
+    } else {
+        RootEscapeAction::None
+    }
 }
 
 fn should_refresh_diff_after_metadata_mutation(
@@ -931,26 +1086,7 @@ fn format_metadata_error(err: &MetadataError) -> String {
 }
 
 fn is_session_active_for_metadata(state: &WorkspaceState, session_id: &str) -> bool {
-    if state.streaming_turns.contains_key(session_id)
-        || state
-            .pending_permissions
-            .values()
-            .any(|perm| perm.session_id == session_id)
-    {
-        return true;
-    }
-    state
-        .snapshot
-        .sessions
-        .iter()
-        .chain(state.synthetic_sessions.values())
-        .any(|sess| {
-            sess.id == session_id
-                && matches!(
-                    state.effective_session_status(sess),
-                    SessionStatus::Running | SessionStatus::WaitingPermission
-                )
-        })
+    state.is_session_active_for_mutation(session_id)
 }
 
 fn session_has_queued_prompts(state: &WorkspaceState, session_id: &str) -> bool {
@@ -1050,12 +1186,50 @@ fn normalize_project_path_for_compare(path: &str) -> String {
     }
 }
 
+fn merge_stopped_subagents_into_state(
+    state: &mut WorkspaceState,
+    stopped_subagents: Option<HashMap<String, i64>>,
+) {
+    if let Some(stopped) = stopped_subagents {
+        for (sub_id, stopped_at_ms) in stopped {
+            state
+                .stopped_subagents
+                .entry(sub_id)
+                .and_modify(|prev| *prev = (*prev).max(stopped_at_ms))
+                .or_insert(stopped_at_ms);
+        }
+    }
+}
+
+fn apply_optimistic_subagent_stop_to_state(
+    state: &mut WorkspaceState,
+    subagent_id: &str,
+    now_ms: i64,
+) -> Vec<String> {
+    let sub_id = subagent_id.trim();
+    if !sub_id.is_empty() {
+        state.stopped_subagents.insert(sub_id.to_string(), now_ms);
+    }
+    let matching_perm_ids: Vec<String> = state
+        .pending_permissions
+        .iter()
+        .filter(|(_, perm)| perm.session_id == sub_id)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for perm_id in &matching_perm_ids {
+        state.apply_hook_permission_resolved(perm_id);
+    }
+    state.apply_subagent_overlays_to_snapshot(now_ms);
+    matching_perm_ids
+}
+
 fn load_snapshot_and_overrides(
     paths: &WorkspacePaths,
     store: Option<&SettingsStore>,
     now_ms: i64,
-) -> Result<(WorkspaceSnapshot, Option<StateOverrides>), agent_desk_core::models::CoreError> {
-    let snapshot = load_workspace_snapshot_with_store(paths, store, now_ms)?;
+) -> Result<(WorkspaceSnapshotWithMeta, Option<StateOverrides>), agent_desk_core::models::CoreError>
+{
+    let meta = load_workspace_snapshot_with_meta(paths, store, now_ms)?;
     let overrides = match store {
         Some(store) => {
             let (ov, _warnings) = read_state_overrides(store)?;
@@ -1063,24 +1237,37 @@ fn load_snapshot_and_overrides(
         }
         None => None,
     };
-    Ok((snapshot, overrides))
+    Ok((meta, overrides))
 }
 
-fn reload_workspace_state_with_store(
+#[cfg(test)]
+fn reload_workspace_state_with_stopped(
     paths: &WorkspacePaths,
     store: Option<&SettingsStore>,
     state: &mut WorkspaceState,
+    stopped_subagents: Option<HashMap<String, i64>>,
     now_ms: i64,
 ) {
+    merge_stopped_subagents_into_state(state, stopped_subagents);
     match load_snapshot_and_overrides(paths, store, now_ms) {
-        Ok((snapshot, overrides)) => {
-            state.replace_snapshot_with_overrides(snapshot, overrides.as_ref());
+        Ok((meta, overrides)) => {
+            state.replace_snapshot_with_meta(meta, overrides.as_ref(), now_ms);
             ensure_active_session_messages_in(paths, store, state);
         }
         Err(err) => {
             state.load_error = Some(format!("Không thể tải workspace: {err}"));
         }
     }
+}
+
+#[cfg(test)]
+fn reload_workspace_state_with_store(
+    paths: &WorkspacePaths,
+    store: Option<&SettingsStore>,
+    state: &mut WorkspaceState,
+    now_ms: i64,
+) {
+    reload_workspace_state_with_stopped(paths, store, state, None, now_ms);
 }
 
 #[cfg(test)]
@@ -1149,6 +1336,16 @@ pub struct AgentDeskView {
     labels_by_id: HashMap<String, SessionLabel>,
     groups_by_id: HashMap<String, SessionGroup>,
     skills_generation: u64,
+    subagent_load_generation: u64,
+    subagent_load_in_flight: bool,
+    subagent_info_cache: HashMap<String, SubagentInfo>,
+    subagent_error_is_stop_warning: bool,
+    expanded_idle_subagents_sessions: HashSet<String>,
+    expanded_finished_subagents_sessions: HashSet<String>,
+    reload_in_flight: bool,
+    reload_queued: bool,
+    reload_clear_errors_pending: bool,
+    _subagent_poll_task: Option<Task<()>>,
 }
 
 impl AgentDeskView {
@@ -1177,11 +1374,15 @@ impl AgentDeskView {
 
         let mut state =
             match load_snapshot_and_overrides(&paths, settings_store.as_deref(), init_now_ms) {
-                Ok((snapshot, overrides)) => {
-                    let mut state = WorkspaceState::new(snapshot);
-                    if let Some(ov) = overrides.as_ref() {
-                        state.apply_state_overrides_to_synthetics(ov);
+                Ok((meta, overrides)) => {
+                    let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+                    if let Some(handle) = &server_handle {
+                        merge_stopped_subagents_into_state(
+                            &mut state,
+                            Some(handle.active_stopped_subagents()),
+                        );
                     }
+                    state.replace_snapshot_with_meta(meta, overrides.as_ref(), init_now_ms);
                     state
                 }
                 Err(err) => WorkspaceState::from_error(format!("Không thể tải workspace: {err}")),
@@ -1417,6 +1618,16 @@ impl AgentDeskView {
             labels_by_id: HashMap::new(),
             groups_by_id: HashMap::new(),
             skills_generation: 0,
+            subagent_load_generation: 0,
+            subagent_load_in_flight: false,
+            subagent_info_cache: HashMap::new(),
+            subagent_error_is_stop_warning: false,
+            expanded_idle_subagents_sessions: HashSet::new(),
+            expanded_finished_subagents_sessions: HashSet::new(),
+            reload_in_flight: false,
+            reload_queued: false,
+            reload_clear_errors_pending: false,
+            _subagent_poll_task: None,
         };
         view.ensure_active_session_messages();
         view.rebuild_label_index();
@@ -1426,37 +1637,157 @@ impl AgentDeskView {
         view.sync_wizard_input_to_active_step(cx);
         view.sync_queued_sessions_to_server();
         view.request_skills_discovery(cx);
+        view.sync_subagent_polling(cx);
         view
     }
 
-    /// Reloads the workspace snapshot from disk, clears per-session turn errors,
+    /// Reloads the workspace snapshot from disk on the background executor, clears per-session turn errors,
     /// invalidates cached Git diffs, refreshes active session messages, rescans skills, and notifies UI.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.flush_wizard_input_to_draft(cx);
-        self.state.session_errors.clear();
-        self.state.metadata_error = None;
-        self.state.invalidate_all_diffs();
+        self.trigger_background_reload(true, cx);
+    }
+
+    fn trigger_background_reload(&mut self, clear_errors: bool, cx: &mut Context<Self>) {
+        if clear_errors {
+            self.flush_wizard_input_to_draft(cx);
+            self.state.session_errors.clear();
+            self.state.metadata_error = None;
+            self.state.subagent_error = None;
+            self.subagent_error_is_stop_warning = false;
+            self.state.invalidate_all_diffs();
+            self.reload_clear_errors_pending = true;
+        }
+        if self.reload_in_flight {
+            self.reload_queued = true;
+            return;
+        }
+
+        self.reload_in_flight = true;
+        let refresh_skills_and_diff = self.reload_clear_errors_pending;
+        self.reload_clear_errors_pending = false;
+
+        let paths = self.paths.clone();
+        let store = self.settings_store.clone();
+        let target_session_id = if self.state.new_session_draft.is_none() {
+            self.state.selected_session_id.clone()
+        } else {
+            None
+        };
+        let now_ms = now_epoch_ms();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let (meta, overrides) =
+                        load_snapshot_and_overrides(&paths, store.as_deref(), now_ms)?;
+                    let loaded_messages = target_session_id.as_deref().and_then(|sid| {
+                        meta.snapshot
+                            .sessions
+                            .iter()
+                            .find(|sess| sess.id == sid)
+                            .map(|sess| {
+                                (
+                                    sid.to_string(),
+                                    load_session_messages_with_store(
+                                        &paths,
+                                        sess,
+                                        store.as_deref(),
+                                    ),
+                                )
+                            })
+                    });
+                    Ok::<_, agent_desk_core::models::CoreError>((meta, overrides, loaded_messages))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.finish_background_reload(result, refresh_skills_and_diff, cx);
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn finish_background_reload(
+        &mut self,
+        result: Result<
+            (
+                WorkspaceSnapshotWithMeta,
+                Option<StateOverrides>,
+                Option<(
+                    String,
+                    Result<Vec<ChatMessage>, agent_desk_core::models::CoreError>,
+                )>,
+            ),
+            agent_desk_core::models::CoreError,
+        >,
+        refresh_skills_and_diff: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.reload_in_flight = false;
+        let prev_selected_id = self.state.selected_session_id.clone();
+        let prev_chat_rows = self.chat_rows.clone();
+        let prev_visible_msgs: Vec<ChatMessage> = self.state.visible_messages().0.to_vec();
         let prev_editing_label = self.state.label_form.editing_label_id.clone();
         let prev_editing_group = self.state.group_form.editing_group_id.clone();
-        reload_workspace_state_with_store(
-            &self.paths,
-            self.settings_store.as_deref(),
-            &mut self.state,
-            now_epoch_ms(),
-        );
-        self.expanded_perm_args
-            .retain(|id| self.state.pending_permissions.contains_key(id));
+
         if let Some(handle) = &self.server_handle {
+            merge_stopped_subagents_into_state(
+                &mut self.state,
+                Some(handle.active_stopped_subagents()),
+            );
             self.access_urls = handle.access_urls();
         }
         self.keep_awake_enabled = self.keep_awake.is_enabled();
+
+        match result {
+            Ok((meta, overrides, loaded_messages)) => {
+                let now_ms = now_epoch_ms();
+                self.state
+                    .replace_snapshot_with_meta(meta, overrides.as_ref(), now_ms);
+                if let Some((loaded_sid, msg_res)) = loaded_messages
+                    && self.state.selected_session_id.as_deref() == Some(loaded_sid.as_str())
+                {
+                    match msg_res {
+                        Ok(messages) => self.state.set_messages(loaded_sid, messages),
+                        Err(err) => {
+                            self.state.load_error = Some(format!("{MSG_LOAD_ERR_PREFIX} {err}"));
+                        }
+                    }
+                } else {
+                    self.ensure_active_session_messages();
+                }
+            }
+            Err(err) => {
+                self.state.load_error = Some(format!("Không thể tải workspace: {err}"));
+            }
+        }
+
+        self.expanded_perm_args
+            .retain(|id| self.state.pending_permissions.contains_key(id));
         self.rebuild_label_index();
         self.reconcile_label_input_after_reload(prev_editing_label, cx);
         self.reconcile_group_input_after_reload(prev_editing_group, cx);
         self.refresh_spotlight_if_open();
-        self.sync_inbox_list(true);
-        self.sync_chat_list_reset();
-        if self.state.chat_view_mode == ChatViewMode::Diff {
+        self.sync_inbox_list(refresh_skills_and_diff);
+
+        let next_chat_rows = self.state.build_chat_rows();
+        let next_visible_msgs = self.state.visible_messages().0;
+        let chat_changed = refresh_skills_and_diff
+            || should_reset_chat_after_reload(
+                prev_selected_id.as_deref(),
+                self.state.selected_session_id.as_deref(),
+                &prev_chat_rows,
+                &next_chat_rows,
+            )
+            || prev_visible_msgs.as_slice() != next_visible_msgs;
+        if chat_changed {
+            self.chat_rows = next_chat_rows;
+            self.chat_list.reset(self.chat_rows.len());
+        }
+
+        if self.state.chat_view_mode == ChatViewMode::Diff && refresh_skills_and_diff {
             self.sync_diff_list(true);
             if self.state.new_session_draft.is_none()
                 && let Some(active_id) = self.state.selected_session_id.clone()
@@ -1464,11 +1795,51 @@ impl AgentDeskView {
                 self.request_diff_summary_load(active_id, true, cx);
             }
         }
+        if let ChatViewMode::Subagent {
+            parent_session_id,
+            subagent_id,
+        } = self.state.chat_view_mode.clone()
+            && !self.subagent_load_in_flight
+        {
+            self.request_subagent_messages_load(parent_session_id, subagent_id, false, cx);
+        }
+
         self.sync_composer_state(cx);
         self.sync_wizard_input_to_active_step(cx);
         self.sync_queued_sessions_to_server();
-        self.request_skills_discovery(cx);
+        if refresh_skills_and_diff {
+            self.request_skills_discovery(cx);
+        }
+        self.sync_subagent_polling(cx);
         cx.notify();
+
+        if self.reload_queued {
+            self.reload_queued = false;
+            self.trigger_background_reload(false, cx);
+        }
+    }
+
+    fn sync_subagent_polling(&mut self, cx: &mut Context<Self>) {
+        if !self.state.has_any_active_subagent_for_poll() {
+            self._subagent_poll_task = None;
+            return;
+        }
+        if self._subagent_poll_task.is_some() {
+            return;
+        }
+        self._subagent_poll_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SUBAGENT_POLL_INTERVAL).await;
+            let _ = this.update(cx, |view, cx| {
+                view._subagent_poll_task = None;
+                if !view.state.has_any_active_subagent_for_poll() {
+                    return;
+                }
+                if !view.reload_in_flight {
+                    view.trigger_background_reload(false, cx);
+                }
+                view.sync_subagent_polling(cx);
+            });
+        }));
     }
 
     fn handle_server_ui_event(&mut self, event: ServerUiEvent, cx: &mut Context<Self>) {
@@ -1489,8 +1860,9 @@ impl AgentDeskView {
                 let unknown = self.state.apply_hook_permission_requested(info);
                 self.sync_inbox_list(false);
                 self.sync_wizard_input_to_active_step(cx);
+                self.sync_subagent_polling(cx);
                 if unknown {
-                    self.reload(cx);
+                    self.trigger_background_reload(false, cx);
                 } else {
                     cx.notify();
                 }
@@ -1500,10 +1872,18 @@ impl AgentDeskView {
                 self.expanded_perm_args.remove(&perm_id);
                 self.sync_inbox_list(false);
                 self.sync_wizard_input_to_active_step(cx);
+                self.sync_subagent_polling(cx);
                 cx.notify();
             }
             ServerUiEvent::WorkspaceMetadataChanged => {
-                self.reload(cx);
+                self.trigger_background_reload(false, cx);
+                if let ChatViewMode::Subagent {
+                    parent_session_id,
+                    subagent_id,
+                } = self.state.chat_view_mode.clone()
+                {
+                    self.request_subagent_messages_load(parent_session_id, subagent_id, false, cx);
+                }
             }
         }
     }
@@ -1755,7 +2135,7 @@ impl AgentDeskView {
 
     fn apply_metadata_reload(
         &mut self,
-        snapshot: WorkspaceSnapshot,
+        meta: WorkspaceSnapshotWithMeta,
         overrides: Option<StateOverrides>,
         cx: &mut Context<Self>,
     ) {
@@ -1767,8 +2147,14 @@ impl AgentDeskView {
             .as_deref()
             .and_then(|sid| self.state.messages_by_session.get(sid).cloned());
 
+        if let Some(handle) = &self.server_handle {
+            merge_stopped_subagents_into_state(
+                &mut self.state,
+                Some(handle.active_stopped_subagents()),
+            );
+        }
         self.state
-            .replace_snapshot_with_overrides(snapshot, overrides.as_ref());
+            .replace_snapshot_with_meta(meta, overrides.as_ref(), now_epoch_ms());
         self.expanded_perm_args
             .retain(|id| self.state.pending_permissions.contains_key(id));
         if let (Some(prev_id), Some(prev_msgs)) = (prev_selected_id.as_deref(), prev_selected_msgs)
@@ -1812,6 +2198,7 @@ impl AgentDeskView {
         self.sync_composer_state(cx);
         self.sync_wizard_input_to_active_step(cx);
         self.sync_queued_sessions_to_server();
+        self.sync_subagent_polling(cx);
     }
 
     fn sync_and_load_active_diff_if_needed(
@@ -2828,20 +3215,32 @@ impl AgentDeskView {
                 let view = input.read(cx);
                 view.focus_handle().is_focused(window) && view.is_composing_ime()
             });
-            if !should_handle_root_escape(focused_composing) {
-                return;
-            }
-            if self.state.active_modal != ActiveModal::None {
-                self.close_active_modal(window, cx);
-                cx.stop_propagation();
-            } else if self.state.inline_rename.is_some() {
-                self.cancel_inline_rename(window, cx);
-                cx.stop_propagation();
-            } else if self.state.active_header_popover != ActiveHeaderPopover::None {
-                self.state.close_header_popover();
-                self.state.metadata_error = None;
-                cx.notify();
-                cx.stop_propagation();
+            match resolve_root_escape_action(
+                focused_composing,
+                &self.state.active_modal,
+                self.state.inline_rename.is_some(),
+                self.state.active_header_popover,
+                &self.state.chat_view_mode,
+            ) {
+                RootEscapeAction::Ignore | RootEscapeAction::None => {}
+                RootEscapeAction::CloseModal => {
+                    self.close_active_modal(window, cx);
+                    cx.stop_propagation();
+                }
+                RootEscapeAction::CancelInlineRename => {
+                    self.cancel_inline_rename(window, cx);
+                    cx.stop_propagation();
+                }
+                RootEscapeAction::CloseHeaderPopover => {
+                    self.state.close_header_popover();
+                    self.state.metadata_error = None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                RootEscapeAction::CloseSubagent => {
+                    self.handle_close_subagent(cx);
+                    cx.stop_propagation();
+                }
             }
         }
     }
@@ -3189,10 +3588,16 @@ impl AgentDeskView {
             let prev_editing_label = self.state.label_form.editing_label_id.clone();
             let prev_editing_group = self.state.group_form.editing_group_id.clone();
 
+            if let Some(handle) = &self.server_handle {
+                merge_stopped_subagents_into_state(
+                    &mut self.state,
+                    Some(handle.active_stopped_subagents()),
+                );
+            }
             match load_snapshot_and_overrides(&self.paths, self.settings_store.as_deref(), now_ms) {
-                Ok((snapshot, overrides)) => {
+                Ok((meta, overrides)) => {
                     self.state
-                        .replace_snapshot_with_overrides(snapshot, overrides.as_ref());
+                        .replace_snapshot_with_meta(meta, overrides.as_ref(), now_ms);
                     if let Some(err) = new_acp_load_error {
                         self.state.load_error = Some(err);
                     }
@@ -3363,6 +3768,7 @@ impl AgentDeskView {
         self.refresh_spotlight_if_open();
         self.sync_composer_state(cx);
         self.sync_wizard_input_to_active_step(cx);
+        self.sync_subagent_polling(cx);
         cx.notify();
     }
 
@@ -3956,10 +4362,315 @@ impl AgentDeskView {
         let Some(session_id) = self.state.selected_session_id.clone() else {
             return;
         };
+        if let Some(handle) = self.server_handle.clone() {
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { handle.stop_session(&session_id) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if let Err(err) = result {
+                        view.state.load_error = Some(err);
+                    } else if let Some(srv) = &view.server_handle {
+                        merge_stopped_subagents_into_state(
+                            &mut view.state,
+                            Some(srv.active_stopped_subagents()),
+                        );
+                        view.state
+                            .apply_subagent_overlays_to_snapshot(now_epoch_ms());
+                        view.sync_inbox_list(false);
+                    }
+                    view.sync_subagent_polling(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
         if let Err(err) = self.acp.cancel_session(&session_id) {
             self.state.load_error = Some(err.to_string());
             cx.notify();
         }
+    }
+
+    fn handle_open_subagent(
+        &mut self,
+        parent_session_id: String,
+        subagent_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_wizard_input_to_draft(cx);
+        let prev_session_id = self.state.selected_session_id.clone();
+        self.state
+            .open_subagent(parent_session_id.clone(), subagent_id.clone());
+        // Set loading AFTER open_subagent because open_subagent calls select_session -> close_subagent().
+        self.state.subagent_loading = Some(subagent_id.clone());
+        self.state.active_header_popover = ActiveHeaderPopover::None;
+        self.state.inline_rename = None;
+        self.subagent_error_is_stop_warning = false;
+        if prev_session_id.as_deref() != Some(parent_session_id.as_str()) {
+            self.ensure_active_session_messages();
+        }
+        self.sync_inbox_list(false);
+        self.sync_chat_list_reset();
+        self.sync_composer_state(cx);
+        self.sync_wizard_input_to_active_step(cx);
+        window.focus(&self.focus_handle);
+        self.request_subagent_messages_load(parent_session_id, subagent_id, true, cx);
+        self.sync_subagent_polling(cx);
+        cx.notify();
+    }
+
+    fn handle_close_subagent(&mut self, cx: &mut Context<Self>) {
+        self.subagent_load_generation = self.subagent_load_generation.saturating_add(1);
+        self.subagent_load_in_flight = false;
+        self.subagent_error_is_stop_warning = false;
+        self.state.close_subagent();
+        self.ensure_active_session_messages();
+        self.sync_chat_list_reset();
+        self.sync_composer_state(cx);
+        self.sync_wizard_input_to_active_step(cx);
+        self.sync_subagent_polling(cx);
+        cx.notify();
+    }
+
+    fn request_subagent_messages_load(
+        &mut self,
+        parent_session_id: String,
+        subagent_id: String,
+        show_loading: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let parent_session = self
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|sess| sess.id == parent_session_id)
+            .or_else(|| self.state.synthetic_sessions.get(&parent_session_id))
+            .cloned();
+        let Some(parent_session) = parent_session else {
+            self.state.subagent_loading = None;
+            self.state.subagent_error = Some("Không tìm thấy phiên cha.".to_string());
+            self.subagent_error_is_stop_warning = false;
+            cx.notify();
+            return;
+        };
+
+        self.subagent_load_generation = self.subagent_load_generation.saturating_add(1);
+        let generation = self.subagent_load_generation;
+        self.subagent_load_in_flight = true;
+        if show_loading || !self.state.subagent_messages.contains_key(&subagent_id) {
+            self.state.subagent_loading = Some(subagent_id.clone());
+        }
+        if show_loading {
+            self.state.subagent_error = None;
+            self.subagent_error_is_stop_warning = false;
+        }
+
+        let paths = self.paths.clone();
+        let sub_id_bg = subagent_id.clone();
+        let now_ms = now_epoch_ms();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    load_subagent_messages_for_parent(&paths, &parent_session, &sub_id_bg, now_ms)
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if view.subagent_load_generation != generation {
+                    return;
+                }
+                view.subagent_load_in_flight = false;
+                if !matches!(
+                    &view.state.chat_view_mode,
+                    ChatViewMode::Subagent {
+                        parent_session_id: pid,
+                        subagent_id: sid,
+                    } if *pid == parent_session_id && *sid == subagent_id
+                ) {
+                    return;
+                }
+
+                match result {
+                    Ok(Some((sub_info, messages))) => {
+                        let prev_chat_rows = view.chat_rows.clone();
+                        let prev_msgs = view.state.subagent_messages.get(&subagent_id).cloned();
+                        view.subagent_info_cache
+                            .insert(sub_info.id.clone(), sub_info);
+                        view.state
+                            .set_subagent_messages(subagent_id.clone(), messages);
+                        if !view.subagent_error_is_stop_warning {
+                            view.state.subagent_error = None;
+                        }
+                        let next_chat_rows = view.state.build_chat_rows();
+                        if show_loading
+                            || prev_chat_rows != next_chat_rows
+                            || prev_msgs.as_deref()
+                                != view
+                                    .state
+                                    .subagent_messages
+                                    .get(&subagent_id)
+                                    .map(Vec::as_slice)
+                        {
+                            view.chat_rows = next_chat_rows;
+                            view.chat_list.reset(view.chat_rows.len());
+                        }
+                    }
+                    Ok(None) => {
+                        if view.state.subagent_loading.as_deref() == Some(subagent_id.as_str()) {
+                            view.state.subagent_loading = None;
+                        }
+                        view.state.subagent_error = Some(
+                            "Không tìm thấy subagent này hoặc không thuộc phiên đã chọn."
+                                .to_string(),
+                        );
+                        view.subagent_error_is_stop_warning = false;
+                    }
+                    Err(err) => {
+                        if view.state.subagent_loading.as_deref() == Some(subagent_id.as_str()) {
+                            view.state.subagent_loading = None;
+                        }
+                        view.state.subagent_error =
+                            Some(format!("Không thể tải tiến độ subagent: {err}"));
+                        view.subagent_error_is_stop_warning = false;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_stop_subagent(
+        &mut self,
+        parent_session_id: String,
+        subagent_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.subagent_stopping_ids.contains(&subagent_id) {
+            return;
+        }
+        let now_ms = now_epoch_ms();
+        self.state.subagent_stopping_ids.insert(subagent_id.clone());
+        let removed_perms =
+            apply_optimistic_subagent_stop_to_state(&mut self.state, &subagent_id, now_ms);
+        for pid in removed_perms {
+            self.expanded_perm_args.remove(&pid);
+        }
+        if let Some(cached) = self.subagent_info_cache.get_mut(&subagent_id) {
+            cached.status = SessionStatus::Idle;
+            cached.has_pending_permission = false;
+            cached.activity.clear();
+            cached.summary = SUBAGENT_STOPPED_SUMMARY.to_string();
+        }
+        self.sync_inbox_list(false);
+        self.sync_wizard_input_to_active_step(cx);
+        self.sync_subagent_polling(cx);
+        cx.notify();
+
+        let parent_agent_type = self
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|sess| sess.id == parent_session_id)
+            .or_else(|| self.state.synthetic_sessions.get(&parent_session_id))
+            .map_or(AgentType::Antigravity, |sess| sess.agent_type.clone());
+        let server_handle = self.server_handle.clone();
+        let acp = Arc::clone(&self.acp);
+        let sub_id_bg = subagent_id.clone();
+        let parent_id_bg = parent_session_id.clone();
+
+        cx.spawn(async move |this, cx| {
+            let result: Result<StopSubagentOutcome, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(handle) = server_handle {
+                        handle.stop_subagent(&parent_id_bg, &sub_id_bg)
+                    } else {
+                        let _ = acp.cancel_session(&sub_id_bg);
+                        let (ls_cancelled, warning) = if parent_agent_type == AgentType::Antigravity
+                            && !sub_id_bg.starts_with("agy-")
+                        {
+                            match cancel_cascade_direct(&sub_id_bg) {
+                                Ok(_) => (true, None),
+                                Err(err) => (false, Some(err.to_string())),
+                            }
+                        } else {
+                            (false, None)
+                        };
+                        Ok(StopSubagentOutcome {
+                            ok: true,
+                            subagent_id: sub_id_bg,
+                            ls_cancelled,
+                            warning,
+                        })
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                let done_now = now_epoch_ms();
+                view.state.subagent_stopping_ids.remove(&subagent_id);
+                view.state
+                    .stopped_subagents
+                    .insert(subagent_id.clone(), done_now);
+                match result {
+                    Ok(outcome) => {
+                        if let Some(warning) = outcome
+                            .warning
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|w| !w.is_empty())
+                        {
+                            view.state.subagent_error =
+                                Some(format!("Đã dừng subagent (cảnh báo LS: {warning})"));
+                            view.subagent_error_is_stop_warning = true;
+                        }
+                    }
+                    Err(err) => {
+                        view.state.subagent_error = Some(err);
+                        view.subagent_error_is_stop_warning = true;
+                    }
+                }
+                view.state.apply_subagent_overlays_to_snapshot(done_now);
+                view.sync_inbox_list(false);
+                view.sync_subagent_polling(cx);
+                view.trigger_background_reload(false, cx);
+                if matches!(
+                    &view.state.chat_view_mode,
+                    ChatViewMode::Subagent {
+                        parent_session_id: pid,
+                        subagent_id: sid,
+                    } if *pid == parent_session_id && *sid == subagent_id
+                ) {
+                    view.request_subagent_messages_load(parent_session_id, subagent_id, false, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_idle_subagents_card(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if !self.expanded_idle_subagents_sessions.remove(session_id) {
+            self.expanded_idle_subagents_sessions
+                .insert(session_id.to_string());
+        }
+        cx.notify();
+    }
+
+    fn toggle_finished_subagents_fold(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        if !self.expanded_finished_subagents_sessions.remove(session_id) {
+            self.expanded_finished_subagents_sessions
+                .insert(session_id.to_string());
+        }
+        cx.notify();
     }
 
     fn active_wizard_step_index(&self, perm_id: &str) -> Option<usize> {
@@ -4176,6 +4887,7 @@ impl AgentDeskView {
                 self.expanded_perm_args.remove(perm_id);
                 self.sync_inbox_list(false);
                 self.sync_wizard_input_to_active_step(cx);
+                self.sync_subagent_polling(cx);
                 cx.notify();
             }
             Err(err) => {
@@ -4275,11 +4987,16 @@ impl AgentDeskView {
         self.flush_wizard_input_to_draft(cx);
         let prev_session_id = self.state.selected_session_id.clone();
         let was_draft = self.state.new_session_draft.is_some();
+        let was_subagent = matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. });
         update(&mut self.state);
+        if was_subagent && !matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. }) {
+            self.subagent_error_is_stop_warning = false;
+        }
         self.ensure_active_session_messages();
         self.sync_inbox_list(false);
         if self.state.selected_session_id != prev_session_id
             || was_draft != self.state.new_session_draft.is_some()
+            || was_subagent != matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. })
             || self.state.build_chat_rows().len() != self.chat_rows.len()
         {
             self.sync_chat_list_reset();
@@ -4296,6 +5013,7 @@ impl AgentDeskView {
         }
         self.sync_composer_state(cx);
         self.sync_wizard_input_to_active_step(cx);
+        self.sync_subagent_polling(cx);
         cx.notify();
     }
 
@@ -5241,7 +5959,10 @@ impl AgentDeskView {
         };
         let rel_time = format_relative_time(sess.updated_at_ms, now_ms);
         let effective_status = self.state.effective_session_status(sess);
-        let (status_text, status_color) = status_badge_meta(&effective_status);
+        let waiting_subagents = self.state.effective_waiting_subagents(sess);
+        let (status_text, status_color) =
+            inbox_status_badge_meta(&effective_status, waiting_subagents);
+        let active_subagents_summary = inbox_active_subagents_summary(&sess.subagents);
         let session_id = sess.id.clone();
 
         let mut top_row = div()
@@ -5485,6 +6206,35 @@ impl AgentDeskView {
             .child(top_row)
             .child(meta_row);
 
+        if let Some((sub_summary, has_waiting_perm)) = active_subagents_summary {
+            let dot_color = if has_waiting_perm { 0xf59e0b } else { 0x22c55e };
+            let text_color = if has_waiting_perm { 0xfcd34d } else { 0x67e8f9 };
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(rgb(dot_color)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(text_color))
+                            .child(sub_summary),
+                    ),
+            );
+        }
+
         if root_group.is_some() || !matched_labels.is_empty() {
             let mut chips = div().flex().flex_wrap().gap(px(4.0));
             if let Some(grp) = root_group {
@@ -5524,13 +6274,25 @@ impl AgentDeskView {
         } else if self.state.chat_view_mode == ChatViewMode::Diff {
             self.render_diff_body(cx)
         } else if self.chat_rows.is_empty() {
+            let empty_msg = match &self.state.chat_view_mode {
+                ChatViewMode::Subagent { subagent_id, .. } => {
+                    if self.state.subagent_loading.as_deref() == Some(subagent_id.as_str()) {
+                        "Đang tải tiến độ subagent..."
+                    } else if self.state.subagent_error.is_some() {
+                        "Không thể tải lịch sử subagent."
+                    } else {
+                        "Subagent này chưa ghi nhận tin nhắn nào."
+                    }
+                }
+                ChatViewMode::Chat | ChatViewMode::Diff => {
+                    chat_empty_state_text(self.state.load_error.as_deref())
+                }
+            };
             div()
                 .flex_1()
                 .min_h(px(0.0))
                 .p(px(16.0))
-                .child(empty_state_card(chat_empty_state_text(
-                    self.state.load_error.as_deref(),
-                )))
+                .child(empty_state_card(empty_msg))
                 .into_any_element()
         } else {
             let view_entity = cx.entity().clone();
@@ -5571,15 +6333,24 @@ impl AgentDeskView {
                             .into_any_element()
                     }
                     ChatRow::Message { message_index } => {
-                        let Some(session_id) = view.state.selected_session_id.as_deref() else {
-                            return div().into_any_element();
+                        let msg = match &view.state.chat_view_mode {
+                            ChatViewMode::Subagent { subagent_id, .. } => view
+                                .state
+                                .subagent_messages
+                                .get(subagent_id)
+                                .and_then(|msgs| msgs.get(*message_index)),
+                            ChatViewMode::Chat | ChatViewMode::Diff => view
+                                .state
+                                .selected_session_id
+                                .as_deref()
+                                .and_then(|session_id| {
+                                    view.state
+                                        .messages_by_session
+                                        .get(session_id)
+                                        .and_then(|msgs| msgs.get(*message_index))
+                                }),
                         };
-                        let Some(msg) = view
-                            .state
-                            .messages_by_session
-                            .get(session_id)
-                            .and_then(|msgs| msgs.get(*message_index))
-                        else {
+                        let Some(msg) = msg else {
                             return div().into_any_element();
                         };
                         div()
@@ -5617,7 +6388,7 @@ impl AgentDeskView {
             .flex_col()
             .child(self.render_chat_header(draft, active_session, cx));
 
-        if let Some(banner) = self.render_status_banners() {
+        if let Some(banner) = self.render_status_banners(cx) {
             col = col.child(banner);
         }
 
@@ -5682,6 +6453,14 @@ impl AgentDeskView {
             col = col.child(branch_banner);
         }
 
+        if draft.is_none()
+            && self.state.chat_view_mode == ChatViewMode::Chat
+            && let Some(sess) = active_session
+            && let Some(subagents_card) = self.render_subagents_card(sess, cx)
+        {
+            col = col.child(subagents_card);
+        }
+
         let mut body_container = div()
             .relative()
             .flex_1()
@@ -5690,6 +6469,7 @@ impl AgentDeskView {
             .flex_col()
             .child(body);
         if draft.is_none()
+            && !matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. })
             && let Some(sess) = active_session
             && let Some(popover) = self.render_header_popover(sess, cx)
         {
@@ -5702,19 +6482,487 @@ impl AgentDeskView {
             col = col.child(perms_panel);
         }
 
-        if let Some(queue_strip) = self.render_composer_queue_strip(cx) {
-            col = col.child(queue_strip);
+        if matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. }) {
+            col.child(self.render_subagent_readonly_footer(cx))
+        } else {
+            if let Some(queue_strip) = self.render_composer_queue_strip(cx) {
+                col = col.child(queue_strip);
+            }
+
+            if let Some(picker_popover) = self.render_composer_picker_popover(cx) {
+                col = col.child(picker_popover);
+            }
+
+            if let Some(notice) = self.render_external_running_notice(active_session) {
+                col = col.child(notice);
+            }
+
+            col.child(self.render_composer_bar(cx))
+        }
+    }
+
+    fn render_subagent_readonly_footer(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(16.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x0d0d10))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(rgb(0x06b6d4)),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(0xa1a1aa))
+                            .child("Đang xem tiến độ Subagent (chỉ đọc)"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("subagent-footer-back-btn")
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x18181b))
+                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xe4e4e7))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_close_subagent(cx);
+                    }))
+                    .child("Quay về phiên cha"),
+            )
+    }
+
+    fn render_subagents_card(
+        &self,
+        sess: &Session,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        if sess.subagents.is_empty() {
+            return None;
+        }
+        let active: Vec<&SubagentInfo> = sess
+            .subagents
+            .iter()
+            .filter(|sub| is_subagent_active(sub))
+            .collect();
+        let finished: Vec<&SubagentInfo> = sess
+            .subagents
+            .iter()
+            .filter(|sub| !is_subagent_active(sub))
+            .collect();
+
+        if active.is_empty() {
+            let expanded = self.expanded_idle_subagents_sessions.contains(&sess.id);
+            let toggle_sid = sess.id.clone();
+            let toggle_glyph = if expanded { "▾" } else { "▸" };
+            let mut card = div()
+                .id("subagents-card")
+                .w_full()
+                .flex_shrink_0()
+                .px(px(16.0))
+                .py(px(8.0))
+                .border_b_1()
+                .border_color(rgb(0x27272a))
+                .bg(rgb(0x0d0d10))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "subagents-idle-toggle-{}",
+                            sess.id
+                        )))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(rgb(0x27272a))
+                        .bg(rgb(0x141417))
+                        .hover(|style| style.bg(rgb(0x1c1c21)))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.toggle_idle_subagents_card(&toggle_sid, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xd4d4d8))
+                                .child(format!(
+                                    "Subagents · {} đã xong {toggle_glyph}",
+                                    finished.len()
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x71717a))
+                                .child(if expanded { "Thu gọn" } else { "Mở xem" }),
+                        ),
+                );
+            if expanded {
+                let mut rows = div()
+                    .id("subagents-idle-rows-scroll")
+                    .w_full()
+                    .max_h(px(200.0))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0));
+                for sub in finished {
+                    rows = rows.child(self.render_subagent_row(&sess.id, sub, cx));
+                }
+                card = card.child(rows);
+            }
+            return Some(card);
         }
 
-        if let Some(picker_popover) = self.render_composer_picker_popover(cx) {
-            col = col.child(picker_popover);
+        let has_waiting_perm = active.iter().any(|sub| {
+            sub.has_pending_permission || sub.status == SessionStatus::WaitingPermission
+        });
+        let dot_color = if has_waiting_perm { 0xf59e0b } else { 0x22c55e };
+        let heading = if self.state.effective_waiting_subagents(sess) {
+            "Đang chờ subagent"
+        } else {
+            "Subagents đang chạy"
+        };
+        let finished_expanded = self.expanded_finished_subagents_sessions.contains(&sess.id);
+
+        let mut active_rows = div()
+            .id("subagents-active-rows-scroll")
+            .w_full()
+            .max_h(px(200.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(4.0));
+        for sub in &active {
+            active_rows = active_rows.child(self.render_subagent_row(&sess.id, sub, cx));
         }
 
-        if let Some(notice) = self.render_external_running_notice(active_session) {
-            col = col.child(notice);
+        let mut card = div()
+            .id("subagents-card")
+            .w_full()
+            .flex_shrink_0()
+            .px(px(16.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x0d0d10))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(rgb(dot_color)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xf4f4f5))
+                                    .child(heading),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(1.0))
+                            .rounded(px(999.0))
+                            .border_1()
+                            .border_color(rgb_alpha(dot_color, 0x55))
+                            .bg(rgb_alpha(dot_color, 0x1c))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(dot_color))
+                            .child(format!("{} đang chạy", active.len())),
+                    ),
+            )
+            .child(active_rows);
+
+        if !finished.is_empty() {
+            let toggle_sid = sess.id.clone();
+            let toggle_glyph = if finished_expanded { "▾" } else { "▸" };
+            card = card.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "subagents-finished-toggle-{}",
+                        sess.id
+                    )))
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x141417))
+                    .hover(|style| style.bg(rgb(0x1c1c21)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.toggle_finished_subagents_fold(&toggle_sid, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xa1a1aa))
+                            .child(format!("Đã hoàn tất ({}) {toggle_glyph}", finished.len())),
+                    ),
+            );
+            if finished_expanded {
+                let mut fin_rows = div()
+                    .id("subagents-finished-rows-scroll")
+                    .w_full()
+                    .max_h(px(160.0))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0));
+                for sub in finished {
+                    fin_rows = fin_rows.child(self.render_subagent_row(&sess.id, sub, cx));
+                }
+                card = card.child(fin_rows);
+            }
         }
 
-        col.child(self.render_composer_bar(cx))
+        Some(card)
+    }
+
+    fn render_subagent_row(
+        &self,
+        parent_id: &str,
+        sub: &SubagentInfo,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let active = is_subagent_active(sub);
+        let is_stopping = self.state.subagent_stopping_ids.contains(&sub.id);
+        let (status_label, status_color) = subagent_status_badge_meta(sub);
+        let dot_color = status_color;
+        let detail_raw = if sub.status == SessionStatus::Running && !sub.activity.trim().is_empty()
+        {
+            sub.activity.trim()
+        } else if !sub.summary.trim().is_empty() {
+            sub.summary.trim()
+        } else {
+            sub.activity.trim()
+        };
+        let detail = truncate_chars(detail_raw, 72);
+        let display_name = subagent_display_name(&sub.id, Some(sub));
+
+        let open_pid = parent_id.to_string();
+        let open_sid = sub.id.clone();
+        let view_pid = parent_id.to_string();
+        let view_sid = sub.id.clone();
+
+        let mut left = div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(2.0));
+        let mut title_line = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xf4f4f5))
+                    .child(display_name),
+            );
+        if !sub.role.trim().is_empty() {
+            title_line = title_line.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x27272a))
+                    .text_size(px(10.0))
+                    .text_color(rgb(0xa1a1aa))
+                    .child(sub.role.trim().to_string()),
+            );
+        }
+        left = left.child(title_line);
+        if !detail.is_empty() {
+            left = left.child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .child(detail),
+            );
+        }
+
+        let mut right = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(rgb_alpha(status_color, 0x55))
+                    .bg(rgb_alpha(status_color, 0x20))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(status_color))
+                    .child(status_label),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("subagent-view-{}", sub.id)))
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x18181b))
+                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xe4e4e7))
+                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        cx.stop_propagation();
+                        this.handle_open_subagent(view_pid.clone(), view_sid.clone(), window, cx);
+                    }))
+                    .child("Xem"),
+            );
+
+        if active {
+            let stop_pid = parent_id.to_string();
+            let stop_sid = sub.id.clone();
+            let mut stop_btn = div()
+                .id(SharedString::from(format!("subagent-stop-{}", sub.id)))
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .border_1()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                    cx.stop_propagation();
+                });
+            if is_stopping {
+                stop_btn = stop_btn
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x27272a))
+                    .text_color(rgb(0x71717a))
+                    .on_click(|_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child("Đang dừng...");
+            } else {
+                stop_btn = stop_btn
+                    .border_color(rgb(0x991b1b))
+                    .bg(rgb(0x7f1d1d))
+                    .hover(|style| style.bg(rgb(0x991b1b)))
+                    .cursor_pointer()
+                    .text_color(rgb(0xfecaca))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.handle_stop_subagent(stop_pid.clone(), stop_sid.clone(), cx);
+                    }))
+                    .child("■ Dừng");
+            }
+            right = right.child(stop_btn);
+        }
+
+        div()
+            .id(SharedString::from(format!("subagent-row-{}", sub.id)))
+            .w_full()
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(if active {
+                rgb_alpha(status_color, 0x44)
+            } else {
+                rgb(0x27272a)
+            })
+            .bg(rgb(0x141417))
+            .hover(|style| style.bg(rgb(0x1e1e24)))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                this.handle_open_subagent(open_pid.clone(), open_sid.clone(), window, cx);
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(rgb(dot_color)),
+                    )
+                    .child(left),
+            )
+            .child(right)
     }
 
     fn render_draft_empty_state(&self, draft: &NewSessionDraft) -> Div {
@@ -5849,6 +7097,106 @@ impl AgentDeskView {
                         .text_color(rgb(0xa1a1aa))
                         .child(new_session_header_subtitle(draft)),
                 );
+        } else if let ChatViewMode::Subagent {
+            parent_session_id,
+            subagent_id,
+        } = &self.state.chat_view_mode
+        {
+            let parent_opt = self
+                .state
+                .active_subagent_info()
+                .map(|(p, _)| p)
+                .or(active_session);
+            let sub_info = self
+                .state
+                .active_subagent_info()
+                .and_then(|(_, s)| s)
+                .or_else(|| {
+                    self.subagent_info_cache
+                        .get(subagent_id)
+                        .filter(|cached| cached.parent_id == *parent_session_id)
+                });
+            let sub_name = subagent_display_name(subagent_id, sub_info);
+            let sub_role = sub_info
+                .map(|s| s.role.trim())
+                .filter(|r| !r.is_empty())
+                .map(str::to_string);
+            let parent_title = parent_opt
+                .map(|p| {
+                    let t = p.title.trim();
+                    if t.is_empty() {
+                        p.id.clone()
+                    } else {
+                        t.to_string()
+                    }
+                })
+                .unwrap_or_else(|| parent_session_id.clone());
+            let sub_activity = sub_info
+                .map(|s| s.activity.trim())
+                .filter(|a| !a.is_empty())
+                .map(str::to_string);
+            let subtitle = match sub_activity {
+                Some(act) => format!("Subagent của \"{parent_title}\" · {act}"),
+                None => format!("Subagent của \"{parent_title}\""),
+            };
+
+            let mut title_row = div()
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("subagent-back-btn")
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(rgb(0x3f3f46))
+                        .bg(rgb(0x18181b))
+                        .hover(|style| style.bg(rgb(0x27272a)))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xe4e4e7))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.handle_close_subagent(cx);
+                        }))
+                        .child("← Phiên cha"),
+                )
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(sub_name),
+                );
+            if let Some(role) = sub_role {
+                title_row = title_row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .border_1()
+                        .border_color(rgb_alpha(0x06b6d4, 0x55))
+                        .bg(rgb_alpha(0x06b6d4, 0x1a))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0x67e8f9))
+                        .child(role),
+                );
+            }
+            header_left = header_left.child(title_row).child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .child(subtitle),
+            );
         } else if let Some(sess) = active_session {
             let title = if sess.title.trim().is_empty() {
                 sess.id.clone()
@@ -5990,6 +7338,112 @@ impl AgentDeskView {
                 }));
             }
             header_right = header_right.child(cancel_btn);
+        } else if let ChatViewMode::Subagent {
+            parent_session_id,
+            subagent_id,
+        } = &self.state.chat_view_mode
+        {
+            let sub_info = self
+                .state
+                .active_subagent_info()
+                .and_then(|(_, s)| s)
+                .or_else(|| {
+                    self.subagent_info_cache
+                        .get(subagent_id)
+                        .filter(|cached| cached.parent_id == *parent_session_id)
+                });
+            let has_live_perm = self
+                .state
+                .pending_permissions
+                .values()
+                .any(|perm| perm.session_id == *subagent_id);
+            let (status_text, status_color) = if has_live_perm {
+                ("Cần duyệt", 0xf59e0b)
+            } else if let Some(sub) = sub_info {
+                subagent_status_badge_meta(sub)
+            } else {
+                ("Rảnh", 0x71717a)
+            };
+            let can_stop = has_live_perm || sub_info.is_some_and(is_subagent_active);
+            let is_stopping = self.state.subagent_stopping_ids.contains(subagent_id);
+            let thinking_label = if self.state.show_all_thinking {
+                "Thinking: Hiện"
+            } else {
+                "Thinking: Ẩn"
+            };
+            let refresh_pid = parent_session_id.clone();
+            let refresh_sid = subagent_id.clone();
+            let stop_pid = parent_session_id.clone();
+            let stop_sid = subagent_id.clone();
+
+            header_right = header_right
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(999.0))
+                        .border_1()
+                        .border_color(rgb_alpha(status_color, 0x55))
+                        .bg(rgb_alpha(status_color, 0x26))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(status_color))
+                        .child(status_text),
+                )
+                .child(
+                    header_button(
+                        "toggle-all-thinking-btn",
+                        thinking_label,
+                        self.state.show_all_thinking,
+                    )
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_toggle_all_thinking(cx);
+                    })),
+                )
+                .child(
+                    header_button("subagent-refresh-btn", "Làm mới", false).on_click(cx.listener(
+                        move |this, _event, _window, cx| {
+                            this.request_subagent_messages_load(
+                                refresh_pid.clone(),
+                                refresh_sid.clone(),
+                                true,
+                                cx,
+                            );
+                            this.trigger_background_reload(false, cx);
+                        },
+                    )),
+                );
+
+            if can_stop {
+                let mut stop_btn = div()
+                    .id("subagent-stop-header-btn")
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex_shrink_0();
+                if is_stopping {
+                    stop_btn = stop_btn
+                        .border_color(rgb(0x3f3f46))
+                        .bg(rgb(0x27272a))
+                        .text_color(rgb(0x71717a))
+                        .child("Đang dừng...");
+                } else {
+                    stop_btn = stop_btn
+                        .border_color(rgb(0x991b1b))
+                        .bg(rgb(0xdc2626))
+                        .hover(|style| style.bg(rgb(0xb91c1c)))
+                        .cursor_pointer()
+                        .text_color(rgb(0xffffff))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.handle_stop_subagent(stop_pid.clone(), stop_sid.clone(), cx);
+                        }))
+                        .child("■ Dừng Subagent");
+                }
+                header_right = header_right.child(stop_btn);
+            }
         } else {
             if let Some(sess) = active_session {
                 let effective_status = self.state.effective_session_status(sess);
@@ -6231,6 +7685,7 @@ impl AgentDeskView {
             .child(top_bar);
 
         if draft.is_none()
+            && !matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. })
             && let Some(sess) = active_session
         {
             let is_pinned = sess.pinned_at_ms.is_some();
@@ -7944,12 +9399,13 @@ impl AgentDeskView {
             .child("Nội dung diff đã được rút gọn do kích thước tệp lớn.")
     }
 
-    fn render_status_banners(&self) -> Option<Div> {
+    fn render_status_banners(&self, cx: &mut Context<Self>) -> Option<Div> {
         let error = self.state.load_error.as_deref();
         let session_error = self
             .state
             .active_session_error()
             .filter(|sess_err| Some(*sess_err) != error);
+        let subagent_error = self.state.subagent_error.as_deref();
         let metadata_error = (self.state.active_modal == ActiveModal::None
             && !matches!(
                 self.state.active_header_popover,
@@ -7960,6 +9416,7 @@ impl AgentDeskView {
         let warnings_summary = format_warnings_summary(&self.state.snapshot.warnings);
         if error.is_none()
             && session_error.is_none()
+            && subagent_error.is_none()
             && metadata_error.is_none()
             && warnings_summary.is_none()
         {
@@ -8015,6 +9472,61 @@ impl AgentDeskView {
                     .text_xs()
                     .text_color(rgb(0xfca5a5))
                     .child(err.to_string()),
+            );
+        }
+        if let Some(err) = subagent_error {
+            let is_warning = self.subagent_error_is_stop_warning;
+            strip = strip.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(if is_warning {
+                        rgb(0x78350f)
+                    } else {
+                        rgb(0x7f1d1d)
+                    })
+                    .bg(if is_warning {
+                        rgb(0x271c0c)
+                    } else {
+                        rgb(0x2a1215)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_xs()
+                            .text_color(if is_warning {
+                                rgb(0xfcd34d)
+                            } else {
+                                rgb(0xfca5a5)
+                            })
+                            .child(err.to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("subagent-error-dismiss-btn")
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .hover(|style| style.bg(rgb_alpha(0xffffff, 0x14)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(0xd4d4d8))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.state.subagent_error = None;
+                                this.subagent_error_is_stop_warning = false;
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    ),
             );
         }
         if let Some(summary) = warnings_summary {
@@ -8250,40 +9762,58 @@ impl AgentDeskView {
             perm.tool_name.clone()
         };
 
+        let mut header_left = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0xf59e0b, 0x66))
+                    .bg(rgb_alpha(0xf59e0b, 0x26))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xf59e0b))
+                    .child("Cần duyệt"),
+            );
+        if let Some(sub_badge) = permission_subagent_badge_label(perm) {
+            header_left = header_left.child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(220.0))
+                    .truncate()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x06b6d4, 0x66))
+                    .bg(rgb_alpha(0x06b6d4, 0x20))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0x67e8f9))
+                    .child(sub_badge),
+            );
+        }
+        header_left = header_left.child(
+            div()
+                .truncate()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xfef3c7))
+                .child(tool_name),
+        );
+
         let header = div()
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .min_w(px(0.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(999.0))
-                            .border_1()
-                            .border_color(rgb_alpha(0xf59e0b, 0x66))
-                            .bg(rgb_alpha(0xf59e0b, 0x26))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf59e0b))
-                            .child("Cần duyệt"),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xfef3c7))
-                            .child(tool_name),
-                    ),
-            )
+            .child(header_left)
             .when(!rel_time.is_empty(), |el| {
                 el.child(
                     div()
@@ -8366,7 +9896,7 @@ impl AgentDeskView {
 
         let allow_id = perm_id.clone();
         let deny_id = perm_id.clone();
-        let actions = div()
+        let mut actions = div()
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -8404,6 +9934,30 @@ impl AgentDeskView {
                     }))
                     .child("Từ chối"),
             );
+
+        if let Some((parent_id, sub_id)) =
+            permission_view_subagent_target(perm, &self.state.chat_view_mode)
+        {
+            actions = actions.child(
+                div()
+                    .id(SharedString::from(format!("perm-view-subagent-{perm_id}")))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x06b6d4, 0x66))
+                    .bg(rgb_alpha(0x06b6d4, 0x1e))
+                    .hover(|style| style.bg(rgb_alpha(0x06b6d4, 0x33)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0x67e8f9))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.handle_open_subagent(parent_id.clone(), sub_id.clone(), window, cx);
+                    }))
+                    .child("Xem subagent"),
+            );
+        }
 
         card.child(actions)
     }
@@ -8465,6 +10019,25 @@ impl AgentDeskView {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(0x93c5fd))
                     .child("Chọn nhiều"),
+            );
+        }
+
+        if let Some(sub_badge) = permission_subagent_badge_label(perm) {
+            left_header = left_header.child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(220.0))
+                    .truncate()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x06b6d4, 0x66))
+                    .bg(rgb_alpha(0x06b6d4, 0x20))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0x67e8f9))
+                    .child(sub_badge),
             );
         }
 
@@ -8726,6 +10299,31 @@ impl AgentDeskView {
             .child("Bỏ qua");
 
         actions = actions.child(primary_btn).child(skip_btn);
+        if let Some((parent_id, sub_id)) =
+            permission_view_subagent_target(perm, &self.state.chat_view_mode)
+        {
+            actions = actions.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "wizard-view-subagent-{perm_id}"
+                    )))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x06b6d4, 0x66))
+                    .bg(rgb_alpha(0x06b6d4, 0x1e))
+                    .hover(|style| style.bg(rgb_alpha(0x06b6d4, 0x33)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0x67e8f9))
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.handle_open_subagent(parent_id.clone(), sub_id.clone(), window, cx);
+                    }))
+                    .child("Xem subagent"),
+            );
+        }
         card.child(actions)
     }
 
@@ -9817,9 +11415,13 @@ impl AgentDeskView {
         let role_key = msg.role.trim().to_ascii_lowercase();
         let is_user = role_key == "user";
         let is_system = role_key == "system";
+        let is_subagent_mode = matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. });
+        let is_subagent_task_card = is_subagent_mode && is_system;
 
         let (bubble_bg, bubble_border, role_color) = if is_user {
             (rgb(0x172554), rgb(0x1e40af), rgb(0x93c5fd))
+        } else if is_subagent_task_card {
+            (rgb(0x101820), rgb_alpha(0x06b6d4, 0x55), rgb(0x67e8f9))
         } else if is_system {
             (rgb(0x111113), rgb(0x27272a), rgb(0x71717a))
         } else {
@@ -9827,13 +11429,32 @@ impl AgentDeskView {
         };
 
         let rel_time = format_relative_time(msg.created_at_ms, now_ms);
+        let role_label = if is_subagent_task_card {
+            "Nhiệm vụ giao cho Subagent".to_string()
+        } else {
+            role_display_name(&msg.role).to_string()
+        };
         let mut meta_left = div().flex().items_center().gap(px(8.0)).child(
             div()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(role_color)
-                .child(role_display_name(&msg.role).to_string()),
+                .child(role_label),
         );
+        if is_subagent_task_card {
+            meta_left = meta_left.child(
+                div()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x06b6d4, 0x44))
+                    .bg(rgb_alpha(0x06b6d4, 0x18))
+                    .text_size(px(10.0))
+                    .text_color(rgb(0xa5f3fc))
+                    .child("Nhiệm vụ hệ thống"),
+            );
+        }
         if !msg.model.trim().is_empty() {
             meta_left = meta_left.child(
                 div()
@@ -9860,10 +11481,11 @@ impl AgentDeskView {
             .selected_session_id
             .clone()
             .unwrap_or_else(|| msg.session_id.clone());
-        let can_branch_workspace = self.state.active_session().is_some_and(|sess| {
-            let ws = sess.workspace_path.trim();
-            !ws.is_empty() && !ws.contains('\0') && Path::new(ws).is_dir()
-        });
+        let can_branch_workspace = !is_subagent_mode
+            && self.state.active_session().is_some_and(|sess| {
+                let ws = sess.workspace_path.trim();
+                !ws.is_empty() && !ws.contains('\0') && Path::new(ws).is_dir()
+            });
         let snapshot_count = if can_branch_workspace {
             self.state
                 .messages_by_session
@@ -9974,7 +11596,7 @@ impl AgentDeskView {
                     .w_full()
                     .min_w(px(0.0))
                     .text_sm()
-                    .text_color(if is_system {
+                    .text_color(if is_system && !is_subagent_task_card {
                         rgb(0xa1a1aa)
                     } else {
                         rgb(0xf4f4f5)
@@ -13556,5 +15178,396 @@ mod tests {
         let chat_rows = state.build_chat_rows();
         assert_eq!(chat_rows.len(), 3);
         assert!(matches!(chat_rows.last(), Some(ChatRow::StreamingTurn)));
+    }
+
+    #[test]
+    fn root_escape_exits_subagent_mode_only_without_modals_popovers_or_ime() {
+        let sub_mode = ChatViewMode::Subagent {
+            parent_session_id: "p1".into(),
+            subagent_id: "sub-1".into(),
+        };
+
+        assert_eq!(
+            resolve_root_escape_action(
+                true,
+                &ActiveModal::Spotlight,
+                true,
+                ActiveHeaderPopover::Labels,
+                &sub_mode,
+            ),
+            RootEscapeAction::Ignore
+        );
+        assert_eq!(
+            resolve_root_escape_action(
+                false,
+                &ActiveModal::Spotlight,
+                true,
+                ActiveHeaderPopover::Labels,
+                &sub_mode,
+            ),
+            RootEscapeAction::CloseModal
+        );
+        assert_eq!(
+            resolve_root_escape_action(
+                false,
+                &ActiveModal::None,
+                true,
+                ActiveHeaderPopover::Labels,
+                &sub_mode,
+            ),
+            RootEscapeAction::CancelInlineRename
+        );
+        assert_eq!(
+            resolve_root_escape_action(
+                false,
+                &ActiveModal::None,
+                false,
+                ActiveHeaderPopover::Group,
+                &sub_mode,
+            ),
+            RootEscapeAction::CloseHeaderPopover
+        );
+        assert_eq!(
+            resolve_root_escape_action(
+                false,
+                &ActiveModal::None,
+                false,
+                ActiveHeaderPopover::None,
+                &sub_mode,
+            ),
+            RootEscapeAction::CloseSubagent
+        );
+        assert_eq!(
+            resolve_root_escape_action(
+                false,
+                &ActiveModal::None,
+                false,
+                ActiveHeaderPopover::None,
+                &ChatViewMode::Chat,
+            ),
+            RootEscapeAction::None
+        );
+    }
+
+    #[test]
+    fn is_session_active_for_metadata_and_reload_stopped_sync_guard_active_subagents() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "agent-desk-view-subagent-reload-guard-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let paths = WorkspacePaths::from_home(&dir.0);
+        std::fs::create_dir_all(paths.antigravity_summaries_db.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(paths.hub_db.parent().unwrap()).unwrap();
+
+        let now_ms: i64 = 1_796_820_000_000;
+        let sql = format!(
+            "CREATE TABLE conversation_summaries (\
+                conversation_id TEXT PRIMARY KEY,\
+                title TEXT,\
+                workspace_uris TEXT,\
+                status TEXT,\
+                project_id TEXT,\
+                parent_conversation_id TEXT,\
+                nesting_depth INTEGER,\
+                not_fully_idle INTEGER,\
+                killed INTEGER,\
+                last_modified_time INTEGER\
+            );\n\
+            INSERT INTO conversation_summaries VALUES ('root-run', 'Phiên đang chạy subagent', '[\"file:///tmp/ws\"]', 'CASCADE_RUN_STATUS_IDLE', 'p1', '', 0, 1, 0, {});\n\
+            INSERT INTO conversation_summaries VALUES ('sub-run', 'Worker 1', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', 'root-run', 1, 0, 0, {});\n\
+            INSERT INTO conversation_summaries VALUES ('root-perm', 'Phiên chờ duyệt subagent', '[\"file:///tmp/ws\"]', 'CASCADE_RUN_STATUS_IDLE', 'p1', '', 0, 0, 0, {});\n\
+            INSERT INTO conversation_summaries VALUES ('sub-idle', 'Worker 2', '[]', 'CASCADE_RUN_STATUS_IDLE', 'p1', 'root-perm', 1, 0, 0, {});\n",
+            now_ms - 1_000,
+            now_ms - 500,
+            now_ms - 2_000,
+            now_ms - 1_500,
+        );
+        let mut child = Command::new("sqlite3")
+            .arg(&paths.antigravity_summaries_db)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("sqlite3 should spawn");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(sql.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "sqlite3 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        reload_workspace_state_with_stopped(&paths, None, &mut state, None, now_ms);
+
+        assert!(is_session_active_for_metadata(&state, "root-run"));
+        assert!(!is_session_active_for_metadata(&state, "root-perm"));
+
+        // Subagent pending permission blocks mutation on parent root-perm.
+        state.apply_hook_permission_requested(PendingPermissionInfo {
+            id: "hook-perm-sub-2".into(),
+            session_id: "sub-idle".into(),
+            parent_session_id: Some("root-perm".into()),
+            subagent_name: Some("Worker 2".into()),
+            tool_name: "run_command".into(),
+            summary: "cargo test".into(),
+            args_json: "{}".into(),
+            questions: Vec::new(),
+            created_at_ms: now_ms,
+        });
+        assert!(is_session_active_for_metadata(&state, "root-perm"));
+
+        // Syncing active_stopped_subagents on reload stops sub-run and drops active guard on root-run.
+        state.apply_hook_permission_resolved("hook-perm-sub-2");
+        let stopped = HashMap::from([("sub-run".to_string(), now_ms + 500)]);
+        reload_workspace_state_with_stopped(
+            &paths,
+            None,
+            &mut state,
+            Some(stopped),
+            now_ms + 1_000,
+        );
+
+        assert!(!is_session_active_for_metadata(&state, "root-run"));
+        assert!(!is_session_active_for_metadata(&state, "root-perm"));
+        let root_run = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "root-run")
+            .expect("root-run present");
+        assert!(!root_run.waiting_subagents);
+        assert_eq!(root_run.status, SessionStatus::Idle);
+        assert_eq!(root_run.subagents[0].status, SessionStatus::Idle);
+        assert_eq!(root_run.subagents[0].summary, "Đã dừng bởi người dùng");
+    }
+
+    #[test]
+    fn inbox_subagent_badge_and_active_summary_format_correctly() {
+        use agent_desk_core::models::SubagentInfo;
+
+        let (waiting_label, waiting_color) = inbox_status_badge_meta(&SessionStatus::Running, true);
+        let (running_label, running_color) =
+            inbox_status_badge_meta(&SessionStatus::Running, false);
+        assert_eq!(waiting_label, "Chờ subagent");
+        assert_eq!(running_label, "Đang chạy");
+        assert_ne!(waiting_color, running_color);
+        assert_eq!(
+            inbox_status_badge_meta(&SessionStatus::WaitingPermission, true).0,
+            "Cần duyệt"
+        );
+
+        assert_eq!(inbox_active_subagents_summary(&[]), None);
+
+        let idle_only = vec![SubagentInfo {
+            id: "s0".into(),
+            name: "Hoàn tất".into(),
+            status: SessionStatus::Idle,
+            ..Default::default()
+        }];
+        assert_eq!(inbox_active_subagents_summary(&idle_only), None);
+
+        let running_two = vec![
+            SubagentInfo {
+                id: "s1".into(),
+                name: "Kiểm thử".into(),
+                status: SessionStatus::Running,
+                ..Default::default()
+            },
+            SubagentInfo {
+                id: "s2".into(),
+                name: "Đọc mã".into(),
+                status: SessionStatus::Running,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            inbox_active_subagents_summary(&running_two),
+            Some(("Subagent: Kiểm thử, Đọc mã".to_string(), false))
+        );
+
+        let three_with_perm = vec![
+            SubagentInfo {
+                id: "s1".into(),
+                name: "Cấp quyền".into(),
+                status: SessionStatus::WaitingPermission,
+                has_pending_permission: true,
+                ..Default::default()
+            },
+            SubagentInfo {
+                id: "s2".into(),
+                name: "Phân tích".into(),
+                status: SessionStatus::Running,
+                ..Default::default()
+            },
+            SubagentInfo {
+                id: "s3".into(),
+                name: "Tổng hợp".into(),
+                status: SessionStatus::Running,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            inbox_active_subagents_summary(&three_with_perm),
+            Some(("Subagent: Cấp quyền, Phân tích (+1)".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn permission_subagent_attribution_and_view_target_respect_current_mode() {
+        let parent_perm = PendingPermissionInfo {
+            id: "p1".into(),
+            session_id: "root-1".into(),
+            parent_session_id: None,
+            subagent_name: None,
+            tool_name: "run_command".into(),
+            summary: String::new(),
+            args_json: String::new(),
+            questions: Vec::new(),
+            created_at_ms: 100,
+        };
+        assert_eq!(permission_subagent_badge_label(&parent_perm), None);
+        assert_eq!(
+            permission_view_subagent_target(&parent_perm, &ChatViewMode::Chat),
+            None
+        );
+
+        let sub_perm = PendingPermissionInfo {
+            id: "p2".into(),
+            session_id: "sub-abc12345".into(),
+            parent_session_id: Some("root-1".into()),
+            subagent_name: Some("Codebase Researcher".into()),
+            tool_name: "run_command".into(),
+            summary: String::new(),
+            args_json: String::new(),
+            questions: Vec::new(),
+            created_at_ms: 200,
+        };
+        assert_eq!(
+            permission_subagent_badge_label(&sub_perm),
+            Some("Subagent: Codebase Researcher".to_string())
+        );
+        assert_eq!(
+            permission_view_subagent_target(&sub_perm, &ChatViewMode::Chat),
+            Some(("root-1".to_string(), "sub-abc12345".to_string()))
+        );
+        assert_eq!(
+            permission_view_subagent_target(
+                &sub_perm,
+                &ChatViewMode::Subagent {
+                    parent_session_id: "root-1".into(),
+                    subagent_id: "sub-other".into(),
+                }
+            ),
+            Some(("root-1".to_string(), "sub-abc12345".to_string()))
+        );
+        assert_eq!(
+            permission_view_subagent_target(
+                &sub_perm,
+                &ChatViewMode::Subagent {
+                    parent_session_id: "root-1".into(),
+                    subagent_id: "sub-abc12345".into(),
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn optimistic_subagent_stop_clears_permissions_and_downgrades_parent_immediately() {
+        use agent_desk_core::models::SubagentInfo;
+        use agent_desk_core::workspace::WorkspaceSnapshotWithMeta;
+
+        let parent = Session {
+            id: "parent-1".into(),
+            agent_type: AgentType::Antigravity,
+            title: "Parent".into(),
+            status: SessionStatus::Idle,
+            subagents: vec![SubagentInfo {
+                id: "sub-1".into(),
+                parent_id: "parent-1".into(),
+                name: "Tiếng Việt 🚀".into(),
+                status: SessionStatus::Running,
+                summary: "Working".into(),
+                updated_at_ms: 1_000,
+                ..Default::default()
+            }],
+            waiting_subagents: true,
+            ..Default::default()
+        };
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.replace_snapshot_with_meta(
+            WorkspaceSnapshotWithMeta {
+                snapshot: WorkspaceSnapshot {
+                    sessions: vec![parent],
+                    ..Default::default()
+                },
+                base_statuses: HashMap::from([("parent-1".to_string(), SessionStatus::Idle)]),
+                waiting_subagents_hints: HashSet::from(["parent-1".to_string()]),
+            },
+            None,
+            2_000,
+        );
+        state.apply_hook_permission_requested(PendingPermissionInfo {
+            id: "hook-perm-sub-1".into(),
+            session_id: "sub-1".into(),
+            parent_session_id: Some("parent-1".into()),
+            subagent_name: Some("Tiếng Việt 🚀".into()),
+            tool_name: "run_command".into(),
+            summary: "ls".into(),
+            args_json: "{}".into(),
+            questions: Vec::new(),
+            created_at_ms: 2_100,
+        });
+
+        let parent_before = state.snapshot.sessions.first().unwrap();
+        assert_eq!(
+            state.effective_session_status(parent_before),
+            SessionStatus::WaitingPermission
+        );
+        assert!(state.effective_waiting_subagents(parent_before));
+        assert!(is_session_active_for_metadata(&state, "parent-1"));
+
+        let removed = apply_optimistic_subagent_stop_to_state(&mut state, "sub-1", 2_500);
+        assert_eq!(removed, vec!["hook-perm-sub-1".to_string()]);
+        assert!(state.pending_permissions.is_empty());
+
+        let parent_after = state.snapshot.sessions.first().unwrap();
+        assert_eq!(
+            state.effective_session_status(parent_after),
+            SessionStatus::Idle
+        );
+        assert!(!state.effective_waiting_subagents(parent_after));
+        assert!(!is_session_active_for_metadata(&state, "parent-1"));
+        assert_eq!(parent_after.subagents[0].status, SessionStatus::Idle);
+        assert_eq!(parent_after.subagents[0].summary, SUBAGENT_STOPPED_SUMMARY);
+
+        // UTF-8 char-safe fallback display name on multibyte subagent IDs
+        let fallback_name = subagent_display_name("đọc-mã-nguồn-123", None);
+        assert_eq!(fallback_name, "Subagent #đọc-mã-n");
+        assert_eq!(
+            subagent_status_badge_meta(&SubagentInfo {
+                status: SessionStatus::Idle,
+                ..Default::default()
+            })
+            .0,
+            "Rảnh"
+        );
     }
 }
