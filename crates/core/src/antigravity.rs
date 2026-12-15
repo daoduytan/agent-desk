@@ -700,32 +700,39 @@ fn parse_transcript_internal(
     let mut last_was_user_prompt = false;
 
     for pl in parsed_lines {
-        let is_user = pl.source.contains("USER") || pl.step_type == "USER_INPUT";
-        if is_user {
-            let stripped = strip_handoff_context(&pl.content);
-            if extract_user_request(&pl.content).is_some() || !stripped.contains("<SYSTEM_MESSAGE>")
-            {
-                turn_focus.clear();
-                turn_step.clear();
-                last_tool_activity.clear();
-                last_was_user_prompt = true;
-            }
-        } else if pl.source != "SYSTEM" {
-            last_was_user_prompt = false;
-            last_non_generic_thinking = pl.thinking.trim().to_string();
-            for (tool_name, args_opt, _) in extract_all_tool_calls(pl.tool_calls.as_ref()) {
-                let lower = tool_name.trim().to_ascii_lowercase();
-                if lower == "update_focus" {
-                    let focus = format_tool_activity(&tool_name, args_opt.as_ref());
-                    if !focus.is_empty() {
-                        turn_focus = focus;
-                    }
-                } else if lower == "update_steps" {
-                    turn_step = format_tool_activity(&tool_name, args_opt.as_ref());
-                } else {
-                    let act = format_tool_activity(&tool_name, args_opt.as_ref());
-                    if !act.is_empty() {
-                        last_tool_activity = act;
+        if is_subagent {
+            let is_user = pl.source.contains("USER") || pl.step_type == "USER_INPUT";
+            if is_user {
+                let stripped = strip_handoff_context(&pl.content);
+                if extract_user_request(&pl.content).is_some()
+                    || !stripped.contains("<SYSTEM_MESSAGE>")
+                {
+                    turn_focus.clear();
+                    turn_step.clear();
+                    last_tool_activity.clear();
+                    last_was_user_prompt = true;
+                }
+            } else if pl.source != "SYSTEM" {
+                last_was_user_prompt = false;
+                last_non_generic_thinking.clear();
+                let thinking_trimmed = pl.thinking.trim();
+                if !thinking_trimmed.is_empty() {
+                    last_non_generic_thinking = thinking_trimmed.to_string();
+                }
+                for (tool_name, args_opt, _) in extract_all_tool_calls(pl.tool_calls.as_ref()) {
+                    let lower = tool_name.trim().to_ascii_lowercase();
+                    if lower == "update_focus" {
+                        let focus = format_tool_activity(&tool_name, args_opt.as_ref());
+                        if !focus.is_empty() {
+                            turn_focus = focus;
+                        }
+                    } else if lower == "update_steps" {
+                        turn_step = format_tool_activity(&tool_name, args_opt.as_ref());
+                    } else {
+                        let act = format_tool_activity(&tool_name, args_opt.as_ref());
+                        if !act.is_empty() {
+                            last_tool_activity = act;
+                        }
                     }
                 }
             }
@@ -739,6 +746,13 @@ fn parse_transcript_internal(
     }
 
     let messages: Vec<ChatMessage> = by_step.into_values().collect();
+    if !is_subagent {
+        return Ok(SubagentTranscriptDetails {
+            messages,
+            summary: String::new(),
+            activity: String::new(),
+        });
+    }
     let mut summary = String::new();
     for msg in messages.iter().rev() {
         let trimmed = msg.content.trim();
