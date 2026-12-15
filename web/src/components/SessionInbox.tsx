@@ -1,12 +1,20 @@
-import { useMemo, useState } from "react";
-import type {
-  AgentType,
-  PendingPermissionInfo,
-  Project,
-  ServerStreamingTurn,
-  Session,
-  SessionStatus,
-  WsConnectionStatus,
+import { useEffect, useMemo, useState } from "react";
+import { matchesSearchQuery } from "../lib/search";
+import {
+  getLabelColorClass,
+  getLifecycleLabel,
+  isSessionPinned,
+  resolveSessionLabels,
+  SESSION_LIFECYCLE_ORDER,
+  type AgentType,
+  type PendingPermissionInfo,
+  type Project,
+  type ServerStreamingTurn,
+  type Session,
+  type SessionLabel,
+  type SessionLifecycleState,
+  type SessionStatus,
+  type WsConnectionStatus,
 } from "../types";
 
 type QuickFilter = "all" | "attention" | "running";
@@ -16,6 +24,7 @@ interface SessionInboxProps {
   wsStatus: WsConnectionStatus;
   sessions: Session[];
   projects: Project[];
+  labels: SessionLabel[];
   pendingPermissions: PendingPermissionInfo[];
   streamingTurns: Record<string, ServerStreamingTurn>;
   loading: boolean;
@@ -101,6 +110,7 @@ export function SessionInbox({
   wsStatus,
   sessions,
   projects,
+  labels,
   pendingPermissions,
   streamingTurns,
   loading,
@@ -114,6 +124,24 @@ export function SessionInbox({
   const [search, setSearch] = useState("");
   const [quickFilter, setQuickFilter] = useState<QuickFilter>("all");
   const [selectedProject, setSelectedProject] = useState<string>("all");
+  const [selectedLifecycle, setSelectedLifecycle] = useState<
+    "all" | SessionLifecycleState
+  >("all");
+  const [selectedLabelId, setSelectedLabelId] = useState<string>("all");
+
+  const labelsById = useMemo(() => {
+    const map = new Map<string, SessionLabel>();
+    for (const label of labels) {
+      if (label.id) map.set(label.id, label);
+    }
+    return map;
+  }, [labels]);
+
+  useEffect(() => {
+    if (selectedLabelId !== "all" && !labelsById.has(selectedLabelId)) {
+      setSelectedLabelId("all");
+    }
+  }, [selectedLabelId, labelsById]);
 
   const permsBySession = useMemo(() => {
     const map = new Map<string, PendingPermissionInfo[]>();
@@ -139,6 +167,12 @@ export function SessionInbox({
   const counts = useMemo(() => {
     let attention = 0;
     let running = 0;
+    const lifecycle: Record<SessionLifecycleState, number> = {
+      active: 0,
+      on_hold: 0,
+      complete: 0,
+      dropped: 0,
+    };
     for (const sess of sessions) {
       const st = effectiveStatus(
         sess,
@@ -147,12 +181,15 @@ export function SessionInbox({
       );
       if (st === "waiting_permission") attention += 1;
       if (st === "running") running += 1;
+      const lc = sess.lifecycleState ?? "active";
+      if (lc in lifecycle) {
+        lifecycle[lc] += 1;
+      }
     }
-    return { attention, running };
+    return { attention, running, lifecycle };
   }, [sessions, permsBySession, streamingTurns]);
 
   const visibleSessions = useMemo(() => {
-    const q = search.trim().toLowerCase();
     const filtered = sessions.filter((sess) => {
       const permCount = permsBySession.get(sess.id)?.length ?? 0;
       const st = effectiveStatus(sess, permCount, Boolean(streamingTurns[sess.id]));
@@ -166,17 +203,31 @@ export function SessionInbox({
       if (selectedProject !== "all" && sess.projectName !== selectedProject) {
         return false;
       }
-      if (q.length > 0) {
-        const haystack = [
+      if (
+        selectedLifecycle !== "all" &&
+        sess.lifecycleState !== selectedLifecycle
+      ) {
+        return false;
+      }
+      if (
+        selectedLabelId !== "all" &&
+        !sess.labelIds.includes(selectedLabelId)
+      ) {
+        return false;
+      }
+      if (search.trim().length > 0) {
+        const labelNames = resolveSessionLabels(sess.labelIds, labelsById).map(
+          (l) => l.name
+        );
+        const matches = matchesSearchQuery(search, [
           sess.title,
           sess.projectName,
           sess.workspacePath,
           sess.summary,
           sess.id,
-        ]
-          .join(" ")
-          .toLowerCase();
-        if (!haystack.includes(q)) return false;
+          ...labelNames,
+        ]);
+        if (!matches) return false;
       }
       return true;
     });
@@ -198,7 +249,126 @@ export function SessionInbox({
 
       return b.updatedAt - a.updatedAt;
     });
-  }, [sessions, permsBySession, streamingTurns, quickFilter, selectedProject, search]);
+  }, [
+    sessions,
+    permsBySession,
+    streamingTurns,
+    quickFilter,
+    selectedProject,
+    selectedLifecycle,
+    selectedLabelId,
+    search,
+    labelsById,
+  ]);
+
+  const { pinnedSessions, unpinnedSessions } = useMemo(() => {
+    const pinned: Session[] = [];
+    const unpinned: Session[] = [];
+    for (const sess of visibleSessions) {
+      if (isSessionPinned(sess)) {
+        pinned.push(sess);
+      } else {
+        unpinned.push(sess);
+      }
+    }
+    return { pinnedSessions: pinned, unpinnedSessions: unpinned };
+  }, [visibleSessions]);
+
+  const clearAllFilters = () => {
+    setSearch("");
+    setQuickFilter("all");
+    setSelectedProject("all");
+    setSelectedLifecycle("all");
+    setSelectedLabelId("all");
+  };
+
+  const renderSessionCard = (session: Session) => {
+    const perms = permsBySession.get(session.id) ?? [];
+    const st = effectiveStatus(
+      session,
+      perms.length,
+      Boolean(streamingTurns[session.id])
+    );
+    const title =
+      session.title.trim() ||
+      session.summary.trim() ||
+      `Phiên ${session.id.slice(0, 8)}`;
+    const pinned = isSessionPinned(session);
+    const sessionLabels = resolveSessionLabels(session.labelIds, labelsById);
+    const visibleLabels = sessionLabels.slice(0, 3);
+    const overflowCount = Math.max(0, sessionLabels.length - visibleLabels.length);
+    const isDropped = session.lifecycleState === "dropped";
+
+    return (
+      <button
+        key={session.id}
+        type="button"
+        className={`session-card ${
+          perms.length > 0 ? "session-card--permission" : ""
+        } ${isDropped ? "session-card--dropped" : ""}`}
+        onClick={() => onSelectSession(session.id)}
+      >
+        <div className="session-card-top">
+          <h2 className="session-card-title">{title}</h2>
+          <span className={`status-pill status-pill--${st}`}>
+            <span className="status-dot" />
+            {statusLabel(st)}
+          </span>
+        </div>
+
+        <div className="session-card-meta">
+          {pinned && <span className="pin-badge">📌 Đã ghim</span>}
+          <span className="agent-badge">
+            {session.agentType === "antigravity" && (
+              <img
+                src="/agent-logo/antigravity-color.webp"
+                alt="Antigravity"
+              />
+            )}
+            {agentDisplayName(session.agentType)}
+          </span>
+          {session.projectName && (
+            <span className="project-tag">{session.projectName}</span>
+          )}
+          {session.lifecycleState !== "active" && (
+            <span className={`lifecycle-tag lifecycle-tag--${session.lifecycleState}`}>
+              {getLifecycleLabel(session.lifecycleState)}
+            </span>
+          )}
+          {session.updatedAt > 0 && (
+            <span>{formatRelativeTime(session.updatedAt)}</span>
+          )}
+        </div>
+
+        {visibleLabels.length > 0 && (
+          <div className="session-card-labels">
+            {visibleLabels.map((lbl) => (
+              <span
+                key={lbl.id}
+                className={`label-chip ${getLabelColorClass(lbl.color)}`}
+              >
+                <span className="label-dot" aria-hidden="true" />
+                <span className="label-chip-text">{lbl.name}</span>
+              </span>
+            ))}
+            {overflowCount > 0 && (
+              <span className="label-chip label-chip--overflow">
+                +{overflowCount}
+              </span>
+            )}
+          </div>
+        )}
+
+        {perms.length > 0 && (
+          <div className="perm-alert-strip">
+            <span>
+              ⚠ {perms.length} quyền chờ duyệt: {perms[0].summary}
+            </span>
+          </div>
+        )}
+      </button>
+    );
+  };
 
   return (
     <>
@@ -255,7 +425,7 @@ export function SessionInbox({
           <input
             type="search"
             className="search-input"
-            placeholder="Tìm phiên, dự án..."
+            placeholder="Tìm phiên, dự án, nhãn (hỗ trợ không dấu)..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             aria-label="Tìm kiếm phiên"
@@ -297,6 +467,60 @@ export function SessionInbox({
             Đang chạy <span className="chip-count">{counts.running}</span>
           </button>
         </div>
+
+        <div className="chip-row" aria-label="Lọc theo tiến độ">
+          <button
+            type="button"
+            className={`chip ${selectedLifecycle === "all" ? "chip--active" : ""}`}
+            onClick={() => setSelectedLifecycle("all")}
+          >
+            Mọi tiến độ
+          </button>
+          {SESSION_LIFECYCLE_ORDER.map((lc) => (
+            <button
+              key={lc}
+              type="button"
+              className={`chip ${selectedLifecycle === lc ? "chip--active" : ""}`}
+              onClick={() =>
+                setSelectedLifecycle((prev) => (prev === lc ? "all" : lc))
+              }
+            >
+              <span>{getLifecycleLabel(lc)}</span>
+              {counts.lifecycle[lc] > 0 && (
+                <span className="chip-count">{counts.lifecycle[lc]}</span>
+              )}
+            </button>
+          ))}
+        </div>
+
+        {labels.length > 0 && (
+          <div className="chip-row" aria-label="Lọc theo nhãn">
+            <button
+              type="button"
+              className={`chip ${selectedLabelId === "all" ? "chip--active" : ""}`}
+              onClick={() => setSelectedLabelId("all")}
+            >
+              Mọi nhãn
+            </button>
+            {labels.map((label) => (
+              <button
+                key={label.id}
+                type="button"
+                className={`chip chip--label ${getLabelColorClass(label.color)} ${
+                  selectedLabelId === label.id ? "chip--active" : ""
+                }`}
+                onClick={() =>
+                  setSelectedLabelId((prev) =>
+                    prev === label.id ? "all" : label.id
+                  )
+                }
+              >
+                <span className="label-dot" aria-hidden="true" />
+                <span>{label.name}</span>
+              </button>
+            ))}
+          </div>
+        )}
 
         {projectNames.length > 0 && (
           <div className="chip-row" aria-label="Lọc theo dự án">
@@ -341,11 +565,7 @@ export function SessionInbox({
                 <button
                   type="button"
                   className="btn btn--sm"
-                  onClick={() => {
-                    setSearch("");
-                    setQuickFilter("all");
-                    setSelectedProject("all");
-                  }}
+                  onClick={clearAllFilters}
                 >
                   Xóa bộ lọc
                 </button>
@@ -363,64 +583,27 @@ export function SessionInbox({
               </button>
             </div>
           </div>
+        ) : pinnedSessions.length > 0 ? (
+          <>
+            <div className="inbox-section-header">
+              <span>📌 Đã ghim</span>
+              <span className="inbox-section-count">{pinnedSessions.length}</span>
+            </div>
+            {pinnedSessions.map(renderSessionCard)}
+            {unpinnedSessions.length > 0 && (
+              <>
+                <div className="inbox-section-header">
+                  <span>Phiên khác</span>
+                  <span className="inbox-section-count">
+                    {unpinnedSessions.length}
+                  </span>
+                </div>
+                {unpinnedSessions.map(renderSessionCard)}
+              </>
+            )}
+          </>
         ) : (
-          visibleSessions.map((session) => {
-            const perms = permsBySession.get(session.id) ?? [];
-            const st = effectiveStatus(
-              session,
-              perms.length,
-              Boolean(streamingTurns[session.id])
-            );
-            const title =
-              session.title.trim() ||
-              session.summary.trim() ||
-              `Phiên ${session.id.slice(0, 8)}`;
-
-            return (
-              <button
-                key={session.id}
-                type="button"
-                className={`session-card ${
-                  perms.length > 0 ? "session-card--permission" : ""
-                }`}
-                onClick={() => onSelectSession(session.id)}
-              >
-                <div className="session-card-top">
-                  <h2 className="session-card-title">{title}</h2>
-                  <span className={`status-pill status-pill--${st}`}>
-                    <span className="status-dot" />
-                    {statusLabel(st)}
-                  </span>
-                </div>
-
-                <div className="session-card-meta">
-                  <span className="agent-badge">
-                    {session.agentType === "antigravity" && (
-                      <img
-                        src="/agent-logo/antigravity-color.webp"
-                        alt="Antigravity"
-                      />
-                    )}
-                    {agentDisplayName(session.agentType)}
-                  </span>
-                  {session.projectName && (
-                    <span className="project-tag">{session.projectName}</span>
-                  )}
-                  {session.updatedAt > 0 && (
-                    <span>{formatRelativeTime(session.updatedAt)}</span>
-                  )}
-                </div>
-
-                {perms.length > 0 && (
-                  <div className="perm-alert-strip">
-                    <span>
-                      ⚠ {perms.length} quyền chờ duyệt: {perms[0].summary}
-                    </span>
-                  </div>
-                )}
-              </button>
-            );
-          })
+          unpinnedSessions.map(renderSessionCard)
         )}
       </main>
     </>

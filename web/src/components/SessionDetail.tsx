@@ -1,34 +1,66 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from "react";
+import {
+  createLabel,
   decidePermission,
+  deleteSession,
+  formatApiError,
   getSessionMessages,
   getSkills,
+  moveSessionProject,
+  pinSession,
+  renameSession,
   sendSessionPrompt,
   setAutoApprove,
+  setSessionLabels,
+  setSessionLifecycle,
   stopSession,
 } from "../api";
 import {
   extractQuestionsFromPermission,
   type QuestionWizardDraft,
 } from "../lib/questions";
-import type {
-  AgentModelInfo,
-  AskQuestionAnswer,
-  AutoApproveConfig,
-  AutoApproveScope,
-  ChatMessage,
-  PendingPermissionInfo,
-  ServerStreamingTurn,
-  Session,
-  SkillInfo,
+import {
+  countUnicodeChars,
+  getLabelColorClass,
+  getLifecycleLabel,
+  isSessionPinned,
+  MAX_LABEL_NAME_CHARS,
+  MAX_LABELS_PER_SESSION,
+  MAX_SESSION_TITLE_CHARS,
+  resolveSessionLabels,
+  SESSION_LIFECYCLE_ORDER,
+  type AgentModelInfo,
+  type AskQuestionAnswer,
+  type AutoApproveConfig,
+  type AutoApproveScope,
+  type ChatMessage,
+  type LabelColor,
+  type PendingPermissionInfo,
+  type Project,
+  type ServerStreamingTurn,
+  type Session,
+  type SessionLabel,
+  type SessionLifecycleState,
+  type SkillInfo,
 } from "../types";
 import { DiffPanel } from "./DiffPanel";
+import { LabelColorPicker } from "./LabelColorPicker";
 import { QuestionWizardCard } from "./QuestionWizardCard";
 
 type DetailTab = "chat" | "diff";
+type SheetFocusSection = "overview" | "lifecycle" | "labels" | "project" | "delete";
 
 interface SessionDetailProps {
   session: Session;
+  labels: SessionLabel[];
+  projects: Project[];
   pendingPermissions: PendingPermissionInfo[];
   streamingTurn: ServerStreamingTurn | null;
   availableModels: AgentModelInfo[];
@@ -37,8 +69,16 @@ interface SessionDetailProps {
   refreshSignal: number;
   autoApprove: AutoApproveConfig;
   onAutoApproveUpdated: (config: AutoApproveConfig) => void;
+  onMetadataUpdated: () => void;
+  onSessionDeleted: (sessionId: string) => void;
   onBack: () => void;
   onClearSessionError: () => void;
+}
+
+function normalizePathForCompare(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === "/") return "/";
+  return trimmed.replace(/\/+$/, "").toLowerCase();
 }
 
 function formatTime(epochMs: number): string {
@@ -147,6 +187,8 @@ function PermissionCard({
 
 export function SessionDetail({
   session,
+  labels,
+  projects,
   pendingPermissions,
   streamingTurn,
   availableModels,
@@ -155,6 +197,8 @@ export function SessionDetail({
   refreshSignal,
   autoApprove,
   onAutoApproveUpdated,
+  onMetadataUpdated,
+  onSessionDeleted,
   onBack,
   onClearSessionError,
 }: SessionDetailProps) {
@@ -183,9 +227,27 @@ export function SessionDetail({
   const [skillsError, setSkillsError] = useState<string | null>(null);
   const [skillSearch, setSkillSearch] = useState("");
 
+  const [actionsSheetOpen, setActionsSheetOpen] = useState(false);
+  const [sheetFocusSection, setSheetFocusSection] =
+    useState<SheetFocusSection>("overview");
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState(session.title);
+  const [quickLabelOpen, setQuickLabelOpen] = useState(false);
+  const [quickLabelName, setQuickLabelName] = useState("");
+  const [quickLabelColor, setQuickLabelColor] = useState<LabelColor | null>(null);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const loadGenRef = useRef(0);
+  const renameComposingRef = useRef(false);
+  const quickLabelComposingRef = useRef(false);
+  const lifecycleSectionRef = useRef<HTMLDivElement | null>(null);
+  const labelsSectionRef = useRef<HTMLDivElement | null>(null);
+  const projectSectionRef = useRef<HTMLDivElement | null>(null);
+  const deleteSectionRef = useRef<HTMLDivElement | null>(null);
 
   const canSendPrompt =
     session.agentType === "antigravity" &&
@@ -268,6 +330,260 @@ export function SessionDetail({
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
   }, [draft]);
+
+  useEffect(() => {
+    if (!actionsSheetOpen) return;
+    const targetRef =
+      sheetFocusSection === "lifecycle"
+        ? lifecycleSectionRef
+        : sheetFocusSection === "labels"
+          ? labelsSectionRef
+          : sheetFocusSection === "project"
+            ? projectSectionRef
+            : sheetFocusSection === "delete"
+              ? deleteSectionRef
+              : null;
+    if (!targetRef?.current) return;
+    const timer = window.setTimeout(() => {
+      targetRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [actionsSheetOpen, sheetFocusSection]);
+
+  const labelsById = useMemo(() => {
+    const map = new Map<string, SessionLabel>();
+    for (const lbl of labels) {
+      if (lbl.id) map.set(lbl.id, lbl);
+    }
+    return map;
+  }, [labels]);
+
+  const sessionLabels = useMemo(
+    () => resolveSessionLabels(session.labelIds, labelsById),
+    [session.labelIds, labelsById]
+  );
+
+  const pinned = isSessionPinned(session);
+  const isBusyActive = isRunning || pendingPermissions.length > 0;
+  const renameTrimmed = renameDraft.trim();
+  const renameCharCount = countUnicodeChars(renameTrimmed);
+  const renameTooLong = renameCharCount > MAX_SESSION_TITLE_CHARS;
+  const quickLabelTrimmed = quickLabelName.trim();
+  const quickLabelCharCount = countUnicodeChars(quickLabelTrimmed);
+  const quickLabelTooLong = quickLabelCharCount > MAX_LABEL_NAME_CHARS;
+
+  const openActionsSheet = (focus: SheetFocusSection = "overview") => {
+    setSheetFocusSection(focus);
+    setActionError(null);
+    setActionNotice(null);
+    setRenameDraft(session.title);
+    setQuickLabelOpen(false);
+    setQuickLabelName("");
+    setQuickLabelColor(null);
+    setDeleteConfirmOpen(false);
+    renameComposingRef.current = false;
+    quickLabelComposingRef.current = false;
+    setActionsSheetOpen(true);
+  };
+
+  const handleTogglePin = async (fromSheet: boolean) => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    if (fromSheet) {
+      setActionError(null);
+      setActionNotice(null);
+    } else {
+      setLocalError(null);
+    }
+    try {
+      await pinSession(session.id, !pinned);
+      onMetadataUpdated();
+    } catch (err) {
+      const msg = formatApiError(err, "Không thể cập nhật trạng thái ghim.");
+      if (fromSheet) {
+        setActionError(msg);
+      } else {
+        setLocalError(msg);
+      }
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleSaveTitle = async (overrideTitle?: string) => {
+    if (actionBusy) return;
+    const nextTitle = overrideTitle !== undefined ? overrideTitle : renameDraft;
+    const trimmed = nextTitle.trim();
+    if (countUnicodeChars(trimmed) > MAX_SESSION_TITLE_CHARS) {
+      setActionError(
+        `Tiêu đề phiên tối đa ${MAX_SESSION_TITLE_CHARS} ký tự.`
+      );
+      return;
+    }
+    setActionBusy(true);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      const updated = await renameSession(session.id, trimmed);
+      setRenameDraft(updated.title);
+      setActionNotice(
+        trimmed.length === 0
+          ? "Đã khôi phục tên gốc của phiên."
+          : "Đã lưu tiêu đề phiên."
+      );
+      onMetadataUpdated();
+    } catch (err) {
+      setActionError(formatApiError(err, "Không thể đổi tên phiên."));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleSelectLifecycle = async (nextState: SessionLifecycleState | "") => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      await setSessionLifecycle(session.id, nextState);
+      onMetadataUpdated();
+    } catch (err) {
+      setActionError(formatApiError(err, "Không thể cập nhật tiến độ phiên."));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleToggleLabel = async (labelId: string) => {
+    if (actionBusy) return;
+    const currentIds = session.labelIds;
+    const hasLabel = currentIds.includes(labelId);
+    const nextIds = hasLabel
+      ? currentIds.filter((id) => id !== labelId)
+      : [...currentIds, labelId];
+
+    if (!hasLabel && nextIds.length > MAX_LABELS_PER_SESSION) {
+      setActionError(
+        `Mỗi phiên chỉ được gắn tối đa ${MAX_LABELS_PER_SESSION} nhãn.`
+      );
+      return;
+    }
+
+    setActionBusy(true);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      await setSessionLabels(session.id, nextIds);
+      onMetadataUpdated();
+    } catch (err) {
+      setActionError(formatApiError(err, "Không thể cập nhật nhãn phiên."));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleQuickCreateLabel = async () => {
+    if (actionBusy) return;
+    const trimmed = quickLabelName.trim();
+    if (!trimmed) {
+      setActionError("Vui lòng nhập tên nhãn mới.");
+      return;
+    }
+    if (countUnicodeChars(trimmed) > MAX_LABEL_NAME_CHARS) {
+      setActionError(`Tên nhãn tối đa ${MAX_LABEL_NAME_CHARS} ký tự.`);
+      return;
+    }
+
+    setActionBusy(true);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      const created = await createLabel({
+        name: trimmed,
+        color: quickLabelColor ?? undefined,
+      });
+      if (
+        !session.labelIds.includes(created.id) &&
+        session.labelIds.length < MAX_LABELS_PER_SESSION
+      ) {
+        await setSessionLabels(session.id, [...session.labelIds, created.id]);
+        setActionNotice(`Đã tạo và gắn nhãn "${created.name}".`);
+      } else {
+        setActionNotice(
+          `Đã tạo nhãn "${created.name}" (phiên đã đủ ${MAX_LABELS_PER_SESSION} nhãn nên chưa gắn thêm).`
+        );
+      }
+      setQuickLabelName("");
+      setQuickLabelColor(null);
+      setQuickLabelOpen(false);
+      onMetadataUpdated();
+    } catch (err) {
+      setActionError(formatApiError(err, "Không thể tạo nhãn mới."));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleMoveProject = async (proj: Project) => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      const updated = await moveSessionProject(session.id, {
+        projectId: proj.id || undefined,
+        workspacePath: proj.path,
+      });
+      setActionNotice(`Đã chuyển phiên sang dự án "${updated.projectName}".`);
+      onMetadataUpdated();
+    } catch (err) {
+      setActionError(formatApiError(err, "Không thể chuyển dự án cho phiên."));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteSession = async () => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      await deleteSession(session.id);
+      setActionsSheetOpen(false);
+      onSessionDeleted(session.id);
+    } catch (err) {
+      setActionError(formatApiError(err, "Không thể xóa phiên."));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleRenameKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== "Enter") return;
+    if (
+      e.nativeEvent.isComposing ||
+      e.keyCode === 229 ||
+      renameComposingRef.current
+    ) {
+      return;
+    }
+    e.preventDefault();
+    void handleSaveTitle();
+  };
+
+  const handleQuickLabelKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== "Enter") return;
+    if (
+      e.nativeEvent.isComposing ||
+      e.keyCode === 229 ||
+      quickLabelComposingRef.current
+    ) {
+      return;
+    }
+    e.preventDefault();
+    void handleQuickCreateLabel();
+  };
 
   const handleLoadOlder = async () => {
     if (!hasMore || nextBeforeStep === null || loadingOlder) return;
@@ -505,6 +821,16 @@ export function SessionDetail({
               Diff
             </button>
           </div>
+
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Thao tác phiên"
+            title="Thao tác phiên"
+            onClick={() => openActionsSheet("overview")}
+          >
+            ⋯
+          </button>
         </div>
 
         <div className="detail-header-bar">
@@ -529,6 +855,54 @@ export function SessionDetail({
               Đang kế thừa · chạm để bật riêng cho phiên
             </span>
           )}
+        </div>
+
+        <div className="detail-meta-strip">
+          <button
+            type="button"
+            className={`meta-pill ${pinned ? "meta-pill--pinned" : ""}`}
+            disabled={actionBusy}
+            aria-pressed={pinned}
+            onClick={() => void handleTogglePin(false)}
+          >
+            <span>{pinned ? "📌 Đã ghim" : "📌 Ghim"}</span>
+          </button>
+
+          <button
+            type="button"
+            className={`meta-pill meta-pill--lifecycle-${session.lifecycleState}`}
+            onClick={() => openActionsSheet("lifecycle")}
+          >
+            <span>{getLifecycleLabel(session.lifecycleState)}</span>
+          </button>
+
+          <button
+            type="button"
+            className="meta-pill meta-pill--labels"
+            onClick={() => openActionsSheet("labels")}
+            aria-label="Quản lý nhãn phiên"
+          >
+            {sessionLabels.length === 0 ? (
+              <span>+ Nhãn</span>
+            ) : (
+              <span className="detail-meta-label-list">
+                {sessionLabels.slice(0, 3).map((lbl) => (
+                  <span
+                    key={lbl.id}
+                    className={`label-chip label-chip--sm ${getLabelColorClass(lbl.color)}`}
+                  >
+                    <span className="label-dot" aria-hidden="true" />
+                    <span className="label-chip-text">{lbl.name}</span>
+                  </span>
+                ))}
+                {sessionLabels.length > 3 && (
+                  <span className="label-chip label-chip--sm label-chip--overflow">
+                    +{sessionLabels.length - 3}
+                  </span>
+                )}
+              </span>
+            )}
+          </button>
         </div>
       </header>
 
@@ -916,6 +1290,389 @@ export function SessionDetail({
                     <span className="project-tag">{skill.source}</span>
                   </button>
                 ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {actionsSheetOpen && (
+        <div
+          className="sheet-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !actionBusy) {
+              setActionsSheetOpen(false);
+            }
+          }}
+        >
+          <div className="sheet" role="dialog" aria-label="Thao tác phiên">
+            <div className="sheet-handle" />
+            <div className="sheet-header">
+              <h3 className="sheet-title">Thao tác phiên</h3>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Đóng"
+                disabled={actionBusy}
+                onClick={() => setActionsSheetOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+
+            {actionError && (
+              <div className="banner banner--error sheet-banner" role="alert">
+                <span>{actionError}</span>
+                <button
+                  type="button"
+                  className="banner-dismiss"
+                  aria-label="Đóng thông báo lỗi"
+                  onClick={() => setActionError(null)}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
+            {actionNotice && (
+              <div className="banner banner--info sheet-banner" role="status">
+                <span>{actionNotice}</span>
+                <button
+                  type="button"
+                  className="banner-dismiss"
+                  aria-label="Đóng thông báo"
+                  onClick={() => setActionNotice(null)}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
+            <div className="sheet-body">
+              <div className="action-section">
+                <button
+                  type="button"
+                  className={`btn action-full-btn ${
+                    pinned ? "btn--pinned" : ""
+                  }`}
+                  disabled={actionBusy}
+                  onClick={() => void handleTogglePin(true)}
+                >
+                  <span>
+                    {pinned ? "📌 Bỏ ghim phiên" : "📌 Ghim phiên lên đầu"}
+                  </span>
+                </button>
+              </div>
+
+              <div className="action-section">
+                <div className="action-section-head">
+                  <span className="field-label">Đổi tên phiên</span>
+                  <span
+                    className={`char-counter ${
+                      renameTooLong ? "char-counter--error" : ""
+                    }`}
+                  >
+                    {renameCharCount}/{MAX_SESSION_TITLE_CHARS}
+                  </span>
+                </div>
+                <input
+                  type="text"
+                  className="text-input"
+                  placeholder="Nhập tiêu đề mới (để trống để khôi phục tên gốc)..."
+                  value={renameDraft}
+                  disabled={actionBusy}
+                  onCompositionStart={() => {
+                    renameComposingRef.current = true;
+                  }}
+                  onCompositionEnd={() => {
+                    renameComposingRef.current = false;
+                  }}
+                  onBlur={() => {
+                    renameComposingRef.current = false;
+                  }}
+                  onKeyDown={handleRenameKeyDown}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  aria-label="Tên phiên"
+                />
+                <div className="action-btn-row">
+                  <button
+                    type="button"
+                    className="btn btn--primary"
+                    disabled={actionBusy || renameTooLong}
+                    onClick={() => void handleSaveTitle()}
+                  >
+                    {actionBusy ? "Đang lưu..." : "Lưu tên"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={actionBusy}
+                    onClick={() => void handleSaveTitle("")}
+                  >
+                    Khôi phục tên gốc
+                  </button>
+                </div>
+              </div>
+
+              <div className="action-section" ref={lifecycleSectionRef}>
+                <div className="action-section-head">
+                  <span className="field-label">Tiến độ phiên (Lifecycle)</span>
+                  <button
+                    type="button"
+                    className="inline-link-btn"
+                    disabled={actionBusy}
+                    onClick={() => void handleSelectLifecycle("")}
+                  >
+                    Đặt mặc định
+                  </button>
+                </div>
+                <div className="lifecycle-grid">
+                  {SESSION_LIFECYCLE_ORDER.map((lc) => {
+                    const selected = session.lifecycleState === lc;
+                    return (
+                      <button
+                        key={lc}
+                        type="button"
+                        className={`lifecycle-option-btn ${
+                          selected ? "lifecycle-option-btn--active" : ""
+                        }`}
+                        aria-pressed={selected}
+                        disabled={actionBusy}
+                        onClick={() => void handleSelectLifecycle(lc)}
+                      >
+                        <span>{getLifecycleLabel(lc)}</span>
+                        {selected && <span aria-hidden="true">✓</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="action-section" ref={labelsSectionRef}>
+                <div className="action-section-head">
+                  <span className="field-label">Nhãn phiên</span>
+                  <span className="char-counter">
+                    {sessionLabels.length}/{MAX_LABELS_PER_SESSION}
+                  </span>
+                </div>
+
+                {labels.length === 0 ? (
+                  <p className="empty-state-desc">
+                    Chưa có nhãn nào. Tạo nhãn mới ngay bên dưới.
+                  </p>
+                ) : (
+                  <div className="option-list">
+                    {labels.map((label) => {
+                      const assigned = session.labelIds.includes(label.id);
+                      const atLimit =
+                        !assigned &&
+                        session.labelIds.length >= MAX_LABELS_PER_SESSION;
+                      return (
+                        <button
+                          key={label.id}
+                          type="button"
+                          className={`option-item label-picker-row ${
+                            assigned ? "option-item--selected" : ""
+                          }`}
+                          aria-pressed={assigned}
+                          disabled={actionBusy || atLimit}
+                          onClick={() => void handleToggleLabel(label.id)}
+                        >
+                          <span
+                            className={`label-chip ${getLabelColorClass(label.color)}`}
+                          >
+                            <span className="label-dot" aria-hidden="true" />
+                            <span>{label.name}</span>
+                          </span>
+                          <span className="label-picker-check">
+                            {assigned ? "✓" : atLimit ? "Tối đa" : ""}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {!quickLabelOpen ? (
+                  <button
+                    type="button"
+                    className="btn action-full-btn"
+                    disabled={actionBusy}
+                    onClick={() => {
+                      setQuickLabelOpen(true);
+                      setActionError(null);
+                    }}
+                  >
+                    + Tạo nhãn mới
+                  </button>
+                ) : (
+                  <div className="quick-label-card">
+                    <div className="action-section-head">
+                      <span className="field-label">Tạo nhanh nhãn mới</span>
+                      <span
+                        className={`char-counter ${
+                          quickLabelTooLong ? "char-counter--error" : ""
+                        }`}
+                      >
+                        {quickLabelCharCount}/{MAX_LABEL_NAME_CHARS}
+                      </span>
+                    </div>
+                    <input
+                      type="text"
+                      className="text-input"
+                      placeholder="Tên nhãn mới..."
+                      value={quickLabelName}
+                      disabled={actionBusy}
+                      onCompositionStart={() => {
+                        quickLabelComposingRef.current = true;
+                      }}
+                      onCompositionEnd={() => {
+                        quickLabelComposingRef.current = false;
+                      }}
+                      onBlur={() => {
+                        quickLabelComposingRef.current = false;
+                      }}
+                      onKeyDown={handleQuickLabelKeyDown}
+                      onChange={(e) => setQuickLabelName(e.target.value)}
+                      aria-label="Tên nhãn mới"
+                    />
+                    <LabelColorPicker
+                      value={quickLabelColor}
+                      allowAuto
+                      disabled={actionBusy}
+                      onChange={setQuickLabelColor}
+                    />
+                    <div className="action-btn-row">
+                      <button
+                        type="button"
+                        className="btn btn--primary"
+                        disabled={
+                          actionBusy ||
+                          quickLabelTrimmed.length === 0 ||
+                          quickLabelTooLong
+                        }
+                        onClick={() => void handleQuickCreateLabel()}
+                      >
+                        Tạo nhãn
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={actionBusy}
+                        onClick={() => {
+                          setQuickLabelOpen(false);
+                          setQuickLabelName("");
+                          setQuickLabelColor(null);
+                        }}
+                      >
+                        Hủy
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="action-section" ref={projectSectionRef}>
+                <span className="field-label">Chuyển dự án</span>
+                {isBusyActive && (
+                  <p className="setting-hint setting-hint--warn">
+                    Phiên đang chạy hoặc chờ duyệt — hãy dừng phiên trước khi
+                    chuyển dự án.
+                  </p>
+                )}
+                {projects.length === 0 ? (
+                  <p className="empty-state-desc">
+                    Không có dự án nào khả dụng trong workspace.
+                  </p>
+                ) : (
+                  <div className="option-list">
+                    {projects.map((proj) => {
+                      const currentWs = normalizePathForCompare(
+                        session.workspacePath
+                      );
+                      const projWs = normalizePathForCompare(proj.path);
+                      const isCurrent =
+                        (currentWs.length > 0 && currentWs === projWs) ||
+                        (currentWs.length === 0 &&
+                          session.projectName.trim().toLowerCase() ===
+                            proj.name.trim().toLowerCase());
+                      return (
+                        <button
+                          key={proj.id || proj.path}
+                          type="button"
+                          className={`option-item ${
+                            isCurrent ? "option-item--selected" : ""
+                          }`}
+                          disabled={actionBusy || isCurrent}
+                          onClick={() => void handleMoveProject(proj)}
+                        >
+                          <div className="option-main">
+                            <span className="option-name">
+                              {proj.name || proj.path}
+                            </span>
+                            <span className="option-desc mono">{proj.path}</span>
+                          </div>
+                          {isCurrent && (
+                            <span className="project-tag">Hiện tại</span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="action-section action-section--danger" ref={deleteSectionRef}>
+                <span className="field-label">Xóa / Ẩn phiên</span>
+                <p className="setting-hint">
+                  Phiên sẽ bị ẩn khỏi Agent Desk (Desktop &amp; Mobile). Dữ liệu
+                  gốc của Antigravity và tệp trong thư mục dự án trên đĩa vẫn
+                  được giữ nguyên.
+                </p>
+                {isBusyActive && (
+                  <p className="setting-hint setting-hint--warn">
+                    Phiên đang chạy hoặc chờ duyệt — hãy dừng phiên trước khi
+                    xóa.
+                  </p>
+                )}
+
+                {!deleteConfirmOpen ? (
+                  <button
+                    type="button"
+                    className="btn btn--danger action-full-btn"
+                    disabled={actionBusy || isBusyActive}
+                    onClick={() => {
+                      setActionError(null);
+                      setDeleteConfirmOpen(true);
+                    }}
+                  >
+                    Xóa phiên khỏi danh sách
+                  </button>
+                ) : (
+                  <div className="inline-confirm-box" role="alertdialog" aria-label="Xác nhận xóa phiên">
+                    <span className="inline-confirm-title">
+                      Xác nhận ẩn phiên "{headerTitle}"?
+                    </span>
+                    <div className="action-btn-row">
+                      <button
+                        type="button"
+                        className="btn btn--danger"
+                        disabled={actionBusy}
+                        onClick={() => void handleConfirmDeleteSession()}
+                      >
+                        {actionBusy ? "Đang xóa..." : "Xác nhận xóa"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={actionBusy}
+                        onClick={() => setDeleteConfirmOpen(false)}
+                      >
+                        Hủy
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           </div>

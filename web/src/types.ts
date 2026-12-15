@@ -25,6 +25,107 @@ export type SessionLifecycleState =
   | "complete"
   | "dropped";
 
+export const LABEL_COLORS = [
+  "blue",
+  "red",
+  "purple",
+  "amber",
+  "green",
+  "teal",
+  "pink",
+  "slate",
+] as const;
+
+export type LabelColor = (typeof LABEL_COLORS)[number];
+
+export const MAX_SESSION_TITLE_CHARS = 200;
+export const MAX_LABEL_NAME_CHARS = 32;
+export const MAX_LABELS_PER_SESSION = 10;
+
+export interface SessionLabel {
+  id: string;
+  name: string;
+  color: string;
+}
+
+export const SESSION_LIFECYCLE_ORDER: readonly SessionLifecycleState[] = [
+  "active",
+  "on_hold",
+  "complete",
+  "dropped",
+] as const;
+
+export const LIFECYCLE_LABELS: Record<SessionLifecycleState, string> = {
+  active: "Đang làm",
+  on_hold: "Tạm dừng",
+  complete: "Hoàn tất",
+  dropped: "Đã hủy",
+};
+
+export const LABEL_COLOR_NAMES: Record<LabelColor, string> = {
+  blue: "Xanh dương",
+  red: "Đỏ",
+  purple: "Tím",
+  amber: "Hổ phách",
+  green: "Xanh lá",
+  teal: "Xanh ngọc",
+  pink: "Hồng",
+  slate: "Xám",
+};
+
+export function normalizeLabelColor(color: string | undefined | null): LabelColor {
+  const normalized = (color ?? "").trim().toLowerCase();
+  if ((LABEL_COLORS as readonly string[]).includes(normalized)) {
+    return normalized as LabelColor;
+  }
+  return "slate";
+}
+
+export function getLabelColorClass(color: string | undefined | null): string {
+  return `label-color-${normalizeLabelColor(color)}`;
+}
+
+export function getLifecycleLabel(
+  state: SessionLifecycleState | string | undefined | null
+): string {
+  switch (state) {
+    case "active":
+    case "on_hold":
+    case "complete":
+    case "dropped":
+      return LIFECYCLE_LABELS[state];
+    default:
+      return LIFECYCLE_LABELS.active;
+  }
+}
+
+export function isSessionPinned(session: Pick<Session, "pinnedAt">): boolean {
+  return session.pinnedAt !== null && session.pinnedAt !== undefined;
+}
+
+export function resolveSessionLabels(
+  labelIds: readonly string[] | undefined,
+  labelsById: ReadonlyMap<string, SessionLabel>
+): SessionLabel[] {
+  if (!labelIds || labelIds.length === 0 || labelsById.size === 0) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const resolved: SessionLabel[] = [];
+  for (const id of labelIds) {
+    if (!id || seen.has(id)) continue;
+    const found = labelsById.get(id);
+    if (!found) continue;
+    seen.add(id);
+    resolved.push(found);
+  }
+  return resolved;
+}
+
+export function countUnicodeChars(text: string): number {
+  return Array.from(text).length;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -323,6 +424,7 @@ export interface StateResponse {
   app: AppInfo;
   sessions: Session[];
   projects: Project[];
+  labels: SessionLabel[];
   pendingPermissions: PendingPermissionInfo[];
   streamingTurns: ServerStreamingTurn[];
   availableModels: AgentModelInfo[];
@@ -334,6 +436,15 @@ export interface StateResponse {
   autoApprove: AutoApproveConfig;
   pushSupported: boolean;
   accessUrls: AccessEndpoint[];
+}
+
+export interface LabelsResponse {
+  labels: SessionLabel[];
+}
+
+export interface DeleteSessionResponse {
+  ok: boolean;
+  deletedSessionId: string;
 }
 
 export interface SkillsResponse {

@@ -28,6 +28,7 @@ import type {
   Project,
   ServerStreamingTurn,
   Session,
+  SessionLabel,
   WsConnectionStatus,
   WsServerMessage,
 } from "./types";
@@ -117,6 +118,7 @@ export function App() {
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>("disconnected");
   const [sessions, setSessions] = useState<Session[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
+  const [labels, setLabels] = useState<SessionLabel[]>([]);
   const [pendingPermissions, setPendingPermissions] = useState<
     PendingPermissionInfo[]
   >([]);
@@ -171,6 +173,7 @@ export function App() {
       setAppInfo(state.app);
       setSessions(state.sessions);
       setProjects(state.projects);
+      setLabels(state.labels ?? []);
       setPendingPermissions(state.pendingPermissions);
       setStreamingTurns(turnsArrayToMap(state.streamingTurns));
       setAvailableModels(state.availableModels);
@@ -638,6 +641,19 @@ export function App() {
     return sessions.find((s) => s.id === activeSessionId) ?? null;
   }, [sessions, activeSessionId]);
 
+  useEffect(() => {
+    if (
+      !booting &&
+      authenticated &&
+      !loadingState &&
+      activeSessionId &&
+      !activeSession
+    ) {
+      navigateToHash("#/");
+      setActiveSessionId(null);
+    }
+  }, [booting, authenticated, loadingState, activeSessionId, activeSession]);
+
   const activeSessionPermissions = useMemo(() => {
     if (!activeSessionId) return [];
     return pendingPermissions.filter((p) => p.sessionId === activeSessionId);
@@ -652,6 +668,29 @@ export function App() {
     navigateToHash("#/");
     setActiveSessionId(null);
   };
+
+  const handleMetadataUpdated = useCallback(() => {
+    void loadState();
+  }, [loadState]);
+
+  const handleSessionDeleted = useCallback(
+    (deletedId: string) => {
+      setSessions((prev) => prev.filter((s) => s.id !== deletedId));
+      setPendingPermissions((prev) =>
+        prev.filter((p) => p.sessionId !== deletedId)
+      );
+      setSessionErrors((prev) => {
+        if (!(deletedId in prev)) return prev;
+        const next = { ...prev };
+        delete next[deletedId];
+        return next;
+      });
+      navigateToHash("#/");
+      setActiveSessionId(null);
+      void loadState();
+    },
+    [loadState]
+  );
 
   const handleToggleRemoteIntercept = async () => {
     const res = await setRemoteInterceptApi(!remoteIntercept);
@@ -823,6 +862,8 @@ export function App() {
         <SessionDetail
           key={activeSession.id}
           session={activeSession}
+          labels={labels}
+          projects={projects}
           pendingPermissions={activeSessionPermissions}
           streamingTurn={streamingTurns[activeSession.id] ?? null}
           availableModels={availableModels}
@@ -833,6 +874,8 @@ export function App() {
           onAutoApproveUpdated={(next) =>
             setAutoApprove(normalizeAutoApprove(next))
           }
+          onMetadataUpdated={handleMetadataUpdated}
+          onSessionDeleted={handleSessionDeleted}
           onBack={handleBackToInbox}
           onClearSessionError={() => {
             setSessionErrors((prev) => {
@@ -849,6 +892,7 @@ export function App() {
           wsStatus={wsStatus}
           sessions={sessions}
           projects={projects}
+          labels={labels}
           pendingPermissions={pendingPermissions}
           streamingTurns={streamingTurns}
           loading={loadingState}
@@ -887,6 +931,7 @@ export function App() {
         autoApprove={autoApprove}
         projects={projects}
         sessions={sessions}
+        labels={labels}
         pushSupported={pushSupported}
         pushSubscribed={pushSubscribed}
         pushBusy={pushBusy}
@@ -897,6 +942,7 @@ export function App() {
         onAutoApproveUpdated={(next) =>
           setAutoApprove(normalizeAutoApprove(next))
         }
+        onMetadataUpdated={handleMetadataUpdated}
         onToggleRemoteIntercept={handleToggleRemoteIntercept}
         onTogglePush={handleTogglePush}
         onSendTestPush={handleSendTestPush}
