@@ -169,9 +169,11 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   const awaitingCreateKindRef = useRef<"new" | "branch" | null>(null);
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
   const pushEndpointRef = useRef<string | null>(null);
   const sessionsRef = useRef<Session[]>([]);
   const loadGenRef = useRef(0);
+  activeSessionIdRef.current = activeSessionId;
   pushEndpointRef.current = pushEndpoint;
   sessionsRef.current = sessions;
 
@@ -289,6 +291,7 @@ export function App() {
   // Hash navigation + SW notificationclick listener
   useEffect(() => {
     const onHashChange = () => {
+      awaitingCreateKindRef.current = null;
       setActiveSessionId(parseSessionIdFromHash(window.location.hash));
     };
     window.addEventListener("hashchange", onHashChange);
@@ -381,7 +384,9 @@ export function App() {
             return next;
           });
 
-          if (awaitingCreateKindRef.current !== null) {
+          const navigatingFromCreate = awaitingCreateKindRef.current !== null;
+          const alreadyMounted = activeSessionIdRef.current === sessionId;
+          if (navigatingFromCreate) {
             awaitingCreateKindRef.current = null;
             setNewSessionOpen(false);
             setNewSessionPreset(null);
@@ -390,10 +395,12 @@ export function App() {
             setActiveSessionId(sessionId);
           }
 
-          setSessionRefreshMap((prev) => ({
-            ...prev,
-            [sessionId]: (prev[sessionId] ?? 0) + 1,
-          }));
+          if (!navigatingFromCreate || alreadyMounted) {
+            setSessionRefreshMap((prev) => ({
+              ...prev,
+              [sessionId]: (prev[sessionId] ?? 0) + 1,
+            }));
+          }
           void loadState();
           break;
         }

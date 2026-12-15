@@ -417,8 +417,9 @@ button:disabled {
 }
 
 .banner-dismiss {
-  min-width: 28px;
-  min-height: 28px;
+  min-width: 44px;
+  min-height: 44px;
+  margin: -8px -6px -8px 0;
   border-radius: 8px;
   color: inherit;
   font-size: 16px;

@@ -72,7 +72,7 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   invalid_branch: "Thông tin mốc rẽ nhánh không hợp lệ.",
   empty_branch_snapshot:
     "Không có tin nhắn nguồn nào tại hoặc trước bước đã chọn để rẽ nhánh.",
-  unsupported_agent: "Chỉ hỗ trợ rẽ nhánh sang phiên Antigravity.",
+  unsupported_agent: "Chỉ hỗ trợ tạo hoặc rẽ nhánh phiên Antigravity.",
 };
 
 export function formatApiError(err: unknown, fallback: string): string {

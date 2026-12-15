@@ -136,6 +136,7 @@ pub fn build_branch_handoff_prompt(
         target_agent.as_str()
     );
 
+    let mut added_files = false;
     if !touched_paths.is_empty() {
         let files_budget = max_body_bytes / 2;
         let mut files_buf = String::from("\nFiles touched:");
@@ -149,12 +150,15 @@ pub fn build_branch_handoff_prompt(
         }
         if files_buf.len() > header_len {
             body_buf.push_str(&files_buf);
+            added_files = true;
         }
     }
 
+    let mut added_turns = false;
     if !turns.is_empty() {
         const TURNS_HEADER: &str = "\nRecent turns:";
         if body_buf.len().saturating_add(TURNS_HEADER.len()) < max_body_bytes {
+            let body_len_before = body_buf.len();
             body_buf.push_str(TURNS_HEADER);
             let mut used_len = body_buf.len();
             let mut kept_reversed: Vec<String> = Vec::with_capacity(turns.len());
@@ -184,15 +188,24 @@ pub fn build_branch_handoff_prompt(
                 break;
             }
 
-            let omitted_count = turns.len().saturating_sub(kept_reversed.len());
-            if omitted_count > 0 {
-                body_buf.push_str(&omitted_turns_notice(omitted_count));
-            }
-            for turn in kept_reversed.iter().rev() {
-                body_buf.push('\n');
-                body_buf.push_str(turn);
+            if !kept_reversed.is_empty() {
+                let omitted_count = turns.len().saturating_sub(kept_reversed.len());
+                if omitted_count > 0 {
+                    body_buf.push_str(&omitted_turns_notice(omitted_count));
+                }
+                for turn in kept_reversed.iter().rev() {
+                    body_buf.push('\n');
+                    body_buf.push_str(turn);
+                }
+                added_turns = true;
+            } else {
+                body_buf.truncate(body_len_before);
             }
         }
+    }
+
+    if !added_files && !added_turns {
+        return (user_prompt.to_string(), false);
     }
 
     let truncated = truncate_utf8_bytes(&body_buf, max_body_bytes);
@@ -460,5 +473,19 @@ mod tests {
             .find("[AGENT_MANAGER_HANDOFF_END]")
             .expect("end marker");
         assert!(giant_end + "[AGENT_MANAGER_HANDOFF_END]".len() <= MAX_BRANCH_HANDOFF_BYTES);
+
+        // 4. Oversized file path exceeding files_budget with no turns returns (user_prompt, false).
+        let huge_path = "/repo/".to_string() + &"a".repeat(MAX_BRANCH_HANDOFF_BYTES);
+        let tool_only_huge_path = vec![ChatMessage {
+            step_index: 0,
+            role: "assistant".to_string(),
+            tool_name: "edit_file".to_string(),
+            tool_args: format!(r#"{{"Path":"{huge_path}"}}"#),
+            ..Default::default()
+        }];
+        assert_eq!(
+            build_branch_handoff_prompt(AgentType::Antigravity, &tool_only_huge_path, user_prompt),
+            (user_prompt.to_string(), false)
+        );
     }
 }

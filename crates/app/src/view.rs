@@ -19,10 +19,10 @@ use agent_desk_core::metadata::{
     MAX_GROUP_NAME_CHARS, MAX_LABELS_PER_SESSION, MetadataError, StateOverrides,
     VALID_LABEL_COLORS, create_group, create_label, delete_group, delete_label, delete_session,
     ensure_default_labels_seeded, link_new_session_group_raw, link_new_session_parent_raw,
-    rename_group, resolve_root_session_id, save_session_branch_and_parent,
-    session_belongs_to_project, set_group_sessions, set_session_group, set_session_labels,
-    set_session_lifecycle, set_session_parent, set_session_pin, set_session_project,
-    set_session_title, update_label,
+    resolve_root_session_id, save_session_branch_and_parent, session_belongs_to_project,
+    set_session_group, set_session_labels, set_session_lifecycle, set_session_parent,
+    set_session_pin, set_session_project, set_session_title, update_group_and_sessions,
+    update_label,
 };
 use agent_desk_core::models::{
     AgentType, ChatMessage, PromptAttachment, Session, SessionBranchOrigin, SessionGroup,
@@ -2258,6 +2258,9 @@ impl AgentDeskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state.metadata_pending {
+            return;
+        }
         let member_ids: Vec<String> = self
             .state
             .snapshot
@@ -2280,6 +2283,9 @@ impl AgentDeskView {
     }
 
     fn cancel_group_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.metadata_pending {
+            return;
+        }
         self.state.group_form.reset();
         self.state.metadata_error = None;
         self.group_name_input.update(cx, |input, cx| {
@@ -2329,11 +2335,15 @@ impl AgentDeskView {
 
         self.run_metadata_mutation(
             move |store, _paths, now_ms| match editing_id {
-                Some(group_id) => {
-                    rename_group(store, &snapshot_for_mut, &group_id, &raw_name, now_ms)?;
-                    set_group_sessions(store, &snapshot_for_mut, &group_id, &member_ids, now_ms)
-                        .map(|_| ())
-                }
+                Some(group_id) => update_group_and_sessions(
+                    store,
+                    &snapshot_for_mut,
+                    &group_id,
+                    &raw_name,
+                    &member_ids,
+                    now_ms,
+                )
+                .map(|_| ()),
                 None => create_group(
                     store,
                     &snapshot_for_mut,
@@ -3646,9 +3656,22 @@ impl AgentDeskView {
                     cx.notify();
                     return;
                 };
-                let effective_parent_id =
+                let Some(effective_parent_id) =
                     resolve_root_session_id(&self.state.snapshot.sessions, &parent_id)
-                        .unwrap_or(parent_id);
+                else {
+                    if let Some(active_draft) = &mut self.state.new_session_draft {
+                        active_draft.submitting = false;
+                    }
+                    self.state.metadata_error = Some(
+                        "Không tìm thấy phiên cha để tạo phiên con (có thể đã bị xóa).".to_string(),
+                    );
+                    self.composer.update(cx, |composer, cx| {
+                        composer.restore_text(prompt, cx);
+                    });
+                    self.sync_composer_state(cx);
+                    cx.notify();
+                    return;
+                };
                 let server_cb = self.server_handle.clone();
                 Some(Box::new(move |new_sid: &str| {
                     if let Err(err) = link_new_session_parent_raw(
@@ -6638,7 +6661,7 @@ impl AgentDeskView {
         let card: Div = match self.state.active_header_popover {
             ActiveHeaderPopover::None => return None,
             ActiveHeaderPopover::Group => {
-                let project_groups = self.state.groups_for_project_name(&sess.project_name);
+                let project_groups = self.state.groups_for_session(sess);
                 let resolved_project_id =
                     self.state.resolve_project_id_for_name(&sess.project_name);
                 let current_gid = sess.group_id.trim();
@@ -9845,7 +9868,11 @@ impl AgentDeskView {
             self.state
                 .messages_by_session
                 .get(&source_session_id)
-                .map(|msgs| filter_messages_up_to_step(msgs, msg.step_index).len())
+                .map(|msgs| {
+                    msgs.iter()
+                        .filter(|m| m.step_index <= msg.step_index)
+                        .count()
+                })
                 .unwrap_or(0)
         } else {
             0
@@ -10968,24 +10995,29 @@ impl AgentDeskView {
             .child(submit_btn);
 
         if is_editing {
-            input_row = input_row.child(
-                div()
-                    .id("group-form-cancel-edit-btn")
-                    .flex_shrink_0()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(0x27272a))
+            let mut cancel_btn = div()
+                .id("group-form-cancel-edit-btn")
+                .flex_shrink_0()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .bg(rgb(0x27272a))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if submitting {
+                    rgb(0x71717a)
+                } else {
+                    rgb(0xe4e4e7)
+                });
+            if !submitting {
+                cancel_btn = cancel_btn
                     .hover(|style| style.bg(rgb(0x3f3f46)))
                     .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xe4e4e7))
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.cancel_group_edit(window, cx);
-                    }))
-                    .child("Hủy"),
-            );
+                    }));
+            }
+            input_row = input_row.child(cancel_btn.child("Hủy"));
         }
 
         let mut members_box = div()
@@ -11049,22 +11081,30 @@ impl AgentDeskView {
                     } else {
                         rgb(0x18181b)
                     })
-                    .hover(move |style| {
-                        style.bg(if checked {
-                            rgb_alpha(0x06b6d4, 0x2b)
-                        } else {
-                            rgb(0x27272a)
+                    .when(submitting, |el| el.opacity(0.6))
+                    .when(!submitting, |el| {
+                        el.hover(move |style| {
+                            style.bg(if checked {
+                                rgb_alpha(0x06b6d4, 0x2b)
+                            } else {
+                                rgb(0x27272a)
+                            })
                         })
+                        .cursor_pointer()
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                if this.state.metadata_pending {
+                                    return;
+                                }
+                                this.state.group_form.toggle_member(&toggle_sid);
+                                cx.notify();
+                            },
+                        ))
                     })
-                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.state.group_form.toggle_member(&toggle_sid);
-                        cx.notify();
-                    }))
                     .child(
                         div()
                             .flex()
@@ -11165,80 +11205,106 @@ impl AgentDeskView {
                 let mut actions = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
                 if pending_delete {
                     let del_id = grp.id.clone();
+                    let mut confirm_btn = div()
+                        .id(("group-delete-confirm", idx))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD);
+                    if submitting {
+                        confirm_btn = confirm_btn.bg(rgb(0x27272a)).text_color(rgb(0x71717a));
+                    } else {
+                        confirm_btn = confirm_btn
+                            .bg(rgb(0xdc2626))
+                            .hover(|style| style.bg(rgb(0xb91c1c)))
+                            .cursor_pointer()
+                            .text_color(rgb(0xffffff))
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.confirm_delete_group(del_id.clone(), window, cx);
+                            }));
+                    }
+
+                    let mut cancel_btn = div()
+                        .id(("group-delete-cancel", idx))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(rgb(0x27272a))
+                        .text_xs()
+                        .text_color(if submitting {
+                            rgb(0x71717a)
+                        } else {
+                            rgb(0xe4e4e7)
+                        });
+                    if !submitting {
+                        cancel_btn = cancel_btn
+                            .hover(|style| style.bg(rgb(0x3f3f46)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                if this.state.metadata_pending {
+                                    return;
+                                }
+                                this.state.group_form.cancel_delete();
+                                cx.notify();
+                            }));
+                    }
+
                     actions = actions
-                        .child(
-                            div()
-                                .id(("group-delete-confirm", idx))
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .bg(rgb(0xdc2626))
-                                .hover(|style| style.bg(rgb(0xb91c1c)))
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xffffff))
-                                .on_click(cx.listener(move |this, _event, window, cx| {
-                                    this.confirm_delete_group(del_id.clone(), window, cx);
-                                }))
-                                .child("Xác nhận xóa"),
-                        )
-                        .child(
-                            div()
-                                .id(("group-delete-cancel", idx))
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .bg(rgb(0x27272a))
-                                .hover(|style| style.bg(rgb(0x3f3f46)))
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(rgb(0xe4e4e7))
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.state.group_form.cancel_delete();
-                                    cx.notify();
-                                }))
-                                .child("Hủy"),
-                        );
+                        .child(confirm_btn.child("Xác nhận xóa"))
+                        .child(cancel_btn.child("Hủy"));
                 } else {
                     let edit_group = grp.clone();
                     let req_del_id = grp.id.clone();
+                    let mut edit_btn = div()
+                        .id(("group-edit-btn", idx))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(rgb(0x27272a))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if submitting {
+                            rgb(0x71717a)
+                        } else {
+                            rgb(0xe4e4e7)
+                        });
+                    if !submitting {
+                        edit_btn = edit_btn
+                            .hover(|style| style.bg(rgb(0x3f3f46)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.start_edit_group(edit_group.clone(), window, cx);
+                            }));
+                    }
+
+                    let mut delete_btn = div()
+                        .id(("group-delete-btn", idx))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM);
+                    if submitting {
+                        delete_btn = delete_btn.bg(rgb(0x27272a)).text_color(rgb(0x71717a));
+                    } else {
+                        delete_btn = delete_btn
+                            .bg(rgb(0x2a1215))
+                            .hover(|style| style.bg(rgb(0x7f1d1d)))
+                            .cursor_pointer()
+                            .text_color(rgb(0xfca5a5))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                if this.state.metadata_pending {
+                                    return;
+                                }
+                                this.state.group_form.request_delete(req_del_id.clone());
+                                cx.notify();
+                            }));
+                    }
+
                     actions = actions
-                        .child(
-                            div()
-                                .id(("group-edit-btn", idx))
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .bg(rgb(0x27272a))
-                                .hover(|style| style.bg(rgb(0x3f3f46)))
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xe4e4e7))
-                                .on_click(cx.listener(move |this, _event, window, cx| {
-                                    this.start_edit_group(edit_group.clone(), window, cx);
-                                }))
-                                .child("Sửa"),
-                        )
-                        .child(
-                            div()
-                                .id(("group-delete-btn", idx))
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .bg(rgb(0x2a1215))
-                                .hover(|style| style.bg(rgb(0x7f1d1d)))
-                                .cursor_pointer()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xfca5a5))
-                                .on_click(cx.listener(move |this, _event, _window, cx| {
-                                    this.state.group_form.request_delete(req_del_id.clone());
-                                    cx.notify();
-                                }))
-                                .child("Xóa"),
-                        );
+                        .child(edit_btn.child("Sửa"))
+                        .child(delete_btn.child("Xóa"));
                 }
 
                 list_box = list_box.child(
