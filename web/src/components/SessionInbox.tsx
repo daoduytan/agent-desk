@@ -3,14 +3,19 @@ import { matchesSearchQuery } from "../lib/search";
 import {
   getLabelColorClass,
   getLifecycleLabel,
+  groupsForProjectName,
   isSessionPinned,
+  resolveRootSession,
   resolveSessionLabels,
   SESSION_LIFECYCLE_ORDER,
+  sessionDisplayTitle,
+  sessionMatchesGroup,
   type AgentType,
   type PendingPermissionInfo,
   type Project,
   type ServerStreamingTurn,
   type Session,
+  type SessionGroup,
   type SessionLabel,
   type SessionLifecycleState,
   type SessionStatus,
@@ -19,12 +24,22 @@ import {
 
 type QuickFilter = "all" | "attention" | "running";
 
+interface InboxThread {
+  root: Session;
+  children: Session[];
+  maxPermCount: number;
+  maxStatusRank: number;
+  latestPinnedAt: number | null;
+  latestUpdatedAt: number;
+}
+
 interface SessionInboxProps {
   appName: string;
   wsStatus: WsConnectionStatus;
   sessions: Session[];
   projects: Project[];
   labels: SessionLabel[];
+  groups: SessionGroup[];
   pendingPermissions: PendingPermissionInfo[];
   streamingTurns: Record<string, ServerStreamingTurn>;
   loading: boolean;
@@ -32,7 +47,10 @@ interface SessionInboxProps {
   onDismissError: () => void;
   onRefresh: () => void;
   onSelectSession: (sessionId: string) => void;
-  onOpenNewSession: () => void;
+  onOpenNewSession: (preset?: {
+    workspacePath?: string;
+    groupId?: string;
+  }) => void;
   onOpenSettings: () => void;
 }
 
@@ -105,12 +123,26 @@ function effectiveStatus(
   return session.status;
 }
 
+function statusPriorityRank(status: SessionStatus): number {
+  switch (status) {
+    case "waiting_permission":
+      return 3;
+    case "running":
+      return 2;
+    case "error":
+      return 1;
+    default:
+      return 0;
+  }
+}
+
 export function SessionInbox({
   appName,
   wsStatus,
   sessions,
   projects,
   labels,
+  groups,
   pendingPermissions,
   streamingTurns,
   loading,
@@ -124,10 +156,14 @@ export function SessionInbox({
   const [search, setSearch] = useState("");
   const [quickFilter, setQuickFilter] = useState<QuickFilter>("all");
   const [selectedProject, setSelectedProject] = useState<string>("all");
+  const [selectedGroupId, setSelectedGroupId] = useState<string>("all");
   const [selectedLifecycle, setSelectedLifecycle] = useState<
     "all" | SessionLifecycleState
   >("all");
   const [selectedLabelId, setSelectedLabelId] = useState<string>("all");
+  const [collapsedParentIds, setCollapsedParentIds] = useState<Set<string>>(
+    () => new Set()
+  );
 
   const labelsById = useMemo(() => {
     const map = new Map<string, SessionLabel>();
@@ -137,11 +173,47 @@ export function SessionInbox({
     return map;
   }, [labels]);
 
+  const groupsById = useMemo(() => {
+    const map = new Map<string, SessionGroup>();
+    for (const grp of groups) {
+      if (grp.id) map.set(grp.id, grp);
+    }
+    return map;
+  }, [groups]);
+
+  const sessionsById = useMemo(() => {
+    const map = new Map<string, Session>();
+    for (const sess of sessions) {
+      if (sess.id) map.set(sess.id, sess);
+    }
+    return map;
+  }, [sessions]);
+
+  const selectedProjectGroups = useMemo(() => {
+    if (selectedProject === "all") return [];
+    return groupsForProjectName(groups, projects, selectedProject);
+  }, [groups, projects, selectedProject]);
+
   useEffect(() => {
     if (selectedLabelId !== "all" && !labelsById.has(selectedLabelId)) {
       setSelectedLabelId("all");
     }
   }, [selectedLabelId, labelsById]);
+
+  useEffect(() => {
+    if (selectedProject === "all") {
+      if (selectedGroupId !== "all") {
+        setSelectedGroupId("all");
+      }
+      return;
+    }
+    if (
+      selectedGroupId !== "all" &&
+      !selectedProjectGroups.some((g) => g.id === selectedGroupId)
+    ) {
+      setSelectedGroupId("all");
+    }
+  }, [selectedProject, selectedGroupId, selectedProjectGroups]);
 
   const permsBySession = useMemo(() => {
     const map = new Map<string, PendingPermissionInfo[]>();
@@ -192,7 +264,11 @@ export function SessionInbox({
   const visibleSessions = useMemo(() => {
     const filtered = sessions.filter((sess) => {
       const permCount = permsBySession.get(sess.id)?.length ?? 0;
-      const st = effectiveStatus(sess, permCount, Boolean(streamingTurns[sess.id]));
+      const st = effectiveStatus(
+        sess,
+        permCount,
+        Boolean(streamingTurns[sess.id])
+      );
 
       if (quickFilter === "attention" && st !== "waiting_permission") {
         return false;
@@ -201,6 +277,12 @@ export function SessionInbox({
         return false;
       }
       if (selectedProject !== "all" && sess.projectName !== selectedProject) {
+        return false;
+      }
+      if (
+        selectedGroupId !== "all" &&
+        !sessionMatchesGroup(sess, selectedGroupId, sessionsById)
+      ) {
         return false;
       }
       if (
@@ -219,6 +301,12 @@ export function SessionInbox({
         const labelNames = resolveSessionLabels(sess.labelIds, labelsById).map(
           (l) => l.name
         );
+        const rootSess = resolveRootSession(sessionsById, sess);
+        const effectiveGroupId =
+          sess.groupId.trim() || rootSess.groupId.trim();
+        const groupName = effectiveGroupId
+          ? groupsById.get(effectiveGroupId)?.name
+          : undefined;
         const matches = matchesSearchQuery(search, [
           sess.title,
           sess.projectName,
@@ -226,98 +314,298 @@ export function SessionInbox({
           sess.summary,
           sess.id,
           ...labelNames,
+          ...(groupName ? [groupName] : []),
         ]);
         if (!matches) return false;
       }
       return true;
     });
 
-    return [...filtered].sort((a, b) => {
+    return filtered;
+  }, [
+    sessions,
+    sessionsById,
+    permsBySession,
+    streamingTurns,
+    quickFilter,
+    selectedProject,
+    selectedGroupId,
+    selectedLifecycle,
+    selectedLabelId,
+    search,
+    labelsById,
+    groupsById,
+  ]);
+
+  const {
+    pinnedThreads,
+    unpinnedThreads,
+    pinnedSessionCount,
+    unpinnedSessionCount,
+  } = useMemo(() => {
+    const compareSessions = (a: Session, b: Session): number => {
       const aPerm = permsBySession.get(a.id)?.length ?? 0;
       const bPerm = permsBySession.get(b.id)?.length ?? 0;
       if (aPerm !== bPerm) return bPerm - aPerm;
 
-      const aStatus = effectiveStatus(a, aPerm, Boolean(streamingTurns[a.id]));
-      const bStatus = effectiveStatus(b, bPerm, Boolean(streamingTurns[b.id]));
-      const rank = (s: SessionStatus) =>
-        s === "waiting_permission" ? 3 : s === "running" ? 2 : s === "error" ? 1 : 0;
-      if (rank(aStatus) !== rank(bStatus)) return rank(bStatus) - rank(aStatus);
+      const aRank = statusPriorityRank(
+        effectiveStatus(a, aPerm, Boolean(streamingTurns[a.id]))
+      );
+      const bRank = statusPriorityRank(
+        effectiveStatus(b, bPerm, Boolean(streamingTurns[b.id]))
+      );
+      if (aRank !== bRank) return bRank - aRank;
 
       const aPinned = a.pinnedAt ?? 0;
       const bPinned = b.pinnedAt ?? 0;
       if (aPinned !== bPinned) return bPinned - aPinned;
 
-      return b.updatedAt - a.updatedAt;
-    });
-  }, [
-    sessions,
-    permsBySession,
-    streamingTurns,
-    quickFilter,
-    selectedProject,
-    selectedLifecycle,
-    selectedLabelId,
-    search,
-    labelsById,
-  ]);
+      if (a.updatedAt !== b.updatedAt) return b.updatedAt - a.updatedAt;
+      return a.id.localeCompare(b.id);
+    };
 
-  const { pinnedSessions, unpinnedSessions } = useMemo(() => {
-    const pinned: Session[] = [];
-    const unpinned: Session[] = [];
+    const filteredById = new Map<string, Session>();
     for (const sess of visibleSessions) {
-      if (isSessionPinned(sess)) {
-        pinned.push(sess);
+      filteredById.set(sess.id, sess);
+    }
+
+    const isAttachedChild = (sess: Session): boolean => {
+      const pid = sess.parentSessionId.trim();
+      if (!pid || pid === sess.id) return false;
+      const parent = filteredById.get(pid);
+      if (!parent) return false;
+      const gp = parent.parentSessionId.trim();
+      return !gp || gp === parent.id || !filteredById.has(gp);
+    };
+
+    const childrenByParent = new Map<string, Session[]>();
+    const roots: Session[] = [];
+    for (const sess of visibleSessions) {
+      if (isAttachedChild(sess)) {
+        const pid = sess.parentSessionId.trim();
+        const list = childrenByParent.get(pid) ?? [];
+        list.push(sess);
+        childrenByParent.set(pid, list);
       } else {
-        unpinned.push(sess);
+        roots.push(sess);
       }
     }
-    return { pinnedSessions: pinned, unpinnedSessions: unpinned };
-  }, [visibleSessions]);
+
+    const pinned: InboxThread[] = [];
+    const unpinned: InboxThread[] = [];
+
+    for (const root of roots) {
+      const children = [...(childrenByParent.get(root.id) ?? [])].sort(
+        compareSessions
+      );
+
+      let maxPermCount = permsBySession.get(root.id)?.length ?? 0;
+      let maxStatusRank = statusPriorityRank(
+        effectiveStatus(root, maxPermCount, Boolean(streamingTurns[root.id]))
+      );
+      let latestPinnedAt: number | null = isSessionPinned(root)
+        ? (root.pinnedAt ?? 0)
+        : null;
+      let latestUpdatedAt = root.updatedAt;
+
+      for (const child of children) {
+        const childPerm = permsBySession.get(child.id)?.length ?? 0;
+        const childRank = statusPriorityRank(
+          effectiveStatus(child, childPerm, Boolean(streamingTurns[child.id]))
+        );
+        if (childPerm > maxPermCount) maxPermCount = childPerm;
+        if (childRank > maxStatusRank) maxStatusRank = childRank;
+        if (isSessionPinned(child)) {
+          const childPin = child.pinnedAt ?? 0;
+          latestPinnedAt =
+            latestPinnedAt === null
+              ? childPin
+              : Math.max(latestPinnedAt, childPin);
+        }
+        if (child.updatedAt > latestUpdatedAt) {
+          latestUpdatedAt = child.updatedAt;
+        }
+      }
+
+      const thread: InboxThread = {
+        root,
+        children,
+        maxPermCount,
+        maxStatusRank,
+        latestPinnedAt,
+        latestUpdatedAt,
+      };
+      if (latestPinnedAt !== null) {
+        pinned.push(thread);
+      } else {
+        unpinned.push(thread);
+      }
+    }
+
+    const compareThreads = (a: InboxThread, b: InboxThread): number => {
+      if (a.maxPermCount !== b.maxPermCount) {
+        return b.maxPermCount - a.maxPermCount;
+      }
+      if (a.maxStatusRank !== b.maxStatusRank) {
+        return b.maxStatusRank - a.maxStatusRank;
+      }
+      const aPin = a.latestPinnedAt ?? 0;
+      const bPin = b.latestPinnedAt ?? 0;
+      if (aPin !== bPin) return bPin - aPin;
+      if (a.latestUpdatedAt !== b.latestUpdatedAt) {
+        return b.latestUpdatedAt - a.latestUpdatedAt;
+      }
+      return a.root.id.localeCompare(b.root.id);
+    };
+
+    pinned.sort(compareThreads);
+    unpinned.sort(compareThreads);
+
+    const pinnedCount = pinned.reduce(
+      (acc, t) => acc + 1 + t.children.length,
+      0
+    );
+    const unpinnedCount = unpinned.reduce(
+      (acc, t) => acc + 1 + t.children.length,
+      0
+    );
+
+    return {
+      pinnedThreads: pinned,
+      unpinnedThreads: unpinned,
+      pinnedSessionCount: pinnedCount,
+      unpinnedSessionCount: unpinnedCount,
+    };
+  }, [visibleSessions, permsBySession, streamingTurns]);
+
+  const toggleParentCollapsed = (parentId: string) => {
+    setCollapsedParentIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(parentId)) {
+        next.delete(parentId);
+      } else {
+        next.add(parentId);
+      }
+      return next;
+    });
+  };
 
   const clearAllFilters = () => {
     setSearch("");
     setQuickFilter("all");
     setSelectedProject("all");
+    setSelectedGroupId("all");
     setSelectedLifecycle("all");
     setSelectedLabelId("all");
   };
 
-  const renderSessionCard = (session: Session) => {
+  const handleOpenCreateSession = () => {
+    if (selectedProject !== "all") {
+      const selectedGroup =
+        selectedGroupId !== "all" ? groupsById.get(selectedGroupId) : undefined;
+      const matchedProj =
+        (selectedGroup
+          ? projects.find((p) => p.id === selectedGroup.projectId)
+          : undefined) ??
+        projects.find((p) => p.name.trim() === selectedProject);
+      const fallbackWs = sessions.find(
+        (s) => s.projectName === selectedProject && s.workspacePath.trim()
+      )?.workspacePath;
+      onOpenNewSession({
+        workspacePath: matchedProj?.path || fallbackWs || undefined,
+        groupId: selectedGroup?.id,
+      });
+      return;
+    }
+    onOpenNewSession();
+  };
+
+  const renderSessionCard = (
+    session: Session,
+    opts: { isChild: boolean; childCount: number; childrenCollapsed: boolean }
+  ) => {
     const perms = permsBySession.get(session.id) ?? [];
     const st = effectiveStatus(
       session,
       perms.length,
       Boolean(streamingTurns[session.id])
     );
-    const title =
-      session.title.trim() ||
-      session.summary.trim() ||
-      `Phiên ${session.id.slice(0, 8)}`;
+    const title = sessionDisplayTitle(session);
     const pinned = isSessionPinned(session);
     const sessionLabels = resolveSessionLabels(session.labelIds, labelsById);
     const visibleLabels = sessionLabels.slice(0, 3);
     const overflowCount = Math.max(0, sessionLabels.length - visibleLabels.length);
     const isDropped = session.lifecycleState === "dropped";
+    const groupName =
+      !opts.isChild && session.groupId.trim().length > 0
+        ? groupsById.get(session.groupId.trim())?.name
+        : undefined;
+    const isBranch = Boolean(session.branchOrigin);
+    const isSubOrPromotedChild =
+      opts.isChild || session.parentSessionId.trim().length > 0;
 
     return (
-      <button
+      <div
         key={session.id}
-        type="button"
         className={`session-card ${
           perms.length > 0 ? "session-card--permission" : ""
-        } ${isDropped ? "session-card--dropped" : ""}`}
-        onClick={() => onSelectSession(session.id)}
+        } ${isDropped ? "session-card--dropped" : ""} ${
+          opts.isChild ? "session-card--child" : ""
+        }`}
+        onClick={(e) => {
+          if ((e.target as HTMLElement).closest("button")) return;
+          onSelectSession(session.id);
+        }}
       >
         <div className="session-card-top">
-          <h2 className="session-card-title">{title}</h2>
-          <span className={`status-pill status-pill--${st}`}>
-            <span className="status-dot" />
-            {statusLabel(st)}
-          </span>
+          <button
+            type="button"
+            className="session-card-title-btn"
+            onClick={() => onSelectSession(session.id)}
+          >
+            <h2 className="session-card-title">{title}</h2>
+          </button>
+
+          <div className="session-card-top-right">
+            {!opts.isChild && opts.childCount > 0 && (
+              <button
+                type="button"
+                className="thread-collapse-btn"
+                aria-expanded={!opts.childrenCollapsed}
+                aria-label={
+                  opts.childrenCollapsed
+                    ? `Mở rộng ${opts.childCount} phiên con`
+                    : `Thu gọn ${opts.childCount} phiên con`
+                }
+                onClick={() => toggleParentCollapsed(session.id)}
+              >
+                <span className="thread-collapse-pill">
+                  {opts.childrenCollapsed ? "▸" : "▾"} {opts.childCount}
+                </span>
+              </button>
+            )}
+            <span className={`status-pill status-pill--${st}`}>
+              <span className="status-dot" />
+              {statusLabel(st)}
+            </span>
+          </div>
         </div>
 
         <div className="session-card-meta">
           {pinned && <span className="pin-badge">📌 Đã ghim</span>}
+          {isBranch ? (
+            <span className="branch-badge">⑂ Nhánh</span>
+          ) : (
+            isSubOrPromotedChild && (
+              <span className="subsession-badge">↳ Phiên con</span>
+            )
+          )}
+          {groupName && (
+            <span className="group-tag">
+              <span aria-hidden="true">◈</span>
+              <span className="group-tag-text">{groupName}</span>
+            </span>
+          )}
           <span className="agent-badge">
             {session.agentType === "antigravity" && (
               <img
@@ -331,7 +619,9 @@ export function SessionInbox({
             <span className="project-tag">{session.projectName}</span>
           )}
           {session.lifecycleState !== "active" && (
-            <span className={`lifecycle-tag lifecycle-tag--${session.lifecycleState}`}>
+            <span
+              className={`lifecycle-tag lifecycle-tag--${session.lifecycleState}`}
+            >
               {getLifecycleLabel(session.lifecycleState)}
             </span>
           )}
@@ -366,7 +656,34 @@ export function SessionInbox({
             </span>
           </div>
         )}
-      </button>
+      </div>
+    );
+  };
+
+  const renderThread = (thread: InboxThread) => {
+    const childCount = thread.children.length;
+    const childrenCollapsed =
+      childCount > 0 && collapsedParentIds.has(thread.root.id);
+
+    return (
+      <div key={thread.root.id} className="inbox-thread">
+        {renderSessionCard(thread.root, {
+          isChild: false,
+          childCount,
+          childrenCollapsed,
+        })}
+        {!childrenCollapsed && childCount > 0 && (
+          <div className="inbox-thread-children">
+            {thread.children.map((child) =>
+              renderSessionCard(child, {
+                isChild: true,
+                childCount: 0,
+                childrenCollapsed: false,
+              })
+            )}
+          </div>
+        )}
+      </div>
     );
   };
 
@@ -390,7 +707,7 @@ export function SessionInbox({
             className="icon-btn icon-btn--primary"
             aria-label="Tạo phiên mới"
             title="Tạo phiên mới"
-            onClick={onOpenNewSession}
+            onClick={handleOpenCreateSession}
           >
             +
           </button>
@@ -425,7 +742,7 @@ export function SessionInbox({
           <input
             type="search"
             className="search-input"
-            placeholder="Tìm phiên, dự án, nhãn (hỗ trợ không dấu)..."
+            placeholder="Tìm phiên, dự án, nhóm, nhãn (hỗ trợ không dấu)..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             aria-label="Tìm kiếm phiên"
@@ -545,6 +862,35 @@ export function SessionInbox({
             ))}
           </div>
         )}
+
+        {selectedProject !== "all" && selectedProjectGroups.length > 0 && (
+          <div className="chip-row" aria-label="Lọc theo nhóm">
+            <button
+              type="button"
+              className={`chip ${selectedGroupId === "all" ? "chip--active" : ""}`}
+              onClick={() => setSelectedGroupId("all")}
+            >
+              Mọi nhóm
+            </button>
+            {selectedProjectGroups.map((grp) => (
+              <button
+                key={grp.id}
+                type="button"
+                className={`chip chip--group ${
+                  selectedGroupId === grp.id ? "chip--active" : ""
+                }`}
+                onClick={() =>
+                  setSelectedGroupId((prev) =>
+                    prev === grp.id ? "all" : grp.id
+                  )
+                }
+              >
+                <span className="group-dot" aria-hidden="true" />
+                <span>{grp.name}</span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       <main className="scroll-area">
@@ -573,7 +919,7 @@ export function SessionInbox({
                 <button
                   type="button"
                   className="btn btn--primary btn--sm"
-                  onClick={onOpenNewSession}
+                  onClick={handleOpenCreateSession}
                 >
                   + Tạo phiên mới
                 </button>
@@ -583,27 +929,27 @@ export function SessionInbox({
               </button>
             </div>
           </div>
-        ) : pinnedSessions.length > 0 ? (
+        ) : pinnedThreads.length > 0 ? (
           <>
             <div className="inbox-section-header">
               <span>📌 Đã ghim</span>
-              <span className="inbox-section-count">{pinnedSessions.length}</span>
+              <span className="inbox-section-count">{pinnedSessionCount}</span>
             </div>
-            {pinnedSessions.map(renderSessionCard)}
-            {unpinnedSessions.length > 0 && (
+            {pinnedThreads.map(renderThread)}
+            {unpinnedThreads.length > 0 && (
               <>
                 <div className="inbox-section-header">
                   <span>Phiên khác</span>
                   <span className="inbox-section-count">
-                    {unpinnedSessions.length}
+                    {unpinnedSessionCount}
                   </span>
                 </div>
-                {unpinnedSessions.map(renderSessionCard)}
+                {unpinnedThreads.map(renderThread)}
               </>
             )}
           </>
         ) : (
-          unpinnedSessions.map(renderSessionCard)
+          unpinnedThreads.map(renderThread)
         )}
       </main>
     </>

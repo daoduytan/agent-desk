@@ -41,11 +41,26 @@ export type LabelColor = (typeof LABEL_COLORS)[number];
 export const MAX_SESSION_TITLE_CHARS = 200;
 export const MAX_LABEL_NAME_CHARS = 32;
 export const MAX_LABELS_PER_SESSION = 10;
+export const MAX_GROUP_NAME_CHARS = 48;
 
 export interface SessionLabel {
   id: string;
   name: string;
   color: string;
+}
+
+export interface SessionGroup {
+  id: string;
+  projectId: string;
+  name: string;
+}
+
+export interface SessionBranchOrigin {
+  sourceSessionId: string;
+  sourceSessionTitle: string;
+  sourceStepIndex: number;
+  snapshotCount: number;
+  createdAt: number;
 }
 
 export const SESSION_LIFECYCLE_ORDER: readonly SessionLifecycleState[] = [
@@ -126,6 +141,129 @@ export function countUnicodeChars(text: string): number {
   return Array.from(text).length;
 }
 
+export function normalizePathForCompare(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === "/") return "/";
+  return trimmed.replace(/\/+$/, "").toLowerCase();
+}
+
+export function normalizeProjectKey(name: string): string {
+  return name.trim().toLowerCase();
+}
+
+export function sessionDisplayTitle(
+  session: Pick<Session, "id" | "title" | "summary">
+): string {
+  return (
+    session.title.trim() ||
+    session.summary.trim() ||
+    `Phiên ${session.id.slice(0, 8)}`
+  );
+}
+
+export function sessionBelongsToProject(
+  session: Pick<Session, "workspacePath" | "projectName">,
+  project: Pick<Project, "path" | "name">
+): boolean {
+  const sessWs = normalizePathForCompare(session.workspacePath);
+  const projWs = normalizePathForCompare(project.path);
+  if (sessWs.length > 0 && projWs.length > 0) {
+    return sessWs === projWs;
+  }
+  const sessName = normalizeProjectKey(session.projectName);
+  const projName = normalizeProjectKey(project.name);
+  return sessName.length > 0 && projName.length > 0 && sessName === projName;
+}
+
+export function sortSessionGroups(
+  groups: readonly SessionGroup[]
+): SessionGroup[] {
+  return [...groups].sort(
+    (a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) ||
+      a.name.localeCompare(b.name) ||
+      a.id.localeCompare(b.id)
+  );
+}
+
+export function groupsForProjectName(
+  groups: readonly SessionGroup[],
+  projects: readonly Project[],
+  projectName: string
+): SessionGroup[] {
+  const targetKey = normalizeProjectKey(projectName);
+  if (!targetKey) return [];
+  const matchingProjectIds = new Set(
+    projects
+      .filter((p) => normalizeProjectKey(p.name) === targetKey)
+      .map((p) => p.id.trim())
+      .filter(Boolean)
+  );
+  const inferredId = `inferred:${targetKey}`;
+  return sortSessionGroups(
+    groups.filter((g) => {
+      const pid = g.projectId.trim();
+      return (
+        matchingProjectIds.has(pid) ||
+        (matchingProjectIds.size === 0 && pid === inferredId)
+      );
+    })
+  );
+}
+
+export function groupsForSession(
+  session: Pick<Session, "workspacePath" | "projectName">,
+  groups: readonly SessionGroup[],
+  projects: readonly Project[]
+): SessionGroup[] {
+  const matchingProjectIds = new Set(
+    projects
+      .filter((p) => sessionBelongsToProject(session, p))
+      .map((p) => p.id.trim())
+      .filter(Boolean)
+  );
+  if (matchingProjectIds.size > 0) {
+    return sortSessionGroups(
+      groups.filter((g) => matchingProjectIds.has(g.projectId.trim()))
+    );
+  }
+  return groupsForProjectName(groups, projects, session.projectName);
+}
+
+export function resolveRootSession(
+  sessionsById: ReadonlyMap<string, Session>,
+  session: Session
+): Session {
+  const visited = new Set<string>([session.id]);
+  let cur: Session = session;
+  while (cur.parentSessionId.trim().length > 0) {
+    const pid = cur.parentSessionId.trim();
+    if (visited.has(pid)) break;
+    const parent = sessionsById.get(pid);
+    if (!parent) break;
+    visited.add(pid);
+    cur = parent;
+  }
+  return cur;
+}
+
+export function sessionMatchesGroup(
+  session: Session,
+  groupId: string,
+  sessionsById: ReadonlyMap<string, Session>
+): boolean {
+  const root = resolveRootSession(sessionsById, session);
+  return root.groupId.trim() === groupId;
+}
+
+export function formatBranchOriginBanner(origin: SessionBranchOrigin): string {
+  const sourceTitle =
+    origin.sourceSessionTitle.trim() ||
+    origin.sourceSessionId.trim() ||
+    "phiên nguồn";
+  return `Nhánh từ ${sourceTitle} (bước #${origin.sourceStepIndex}, ${origin.snapshotCount} tin nhắn)`;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -156,6 +294,7 @@ export interface Session {
   summary: string;
   activity: string;
   parentSessionId: string;
+  branchOrigin?: SessionBranchOrigin;
   labelIds: string[];
   groupId: string;
   pinnedAt: number | null;
@@ -425,6 +564,7 @@ export interface StateResponse {
   sessions: Session[];
   projects: Project[];
   labels: SessionLabel[];
+  groups: SessionGroup[];
   pendingPermissions: PendingPermissionInfo[];
   streamingTurns: ServerStreamingTurn[];
   availableModels: AgentModelInfo[];
@@ -440,6 +580,14 @@ export interface StateResponse {
 
 export interface LabelsResponse {
   labels: SessionLabel[];
+}
+
+export interface GroupsResponse {
+  groups: SessionGroup[];
+}
+
+export interface SetGroupSessionsResponse {
+  group: SessionGroup;
 }
 
 export interface DeleteSessionResponse {
