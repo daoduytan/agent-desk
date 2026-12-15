@@ -908,13 +908,7 @@ pub fn rename_group(
     name: &str,
     now_ms: i64,
 ) -> Result<SessionGroup, MetadataError> {
-    let gid = group_id.trim();
-    if gid.is_empty() {
-        return Err(MetadataError::NotFound {
-            code: "group_not_found",
-            message: "Group not found".to_string(),
-        });
-    }
+    let gid = validate_group_id(group_id)?;
     let clean_name = validate_group_name(name)?;
 
     store.with_transaction(|tx| {
@@ -938,25 +932,81 @@ pub fn rename_group(
             }));
         }
 
-        let created_at = parsed
-            .group_created_at
-            .get(gid)
-            .copied()
-            .filter(|&ts| ts > 0)
-            .unwrap_or(now_ms);
-        let rec = SessionGroupDefRecord {
-            id: gid.to_string(),
-            project_id: existing.project_id.clone(),
-            name: clean_name.clone(),
-            created_at,
-            updated_at: now_ms,
-        };
-        let payload = to_json_string(&rec, BUCKET_SESSION_GROUP_DEF)?;
-        tx.set_kv(BUCKET_SESSION_GROUP_DEF, gid, &payload)?;
+        write_group_def_tx(tx, &parsed, gid, &existing.project_id, &clean_name, now_ms)?;
 
         Ok(Ok(SessionGroup {
             id: gid.to_string(),
             project_id: existing.project_id.clone(),
+            name: clean_name,
+        }))
+    })?
+}
+
+/// Atomically renames `group_id` and replaces its member root sessions in one `state.db`
+/// transaction, rolling back all writes if either name or member validation fails.
+pub fn update_group_and_sessions(
+    store: &SettingsStore,
+    snapshot: &WorkspaceSnapshot,
+    group_id: &str,
+    name: &str,
+    session_ids: &[String],
+    now_ms: i64,
+) -> Result<SessionGroup, MetadataError> {
+    let gid = validate_group_id(group_id)?;
+    let clean_name = validate_group_name(name)?;
+
+    store.with_transaction(|tx| {
+        let parsed = read_state_overrides_tx(tx)?;
+        let effective_groups = effective_groups_in_tx(snapshot, &parsed.overrides);
+        let Some(existing) = effective_groups.get(gid).cloned() else {
+            return Ok(Err(MetadataError::NotFound {
+                code: "group_not_found",
+                message: format!("Group '{gid}' not found"),
+            }));
+        };
+        if has_group_name_conflict(
+            &effective_groups,
+            &existing.project_id,
+            &clean_name,
+            Some(gid),
+        ) {
+            return Ok(Err(MetadataError::Conflict {
+                code: "duplicate_group",
+                message: format!("Group '{clean_name}' already exists in this project"),
+            }));
+        }
+        let Some(proj) = snapshot
+            .projects
+            .iter()
+            .find(|p| p.id.trim() == existing.project_id.trim())
+        else {
+            return Ok(Err(MetadataError::NotFound {
+                code: "project_not_found",
+                message: format!("Project '{}' not found", existing.project_id),
+            }));
+        };
+
+        let effective_sessions =
+            build_effective_sessions_for_tx(&snapshot.sessions, &parsed.overrides);
+        let (desired_roots, stale_child_keys) =
+            match resolve_group_member_roots(&effective_sessions, proj, session_ids) {
+                Ok(res) => res,
+                Err(err) => return Ok(Err(err)),
+            };
+
+        write_group_def_tx(tx, &parsed, gid, &existing.project_id, &clean_name, now_ms)?;
+        apply_group_sessions_tx(
+            tx,
+            snapshot,
+            &parsed.overrides,
+            gid,
+            desired_roots,
+            stale_child_keys,
+        )?;
+
+        Ok(Ok(SessionGroup {
+            id: gid.to_string(),
+            project_id: existing.project_id,
             name: clean_name,
         }))
     })?
@@ -970,13 +1020,7 @@ pub fn delete_group(
     group_id: &str,
     now_ms: i64,
 ) -> Result<(), MetadataError> {
-    let gid = group_id.trim();
-    if gid.is_empty() {
-        return Err(MetadataError::NotFound {
-            code: "group_not_found",
-            message: "Group not found".to_string(),
-        });
-    }
+    let gid = validate_group_id(group_id)?;
 
     store.with_transaction(|tx| {
         let parsed = read_state_overrides_tx(tx)?;
@@ -1019,13 +1063,7 @@ pub fn set_group_sessions(
     now_ms: i64,
 ) -> Result<SessionGroup, MetadataError> {
     let _ = now_ms;
-    let gid = group_id.trim();
-    if gid.is_empty() {
-        return Err(MetadataError::NotFound {
-            code: "group_not_found",
-            message: "Group not found".to_string(),
-        });
-    }
+    let gid = validate_group_id(group_id)?;
 
     store.with_transaction(|tx| {
         let parsed = read_state_overrides_tx(tx)?;
@@ -1055,34 +1093,89 @@ pub fn set_group_sessions(
                 Err(err) => return Ok(Err(err)),
             };
 
-        let desired_set: HashSet<&str> = desired_roots.iter().map(String::as_str).collect();
-        let current_members =
-            collect_group_member_ids_in_tx(&snapshot.sessions, &parsed.overrides, gid);
-
-        for child_id in stale_child_keys {
-            tx.delete_kv(BUCKET_SESSION_GROUP, &child_id)?;
-        }
-        let clear_payload = to_json_string(
-            &SessionGroupAssignRecord { group_id: None },
-            BUCKET_SESSION_GROUP,
+        apply_group_sessions_tx(
+            tx,
+            snapshot,
+            &parsed.overrides,
+            gid,
+            desired_roots,
+            stale_child_keys,
         )?;
-        for sid in current_members {
-            if !desired_set.contains(sid.as_str()) {
-                tx.set_kv(BUCKET_SESSION_GROUP, &sid, &clear_payload)?;
-            }
-        }
-        let assign_payload = to_json_string(
-            &SessionGroupAssignRecord {
-                group_id: Some(gid.to_string()),
-            },
-            BUCKET_SESSION_GROUP,
-        )?;
-        for root_id in desired_roots {
-            tx.set_kv(BUCKET_SESSION_GROUP, &root_id, &assign_payload)?;
-        }
 
         Ok(Ok(grp))
     })?
+}
+
+fn validate_group_id(group_id: &str) -> Result<&str, MetadataError> {
+    let gid = group_id.trim();
+    if gid.is_empty() {
+        return Err(MetadataError::NotFound {
+            code: "group_not_found",
+            message: "Group not found".to_string(),
+        });
+    }
+    Ok(gid)
+}
+
+fn write_group_def_tx(
+    tx: &SettingsTx<'_>,
+    parsed: &ParsedStateOverrides,
+    gid: &str,
+    project_id: &str,
+    clean_name: &str,
+    now_ms: i64,
+) -> Result<(), CoreError> {
+    let created_at = parsed
+        .group_created_at
+        .get(gid)
+        .copied()
+        .filter(|&ts| ts > 0)
+        .unwrap_or(now_ms);
+    let rec = SessionGroupDefRecord {
+        id: gid.to_string(),
+        project_id: project_id.to_string(),
+        name: clean_name.to_string(),
+        created_at,
+        updated_at: now_ms,
+    };
+    let payload = to_json_string(&rec, BUCKET_SESSION_GROUP_DEF)?;
+    tx.set_kv(BUCKET_SESSION_GROUP_DEF, gid, &payload)
+}
+
+fn apply_group_sessions_tx(
+    tx: &SettingsTx<'_>,
+    snapshot: &WorkspaceSnapshot,
+    overrides: &StateOverrides,
+    gid: &str,
+    desired_roots: Vec<String>,
+    stale_child_keys: Vec<String>,
+) -> Result<(), CoreError> {
+    let desired_set: HashSet<&str> = desired_roots.iter().map(String::as_str).collect();
+    let current_members = collect_group_member_ids_in_tx(&snapshot.sessions, overrides, gid);
+
+    let cleared_child_set: HashSet<String> = stale_child_keys.iter().cloned().collect();
+    for child_id in stale_child_keys {
+        tx.delete_kv(BUCKET_SESSION_GROUP, &child_id)?;
+    }
+    let clear_payload = to_json_string(
+        &SessionGroupAssignRecord { group_id: None },
+        BUCKET_SESSION_GROUP,
+    )?;
+    for sid in current_members {
+        if !desired_set.contains(sid.as_str()) && !cleared_child_set.contains(&sid) {
+            tx.set_kv(BUCKET_SESSION_GROUP, &sid, &clear_payload)?;
+        }
+    }
+    let assign_payload = to_json_string(
+        &SessionGroupAssignRecord {
+            group_id: Some(gid.to_string()),
+        },
+        BUCKET_SESSION_GROUP,
+    )?;
+    for root_id in desired_roots {
+        tx.set_kv(BUCKET_SESSION_GROUP, &root_id, &assign_payload)?;
+    }
+    Ok(())
 }
 
 /// Assigns or clears the group for `session_id` (automatically resolved to its root session),
@@ -3985,5 +4078,239 @@ mod tests {
         assert!(detached_free.parent_session_id.is_empty());
 
         assert_eq!(std::fs::read(&paths.hub_db).unwrap(), hub_bytes_before);
+    }
+
+    #[test]
+    fn update_group_and_sessions_is_atomic_and_clears_stale_child_keys_cleanly() {
+        let env = TempEnv::new("update-group-atomic");
+        let paths = env.paths();
+        let store = env.open_store();
+        let dir_alpha = env.create_dir("repos/alpha");
+        let dir_beta = env.create_dir("repos/beta");
+
+        {
+            let conn = create_hub_db(&paths.hub_db);
+            insert_kv(
+                &conn,
+                "project",
+                "p-alpha",
+                &format!(
+                    r#"{{"id":"p-alpha","name":"Alpha","path":"{}","nodeId":"n1","source":"local"}}"#,
+                    dir_alpha.display()
+                ),
+            );
+            insert_kv(
+                &conn,
+                "project",
+                "p-beta",
+                &format!(
+                    r#"{{"id":"p-beta","name":"Beta","path":"{}","nodeId":"n1","source":"local"}}"#,
+                    dir_beta.display()
+                ),
+            );
+            insert_kv(
+                &conn,
+                "session_group_def",
+                "grp_hub_1",
+                r#"{"id":"grp_hub_1","projectId":"p-alpha","name":"Hub Sprint"}"#,
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-alpha-1",
+                &format!(
+                    r#"{{"id":"s-alpha-1","agentType":"opencode","workspacePath":"{}","projectName":"Alpha","title":"Alpha 1","updatedAt":1796815800}}"#,
+                    dir_alpha.display()
+                ),
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-alpha-2",
+                &format!(
+                    r#"{{"id":"s-alpha-2","agentType":"opencode","workspacePath":"{}","projectName":"Alpha","title":"Alpha 2","updatedAt":1796815750}}"#,
+                    dir_alpha.display()
+                ),
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-alpha-child",
+                &format!(
+                    r#"{{"id":"s-alpha-child","agentType":"opencode","workspacePath":"{}","projectName":"Alpha","title":"Alpha Child","updatedAt":1796815700}}"#,
+                    dir_alpha.display()
+                ),
+            );
+            insert_kv(
+                &conn,
+                "session_parent",
+                "s-alpha-child",
+                r#"{"parentSessionId":"s-alpha-1"}"#,
+            );
+            insert_kv(
+                &conn,
+                "session_group",
+                "s-alpha-1",
+                r#"{"groupId":"grp_hub_1"}"#,
+            );
+            insert_kv(
+                &conn,
+                "session",
+                "s-beta-1",
+                &format!(
+                    r#"{{"id":"s-beta-1","agentType":"opencode","workspacePath":"{}","projectName":"Beta","title":"Beta 1","updatedAt":1796815600}}"#,
+                    dir_beta.display()
+                ),
+            );
+        }
+
+        let snap =
+            load_workspace_snapshot_with_store(&paths, Some(&store), 1_796_816_200_000).unwrap();
+        let other = create_group(&store, &snap, "p-alpha", "Other Group", &[], 1000).unwrap();
+        let snap =
+            load_workspace_snapshot_with_store(&paths, Some(&store), 1_796_816_200_000).unwrap();
+
+        // Member mismatch rolls back rename completely (no state.db group def written).
+        assert_eq!(
+            update_group_and_sessions(
+                &store,
+                &snap,
+                "grp_hub_1",
+                "Renamed Should Rollback",
+                &["s-beta-1".to_string()],
+                2001,
+            )
+            .unwrap_err()
+            .code(),
+            Some("session_project_mismatch")
+        );
+        assert_eq!(
+            store.get_kv("session_group_def", "grp_hub_1").unwrap(),
+            None
+        );
+
+        // Missing member rolls back rename completely.
+        assert_eq!(
+            update_group_and_sessions(
+                &store,
+                &snap,
+                "grp_hub_1",
+                "Another Rollback",
+                &["s-missing".to_string()],
+                2002,
+            )
+            .unwrap_err()
+            .code(),
+            Some("session_not_found")
+        );
+
+        // Duplicate name fails and leaves current members untouched.
+        assert_eq!(
+            update_group_and_sessions(
+                &store,
+                &snap,
+                "grp_hub_1",
+                &other.name.to_lowercase(),
+                &["s-alpha-2".to_string()],
+                2003,
+            )
+            .unwrap_err()
+            .code(),
+            Some("duplicate_group")
+        );
+
+        let snap_after_failures =
+            load_workspace_snapshot_with_store(&paths, Some(&store), 1_796_816_200_000).unwrap();
+        assert_eq!(
+            snap_after_failures
+                .groups
+                .iter()
+                .find(|g| g.id == "grp_hub_1")
+                .unwrap()
+                .name,
+            "Hub Sprint"
+        );
+        assert_eq!(
+            snap_after_failures
+                .sessions
+                .iter()
+                .find(|s| s.id == "s-alpha-1")
+                .unwrap()
+                .group_id,
+            "grp_hub_1"
+        );
+        assert!(
+            snap_after_failures
+                .sessions
+                .iter()
+                .find(|s| s.id == "s-alpha-2")
+                .unwrap()
+                .group_id
+                .is_empty()
+        );
+
+        // Successful atomic update renames group and replaces members in one transaction.
+        let updated = update_group_and_sessions(
+            &store,
+            &snap_after_failures,
+            "grp_hub_1",
+            "  Sprint Renamed  ",
+            &["s-alpha-2".to_string()],
+            2004,
+        )
+        .unwrap();
+        assert_eq!(updated.id, "grp_hub_1");
+        assert_eq!(updated.name, "Sprint Renamed");
+
+        let snap_after_update =
+            load_workspace_snapshot_with_store(&paths, Some(&store), 1_796_816_200_000).unwrap();
+        assert_eq!(
+            snap_after_update
+                .groups
+                .iter()
+                .find(|g| g.id == "grp_hub_1")
+                .unwrap()
+                .name,
+            "Sprint Renamed"
+        );
+        assert!(
+            snap_after_update
+                .sessions
+                .iter()
+                .find(|s| s.id == "s-alpha-1")
+                .unwrap()
+                .group_id
+                .is_empty()
+        );
+        assert_eq!(
+            snap_after_update
+                .sessions
+                .iter()
+                .find(|s| s.id == "s-alpha-2")
+                .unwrap()
+                .group_id,
+            "grp_hub_1"
+        );
+
+        // Stale child key in state.db session_group is deleted cleanly without writing null tombstone.
+        store
+            .set_kv(
+                "session_group",
+                "s-alpha-child",
+                r#"{"groupId":"grp_hub_1"}"#,
+            )
+            .unwrap();
+        set_group_sessions(
+            &store,
+            &snap_after_update,
+            "grp_hub_1",
+            &["s-alpha-child".to_string()],
+            2005,
+        )
+        .unwrap();
+        assert_eq!(
+            store.get_kv("session_group", "s-alpha-child").unwrap(),
+            None
+        );
     }
 }

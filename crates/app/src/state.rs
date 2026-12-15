@@ -631,9 +631,18 @@ impl WorkspaceState {
             if !ov.deleted_groups.is_empty() {
                 self.snapshot
                     .groups
-                    .retain(|grp| !ov.deleted_groups.contains(grp.id.as_str()));
+                    .retain(|grp| !ov.deleted_groups.contains(grp.id.trim()));
             }
             self.apply_state_overrides_to_synthetics(ov);
+            if self.synthetic_sessions.is_empty()
+                && (!ov.deleted_groups.is_empty() || !ov.session_parents.is_empty())
+            {
+                normalize_session_hierarchy_and_groups(
+                    &mut self.snapshot.sessions,
+                    &self.snapshot.groups,
+                    &self.snapshot.projects,
+                );
+            }
             self.reconcile_removed_entities();
             self.select_default_session();
         }
@@ -846,6 +855,54 @@ impl WorkspaceState {
                 .any(|session| session.id == rename.session_id)
         });
 
+        if let Some(draft) = &mut self.new_session_draft
+            && !draft.submitting
+        {
+            if let Some(gid) = draft
+                .group_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(grp) = self
+                    .snapshot
+                    .groups
+                    .iter()
+                    .find(|group| group.id.trim() == gid)
+                {
+                    draft.group_name = Some(grp.name.clone());
+                } else {
+                    draft.group_id = None;
+                    draft.group_name = None;
+                }
+            }
+            if let Some(pid) = draft
+                .parent_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(root_id) = resolve_root_session_id(&self.snapshot.sessions, pid)
+                    && let Some(parent_sess) = self
+                        .snapshot
+                        .sessions
+                        .iter()
+                        .find(|session| session.id == root_id)
+                {
+                    draft.parent_session_id = Some(root_id);
+                    draft.parent_session_title = Some(session_display_title(parent_sess));
+                } else {
+                    draft.parent_session_id = None;
+                    draft.parent_session_title = None;
+                }
+            }
+            if let Some(src) = &draft.branch_source
+                && !valid_session_ids.contains(src.session_id.as_str())
+            {
+                draft.branch_source = None;
+            }
+        }
+
         if close_stale_modal {
             self.close_modal();
         }
@@ -984,13 +1041,53 @@ impl WorkspaceState {
             })
             .collect();
 
-        groups.sort_by(|a, b| {
-            a.name
-                .to_lowercase()
-                .cmp(&b.name.to_lowercase())
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        sort_session_groups(&mut groups);
+        groups
+    }
+
+    /// Returns all groups belonging to `sess`'s workspace/project (satisfying `session_belongs_to_project`),
+    /// sorted by name then ID.
+    pub fn groups_for_session(&self, sess: &Session) -> Vec<&SessionGroup> {
+        let matching_project_ids: HashSet<&str> = self
+            .snapshot
+            .projects
+            .iter()
+            .filter(|proj| session_belongs_to_project(sess, proj))
+            .map(|proj| proj.id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+
+        if !matching_project_ids.is_empty() {
+            let mut groups: Vec<&SessionGroup> = self
+                .snapshot
+                .groups
+                .iter()
+                .filter(|grp| matching_project_ids.contains(grp.project_id.trim()))
+                .collect();
+            sort_session_groups(&mut groups);
+            return groups;
+        }
+
+        let fallback_name = if sess.project_name.trim().is_empty() {
+            project_name_from_path(&sess.workspace_path)
+        } else {
+            sess.project_name.clone()
+        };
+        if sess.workspace_path.trim().is_empty() {
+            return self.groups_for_project_name(&fallback_name);
+        }
+        let target_key = normalize_project_key(&fallback_name);
+        if target_key.is_empty() {
+            return Vec::new();
+        }
+        let inferred_id = format!("inferred:{target_key}");
+        let mut groups: Vec<&SessionGroup> = self
+            .snapshot
+            .groups
+            .iter()
+            .filter(|grp| grp.project_id.trim() == inferred_id)
+            .collect();
+        sort_session_groups(&mut groups);
         groups
     }
 
@@ -1597,8 +1694,13 @@ impl WorkspaceState {
             return Err("Không tìm thấy workspace path hợp lệ để tạo phiên mới.".to_string());
         };
 
+        let probe_session = Session {
+            project_name: project_name.clone(),
+            workspace_path: workspace_path.clone(),
+            ..Session::default()
+        };
         let (group_id, group_name) = if let Some(gid) = self.selected_group_id.as_deref() {
-            self.groups_for_project_name(&project_name)
+            self.groups_for_session(&probe_session)
                 .into_iter()
                 .find(|grp| grp.id == gid)
                 .map(|grp| (Some(grp.id.clone()), Some(grp.name.clone())))
@@ -1761,6 +1863,7 @@ impl WorkspaceState {
     pub fn cancel_new_session_draft(&mut self) {
         self.new_session_draft = None;
         self.load_error = None;
+        self.metadata_error = None;
         self.close_composer_pickers();
     }
 
@@ -1769,6 +1872,7 @@ impl WorkspaceState {
         if let Some(draft) = &mut self.new_session_draft {
             draft.submitting = true;
             self.load_error = None;
+            self.metadata_error = None;
         }
     }
 
@@ -2995,10 +3099,18 @@ impl WorkspaceState {
         self.group_form.member_session_ids.remove(sid);
         if let Some(draft) = &mut self.new_session_draft
             && !draft.submitting
-            && draft.parent_session_id.as_deref() == Some(sid)
         {
-            draft.parent_session_id = None;
-            draft.parent_session_title = None;
+            if draft.parent_session_id.as_deref() == Some(sid) {
+                draft.parent_session_id = None;
+                draft.parent_session_title = None;
+            }
+            if draft
+                .branch_source
+                .as_ref()
+                .is_some_and(|src| src.session_id == sid)
+            {
+                draft.branch_source = None;
+            }
         }
 
         let perm_ids: Vec<String> = self
@@ -3144,7 +3256,10 @@ fn build_search_spotlight_rows(
         .snapshot
         .groups
         .iter()
-        .map(|group| (group.id.as_str(), group.name.as_str()))
+        .filter_map(|group| {
+            let id = group.id.trim();
+            (!id.is_empty()).then_some((id, group.name.as_str()))
+        })
         .collect();
     let project_by_id: HashMap<&str, &Project> = state
         .snapshot
@@ -3270,16 +3385,14 @@ fn build_search_spotlight_rows(
     }
 
     for group in &state.snapshot.groups {
+        let gid = group.id.trim();
         let project_name = resolve_group_project_name(state, group, &project_by_id);
         let mut secondaries: Vec<&str> = Vec::new();
         if !project_name.is_empty() {
             secondaries.push(project_name.as_str());
         }
         if let Some(score) = score_spotlight_match(query, &group.name, &secondaries) {
-            let session_count = group_root_counts
-                .get(group.id.as_str())
-                .copied()
-                .unwrap_or(0);
+            let session_count = group_root_counts.get(gid).copied().unwrap_or(0);
             let subtitle = if project_name.is_empty() {
                 format!("{session_count} phiên")
             } else {
@@ -3288,7 +3401,7 @@ fn build_search_spotlight_rows(
             scored.push((
                 SpotlightItem {
                     kind: SpotlightItemKind::Group {
-                        group_id: group.id.clone(),
+                        group_id: gid.to_string(),
                         project_name,
                     },
                     title: group.name.clone(),
@@ -3648,6 +3761,16 @@ fn toggle_set_entry(set: &mut HashSet<String>, key: &str) {
     if !set.remove(key) {
         set.insert(key.to_string());
     }
+}
+
+fn sort_session_groups(groups: &mut [&SessionGroup]) {
+    groups.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 #[cfg(test)]
@@ -9129,5 +9252,297 @@ mod tests {
         assert_eq!(state.active_header_popover, ActiveHeaderPopover::None);
         state.prune_deleted_session("root-b");
         assert_eq!(state.active_modal, ActiveModal::None);
+    }
+
+    #[test]
+    fn reconcile_removed_entities_refreshes_and_clears_unlocked_draft_metadata() {
+        use agent_desk_core::models::SessionGroup;
+
+        let proj_alpha = Project {
+            id: "p-alpha".into(),
+            name: "Alpha".into(),
+            path: "/tmp/alpha".into(),
+            ..Project::default()
+        };
+        let grp_1 = SessionGroup {
+            id: "grp-1".into(),
+            project_id: "p-alpha".into(),
+            name: "Alpha Group".into(),
+        };
+        let mut s_parent = make_session("s-parent");
+        s_parent.title = "Parent Title".into();
+        s_parent.project_name = "Alpha".into();
+        s_parent.workspace_path = "/tmp/alpha".into();
+        s_parent.group_id = "grp-1".into();
+
+        let mut s_branch_src = make_session("s-branch-src");
+        s_branch_src.title = "Branch Src".into();
+        s_branch_src.project_name = "Alpha".into();
+        s_branch_src.workspace_path = "/tmp/alpha".into();
+        s_branch_src.parent_session_id = "s-parent".into();
+
+        // 1. Grouped draft refreshes renamed group_name, then clears when group is deleted.
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![proj_alpha.clone()],
+            groups: vec![grp_1.clone()],
+            sessions: vec![s_parent.clone(), s_branch_src.clone()],
+            ..WorkspaceSnapshot::default()
+        });
+        state.select_project(Some("Alpha".into()));
+        state.select_group(Some("grp-1".into()));
+        assert!(state.begin_new_session_draft().is_ok());
+
+        let mut grp_renamed = grp_1.clone();
+        grp_renamed.name = "Alpha Group Renamed".into();
+        state.replace_snapshot(WorkspaceSnapshot {
+            projects: vec![proj_alpha.clone()],
+            groups: vec![grp_renamed],
+            sessions: vec![s_parent.clone(), s_branch_src.clone()],
+            ..WorkspaceSnapshot::default()
+        });
+        let draft = state.new_session_draft.as_ref().expect("draft remains");
+        assert_eq!(draft.group_id.as_deref(), Some("grp-1"));
+        assert_eq!(draft.group_name.as_deref(), Some("Alpha Group Renamed"));
+
+        state.replace_snapshot(WorkspaceSnapshot {
+            projects: vec![proj_alpha.clone()],
+            groups: vec![],
+            sessions: vec![s_parent.clone(), s_branch_src.clone()],
+            ..WorkspaceSnapshot::default()
+        });
+        let draft = state.new_session_draft.as_ref().expect("draft remains");
+        assert_eq!(draft.group_id, None);
+        assert_eq!(draft.group_name, None);
+
+        // 2. Sub-session draft refreshes parent title, then clears deleted parent.
+        assert!(state.begin_sub_session_draft("s-parent"));
+        let mut s_parent_renamed = s_parent.clone();
+        s_parent_renamed.title = "Parent Renamed".into();
+        state.replace_snapshot(WorkspaceSnapshot {
+            projects: vec![proj_alpha.clone()],
+            groups: vec![],
+            sessions: vec![s_parent_renamed, s_branch_src.clone()],
+            ..WorkspaceSnapshot::default()
+        });
+        let draft = state.new_session_draft.as_ref().expect("sub draft remains");
+        assert_eq!(draft.parent_session_id.as_deref(), Some("s-parent"));
+        assert_eq!(
+            draft.parent_session_title.as_deref(),
+            Some("Parent Renamed")
+        );
+
+        state.replace_snapshot(WorkspaceSnapshot {
+            projects: vec![proj_alpha.clone()],
+            groups: vec![],
+            sessions: vec![],
+            ..WorkspaceSnapshot::default()
+        });
+        let draft = state.new_session_draft.as_ref().expect("sub draft remains");
+        assert_eq!(draft.parent_session_id, None);
+        assert_eq!(draft.parent_session_title, None);
+
+        // 3. Branch draft clears branch_source when source session disappears, while leaving submitting == true untouched.
+        state.replace_snapshot(WorkspaceSnapshot {
+            projects: vec![proj_alpha.clone()],
+            groups: vec![grp_1.clone()],
+            sessions: vec![s_parent.clone(), s_branch_src.clone()],
+            ..WorkspaceSnapshot::default()
+        });
+        assert!(state.begin_branch_session_draft("s-branch-src", 3, "Snippet".into(), 4));
+        state.replace_snapshot(WorkspaceSnapshot {
+            projects: vec![proj_alpha.clone()],
+            groups: vec![grp_1.clone()],
+            sessions: vec![s_parent.clone()],
+            ..WorkspaceSnapshot::default()
+        });
+        let draft = state
+            .new_session_draft
+            .as_ref()
+            .expect("branch draft remains");
+        assert_eq!(draft.branch_source, None);
+        assert_eq!(draft.parent_session_id.as_deref(), Some("s-parent"));
+
+        // Re-create branch draft, attach a group manually, mark submitting = true, and remove all entities.
+        state.replace_snapshot(WorkspaceSnapshot {
+            projects: vec![proj_alpha.clone()],
+            groups: vec![grp_1.clone()],
+            sessions: vec![s_parent, s_branch_src],
+            ..WorkspaceSnapshot::default()
+        });
+        assert!(state.begin_branch_session_draft("s-branch-src", 3, "Snippet".into(), 4));
+        if let Some(draft) = &mut state.new_session_draft {
+            draft.group_id = Some("grp-1".into());
+            draft.group_name = Some("Alpha Group".into());
+        }
+        state.mark_draft_submitting();
+        state.replace_snapshot(WorkspaceSnapshot {
+            projects: vec![proj_alpha],
+            groups: vec![],
+            sessions: vec![],
+            ..WorkspaceSnapshot::default()
+        });
+        let locked_draft = state
+            .new_session_draft
+            .as_ref()
+            .expect("locked draft remains");
+        assert!(locked_draft.submitting);
+        assert_eq!(locked_draft.group_id.as_deref(), Some("grp-1"));
+        assert_eq!(locked_draft.group_name.as_deref(), Some("Alpha Group"));
+        assert_eq!(locked_draft.parent_session_id.as_deref(), Some("s-parent"));
+        assert!(locked_draft.branch_source.is_some());
+    }
+
+    #[test]
+    fn groups_for_session_and_draft_scope_by_workspace_path_for_same_named_projects() {
+        use agent_desk_core::metadata::StateOverrides;
+        use agent_desk_core::models::SessionGroup;
+
+        let proj_a = Project {
+            id: "p-demo-a".into(),
+            name: "demo".into(),
+            path: "/tmp/a/demo".into(),
+            ..Project::default()
+        };
+        let proj_b = Project {
+            id: "p-demo-b".into(),
+            name: "demo".into(),
+            path: "/tmp/b/demo".into(),
+            ..Project::default()
+        };
+        let grp_a = SessionGroup {
+            id: "grp-a".into(),
+            project_id: "p-demo-a".into(),
+            name: "Group A".into(),
+        };
+        let grp_b = SessionGroup {
+            id: "grp-b".into(),
+            project_id: "p-demo-b".into(),
+            name: "Group B".into(),
+        };
+
+        let mut sess_a = make_session("sess-a");
+        sess_a.project_name = "demo".into();
+        sess_a.workspace_path = "/tmp/a/demo".into();
+        sess_a.group_id = "grp-a".into();
+        sess_a.updated_at_ms = 500;
+
+        let mut sess_b = make_session("sess-b");
+        sess_b.project_name = "demo".into();
+        sess_b.workspace_path = "/tmp/b/demo".into();
+        sess_b.group_id = "grp-b".into();
+        sess_b.updated_at_ms = 400;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![proj_a.clone(), proj_b.clone()],
+            groups: vec![grp_a.clone(), grp_b.clone()],
+            sessions: vec![sess_a.clone(), sess_b.clone()],
+            ..WorkspaceSnapshot::default()
+        });
+
+        let a_groups: Vec<&str> = state
+            .groups_for_session(&sess_a)
+            .into_iter()
+            .map(|g| g.id.as_str())
+            .collect();
+        let b_groups: Vec<&str> = state
+            .groups_for_session(&sess_b)
+            .into_iter()
+            .map(|g| g.id.as_str())
+            .collect();
+        assert_eq!(a_groups, vec!["grp-a"]);
+        assert_eq!(b_groups, vec!["grp-b"]);
+
+        // Selecting project "demo" resolves /tmp/a/demo, so grp-b (from /tmp/b/demo) must NOT attach.
+        state.select_project(Some("demo".into()));
+        state.select_group(Some("grp-b".into()));
+        assert!(state.begin_new_session_draft().is_ok());
+        let mismatched_draft = state.new_session_draft.as_ref().expect("draft opened");
+        assert_eq!(mismatched_draft.workspace_path, "/tmp/a/demo");
+        assert_eq!(mismatched_draft.group_id, None);
+        assert_eq!(mismatched_draft.group_name, None);
+
+        // Selecting grp-a attaches cleanly for /tmp/a/demo.
+        state.cancel_new_session_draft();
+        state.select_group(Some("grp-a".into()));
+        assert!(state.begin_new_session_draft().is_ok());
+        let matched_a_draft = state.new_session_draft.as_ref().expect("draft opened");
+        assert_eq!(matched_a_draft.workspace_path, "/tmp/a/demo");
+        assert_eq!(matched_a_draft.group_id.as_deref(), Some("grp-a"));
+        assert_eq!(matched_a_draft.group_name.as_deref(), Some("Group A"));
+
+        // With no project filter and active session sess-b (/tmp/b/demo), grp-b attaches cleanly.
+        state.cancel_new_session_draft();
+        state.clear_filters();
+        state.select_session("sess-b".into());
+        state.select_group(Some("grp-b".into()));
+        assert!(state.begin_new_session_draft().is_ok());
+        let matched_b_draft = state.new_session_draft.as_ref().expect("draft opened");
+        assert_eq!(matched_b_draft.workspace_path, "/tmp/b/demo");
+        assert_eq!(matched_b_draft.group_id.as_deref(), Some("grp-b"));
+        assert_eq!(matched_b_draft.group_name.as_deref(), Some("Group B"));
+
+        // replace_snapshot_with_overrides normalizes deleted group_id even when synthetic_sessions is empty.
+        state.cancel_new_session_draft();
+        state.clear_filters();
+        assert!(state.synthetic_sessions.is_empty());
+        let mut overrides = StateOverrides::default();
+        overrides.deleted_groups.insert("grp-a".into());
+        state.replace_snapshot_with_overrides(
+            WorkspaceSnapshot {
+                projects: vec![proj_a, proj_b],
+                groups: vec![grp_a, grp_b],
+                sessions: vec![sess_a, sess_b],
+                ..WorkspaceSnapshot::default()
+            },
+            Some(&overrides),
+        );
+        let cleaned_sess_a = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "sess-a")
+            .unwrap();
+        assert!(cleaned_sess_a.group_id.is_empty());
+    }
+
+    #[test]
+    fn spotlight_trims_group_ids_for_session_match_and_root_counts() {
+        use agent_desk_core::models::SessionGroup;
+
+        let proj_alpha = Project {
+            id: "p-alpha".into(),
+            name: "Alpha".into(),
+            path: "/tmp/alpha".into(),
+            ..Project::default()
+        };
+        let grp_spaced = SessionGroup {
+            id: " grp-spaced ".into(),
+            project_id: "p-alpha".into(),
+            name: "Billing".into(),
+        };
+        let mut root_s = make_session("root-billing");
+        root_s.title = "Invoice Flow".into();
+        root_s.project_name = "Alpha".into();
+        root_s.workspace_path = "/tmp/alpha".into();
+        root_s.group_id = "grp-spaced".into();
+
+        let state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![proj_alpha],
+            groups: vec![grp_spaced],
+            sessions: vec![root_s],
+            ..WorkspaceSnapshot::default()
+        });
+
+        let rows = build_spotlight_rows(&state, false, false, "billing");
+        let items: Vec<&SpotlightItem> = rows.iter().filter_map(SpotlightRow::as_item).collect();
+        assert!(items.iter().any(|item| matches!(
+            &item.kind,
+            SpotlightItemKind::Group { group_id, .. }
+                if group_id == "grp-spaced" && item.subtitle == "Alpha · 1 phiên"
+        )));
+        assert!(items.iter().any(|item| matches!(
+            &item.kind,
+            SpotlightItemKind::Session { session_id, .. } if session_id == "root-billing"
+        )));
     }
 }
