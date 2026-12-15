@@ -8,10 +8,11 @@ use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveScope};
 use agent_desk_core::gitdiff::{DiffFileSummary, SessionDiffSummary, SessionFileDiff};
 use agent_desk_core::metadata::{
     StateOverrides, apply_state_overrides_to_session, is_deleted_in_state_overrides,
+    normalize_session_hierarchy_and_groups, resolve_root_session_id, session_belongs_to_project,
 };
 use agent_desk_core::models::{
-    AgentType, ChatMessage, Session, SessionLabel, SessionLifecycleState, SessionStatus,
-    WorkspaceSnapshot,
+    AgentType, ChatMessage, Project, Session, SessionBranchOrigin, SessionGroup, SessionLabel,
+    SessionLifecycleState, SessionStatus, WorkspaceSnapshot,
 };
 use agent_desk_core::questions::{
     AskQuestionAnswer, AskQuestionItem, format_ask_question_answers_summary,
@@ -50,6 +51,9 @@ pub enum InboxRow {
     Session {
         section_prefix: &'static str,
         session_index: usize,
+        is_child: bool,
+        child_count: usize,
+        children_collapsed: bool,
     },
 }
 
@@ -139,12 +143,27 @@ pub struct StreamingTurn {
     pub started_at_ms: i64,
 }
 
-/// Draft state for starting a brand-new Antigravity session in Column 3.
+/// Source message snapshot context when drafting a branched Antigravity session.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchDraftSource {
+    pub session_id: String,
+    pub session_title: String,
+    pub step_index: i64,
+    pub preview_snippet: String,
+    pub snapshot_count: usize,
+}
+
+/// Draft state for starting a brand-new Antigravity session in Column 3.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NewSessionDraft {
     pub project_name: String,
     pub workspace_path: String,
     pub submitting: bool,
+    pub parent_session_id: Option<String>,
+    pub parent_session_title: Option<String>,
+    pub group_id: Option<String>,
+    pub group_name: Option<String>,
+    pub branch_source: Option<BranchDraftSource>,
 }
 
 /// Queued follow-up prompt waiting for the active local ACP turn to finish cleanly.
@@ -200,7 +219,15 @@ pub enum ActiveModal {
     None,
     Spotlight,
     LabelManager,
+    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
+    GroupManager {
+        project_id: String,
+    },
     MoveProject {
+        session_id: String,
+    },
+    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
+    AttachParent {
         session_id: String,
     },
     DeleteSessionConfirm {
@@ -215,6 +242,8 @@ pub enum ActiveHeaderPopover {
     None,
     Lifecycle,
     Labels,
+    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
+    Group,
 }
 
 /// Quick actions surfaced inside the Spotlight modal (`Cmd+K`).
@@ -240,6 +269,10 @@ pub enum SpotlightItemKind {
     Project {
         project_name: String,
         session_count: usize,
+    },
+    Group {
+        group_id: String,
+        project_name: String,
     },
     Label {
         label_id: String,
@@ -268,6 +301,7 @@ impl SpotlightItem {
             SpotlightItemKind::Project { project_name, .. } => {
                 format!("project:{}", normalize_project_key(project_name))
             }
+            SpotlightItemKind::Group { group_id, .. } => format!("group:{group_id}"),
             SpotlightItemKind::Label { label_id, .. } => format!("label:{label_id}"),
             SpotlightItemKind::Action { action } => format!("action:{action:?}"),
         }
@@ -401,6 +435,51 @@ impl LabelFormState {
     }
 }
 
+/// Pure state for creating, editing, assigning members, and two-step deleting groups inside `GroupManager`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GroupFormState {
+    pub editing_group_id: Option<String>,
+    pub pending_delete_group_id: Option<String>,
+    pub member_session_ids: HashSet<String>,
+}
+
+impl GroupFormState {
+    /// Populates the form to edit an existing group and its current member root session IDs.
+    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
+    pub fn start_edit(
+        &mut self,
+        group: &SessionGroup,
+        member_session_ids: impl IntoIterator<Item = String>,
+    ) {
+        self.editing_group_id = Some(group.id.clone());
+        self.pending_delete_group_id = None;
+        self.member_session_ids = member_session_ids.into_iter().collect();
+    }
+
+    /// Toggles a root session ID in `member_session_ids`.
+    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
+    pub fn toggle_member(&mut self, session_id: &str) {
+        toggle_set_entry(&mut self.member_session_ids, session_id);
+    }
+
+    /// Arms two-step delete confirmation for `group_id` without modifying the edit target.
+    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
+    pub fn request_delete(&mut self, group_id: String) {
+        self.pending_delete_group_id = Some(group_id);
+    }
+
+    /// Cancels two-step delete confirmation.
+    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
+    pub fn cancel_delete(&mut self) {
+        self.pending_delete_group_id = None;
+    }
+
+    /// Resets the form back to create-new mode.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Pure, GPU-free UI state for the 3-column desktop workspace.
 #[derive(Debug, Clone)]
 pub struct WorkspaceState {
@@ -409,9 +488,11 @@ pub struct WorkspaceState {
     pub load_error: Option<String>,
     pub sidebar_collapsed: bool,
     pub selected_project: Option<String>,
+    pub selected_group_id: Option<String>,
     pub selected_lifecycle: Option<SessionLifecycleState>,
     pub selected_label_id: Option<String>,
     pub only_active: bool,
+    pub collapsed_parent_ids: HashSet<String>,
     pub selected_session_id: Option<String>,
     pub visible_message_limit: usize,
     pub expanded_thinking: HashSet<String>,
@@ -440,6 +521,7 @@ pub struct WorkspaceState {
     pub spotlight: SpotlightState,
     pub inline_rename: Option<InlineRenameState>,
     pub label_form: LabelFormState,
+    pub group_form: GroupFormState,
     pub metadata_error: Option<String>,
     pub metadata_pending: bool,
     synthetic_base_titles: HashMap<String, String>,
@@ -465,9 +547,11 @@ impl WorkspaceState {
             load_error,
             sidebar_collapsed: false,
             selected_project: None,
+            selected_group_id: None,
             selected_lifecycle: None,
             selected_label_id: None,
             only_active: false,
+            collapsed_parent_ids: HashSet::new(),
             selected_session_id: None,
             visible_message_limit: DEFAULT_VISIBLE_MESSAGES,
             expanded_thinking: HashSet::new(),
@@ -496,6 +580,7 @@ impl WorkspaceState {
             spotlight: SpotlightState::default(),
             inline_rename: None,
             label_form: LabelFormState::default(),
+            group_form: GroupFormState::default(),
             metadata_error: None,
             metadata_pending: false,
             synthetic_base_titles: HashMap::new(),
@@ -520,6 +605,16 @@ impl WorkspaceState {
             snapshot
                 .sessions
                 .extend(self.synthetic_sessions.values().cloned());
+            normalize_session_hierarchy_and_groups(
+                &mut snapshot.sessions,
+                &snapshot.groups,
+                &snapshot.projects,
+            );
+            for sess in &snapshot.sessions {
+                if let Some(synth) = self.synthetic_sessions.get_mut(&sess.id) {
+                    *synth = sess.clone();
+                }
+            }
             snapshot.sessions.sort_by(compare_updated_desc_then_id);
         }
 
@@ -540,7 +635,14 @@ impl WorkspaceState {
         self.replace_snapshot(snapshot);
         if let Some(ov) = overrides {
             self.prune_deleted_sessions_from_overrides(ov);
+            if !ov.deleted_groups.is_empty() {
+                self.snapshot
+                    .groups
+                    .retain(|grp| !ov.deleted_groups.contains(grp.id.as_str()));
+            }
             self.apply_state_overrides_to_synthetics(ov);
+            self.reconcile_removed_entities();
+            self.select_default_session();
         }
     }
 
@@ -570,6 +672,7 @@ impl WorkspaceState {
             || matches!(
                 &self.active_modal,
                 ActiveModal::MoveProject { session_id: modal_sid }
+                    | ActiveModal::AttachParent { session_id: modal_sid }
                     | ActiveModal::DeleteSessionConfirm { session_id: modal_sid }
                     if modal_sid == session_id
             )
@@ -636,7 +739,34 @@ impl WorkspaceState {
                 self.snapshot.sessions.push(synth.clone());
             }
         }
+
+        // Restore state.db parent links onto disk sessions whose parent is a live synthetic session
+        // (because disk-only snapshot loading ran before synthetic_sessions were merged).
+        for sess in &mut self.snapshot.sessions {
+            if sess.parent_session_id.trim().is_empty()
+                && let Some(Some(pid)) = overrides.session_parents.get(&sess.id)
+            {
+                let trimmed_pid = pid.trim();
+                if !trimmed_pid.is_empty() {
+                    sess.parent_session_id = trimmed_pid.to_string();
+                }
+            }
+        }
+
+        normalize_session_hierarchy_and_groups(
+            &mut self.snapshot.sessions,
+            &self.snapshot.groups,
+            &self.snapshot.projects,
+        );
+
+        for sess in &self.snapshot.sessions {
+            if let Some(synth) = self.synthetic_sessions.get_mut(&sess.id) {
+                *synth = sess.clone();
+            }
+        }
+
         self.snapshot.sessions.sort_by(compare_updated_desc_then_id);
+        self.reconcile_removed_entities();
         self.select_default_session();
     }
 
@@ -647,11 +777,34 @@ impl WorkspaceState {
             .iter()
             .map(|label| label.id.as_str())
             .collect();
+        let valid_group_ids: HashSet<&str> = self
+            .snapshot
+            .groups
+            .iter()
+            .map(|group| group.id.as_str())
+            .collect();
+        let valid_session_ids: HashSet<&str> = self
+            .snapshot
+            .sessions
+            .iter()
+            .map(|session| session.id.as_str())
+            .collect();
 
         if let Some(selected_label) = self.selected_label_id.as_deref()
             && !valid_label_ids.contains(selected_label)
         {
             self.selected_label_id = None;
+        }
+        if let Some(selected_group) = self.selected_group_id.as_deref() {
+            let group_exists = valid_group_ids.contains(selected_group);
+            let group_matches_project = self.selected_project.as_deref().is_none_or(|proj| {
+                self.groups_for_project_name(proj)
+                    .into_iter()
+                    .any(|grp| grp.id == selected_group)
+            });
+            if !group_exists || !group_matches_project {
+                self.selected_group_id = None;
+            }
         }
         if let Some(editing_id) = self.label_form.editing_label_id.as_deref()
             && !valid_label_ids.contains(editing_id)
@@ -663,14 +816,33 @@ impl WorkspaceState {
         {
             self.label_form.pending_delete_label_id = None;
         }
+        if let Some(editing_group_id) = self.group_form.editing_group_id.as_deref()
+            && !valid_group_ids.contains(editing_group_id)
+        {
+            self.group_form.editing_group_id = None;
+        }
+        if let Some(pending_del_group_id) = self.group_form.pending_delete_group_id.as_deref()
+            && !valid_group_ids.contains(pending_del_group_id)
+        {
+            self.group_form.pending_delete_group_id = None;
+        }
+        self.group_form
+            .member_session_ids
+            .retain(|id| valid_session_ids.contains(id.as_str()));
+        self.collapsed_parent_ids
+            .retain(|id| valid_session_ids.contains(id.as_str()));
 
         let close_stale_modal = match &self.active_modal {
             ActiveModal::MoveProject { session_id }
-            | ActiveModal::DeleteSessionConfirm { session_id } => !self
+            | ActiveModal::AttachParent { session_id }
+            | ActiveModal::DeleteSessionConfirm { session_id } => {
+                !valid_session_ids.contains(session_id.as_str())
+            }
+            ActiveModal::GroupManager { project_id } => !self
                 .snapshot
-                .sessions
+                .projects
                 .iter()
-                .any(|session| session.id == *session_id),
+                .any(|project| project.id == *project_id),
             _ => false,
         };
         let clear_stale_rename = self.inline_rename.as_ref().is_some_and(|rename| {
@@ -785,15 +957,148 @@ impl WorkspaceState {
     /// Returns `true` when any sidebar or inbox filter is currently active.
     pub fn has_active_filters(&self) -> bool {
         self.selected_project.is_some()
+            || self.selected_group_id.is_some()
             || self.selected_lifecycle.is_some()
             || self.selected_label_id.is_some()
             || self.only_active
     }
 
-    /// Returns sessions matching all active project, lifecycle, label, and status filters.
+    /// Returns all groups belonging to `project_name` (case-insensitively), sorted by name then ID.
+    pub fn groups_for_project_name(&self, project_name: &str) -> Vec<&SessionGroup> {
+        let target_key = normalize_project_key(project_name);
+        if target_key.is_empty() {
+            return Vec::new();
+        }
+
+        let matching_project_ids: HashSet<&str> = self
+            .snapshot
+            .projects
+            .iter()
+            .filter(|proj| normalize_project_key(&proj.name) == target_key)
+            .map(|proj| proj.id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let inferred_id = format!("inferred:{target_key}");
+
+        let mut groups: Vec<&SessionGroup> = self
+            .snapshot
+            .groups
+            .iter()
+            .filter(|grp| {
+                let pid = grp.project_id.trim();
+                matching_project_ids.contains(pid)
+                    || (matching_project_ids.is_empty() && pid == inferred_id)
+            })
+            .collect();
+
+        groups.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        groups
+    }
+
+    /// Resolves the canonical `Project.id` for `project_name`, preferring the active session's
+    /// project when multiple projects share the same display name.
+    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
+    pub fn resolve_project_id_for_name(&self, project_name: &str) -> Option<String> {
+        let target_key = normalize_project_key(project_name);
+        if target_key.is_empty() {
+            return None;
+        }
+
+        if let Some(active) = self.active_session()
+            && normalize_project_key(&active.project_name) == target_key
+            && let Some(proj) =
+                self.snapshot.projects.iter().find(|proj| {
+                    !proj.id.trim().is_empty() && session_belongs_to_project(active, proj)
+                })
+        {
+            return Some(proj.id.clone());
+        }
+
+        self.snapshot
+            .projects
+            .iter()
+            .find(|proj| {
+                !proj.id.trim().is_empty() && normalize_project_key(&proj.name) == target_key
+            })
+            .map(|proj| proj.id.clone())
+    }
+
+    /// Returns direct child sessions attached to `parent_id`, sorted by `updated_at_ms` desc then ID.
+    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
+    pub fn child_sessions_of(&self, parent_id: &str) -> Vec<&Session> {
+        let pid = parent_id.trim();
+        if pid.is_empty() {
+            return Vec::new();
+        }
+        let mut children: Vec<&Session> = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|sess| sess.id != pid && sess.parent_session_id.trim() == pid)
+            .collect();
+        children.sort_by(|a, b| compare_updated_desc_then_id(a, b));
+        children
+    }
+
+    /// Returns valid root session candidates under which `session_id` can be attached (excluding self and children).
+    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
+    pub fn valid_parent_candidates_for(&self, session_id: &str) -> Vec<&Session> {
+        let sid = session_id.trim();
+        if sid.is_empty()
+            || !self.snapshot.sessions.iter().any(|sess| sess.id == sid)
+            || !self.child_sessions_of(sid).is_empty()
+        {
+            return Vec::new();
+        }
+
+        let mut candidates: Vec<&Session> = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|sess| sess.id != sid && sess.parent_session_id.trim().is_empty())
+            .collect();
+        candidates.sort_by(|a, b| compare_updated_desc_then_id(a, b));
+        candidates
+    }
+
+    /// Returns `true` when `session_id` is an independent root without children and at least one parent candidate exists.
+    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
+    pub fn can_attach_parent(&self, session_id: &str) -> bool {
+        let sid = session_id.trim();
+        let Some(sess) = self.snapshot.sessions.iter().find(|sess| sess.id == sid) else {
+            return false;
+        };
+        if !sess.parent_session_id.trim().is_empty() {
+            return false;
+        }
+        !self.valid_parent_candidates_for(sid).is_empty()
+    }
+
+    /// Returns sessions matching all active project, group, lifecycle, label, and status filters.
     pub fn filtered_sessions(&self) -> Vec<&Session> {
+        let session_by_id: Option<HashMap<&str, &Session>> =
+            self.selected_group_id.as_ref().map(|_| {
+                self.snapshot
+                    .sessions
+                    .iter()
+                    .map(|sess| (sess.id.as_str(), sess))
+                    .collect()
+            });
+
         self.project_scoped_sessions()
             .filter(|session| {
+                if let (Some(gid), Some(by_id)) =
+                    (self.selected_group_id.as_deref(), session_by_id.as_ref())
+                    && !session_matches_selected_group(session, gid, by_id)
+                {
+                    return false;
+                }
                 if let Some(lifecycle) = self.selected_lifecycle
                     && session.lifecycle_state != lifecycle
                 {
@@ -812,34 +1117,115 @@ impl WorkspaceState {
             .collect()
     }
 
-    /// Partitions filtered sessions into `pinned`, `active`, and `recent` sorted sections.
-    pub fn partitioned_sessions(&self) -> PartitionedSessions<'_> {
+    fn partitioned_threads(
+        &self,
+    ) -> (
+        Vec<InboxThread<'_>>,
+        Vec<InboxThread<'_>>,
+        Vec<InboxThread<'_>>,
+    ) {
+        let filtered = self.filtered_sessions();
+        let filtered_by_id: HashMap<&str, &Session> = filtered
+            .iter()
+            .map(|&sess| (sess.id.as_str(), sess))
+            .collect();
+
+        let is_attached_child = |sess: &Session| -> bool {
+            let pid = sess.parent_session_id.trim();
+            if pid.is_empty() || pid == sess.id {
+                return false;
+            }
+            let Some(&parent) = filtered_by_id.get(pid) else {
+                return false;
+            };
+            let gp = parent.parent_session_id.trim();
+            gp.is_empty() || gp == parent.id || !filtered_by_id.contains_key(gp)
+        };
+
+        let mut children_by_parent: HashMap<&str, Vec<&Session>> = HashMap::new();
+        let mut roots: Vec<&Session> = Vec::new();
+        for sess in filtered {
+            if is_attached_child(sess) {
+                children_by_parent
+                    .entry(sess.parent_session_id.trim())
+                    .or_default()
+                    .push(sess);
+            } else {
+                roots.push(sess);
+            }
+        }
+
         let mut pinned = Vec::new();
         let mut active = Vec::new();
         let mut recent = Vec::new();
 
-        for session in self.filtered_sessions() {
-            if session.pinned_at_ms.is_some() {
-                pinned.push(session);
-            } else if is_status_active(self.effective_session_status(session)) {
-                active.push(session);
+        for root in roots {
+            let mut children = children_by_parent
+                .remove(root.id.as_str())
+                .unwrap_or_default();
+            children.sort_by(|a, b| compare_updated_desc_then_id(a, b));
+
+            let mut latest_pinned_at = root.pinned_at_ms;
+            let mut is_active = is_status_active(self.effective_session_status(root));
+            let mut latest_updated_at = root.updated_at_ms;
+
+            for &child in &children {
+                if let Some(child_pin) = child.pinned_at_ms {
+                    latest_pinned_at = Some(match latest_pinned_at {
+                        Some(cur) => cur.max(child_pin),
+                        None => child_pin,
+                    });
+                }
+                if is_status_active(self.effective_session_status(child)) {
+                    is_active = true;
+                }
+                if child.updated_at_ms > latest_updated_at {
+                    latest_updated_at = child.updated_at_ms;
+                }
+            }
+
+            let thread = InboxThread {
+                root,
+                children,
+                latest_pinned_at,
+                latest_updated_at,
+            };
+            if thread.latest_pinned_at.is_some() {
+                pinned.push(thread);
+            } else if is_active {
+                active.push(thread);
             } else {
-                recent.push(session);
+                recent.push(thread);
             }
         }
 
         pinned.sort_by(|a, b| {
-            b.pinned_at_ms
-                .cmp(&a.pinned_at_ms)
-                .then_with(|| compare_updated_desc_then_id(a, b))
+            b.latest_pinned_at
+                .cmp(&a.latest_pinned_at)
+                .then_with(|| b.latest_updated_at.cmp(&a.latest_updated_at))
+                .then_with(|| a.root.id.cmp(&b.root.id))
         });
-        active.sort_by(|a, b| compare_updated_desc_then_id(a, b));
-        recent.sort_by(|a, b| compare_updated_desc_then_id(a, b));
+        active.sort_by(|a, b| {
+            b.latest_updated_at
+                .cmp(&a.latest_updated_at)
+                .then_with(|| a.root.id.cmp(&b.root.id))
+        });
+        recent.sort_by(|a, b| {
+            b.latest_updated_at
+                .cmp(&a.latest_updated_at)
+                .then_with(|| a.root.id.cmp(&b.root.id))
+        });
 
+        (pinned, active, recent)
+    }
+
+    /// Partitions filtered 1-level threads into `pinned`, `active`, and `recent` sorted sections.
+    pub fn partitioned_sessions(&self) -> PartitionedSessions<'_> {
+        let (pinned_threads, active_threads, recent_threads) = self.partitioned_threads();
         PartitionedSessions {
-            pinned,
-            active,
-            recent,
+            pinned: flatten_inbox_threads(pinned_threads),
+            active: flatten_inbox_threads(active_threads),
+            recent: flatten_inbox_threads(recent_threads),
         }
     }
 
@@ -951,10 +1337,30 @@ impl WorkspaceState {
             .saturating_add(DEFAULT_VISIBLE_MESSAGES);
     }
 
-    /// Sets the selected project filter and updates the default session selection.
+    /// Sets the selected project filter, clears any incompatible group filter, and updates selection.
     pub fn select_project(&mut self, project: Option<String>) {
         self.selected_project = project;
+        self.selected_group_id = None;
         self.select_default_session();
+    }
+
+    /// Sets the selected group filter and updates the default session selection.
+    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
+    pub fn select_group(&mut self, group_id: Option<String>) {
+        self.selected_group_id = group_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        self.select_default_session();
+    }
+
+    /// Toggles collapse state for a parent session's sub-conversation rows in Inbox.
+    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
+    pub fn toggle_parent_collapsed(&mut self, parent_id: &str) {
+        let pid = parent_id.trim();
+        if pid.is_empty() {
+            return;
+        }
+        toggle_set_entry(&mut self.collapsed_parent_ids, pid);
     }
 
     /// Sets the selected label filter and updates the default session selection.
@@ -972,6 +1378,7 @@ impl WorkspaceState {
             .any(|session| session.id == session_id)
         {
             self.selected_project = None;
+            self.selected_group_id = None;
             self.selected_lifecycle = None;
             self.selected_label_id = None;
             self.only_active = false;
@@ -979,17 +1386,30 @@ impl WorkspaceState {
         self.select_session(session_id.to_string());
     }
 
-    /// Selects a project from Spotlight, clearing competing lifecycle, label, and status filters.
+    /// Selects a project from Spotlight, clearing competing group, lifecycle, label, and status filters.
     pub fn select_project_from_spotlight(&mut self, project_name: &str) {
+        self.selected_group_id = None;
         self.selected_label_id = None;
         self.selected_lifecycle = None;
         self.only_active = false;
         self.select_project(Some(project_name.to_string()));
     }
 
-    /// Selects a label from Spotlight, clearing competing project, lifecycle, and status filters.
+    /// Selects a group from Spotlight, scoping to its project and clearing competing filters.
+    pub fn select_group_from_spotlight(&mut self, group_id: &str, project_name: &str) {
+        self.selected_label_id = None;
+        self.selected_lifecycle = None;
+        self.only_active = false;
+        let clean_project = project_name.trim();
+        self.selected_project = (!clean_project.is_empty()).then(|| clean_project.to_string());
+        self.selected_group_id = Some(group_id.trim().to_string()).filter(|id| !id.is_empty());
+        self.select_default_session();
+    }
+
+    /// Selects a label from Spotlight, clearing competing project, group, lifecycle, and status filters.
     pub fn select_label_from_spotlight(&mut self, label_id: &str) {
         self.selected_project = None;
+        self.selected_group_id = None;
         self.selected_lifecycle = None;
         self.only_active = false;
         self.select_label(Some(label_id.to_string()));
@@ -1029,6 +1449,7 @@ impl WorkspaceState {
     /// Clears all active filters and reconciles the default session selection.
     pub fn clear_filters(&mut self) {
         self.selected_project = None;
+        self.selected_group_id = None;
         self.selected_lifecycle = None;
         self.selected_label_id = None;
         self.only_active = false;
@@ -1061,7 +1482,7 @@ impl WorkspaceState {
         self.expanded_tools.contains(message_id)
     }
 
-    /// Flattens the filtered/partitioned inbox into a cached row list for virtualized `gpui::list`.
+    /// Flattens the filtered/partitioned 1-level inbox threads into a cached row list for virtualized `gpui::list`.
     pub fn build_inbox_rows(&self) -> Vec<InboxRow> {
         let index_by_id: HashMap<&str, usize> = self
             .snapshot
@@ -1071,33 +1492,63 @@ impl WorkspaceState {
             .map(|(idx, sess)| (sess.id.as_str(), idx))
             .collect();
 
-        let partitioned = self.partitioned_sessions();
+        let (pinned, active, recent) = self.partitioned_threads();
         let sections = [
-            ("Đã ghim", "pin", &partitioned.pinned),
-            ("Đang hoạt động", "act", &partitioned.active),
-            ("Gần đây", "rec", &partitioned.recent),
+            ("Đã ghim", "pin", pinned),
+            ("Đang hoạt động", "act", active),
+            ("Gần đây", "rec", recent),
         ];
 
-        let mut rows = Vec::with_capacity(
-            partitioned.pinned.len() + partitioned.active.len() + partitioned.recent.len() + 3,
-        );
+        let mut rows = Vec::new();
         let mut is_first_section = true;
-        for (title, section_prefix, sessions) in sections {
-            if sessions.is_empty() {
+        let selected_id = self.selected_session_id.as_deref();
+
+        for (title, section_prefix, threads) in sections {
+            if threads.is_empty() {
                 continue;
             }
+            let section_session_count: usize = threads
+                .iter()
+                .map(|thread| 1usize.saturating_add(thread.children.len()))
+                .sum();
             rows.push(InboxRow::SectionHeader {
                 title,
-                count: sessions.len(),
+                count: section_session_count,
                 is_first: is_first_section,
             });
             is_first_section = false;
-            for sess in sessions {
-                if let Some(&session_index) = index_by_id.get(sess.id.as_str()) {
-                    rows.push(InboxRow::Session {
-                        section_prefix,
-                        session_index,
-                    });
+
+            for thread in threads {
+                let Some(&root_index) = index_by_id.get(thread.root.id.as_str()) else {
+                    continue;
+                };
+                let child_count = thread.children.len();
+                let has_selected_child = selected_id
+                    .is_some_and(|sel| thread.children.iter().any(|child| child.id == sel));
+                let children_collapsed = child_count > 0
+                    && self.collapsed_parent_ids.contains(&thread.root.id)
+                    && !has_selected_child;
+
+                rows.push(InboxRow::Session {
+                    section_prefix,
+                    session_index: root_index,
+                    is_child: false,
+                    child_count,
+                    children_collapsed,
+                });
+
+                if !children_collapsed {
+                    for child in thread.children {
+                        if let Some(&child_index) = index_by_id.get(child.id.as_str()) {
+                            rows.push(InboxRow::Session {
+                                section_prefix,
+                                session_index: child_index,
+                                is_child: true,
+                                child_count: 0,
+                                children_collapsed: false,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1159,16 +1610,166 @@ impl WorkspaceState {
             return Err("Không tìm thấy workspace path hợp lệ để tạo phiên mới.".to_string());
         };
 
+        let (group_id, group_name) = if let Some(gid) = self.selected_group_id.as_deref() {
+            self.groups_for_project_name(&project_name)
+                .into_iter()
+                .find(|grp| grp.id == gid)
+                .map(|grp| (Some(grp.id.clone()), Some(grp.name.clone())))
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+
         self.new_session_draft = Some(NewSessionDraft {
             project_name,
             workspace_path,
             submitting: false,
+            parent_session_id: None,
+            parent_session_title: None,
+            group_id,
+            group_name,
+            branch_source: None,
         });
         self.chat_view_mode = ChatViewMode::Chat;
         self.close_composer_pickers();
         self.active_header_popover = ActiveHeaderPopover::None;
         self.inline_rename = None;
         Ok(())
+    }
+
+    /// Opens a draft for creating a 1-level sub-conversation under `parent_session_id`'s root session.
+    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
+    pub fn begin_sub_session_draft(&mut self, parent_session_id: &str) -> bool {
+        if self
+            .new_session_draft
+            .as_ref()
+            .is_some_and(|draft| draft.submitting)
+        {
+            return false;
+        }
+        let clicked_id = parent_session_id.trim();
+        let Some(root_id) = resolve_root_session_id(&self.snapshot.sessions, clicked_id) else {
+            return false;
+        };
+        let Some(root_sess) = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|sess| sess.id == root_id)
+        else {
+            return false;
+        };
+        let clicked_sess = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|sess| sess.id == clicked_id);
+        let workspace_path = {
+            let root_ws = root_sess.workspace_path.trim();
+            if !root_ws.is_empty() {
+                root_ws.to_string()
+            } else {
+                clicked_sess
+                    .map(|sess| sess.workspace_path.trim().to_string())
+                    .unwrap_or_default()
+            }
+        };
+        if workspace_path.is_empty() {
+            return false;
+        }
+        let project_name = {
+            let trimmed = root_sess.project_name.trim();
+            if trimmed.is_empty() {
+                project_name_from_path(&workspace_path)
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        self.new_session_draft = Some(NewSessionDraft {
+            project_name,
+            workspace_path,
+            submitting: false,
+            parent_session_id: Some(root_id),
+            parent_session_title: Some(session_display_title(root_sess)),
+            group_id: None,
+            group_name: None,
+            branch_source: None,
+        });
+        self.chat_view_mode = ChatViewMode::Chat;
+        self.load_error = None;
+        self.close_composer_pickers();
+        self.active_header_popover = ActiveHeaderPopover::None;
+        self.inline_rename = None;
+        true
+    }
+
+    /// Opens a draft for branching from `source_session_id` at `step_index`, locking the workspace
+    /// and resolving `parent_session_id` to the root session of `source_session_id`.
+    #[allow(dead_code)] // Temporary until Task 5 wires view.rs UI
+    pub fn begin_branch_session_draft(
+        &mut self,
+        source_session_id: &str,
+        step_index: i64,
+        preview_snippet: String,
+        snapshot_count: usize,
+    ) -> bool {
+        if self
+            .new_session_draft
+            .as_ref()
+            .is_some_and(|draft| draft.submitting)
+            || snapshot_count == 0
+        {
+            return false;
+        }
+        let sid = source_session_id.trim();
+        let Some(source_sess) = self.snapshot.sessions.iter().find(|sess| sess.id == sid) else {
+            return false;
+        };
+        let workspace_path = source_sess.workspace_path.trim().to_string();
+        if workspace_path.is_empty() {
+            return false;
+        }
+        let Some(root_id) = resolve_root_session_id(&self.snapshot.sessions, sid) else {
+            return false;
+        };
+        let parent_session_title = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|sess| sess.id == root_id)
+            .map(session_display_title);
+        let project_name = {
+            let trimmed = source_sess.project_name.trim();
+            if trimmed.is_empty() {
+                project_name_from_path(&workspace_path)
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        self.new_session_draft = Some(NewSessionDraft {
+            project_name,
+            workspace_path,
+            submitting: false,
+            parent_session_id: Some(root_id),
+            parent_session_title,
+            group_id: None,
+            group_name: None,
+            branch_source: Some(BranchDraftSource {
+                session_id: source_sess.id.clone(),
+                session_title: session_display_title(source_sess),
+                step_index,
+                preview_snippet,
+                snapshot_count,
+            }),
+        });
+        self.chat_view_mode = ChatViewMode::Chat;
+        self.load_error = None;
+        self.close_composer_pickers();
+        self.active_header_popover = ActiveHeaderPopover::None;
+        self.inline_rename = None;
+        true
     }
 
     /// Cancels the active new-session draft, closes composer pickers, clears any draft error, and returns Column 3 to the previously selected session.
@@ -1387,7 +1988,8 @@ impl WorkspaceState {
                 project_name,
                 prompt,
             } => {
-                let was_draft = self.new_session_draft.is_some();
+                let active_draft = self.new_session_draft.take();
+                let was_draft = active_draft.is_some();
                 let transferred_model = if was_draft {
                     self.draft_selected_model
                         .take()
@@ -1404,12 +2006,55 @@ impl WorkspaceState {
                         trimmed.to_string()
                     }
                 };
+                let (draft_parent_id, draft_group_id, draft_branch_origin) = if let Some(draft) =
+                    active_draft
+                {
+                    let parent_id = draft
+                        .parent_session_id
+                        .as_deref()
+                        .and_then(|pid| {
+                            resolve_root_session_id(&self.snapshot.sessions, pid).or_else(|| {
+                                let trimmed = pid.trim();
+                                (!trimmed.is_empty()).then(|| trimmed.to_string())
+                            })
+                        })
+                        .or_else(|| {
+                            draft.branch_source.as_ref().and_then(|src| {
+                                resolve_root_session_id(&self.snapshot.sessions, &src.session_id)
+                            })
+                        })
+                        .unwrap_or_default();
+                    let group_id = if parent_id.is_empty() {
+                        draft
+                            .group_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let branch_origin = draft.branch_source.map(|src| SessionBranchOrigin {
+                        source_session_id: src.session_id,
+                        source_session_title: src.session_title,
+                        source_step_index: src.step_index,
+                        snapshot_count: src.snapshot_count,
+                        created_at_ms: now_ms,
+                    });
+                    (parent_id, group_id, branch_origin)
+                } else {
+                    (String::new(), String::new(), None)
+                };
                 let synthetic = Session {
                     id: session_id.clone(),
                     agent_type: AgentType::Antigravity,
                     workspace_path,
                     project_name: resolved_project,
                     title: title_from_prompt(&prompt),
+                    parent_session_id: draft_parent_id.clone(),
+                    branch_origin: draft_branch_origin,
+                    group_id: draft_group_id,
                     model: transferred_model.clone().unwrap_or_default(),
                     status: SessionStatus::Running,
                     lifecycle_state: SessionLifecycleState::Active,
@@ -1420,6 +2065,10 @@ impl WorkspaceState {
                 if let Some(model_id) = transferred_model {
                     self.selected_model_by_session
                         .insert(session_id.clone(), model_id);
+                }
+
+                if !draft_parent_id.is_empty() {
+                    self.collapsed_parent_ids.remove(&draft_parent_id);
                 }
 
                 self.synthetic_base_titles
@@ -1449,7 +2098,6 @@ impl WorkspaceState {
                 );
 
                 if was_draft {
-                    self.new_session_draft = None;
                     self.load_error = None;
                     self.close_composer_pickers();
                     self.selected_session_id = Some(session_id);
@@ -2247,6 +2895,9 @@ impl WorkspaceState {
         if matches!(self.active_modal, ActiveModal::LabelManager) {
             self.label_form.reset();
         }
+        if matches!(self.active_modal, ActiveModal::GroupManager { .. }) {
+            self.group_form.reset();
+        }
     }
 
     /// Closes the active modal dialog and clears transient modal form/error state.
@@ -2254,6 +2905,7 @@ impl WorkspaceState {
         self.active_modal = ActiveModal::None;
         self.spotlight = SpotlightState::default();
         self.label_form.reset();
+        self.group_form.reset();
         self.metadata_error = None;
         self.metadata_pending = false;
     }
@@ -2336,7 +2988,17 @@ impl WorkspaceState {
         }
 
         self.snapshot.sessions.retain(|session| session.id != sid);
+        for session in &mut self.snapshot.sessions {
+            if session.parent_session_id.trim() == sid {
+                session.parent_session_id.clear();
+            }
+        }
         self.synthetic_sessions.remove(sid);
+        for synth in self.synthetic_sessions.values_mut() {
+            if synth.parent_session_id.trim() == sid {
+                synth.parent_session_id.clear();
+            }
+        }
         self.synthetic_base_titles.remove(sid);
         self.messages_by_session.remove(sid);
         self.diff_by_session.remove(sid);
@@ -2344,6 +3006,15 @@ impl WorkspaceState {
         self.session_errors.remove(sid);
         self.selected_model_by_session.remove(sid);
         self.streaming_turns.remove(sid);
+        self.collapsed_parent_ids.remove(sid);
+        self.group_form.member_session_ids.remove(sid);
+        if let Some(draft) = &mut self.new_session_draft
+            && !draft.submitting
+            && draft.parent_session_id.as_deref() == Some(sid)
+        {
+            draft.parent_session_id = None;
+            draft.parent_session_title = None;
+        }
 
         let perm_ids: Vec<String> = self
             .pending_permissions
@@ -2367,6 +3038,7 @@ impl WorkspaceState {
         if matches!(
             &self.active_modal,
             ActiveModal::MoveProject { session_id: modal_sid }
+                | ActiveModal::AttachParent { session_id: modal_sid }
                 | ActiveModal::DeleteSessionConfirm { session_id: modal_sid }
                 if modal_sid == sid
         ) {
@@ -2489,6 +3161,21 @@ fn build_search_spotlight_rows(
         .iter()
         .map(|group| (group.id.as_str(), group.name.as_str()))
         .collect();
+    let project_by_id: HashMap<&str, &Project> = state
+        .snapshot
+        .projects
+        .iter()
+        .filter_map(|proj| {
+            let id = proj.id.trim();
+            (!id.is_empty()).then_some((id, proj))
+        })
+        .collect();
+    let session_by_id: HashMap<&str, &Session> = state
+        .snapshot
+        .sessions
+        .iter()
+        .map(|sess| (sess.id.as_str(), sess))
+        .collect();
     let project_basename_by_key: HashMap<String, String> = state
         .snapshot
         .projects
@@ -2505,6 +3192,7 @@ fn build_search_spotlight_rows(
         .collect();
 
     let mut label_session_counts: HashMap<&str, usize> = HashMap::new();
+    let mut group_root_counts: HashMap<&str, usize> = HashMap::new();
     for session in &state.snapshot.sessions {
         let mut seen = HashSet::new();
         for label_id in &session.label_ids {
@@ -2512,6 +3200,12 @@ fn build_search_spotlight_rows(
                 let count = label_session_counts.entry(label_id.as_str()).or_insert(0);
                 *count = count.saturating_add(1);
             }
+        }
+        let pid = session.parent_session_id.trim();
+        let gid = session.group_id.trim();
+        if (pid.is_empty() || pid == session.id) && !gid.is_empty() {
+            let count = group_root_counts.entry(gid).or_insert(0);
+            *count = count.saturating_add(1);
         }
     }
 
@@ -2532,7 +3226,20 @@ fn build_search_spotlight_rows(
         if !activity.is_empty() {
             secondaries.push(activity);
         }
-        if let Some(&group_name) = group_name_by_id.get(session.group_id.as_str()) {
+        let effective_group_id = if !session.group_id.trim().is_empty() {
+            session.group_id.trim()
+        } else {
+            let pid = session.parent_session_id.trim();
+            if !pid.is_empty() && pid != session.id {
+                session_by_id
+                    .get(pid)
+                    .map(|parent| parent.group_id.trim())
+                    .unwrap_or("")
+            } else {
+                ""
+            }
+        };
+        if let Some(&group_name) = group_name_by_id.get(effective_group_id) {
             let clean = group_name.trim();
             if !clean.is_empty() {
                 secondaries.push(clean);
@@ -2574,6 +3281,38 @@ fn build_search_spotlight_rows(
         }
         if let Some(score) = score_spotlight_match(query, &entry.name, &secondaries) {
             scored.push((make_project_spotlight_item(entry, score), 0, 0));
+        }
+    }
+
+    for group in &state.snapshot.groups {
+        let project_name = resolve_group_project_name(state, group, &project_by_id);
+        let mut secondaries: Vec<&str> = Vec::new();
+        if !project_name.is_empty() {
+            secondaries.push(project_name.as_str());
+        }
+        if let Some(score) = score_spotlight_match(query, &group.name, &secondaries) {
+            let session_count = group_root_counts
+                .get(group.id.as_str())
+                .copied()
+                .unwrap_or(0);
+            let subtitle = if project_name.is_empty() {
+                format!("{session_count} phiên")
+            } else {
+                format!("{project_name} · {session_count} phiên")
+            };
+            scored.push((
+                SpotlightItem {
+                    kind: SpotlightItemKind::Group {
+                        group_id: group.id.clone(),
+                        project_name,
+                    },
+                    title: group.name.clone(),
+                    subtitle,
+                    score,
+                },
+                0,
+                0,
+            ));
         }
     }
 
@@ -2801,6 +3540,79 @@ pub fn format_relative_time(timestamp_ms: i64, now_ms: i64) -> String {
     } else {
         format!("{} ngày", diff_ms / 86_400_000)
     }
+}
+
+struct InboxThread<'a> {
+    root: &'a Session,
+    children: Vec<&'a Session>,
+    latest_pinned_at: Option<i64>,
+    latest_updated_at: i64,
+}
+
+fn flatten_inbox_threads<'a>(threads: Vec<InboxThread<'a>>) -> Vec<&'a Session> {
+    let mut out = Vec::new();
+    for thread in threads {
+        out.push(thread.root);
+        out.extend(thread.children);
+    }
+    out
+}
+
+fn session_matches_selected_group(
+    session: &Session,
+    gid: &str,
+    session_by_id: &HashMap<&str, &Session>,
+) -> bool {
+    let pid = session.parent_session_id.trim();
+    if pid.is_empty() || pid == session.id {
+        return session.group_id.trim() == gid;
+    }
+    let mut cur = pid;
+    let mut steps = 0usize;
+    while let Some(&parent) = session_by_id.get(cur) {
+        let next_pid = parent.parent_session_id.trim();
+        if next_pid.is_empty() || next_pid == parent.id || steps >= 8 {
+            return parent.group_id.trim() == gid;
+        }
+        cur = next_pid;
+        steps = steps.saturating_add(1);
+    }
+    false
+}
+
+fn resolve_group_project_name(
+    state: &WorkspaceState,
+    group: &SessionGroup,
+    project_by_id: &HashMap<&str, &Project>,
+) -> String {
+    if let Some(proj) = project_by_id.get(group.project_id.trim()) {
+        let name = proj.name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+        if !proj.path.trim().is_empty() {
+            return project_name_from_path(&proj.path);
+        }
+    }
+    if let Some(suffix) = group.project_id.trim().strip_prefix("inferred:") {
+        let suffix_key = normalize_project_key(suffix);
+        if let Some(sess) = state.snapshot.sessions.iter().find(|sess| {
+            !sess.project_name.trim().is_empty()
+                && normalize_project_key(&sess.project_name) == suffix_key
+        }) {
+            return sess.project_name.trim().to_string();
+        }
+        return suffix.trim().to_string();
+    }
+    state
+        .snapshot
+        .sessions
+        .iter()
+        .find(|sess| {
+            sess.group_id.trim() == group.id.trim() && !sess.project_name.trim().is_empty()
+        })
+        .map(|sess| sess.project_name.trim().to_string())
+        .unwrap_or_default()
 }
 
 fn normalize_project_key(name: &str) -> String {
@@ -3307,6 +4119,9 @@ mod tests {
                 InboxRow::Session {
                     section_prefix: "pin",
                     session_index: 1,
+                    is_child: false,
+                    child_count: 0,
+                    children_collapsed: false,
                 },
                 InboxRow::SectionHeader {
                     title: "Đang hoạt động",
@@ -3316,6 +4131,9 @@ mod tests {
                 InboxRow::Session {
                     section_prefix: "act",
                     session_index: 2,
+                    is_child: false,
+                    child_count: 0,
+                    children_collapsed: false,
                 },
                 InboxRow::SectionHeader {
                     title: "Gần đây",
@@ -3325,6 +4143,9 @@ mod tests {
                 InboxRow::Session {
                     section_prefix: "rec",
                     session_index: 0,
+                    is_child: false,
+                    child_count: 0,
+                    children_collapsed: false,
                 },
             ]
         );
@@ -3512,6 +4333,7 @@ mod tests {
                 project_name: "Beta".into(),
                 workspace_path: "/tmp/beta".into(),
                 submitting: false,
+                ..NewSessionDraft::default()
             })
         );
         assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
@@ -7691,5 +8513,636 @@ mod tests {
         assert!(state.question_drafts.contains_key("perm-d2"));
         assert!(state.session_errors.contains_key("s-disk-2"));
         assert!(state.diff_by_session.contains_key("s-disk-2"));
+    }
+
+    #[test]
+    fn thread_partitioning_promotes_parent_with_running_or_pinned_child_and_handles_collapse() {
+        let mut p_run = make_session("p-run");
+        p_run.project_name = "Alpha".into();
+        p_run.status = SessionStatus::Idle;
+        p_run.lifecycle_state = SessionLifecycleState::Active;
+        p_run.updated_at_ms = 100;
+
+        let mut c_run = make_session("c-run");
+        c_run.project_name = "Alpha".into();
+        c_run.parent_session_id = "p-run".into();
+        c_run.status = SessionStatus::Running;
+        c_run.lifecycle_state = SessionLifecycleState::OnHold;
+        c_run.label_ids = vec!["lbl-bug".into()];
+        c_run.updated_at_ms = 400;
+
+        let mut p_pin = make_session("p-pin");
+        p_pin.project_name = "Alpha".into();
+        p_pin.status = SessionStatus::Idle;
+        p_pin.pinned_at_ms = None;
+        p_pin.updated_at_ms = 150;
+
+        let mut c_pin = make_session("c-pin");
+        c_pin.project_name = "Alpha".into();
+        c_pin.parent_session_id = "p-pin".into();
+        c_pin.status = SessionStatus::Idle;
+        c_pin.pinned_at_ms = Some(900);
+        c_pin.updated_at_ms = 160;
+
+        let mut p_rec = make_session("p-rec");
+        p_rec.project_name = "Alpha".into();
+        p_rec.status = SessionStatus::Idle;
+        p_rec.updated_at_ms = 200;
+
+        let snapshot = WorkspaceSnapshot {
+            labels: vec![SessionLabel {
+                id: "lbl-bug".into(),
+                name: "Bug".into(),
+                color: "red".into(),
+            }],
+            sessions: vec![
+                p_run.clone(),
+                c_run.clone(),
+                p_pin.clone(),
+                c_pin.clone(),
+                p_rec.clone(),
+            ],
+            ..WorkspaceSnapshot::default()
+        };
+
+        let mut state = WorkspaceState::new(snapshot);
+        state.select_session("p-rec".into());
+
+        // Partitioned sessions promote parent+child together into Pinned and Active.
+        let part = state.partitioned_sessions();
+        let pinned_ids: Vec<&str> = part.pinned.iter().map(|s| s.id.as_str()).collect();
+        let active_ids: Vec<&str> = part.active.iter().map(|s| s.id.as_str()).collect();
+        let recent_ids: Vec<&str> = part.recent.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(pinned_ids, vec!["p-pin", "c-pin"]);
+        assert_eq!(active_ids, vec!["p-run", "c-run"]);
+        assert_eq!(recent_ids, vec!["p-rec"]);
+
+        // Inbox rows emit parent (is_child: false, child_count: 1) followed by child (is_child: true).
+        let rows = state.build_inbox_rows();
+        let session_rows: Vec<(&str, &str, bool, usize, bool)> = rows
+            .iter()
+            .filter_map(|row| match row {
+                InboxRow::Session {
+                    section_prefix,
+                    session_index,
+                    is_child,
+                    child_count,
+                    children_collapsed,
+                } => Some((
+                    *section_prefix,
+                    state.snapshot.sessions[*session_index].id.as_str(),
+                    *is_child,
+                    *child_count,
+                    *children_collapsed,
+                )),
+                InboxRow::SectionHeader { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            session_rows,
+            vec![
+                ("pin", "p-pin", false, 1, false),
+                ("pin", "c-pin", true, 0, false),
+                ("act", "p-run", false, 1, false),
+                ("act", "c-run", true, 0, false),
+                ("rec", "p-rec", false, 0, false),
+            ]
+        );
+
+        // Collapsing p-run hides c-run while p-rec is selected.
+        state.toggle_parent_collapsed("p-run");
+        let collapsed_rows: Vec<(&str, bool, usize, bool)> = state
+            .build_inbox_rows()
+            .iter()
+            .filter_map(|row| match row {
+                InboxRow::Session {
+                    session_index,
+                    is_child,
+                    child_count,
+                    children_collapsed,
+                    ..
+                } => Some((
+                    state.snapshot.sessions[*session_index].id.as_str(),
+                    *is_child,
+                    *child_count,
+                    *children_collapsed,
+                )),
+                InboxRow::SectionHeader { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            collapsed_rows,
+            vec![
+                ("p-pin", false, 1, false),
+                ("c-pin", true, 0, false),
+                ("p-run", false, 1, true),
+                ("p-rec", false, 0, false),
+            ]
+        );
+
+        // Selecting c-run auto-expands p-run even though collapsed_parent_ids contains "p-run".
+        state.select_session("c-run".into());
+        let auto_expanded: Vec<(&str, bool, bool)> = state
+            .build_inbox_rows()
+            .iter()
+            .filter_map(|row| match row {
+                InboxRow::Session {
+                    session_index,
+                    is_child,
+                    children_collapsed,
+                    ..
+                } => Some((
+                    state.snapshot.sessions[*session_index].id.as_str(),
+                    *is_child,
+                    *children_collapsed,
+                )),
+                InboxRow::SectionHeader { .. } => None,
+            })
+            .collect();
+        assert!(auto_expanded.contains(&("p-run", false, false)));
+        assert!(auto_expanded.contains(&("c-run", true, false)));
+
+        // Lifecycle filter matching only child promotes c-run to top-level (is_child == false).
+        state.toggle_lifecycle(SessionLifecycleState::OnHold);
+        let lc_rows: Vec<(&str, bool, usize)> = state
+            .build_inbox_rows()
+            .iter()
+            .filter_map(|row| match row {
+                InboxRow::Session {
+                    session_index,
+                    is_child,
+                    child_count,
+                    ..
+                } => Some((
+                    state.snapshot.sessions[*session_index].id.as_str(),
+                    *is_child,
+                    *child_count,
+                )),
+                InboxRow::SectionHeader { .. } => None,
+            })
+            .collect();
+        assert_eq!(lc_rows, vec![("c-run", false, 0)]);
+
+        // Label filter matching only child promotes c-run to top-level as well.
+        state.toggle_lifecycle(SessionLifecycleState::OnHold);
+        state.toggle_label("lbl-bug".into());
+        let lbl_rows: Vec<(&str, bool, usize)> = state
+            .build_inbox_rows()
+            .iter()
+            .filter_map(|row| match row {
+                InboxRow::Session {
+                    session_index,
+                    is_child,
+                    child_count,
+                    ..
+                } => Some((
+                    state.snapshot.sessions[*session_index].id.as_str(),
+                    *is_child,
+                    *child_count,
+                )),
+                InboxRow::SectionHeader { .. } => None,
+            })
+            .collect();
+        assert_eq!(lbl_rows, vec![("c-run", false, 0)]);
+
+        // only_active matching only child promotes c-run to top-level.
+        state.clear_filters();
+        state.toggle_only_active();
+        let active_only_rows: Vec<(&str, bool)> = state
+            .build_inbox_rows()
+            .iter()
+            .filter_map(|row| match row {
+                InboxRow::Session {
+                    session_index,
+                    is_child,
+                    ..
+                } => Some((
+                    state.snapshot.sessions[*session_index].id.as_str(),
+                    *is_child,
+                )),
+                InboxRow::SectionHeader { .. } => None,
+            })
+            .collect();
+        assert_eq!(active_only_rows, vec![("c-run", false)]);
+    }
+
+    #[test]
+    fn group_filter_keeps_grouped_roots_and_their_children_and_clears_when_removed() {
+        use agent_desk_core::metadata::StateOverrides;
+        use agent_desk_core::models::SessionGroup;
+
+        let proj_alpha = Project {
+            id: "p-alpha".into(),
+            name: "Alpha".into(),
+            path: "/tmp/alpha".into(),
+            ..Project::default()
+        };
+        let proj_beta = Project {
+            id: "p-beta".into(),
+            name: "Beta".into(),
+            path: "/tmp/beta".into(),
+            ..Project::default()
+        };
+        let grp_sprint = SessionGroup {
+            id: "grp-1".into(),
+            project_id: "p-alpha".into(),
+            name: "Sprint 1".into(),
+        };
+        let grp_other = SessionGroup {
+            id: "grp-2".into(),
+            project_id: "p-beta".into(),
+            name: "Beta Group".into(),
+        };
+
+        let mut root_in_grp = make_session("root-1");
+        root_in_grp.project_name = "Alpha".into();
+        root_in_grp.workspace_path = "/tmp/alpha".into();
+        root_in_grp.group_id = "grp-1".into();
+        root_in_grp.updated_at_ms = 300;
+
+        let mut child_in_grp = make_session("child-1");
+        child_in_grp.project_name = "Alpha".into();
+        child_in_grp.workspace_path = "/tmp/alpha".into();
+        child_in_grp.parent_session_id = "root-1".into();
+        child_in_grp.updated_at_ms = 250;
+
+        let mut root_ungrouped = make_session("root-2");
+        root_ungrouped.project_name = "Alpha".into();
+        root_ungrouped.workspace_path = "/tmp/alpha".into();
+        root_ungrouped.updated_at_ms = 200;
+
+        let mut beta_sess = make_session("beta-1");
+        beta_sess.project_name = "Beta".into();
+        beta_sess.workspace_path = "/tmp/beta".into();
+        beta_sess.group_id = "grp-2".into();
+        beta_sess.updated_at_ms = 100;
+
+        let snapshot = WorkspaceSnapshot {
+            projects: vec![proj_alpha.clone(), proj_beta.clone()],
+            groups: vec![grp_sprint.clone(), grp_other.clone()],
+            sessions: vec![
+                root_in_grp.clone(),
+                child_in_grp.clone(),
+                root_ungrouped.clone(),
+                beta_sess.clone(),
+            ],
+            ..WorkspaceSnapshot::default()
+        };
+
+        let mut state = WorkspaceState::new(snapshot.clone());
+        assert_eq!(
+            state
+                .groups_for_project_name("alpha")
+                .into_iter()
+                .map(|g| g.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["grp-1"]
+        );
+        assert_eq!(
+            state.resolve_project_id_for_name("ALPHA").as_deref(),
+            Some("p-alpha")
+        );
+
+        state.select_project(Some("Alpha".into()));
+        state.select_group(Some("grp-1".into()));
+        assert!(state.has_active_filters());
+        let filtered_ids: Vec<&str> = state
+            .filtered_sessions()
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(filtered_ids, vec!["root-1", "child-1"]);
+
+        // Switching to another project clears selected_group_id.
+        state.select_project(Some("Beta".into()));
+        assert_eq!(state.selected_group_id, None);
+
+        // Removing the selected group in replace_snapshot_with_overrides resets selected_group_id.
+        state.select_project(Some("Alpha".into()));
+        state.select_group(Some("grp-1".into()));
+        state.open_modal(ActiveModal::GroupManager {
+            project_id: "p-alpha".into(),
+        });
+        state.group_form.start_edit(&grp_sprint, ["root-1".into()]);
+        state.group_form.request_delete("grp-1".into());
+
+        let mut overrides = StateOverrides::default();
+        overrides.deleted_groups.insert("grp-1".into());
+        state.replace_snapshot_with_overrides(
+            WorkspaceSnapshot {
+                projects: vec![proj_alpha.clone(), proj_beta.clone()],
+                groups: vec![grp_other.clone()],
+                sessions: vec![root_ungrouped.clone(), beta_sess.clone()],
+                ..WorkspaceSnapshot::default()
+            },
+            Some(&overrides),
+        );
+        assert_eq!(state.selected_group_id, None);
+        assert_eq!(state.group_form.editing_group_id, None);
+        assert_eq!(state.group_form.pending_delete_group_id, None);
+
+        // Disk session parented to live synthetic session survives replace_snapshot_with_overrides.
+        let _ = state.apply_acp_event(
+            AcpEvent::SessionCreated {
+                session_id: "s-synth-parent".into(),
+                workspace_path: "/tmp/alpha".into(),
+                project_name: "Alpha".into(),
+                prompt: "Synthetic Parent".into(),
+            },
+            5000,
+        );
+        let mut parent_ov = StateOverrides::default();
+        parent_ov
+            .session_parents
+            .insert("root-2".into(), Some("s-synth-parent".into()));
+        // Simulate disk-only load clearing root-2.parent_session_id because s-synth-parent wasn't on disk.
+        let mut disk_child = root_ungrouped;
+        disk_child.parent_session_id.clear();
+        state.replace_snapshot_with_overrides(
+            WorkspaceSnapshot {
+                projects: vec![proj_alpha, proj_beta],
+                groups: vec![grp_other],
+                sessions: vec![disk_child, beta_sess],
+                ..WorkspaceSnapshot::default()
+            },
+            Some(&parent_ov),
+        );
+        let restored_child = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "root-2")
+            .expect("disk child exists");
+        assert_eq!(restored_child.parent_session_id, "s-synth-parent");
+    }
+
+    #[test]
+    fn spotlight_finds_groups_and_jumps_clearing_competing_filters() {
+        use agent_desk_core::models::SessionGroup;
+
+        let proj_alpha = Project {
+            id: "p-alpha".into(),
+            name: "Alpha".into(),
+            path: "/tmp/alpha".into(),
+            ..Project::default()
+        };
+        let grp_pay = SessionGroup {
+            id: "grp-pay".into(),
+            project_id: "p-alpha".into(),
+            name: "Thanh toán".into(),
+        };
+
+        let mut root_s = make_session("root-pay");
+        root_s.title = "Tích hợp API".into();
+        root_s.project_name = "Alpha".into();
+        root_s.group_id = "grp-pay".into();
+        root_s.updated_at_ms = 500;
+
+        let mut child_s = make_session("child-pay");
+        child_s.title = "Kiểm tra webhook".into();
+        child_s.project_name = "Alpha".into();
+        child_s.parent_session_id = "root-pay".into();
+        child_s.updated_at_ms = 600;
+
+        let mut other_s = make_session("other-s");
+        other_s.title = "Khác".into();
+        other_s.project_name = "Beta".into();
+        other_s.lifecycle_state = SessionLifecycleState::OnHold;
+        other_s.label_ids = vec!["lbl-1".into()];
+        other_s.status = SessionStatus::Running;
+        other_s.updated_at_ms = 100;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![proj_alpha],
+            labels: vec![SessionLabel {
+                id: "lbl-1".into(),
+                name: "Khẩn".into(),
+                color: "red".into(),
+            }],
+            groups: vec![grp_pay],
+            sessions: vec![root_s, child_s, other_s],
+            ..WorkspaceSnapshot::default()
+        });
+
+        let rows = build_spotlight_rows(&state, false, false, "thanh toan");
+        let items: Vec<&SpotlightItem> = rows.iter().filter_map(SpotlightRow::as_item).collect();
+        assert!(items.iter().any(|item| matches!(
+            &item.kind,
+            SpotlightItemKind::Group { group_id, project_name }
+                if group_id == "grp-pay" && project_name == "Alpha"
+        )));
+        assert!(items.iter().any(|item| matches!(
+            &item.kind,
+            SpotlightItemKind::Session { session_id, .. } if session_id == "root-pay"
+        )));
+        // Sub-conversation child inherits parent's group name in Spotlight secondaries.
+        assert!(items.iter().any(|item| matches!(
+            &item.kind,
+            SpotlightItemKind::Session { session_id, .. } if session_id == "child-pay"
+        )));
+
+        // Set competing filters, then jump to Group via Spotlight.
+        state.toggle_lifecycle(SessionLifecycleState::OnHold);
+        state.toggle_label("lbl-1".into());
+        state.toggle_only_active();
+        state.select_group_from_spotlight("grp-pay", "Alpha");
+
+        assert_eq!(state.selected_project.as_deref(), Some("Alpha"));
+        assert_eq!(state.selected_group_id.as_deref(), Some("grp-pay"));
+        assert_eq!(state.selected_label_id, None);
+        assert_eq!(state.selected_lifecycle, None);
+        assert!(!state.only_active);
+        assert_eq!(
+            state
+                .filtered_sessions()
+                .into_iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["root-pay", "child-pay"]
+        );
+
+        // Jumping to Project or Label via Spotlight clears selected_group_id.
+        state.select_project_from_spotlight("Alpha");
+        assert_eq!(state.selected_group_id, None);
+        state.select_group(Some("grp-pay".into()));
+        state.select_label_from_spotlight("lbl-1");
+        assert_eq!(state.selected_group_id, None);
+    }
+
+    #[test]
+    fn draft_helpers_for_sub_session_branch_and_parent_candidates_enforce_one_level() {
+        use agent_desk_core::models::{SessionBranchOrigin, SessionGroup};
+
+        let proj_alpha = Project {
+            id: "p-alpha".into(),
+            name: "Alpha".into(),
+            path: "/tmp/alpha".into(),
+            ..Project::default()
+        };
+        let grp_one = SessionGroup {
+            id: "grp-1".into(),
+            project_id: "p-alpha".into(),
+            name: "Nhóm Một".into(),
+        };
+
+        let mut root_a = make_session("root-a");
+        root_a.title = "Root A".into();
+        root_a.project_name = "Alpha".into();
+        root_a.workspace_path = "/tmp/alpha".into();
+        root_a.group_id = "grp-1".into();
+        root_a.updated_at_ms = 500;
+
+        let mut child_a1 = make_session("child-a1");
+        child_a1.title = "Child A1".into();
+        child_a1.project_name = "Alpha".into();
+        child_a1.workspace_path = "/tmp/alpha".into();
+        child_a1.parent_session_id = "root-a".into();
+        child_a1.updated_at_ms = 400;
+
+        let mut root_b = make_session("root-b");
+        root_b.title = "Root B".into();
+        root_b.project_name = "Alpha".into();
+        root_b.workspace_path = "/tmp/alpha".into();
+        root_b.updated_at_ms = 300;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![proj_alpha],
+            groups: vec![grp_one.clone()],
+            sessions: vec![root_a, child_a1, root_b],
+            ..WorkspaceSnapshot::default()
+        });
+
+        assert_eq!(
+            state
+                .child_sessions_of("root-a")
+                .into_iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["child-a1"]
+        );
+
+        // root-a has a child -> cannot attach under another parent; root-b is standalone -> can attach.
+        assert!(!state.can_attach_parent("root-a"));
+        assert!(!state.can_attach_parent("child-a1"));
+        assert!(state.can_attach_parent("root-b"));
+        assert!(state.valid_parent_candidates_for("root-a").is_empty());
+        assert_eq!(
+            state
+                .valid_parent_candidates_for("root-b")
+                .into_iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["root-a"]
+        );
+
+        // begin_sub_session_draft on child-a1 normalizes parent_session_id to root-a.
+        assert!(state.begin_sub_session_draft("child-a1"));
+        let sub_draft = state.new_session_draft.as_ref().expect("sub draft created");
+        assert_eq!(sub_draft.parent_session_id.as_deref(), Some("root-a"));
+        assert_eq!(sub_draft.parent_session_title.as_deref(), Some("Root A"));
+        assert_eq!(sub_draft.workspace_path, "/tmp/alpha");
+        assert_eq!(sub_draft.branch_source, None);
+
+        // Applying SessionCreated from sub_draft creates synthetic child and clears draft.
+        let eff_sub = state.apply_acp_event(
+            AcpEvent::SessionCreated {
+                session_id: "synth-sub".into(),
+                workspace_path: "/tmp/alpha".into(),
+                project_name: "Alpha".into(),
+                prompt: "Sub prompt".into(),
+            },
+            6000,
+        );
+        assert!(eff_sub.inbox_changed);
+        assert!(state.new_session_draft.is_none());
+        let synth_sub = state
+            .synthetic_sessions
+            .get("synth-sub")
+            .expect("synth-sub recorded");
+        assert_eq!(synth_sub.parent_session_id, "root-a");
+        assert_eq!(synth_sub.group_id, "");
+        assert_eq!(synth_sub.branch_origin, None);
+
+        // begin_branch_session_draft from child-a1 preserves branch_source and resolves parent to root-a.
+        assert!(state.begin_branch_session_draft("child-a1", 7, "Đoạn xem trước...".into(), 8));
+        let branch_draft = state
+            .new_session_draft
+            .as_ref()
+            .expect("branch draft created");
+        assert_eq!(branch_draft.parent_session_id.as_deref(), Some("root-a"));
+        assert_eq!(
+            branch_draft.branch_source,
+            Some(BranchDraftSource {
+                session_id: "child-a1".into(),
+                session_title: "Child A1".into(),
+                step_index: 7,
+                preview_snippet: "Đoạn xem trước...".into(),
+                snapshot_count: 8,
+            })
+        );
+
+        let _ = state.apply_acp_event(
+            AcpEvent::SessionCreated {
+                session_id: "synth-branch".into(),
+                workspace_path: "/tmp/alpha".into(),
+                project_name: "Alpha".into(),
+                prompt: "Branch prompt".into(),
+            },
+            7000,
+        );
+        assert!(state.new_session_draft.is_none());
+        let synth_branch = state
+            .synthetic_sessions
+            .get("synth-branch")
+            .expect("synth-branch recorded");
+        assert_eq!(synth_branch.parent_session_id, "root-a");
+        assert_eq!(
+            synth_branch.branch_origin,
+            Some(SessionBranchOrigin {
+                source_session_id: "child-a1".into(),
+                source_session_title: "Child A1".into(),
+                source_step_index: 7,
+                snapshot_count: 8,
+                created_at_ms: 7000,
+            })
+        );
+
+        // GroupFormState helpers round-trip cleanly.
+        state.group_form.start_edit(&grp_one, ["root-a".into()]);
+        assert_eq!(state.group_form.editing_group_id.as_deref(), Some("grp-1"));
+        assert!(state.group_form.member_session_ids.contains("root-a"));
+        state.group_form.toggle_member("root-b");
+        assert!(state.group_form.member_session_ids.contains("root-b"));
+        state.group_form.request_delete("grp-1".into());
+        assert_eq!(
+            state.group_form.pending_delete_group_id.as_deref(),
+            Some("grp-1")
+        );
+        state.group_form.cancel_delete();
+        assert_eq!(state.group_form.pending_delete_group_id, None);
+        state.group_form.reset();
+        assert_eq!(state.group_form, GroupFormState::default());
+
+        // Plain new session draft inherits active selected_group_id for the same project.
+        state.select_project(Some("Alpha".into()));
+        state.select_group(Some("grp-1".into()));
+        assert!(state.begin_new_session_draft().is_ok());
+        let grouped_draft = state
+            .new_session_draft
+            .as_ref()
+            .expect("grouped draft created");
+        assert_eq!(grouped_draft.group_id.as_deref(), Some("grp-1"));
+        assert_eq!(grouped_draft.group_name.as_deref(), Some("Nhóm Một"));
+
+        // ActiveHeaderPopover::Group and ActiveModal::AttachParent behave cleanly with modals/pruning.
+        state.cancel_new_session_draft();
+        state.toggle_header_popover(ActiveHeaderPopover::Group);
+        assert_eq!(state.active_header_popover, ActiveHeaderPopover::Group);
+        state.open_modal(ActiveModal::AttachParent {
+            session_id: "root-b".into(),
+        });
+        assert_eq!(state.active_header_popover, ActiveHeaderPopover::None);
+        state.prune_deleted_session("root-b");
+        assert_eq!(state.active_modal, ActiveModal::None);
     }
 }
