@@ -339,10 +339,10 @@ impl SpotlightState {
                 let len = item_indices.len();
                 if delta > 0 {
                     let step = (delta as usize) % len;
-                    (pos + step) % len
+                    pos.saturating_add(step) % len
                 } else if delta < 0 {
                     let step = (delta.unsigned_abs() as usize) % len;
-                    (pos + len - step) % len
+                    pos.saturating_add(len).saturating_sub(step) % len
                 } else {
                     pos
                 }
@@ -530,7 +530,8 @@ impl WorkspaceState {
         self.select_default_session();
     }
 
-    /// Replaces the snapshot while keeping `synthetic_sessions` synchronized with optional `StateOverrides`.
+    /// Replaces the snapshot while pruning remotely deleted sessions and keeping
+    /// `synthetic_sessions` synchronized with optional `StateOverrides`.
     pub fn replace_snapshot_with_overrides(
         &mut self,
         snapshot: WorkspaceSnapshot,
@@ -538,7 +539,52 @@ impl WorkspaceState {
     ) {
         self.replace_snapshot(snapshot);
         if let Some(ov) = overrides {
+            self.prune_deleted_sessions_from_overrides(ov);
             self.apply_state_overrides_to_synthetics(ov);
+        }
+    }
+
+    fn has_cached_session_state(&self, session_id: &str) -> bool {
+        self.snapshot
+            .sessions
+            .iter()
+            .any(|session| session.id == session_id)
+            || self.synthetic_sessions.contains_key(session_id)
+            || self.synthetic_base_titles.contains_key(session_id)
+            || self.messages_by_session.contains_key(session_id)
+            || self.diff_by_session.contains_key(session_id)
+            || self.queued_prompts.contains_key(session_id)
+            || self.session_errors.contains_key(session_id)
+            || self.selected_model_by_session.contains_key(session_id)
+            || self.streaming_turns.contains_key(session_id)
+            || self
+                .pending_permissions
+                .values()
+                .any(|perm| perm.session_id == session_id)
+            || self.question_drafts.contains_key(session_id)
+            || self.selected_session_id.as_deref() == Some(session_id)
+            || self
+                .inline_rename
+                .as_ref()
+                .is_some_and(|rename| rename.session_id == session_id)
+            || matches!(
+                &self.active_modal,
+                ActiveModal::MoveProject { session_id: modal_sid }
+                    | ActiveModal::DeleteSessionConfirm { session_id: modal_sid }
+                    if modal_sid == session_id
+            )
+    }
+
+    fn prune_deleted_sessions_from_overrides(&mut self, overrides: &StateOverrides) {
+        let deleted_ids: Vec<String> = overrides
+            .deleted_sessions
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty() && self.has_cached_session_state(id))
+            .map(str::to_string)
+            .collect();
+        for deleted_id in deleted_ids {
+            self.prune_deleted_session(&deleted_id);
         }
     }
 
@@ -909,6 +955,44 @@ impl WorkspaceState {
     pub fn select_project(&mut self, project: Option<String>) {
         self.selected_project = project;
         self.select_default_session();
+    }
+
+    /// Sets the selected label filter and updates the default session selection.
+    pub fn select_label(&mut self, label_id: Option<String>) {
+        self.selected_label_id = label_id;
+        self.select_default_session();
+    }
+
+    /// Selects a session from Spotlight, clearing incompatible inbox/sidebar filters if needed
+    /// so the session remains visible and survives subsequent snapshot reloads.
+    pub fn select_session_from_spotlight(&mut self, session_id: &str) {
+        if !self
+            .filtered_sessions()
+            .iter()
+            .any(|session| session.id == session_id)
+        {
+            self.selected_project = None;
+            self.selected_lifecycle = None;
+            self.selected_label_id = None;
+            self.only_active = false;
+        }
+        self.select_session(session_id.to_string());
+    }
+
+    /// Selects a project from Spotlight, clearing competing lifecycle, label, and status filters.
+    pub fn select_project_from_spotlight(&mut self, project_name: &str) {
+        self.selected_label_id = None;
+        self.selected_lifecycle = None;
+        self.only_active = false;
+        self.select_project(Some(project_name.to_string()));
+    }
+
+    /// Selects a label from Spotlight, clearing competing project, lifecycle, and status filters.
+    pub fn select_label_from_spotlight(&mut self, label_id: &str) {
+        self.selected_project = None;
+        self.selected_lifecycle = None;
+        self.only_active = false;
+        self.select_label(Some(label_id.to_string()));
     }
 
     /// Toggles a lifecycle filter chip and updates the default session selection.
@@ -2178,6 +2262,7 @@ impl WorkspaceState {
     pub fn toggle_header_popover(&mut self, popover: ActiveHeaderPopover) {
         if popover == ActiveHeaderPopover::None || self.active_header_popover == popover {
             self.active_header_popover = ActiveHeaderPopover::None;
+            self.metadata_error = None;
         } else {
             self.active_header_popover = popover;
             self.close_composer_pickers();
@@ -2189,6 +2274,7 @@ impl WorkspaceState {
     /// Closes any open Column 3 header popover.
     pub fn close_header_popover(&mut self) {
         self.active_header_popover = ActiveHeaderPopover::None;
+        self.metadata_error = None;
     }
 
     /// Recomputes `spotlight.rows` for `query`, keeping selection on a valid `SpotlightRow::Item`.
@@ -6924,8 +7010,6 @@ mod tests {
 
     #[test]
     fn build_spotlight_rows_builds_empty_sections_and_ranks_vietnamese_queries() {
-        use agent_desk_core::metadata::{StateOverrides, TitleOverride};
-
         let label_work = SessionLabel {
             id: "lbl-work".into(),
             name: "Công việc".into(),
@@ -7073,8 +7157,6 @@ mod tests {
             matched_items[0].kind,
             SpotlightItemKind::Label { ref label_id, .. } if label_id == "lbl-work"
         ));
-
-        let _unused = (StateOverrides::default(), TitleOverride::Cleared);
     }
 
     #[test]
@@ -7102,11 +7184,17 @@ mod tests {
         assert_eq!(state.active_header_popover, ActiveHeaderPopover::Lifecycle);
         assert!(!state.model_picker_open);
         assert!(!state.skill_picker_open);
+        state.metadata_error = Some("stale popover error".into());
         state.close_header_popover();
         assert_eq!(state.active_header_popover, ActiveHeaderPopover::None);
+        assert_eq!(state.metadata_error, None);
 
         state.toggle_header_popover(ActiveHeaderPopover::Labels);
         assert_eq!(state.active_header_popover, ActiveHeaderPopover::Labels);
+        state.metadata_error = Some("too many labels".into());
+        state.toggle_header_popover(ActiveHeaderPopover::Labels);
+        assert_eq!(state.active_header_popover, ActiveHeaderPopover::None);
+        assert_eq!(state.metadata_error, None);
 
         // LabelManager modal resets LabelFormState and allows edit + two-step delete transitions.
         let sample_label = SessionLabel {
@@ -7404,5 +7492,204 @@ mod tests {
         assert!(!state.synthetic_sessions.contains_key("s-synth"));
         assert!(!state.snapshot.sessions.iter().any(|s| s.id == "s-synth"));
         assert_eq!(state.selected_session_id.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn spotlight_session_project_and_label_jumps_clear_incompatible_filters() {
+        let mut s_alpha_1 = make_session("s-alpha-1");
+        s_alpha_1.project_name = "Alpha".into();
+        s_alpha_1.lifecycle_state = SessionLifecycleState::OnHold;
+        s_alpha_1.label_ids = vec!["lbl-1".into()];
+        s_alpha_1.status = SessionStatus::Running;
+        s_alpha_1.updated_at_ms = 300;
+
+        let mut s_alpha_2 = make_session("s-alpha-2");
+        s_alpha_2.project_name = "Alpha".into();
+        s_alpha_2.lifecycle_state = SessionLifecycleState::OnHold;
+        s_alpha_2.label_ids = vec!["lbl-1".into()];
+        s_alpha_2.status = SessionStatus::Running;
+        s_alpha_2.updated_at_ms = 250;
+
+        let mut s_beta = make_session("s-beta");
+        s_beta.project_name = "Beta".into();
+        s_beta.lifecycle_state = SessionLifecycleState::Active;
+        s_beta.label_ids = vec!["lbl-2".into()];
+        s_beta.status = SessionStatus::Idle;
+        s_beta.updated_at_ms = 200;
+
+        let labels = vec![
+            SessionLabel {
+                id: "lbl-1".into(),
+                name: "Label 1".into(),
+                color: "blue".into(),
+            },
+            SessionLabel {
+                id: "lbl-2".into(),
+                name: "Label 2".into(),
+                color: "green".into(),
+            },
+        ];
+
+        let snapshot = WorkspaceSnapshot {
+            labels: labels.clone(),
+            sessions: vec![s_alpha_1.clone(), s_alpha_2.clone(), s_beta.clone()],
+            ..WorkspaceSnapshot::default()
+        };
+        let mut state = WorkspaceState::new(snapshot.clone());
+
+        // Apply narrow filters matching s-alpha-1 and s-alpha-2, hiding s-beta.
+        state.select_project(Some("Alpha".into()));
+        state.toggle_lifecycle(SessionLifecycleState::OnHold);
+        state.toggle_label("lbl-1".into());
+        state.toggle_only_active();
+        assert_eq!(state.selected_session_id.as_deref(), Some("s-alpha-1"));
+
+        // Selecting a session already visible under active filters keeps those filters intact.
+        state.select_session_from_spotlight("s-alpha-2");
+        assert_eq!(state.selected_session_id.as_deref(), Some("s-alpha-2"));
+        assert_eq!(state.selected_project.as_deref(), Some("Alpha"));
+        assert_eq!(
+            state.selected_lifecycle,
+            Some(SessionLifecycleState::OnHold)
+        );
+        assert_eq!(state.selected_label_id.as_deref(), Some("lbl-1"));
+        assert!(state.only_active);
+
+        // Selecting a hidden session clears incompatible filters and survives snapshot reload.
+        state.select_session_from_spotlight("s-beta");
+        assert_eq!(state.selected_session_id.as_deref(), Some("s-beta"));
+        assert_eq!(state.selected_project, None);
+        assert_eq!(state.selected_lifecycle, None);
+        assert_eq!(state.selected_label_id, None);
+        assert!(!state.only_active);
+        assert!(
+            state
+                .filtered_sessions()
+                .iter()
+                .any(|session| session.id == "s-beta")
+        );
+        state.replace_snapshot_with_overrides(snapshot, Some(&StateOverrides::default()));
+        assert_eq!(state.selected_session_id.as_deref(), Some("s-beta"));
+
+        // Selecting a Project from Spotlight clears competing filters.
+        state.toggle_lifecycle(SessionLifecycleState::OnHold);
+        state.toggle_label("lbl-2".into());
+        state.toggle_only_active();
+        state.select_project_from_spotlight("Alpha");
+        assert_eq!(state.selected_project.as_deref(), Some("Alpha"));
+        assert_eq!(state.selected_lifecycle, None);
+        assert_eq!(state.selected_label_id, None);
+        assert!(!state.only_active);
+        assert_eq!(state.selected_session_id.as_deref(), Some("s-alpha-1"));
+        assert_eq!(state.filtered_sessions().len(), 2);
+
+        // Selecting a Label from Spotlight clears competing filters.
+        state.toggle_lifecycle(SessionLifecycleState::OnHold);
+        state.toggle_only_active();
+        state.select_label_from_spotlight("lbl-2");
+        assert_eq!(state.selected_label_id.as_deref(), Some("lbl-2"));
+        assert_eq!(state.selected_project, None);
+        assert_eq!(state.selected_lifecycle, None);
+        assert!(!state.only_active);
+        assert_eq!(state.selected_session_id.as_deref(), Some("s-beta"));
+        assert_eq!(state.filtered_sessions().len(), 1);
+    }
+
+    #[test]
+    fn replace_snapshot_with_overrides_prunes_remotely_deleted_disk_session_caches() {
+        let mut s_disk_1 = make_session("s-disk-1");
+        s_disk_1.title = "Disk 1".into();
+        s_disk_1.updated_at_ms = 200;
+        let mut s_disk_2 = make_session("s-disk-2");
+        s_disk_2.title = "Disk 2".into();
+        s_disk_2.updated_at_ms = 100;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s_disk_1, s_disk_2.clone()],
+            ..WorkspaceSnapshot::default()
+        });
+        assert_eq!(state.selected_session_id.as_deref(), Some("s-disk-1"));
+        assert!(state.synthetic_sessions.is_empty());
+
+        state.set_messages("s-disk-1".into(), vec![make_message("m1", "s-disk-1", 1)]);
+        state.begin_diff_summary_load("s-disk-1");
+        state.begin_diff_summary_load("s-disk-2");
+        state.enqueue_prompt("s-disk-1", "follow up 1".into(), None);
+        state.enqueue_prompt("s-disk-2", "follow up 2".into(), None);
+        state
+            .selected_model_by_session
+            .insert("s-disk-1".into(), "model-1".into());
+        state
+            .selected_model_by_session
+            .insert("s-disk-2".into(), "model-2".into());
+        state
+            .session_errors
+            .insert("s-disk-1".into(), "err-1".into());
+        state
+            .session_errors
+            .insert("s-disk-2".into(), "err-2".into());
+        state.pending_permissions.insert(
+            "perm-d1".into(),
+            PendingPermissionInfo {
+                id: "perm-d1".into(),
+                session_id: "s-disk-1".into(),
+                tool_name: "bash".into(),
+                summary: "ls".into(),
+                args_json: "{}".into(),
+                created_at_ms: 100,
+                questions: Vec::new(),
+            },
+        );
+        state.pending_permissions.insert(
+            "perm-d2".into(),
+            PendingPermissionInfo {
+                id: "perm-d2".into(),
+                session_id: "s-disk-2".into(),
+                tool_name: "bash".into(),
+                summary: "pwd".into(),
+                args_json: "{}".into(),
+                created_at_ms: 100,
+                questions: Vec::new(),
+            },
+        );
+        state.toggle_question_option("perm-d1", 0, "Yes", false);
+        state.toggle_question_option("perm-d2", 0, "No", false);
+        state
+            .question_drafts
+            .insert("s-disk-1".into(), QuestionWizardDraft::default());
+
+        let mut overrides = StateOverrides::default();
+        overrides.deleted_sessions.insert("s-disk-1".into());
+
+        state.replace_snapshot_with_overrides(
+            WorkspaceSnapshot {
+                sessions: vec![s_disk_2],
+                ..WorkspaceSnapshot::default()
+            },
+            Some(&overrides),
+        );
+
+        assert!(!state.snapshot.sessions.iter().any(|s| s.id == "s-disk-1"));
+        assert!(!state.queued_prompts.contains_key("s-disk-1"));
+        assert!(!state.selected_model_by_session.contains_key("s-disk-1"));
+        assert!(!state.pending_permissions.contains_key("perm-d1"));
+        assert!(!state.question_drafts.contains_key("perm-d1"));
+        assert!(!state.question_drafts.contains_key("s-disk-1"));
+        assert!(!state.session_errors.contains_key("s-disk-1"));
+        assert!(!state.diff_by_session.contains_key("s-disk-1"));
+        assert!(!state.messages_by_session.contains_key("s-disk-1"));
+        assert_eq!(state.selected_session_id.as_deref(), Some("s-disk-2"));
+        assert_eq!(
+            state.queued_session_ids(),
+            HashSet::from(["s-disk-2".to_string()])
+        );
+
+        // Unrelated disk session caches remain intact.
+        assert!(state.queued_prompts.contains_key("s-disk-2"));
+        assert!(state.selected_model_by_session.contains_key("s-disk-2"));
+        assert!(state.pending_permissions.contains_key("perm-d2"));
+        assert!(state.question_drafts.contains_key("perm-d2"));
+        assert!(state.session_errors.contains_key("s-disk-2"));
+        assert!(state.diff_by_session.contains_key("s-disk-2"));
     }
 }

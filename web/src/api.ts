@@ -54,6 +54,7 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   too_many_labels: "Mỗi phiên chỉ được gắn tối đa 10 nhãn.",
   unknown_label: "Có nhãn không tồn tại hoặc đã bị xóa. Vui lòng thử lại.",
   invalid_project: "Dự án không hợp lệ hoặc thư mục không tồn tại trên đĩa.",
+  session_not_found: "Phiên không còn tồn tại hoặc đã bị xóa.",
   session_active: "Không thể thực hiện khi phiên đang chạy hoặc chờ duyệt.",
   session_has_queue:
     "Không thể đổi dự án khi phiên vẫn còn tin nhắn trong hàng chờ.",
@@ -61,6 +62,11 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
 
 export function formatApiError(err: unknown, fallback: string): string {
   if (err instanceof ApiError) {
+    if (err.code === "invalid_label") {
+      return err.message.toLowerCase().includes("color")
+        ? ERROR_CODE_MESSAGES.invalid_label_color
+        : ERROR_CODE_MESSAGES.invalid_label_name;
+    }
     if (err.code && err.code in ERROR_CODE_MESSAGES) {
       return ERROR_CODE_MESSAGES[err.code];
     }

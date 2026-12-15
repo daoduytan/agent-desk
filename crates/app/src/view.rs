@@ -1252,6 +1252,8 @@ impl AgentDeskView {
             &mut self.state,
             now_epoch_ms(),
         );
+        self.expanded_perm_args
+            .retain(|id| self.state.pending_permissions.contains_key(id));
         if let Some(handle) = &self.server_handle {
             self.access_urls = handle.access_urls();
         }
@@ -1545,6 +1547,8 @@ impl AgentDeskView {
 
         self.state
             .replace_snapshot_with_overrides(snapshot, overrides.as_ref());
+        self.expanded_perm_args
+            .retain(|id| self.state.pending_permissions.contains_key(id));
         if let (Some(prev_id), Some(prev_msgs)) = (prev_selected_id.as_deref(), prev_selected_msgs)
             && self.state.selected_session_id.as_deref() == Some(prev_id)
         {
@@ -1669,7 +1673,7 @@ impl AgentDeskView {
         .detach();
     }
 
-    fn close_active_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_active_modal_without_focus(&mut self, cx: &mut Context<Self>) {
         if self.state.active_modal == ActiveModal::None {
             return;
         }
@@ -1680,6 +1684,13 @@ impl AgentDeskView {
         self.label_name_input.update(cx, |input, cx| {
             input.restore_text(String::new(), cx);
         });
+    }
+
+    fn close_active_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.active_modal == ActiveModal::None {
+            return;
+        }
+        self.close_active_modal_without_focus(cx);
         self.restore_previous_focus(window, cx);
         cx.notify();
     }
@@ -1760,27 +1771,31 @@ impl AgentDeskView {
     ) {
         match item.kind {
             SpotlightItemKind::Session { session_id, .. } => {
-                self.close_active_modal(window, cx);
+                self.close_active_modal_without_focus(cx);
                 self.update_selection_and_notify(cx, move |state| {
-                    state.select_session(session_id);
+                    state.select_session_from_spotlight(&session_id);
                 });
-                let composer_handle = self.composer.read(cx).focus_handle();
+                self.modal_previous_focus = None;
                 if self.state.composer_eligibility().is_editable() {
-                    window.focus(composer_handle);
+                    let composer_handle = self.composer.read(cx).focus_handle().clone();
+                    window.focus(&composer_handle);
+                } else {
+                    window.focus(&self.focus_handle);
                 }
             }
             SpotlightItemKind::Project { project_name, .. } => {
-                self.close_active_modal(window, cx);
+                self.close_active_modal_without_focus(cx);
                 self.update_selection_and_notify(cx, move |state| {
-                    state.select_project(Some(project_name));
+                    state.select_project_from_spotlight(&project_name);
                 });
+                self.restore_previous_focus(window, cx);
             }
             SpotlightItemKind::Label { label_id, .. } => {
-                self.close_active_modal(window, cx);
+                self.close_active_modal_without_focus(cx);
                 self.update_selection_and_notify(cx, move |state| {
-                    state.selected_label_id = Some(label_id);
-                    state.select_default_session();
+                    state.select_label_from_spotlight(&label_id);
                 });
+                self.restore_previous_focus(window, cx);
             }
             SpotlightItemKind::Action { action } => {
                 self.close_active_modal(window, cx);
@@ -1892,10 +1907,12 @@ impl AgentDeskView {
         if self.state.active_modal != ActiveModal::LabelManager {
             return;
         }
-        if self.state.label_form.editing_label_id.is_some()
-            || self.state.label_form.pending_delete_label_id.is_some()
-        {
+        if self.state.label_form.editing_label_id.is_some() {
             self.cancel_label_edit(window, cx);
+        } else if self.state.label_form.pending_delete_label_id.is_some() {
+            self.state.label_form.cancel_delete();
+            self.state.metadata_error = None;
+            cx.notify();
         } else {
             self.close_active_modal(window, cx);
         }
@@ -10454,14 +10471,14 @@ mod tests {
         use agent_desk_core::metadata::MetadataError;
         use agent_desk_core::models::{CoreError, WorkspaceSnapshot};
 
-        let mut s1 = Session {
+        let s1 = Session {
             id: "s1".into(),
             label_ids: vec!["lbl-a".into(), "lbl-b".into(), "lbl-a".into()],
             ..Default::default()
         };
         let s2 = Session {
             id: "s2".into(),
-            label_ids: vec!["lbl-a".into()],
+            label_ids: vec!["lbl-a".into(), "lbl-a".into()],
             ..Default::default()
         };
         let s_synth_dup = Session {
@@ -10475,7 +10492,6 @@ mod tests {
             ..Default::default()
         };
 
-        s1.label_ids = vec!["lbl-a".into(), "lbl-b".into()];
         let mut state = WorkspaceState::new(WorkspaceSnapshot {
             sessions: vec![s1, s2],
             ..Default::default()

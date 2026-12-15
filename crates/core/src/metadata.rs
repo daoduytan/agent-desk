@@ -453,7 +453,11 @@ pub fn set_session_pin(
 ) -> Result<Option<i64>, MetadataError> {
     let sid = validate_session_id(session_id)?;
     let pinned_at = if pinned {
-        Some(existing_pinned_at.filter(|&ts| ts > 0).unwrap_or(now_ms))
+        Some(
+            existing_pinned_at
+                .filter(|&ts| ts > 0)
+                .unwrap_or_else(|| now_ms.max(1)),
+        )
     } else {
         None
     };
@@ -2093,5 +2097,24 @@ mod tests {
         assert!(synth.group_id.is_empty());
         assert_eq!(synth.label_ids, vec!["lbl_valid"]);
         assert!(synth.parent_session_id.is_empty());
+    }
+
+    #[test]
+    fn set_session_pin_clamps_non_positive_timestamp_to_one() {
+        let env = TempEnv::new("pin-clamp");
+        let store = env.open_store();
+
+        assert_eq!(
+            set_session_pin(&store, "s-zero", true, None, 0).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            set_session_pin(&store, "s-neg", true, None, -500).unwrap(),
+            Some(1)
+        );
+        let (overrides, warnings) = read_state_overrides(&store).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(overrides.session_pins.get("s-zero"), Some(&Some(1)));
+        assert_eq!(overrides.session_pins.get("s-neg"), Some(&Some(1)));
     }
 }
