@@ -69,8 +69,10 @@ interface SessionDetailProps {
   refreshSignal: number;
   autoApprove: AutoApproveConfig;
   onAutoApproveUpdated: (config: AutoApproveConfig) => void;
-  onMetadataUpdated: () => void;
-  onSessionDeleted: (sessionId: string) => void;
+  onSessionPatched: (updated: Session) => void;
+  onLabelUpserted: (label: SessionLabel) => void;
+  onMetadataUpdated: () => Promise<void>;
+  onSessionDeleted: (sessionId: string) => Promise<void>;
   onBack: () => void;
   onClearSessionError: () => void;
 }
@@ -197,6 +199,8 @@ export function SessionDetail({
   refreshSignal,
   autoApprove,
   onAutoApproveUpdated,
+  onSessionPatched,
+  onLabelUpserted,
   onMetadataUpdated,
   onSessionDeleted,
   onBack,
@@ -396,8 +400,9 @@ export function SessionDetail({
       setLocalError(null);
     }
     try {
-      await pinSession(session.id, !pinned);
-      onMetadataUpdated();
+      const updated = await pinSession(session.id, !pinned);
+      onSessionPatched(updated);
+      await onMetadataUpdated();
     } catch (err) {
       const msg = formatApiError(err, "Không thể cập nhật trạng thái ghim.");
       if (fromSheet) {
@@ -425,13 +430,14 @@ export function SessionDetail({
     setActionNotice(null);
     try {
       const updated = await renameSession(session.id, trimmed);
+      onSessionPatched(updated);
       setRenameDraft(updated.title);
       setActionNotice(
         trimmed.length === 0
           ? "Đã khôi phục tên gốc của phiên."
           : "Đã lưu tiêu đề phiên."
       );
-      onMetadataUpdated();
+      await onMetadataUpdated();
     } catch (err) {
       setActionError(formatApiError(err, "Không thể đổi tên phiên."));
     } finally {
@@ -445,8 +451,9 @@ export function SessionDetail({
     setActionError(null);
     setActionNotice(null);
     try {
-      await setSessionLifecycle(session.id, nextState);
-      onMetadataUpdated();
+      const updated = await setSessionLifecycle(session.id, nextState);
+      onSessionPatched(updated);
+      await onMetadataUpdated();
     } catch (err) {
       setActionError(formatApiError(err, "Không thể cập nhật tiến độ phiên."));
     } finally {
@@ -473,8 +480,9 @@ export function SessionDetail({
     setActionError(null);
     setActionNotice(null);
     try {
-      await setSessionLabels(session.id, nextIds);
-      onMetadataUpdated();
+      const updated = await setSessionLabels(session.id, nextIds);
+      onSessionPatched(updated);
+      await onMetadataUpdated();
     } catch (err) {
       setActionError(formatApiError(err, "Không thể cập nhật nhãn phiên."));
     } finally {
@@ -497,30 +505,51 @@ export function SessionDetail({
     setActionBusy(true);
     setActionError(null);
     setActionNotice(null);
+
+    let created: SessionLabel;
     try {
-      const created = await createLabel({
+      created = await createLabel({
         name: trimmed,
         color: quickLabelColor ?? undefined,
       });
+    } catch (err) {
+      setActionError(formatApiError(err, "Không thể tạo nhãn mới."));
+      setActionBusy(false);
+      return;
+    }
+
+    onLabelUpserted(created);
+    setQuickLabelName("");
+    setQuickLabelColor(null);
+    setQuickLabelOpen(false);
+
+    try {
       if (
         !session.labelIds.includes(created.id) &&
         session.labelIds.length < MAX_LABELS_PER_SESSION
       ) {
-        await setSessionLabels(session.id, [...session.labelIds, created.id]);
+        const updated = await setSessionLabels(session.id, [
+          ...session.labelIds,
+          created.id,
+        ]);
+        onSessionPatched(updated);
         setActionNotice(`Đã tạo và gắn nhãn "${created.name}".`);
       } else {
         setActionNotice(
           `Đã tạo nhãn "${created.name}" (phiên đã đủ ${MAX_LABELS_PER_SESSION} nhãn nên chưa gắn thêm).`
         );
       }
-      setQuickLabelName("");
-      setQuickLabelColor(null);
-      setQuickLabelOpen(false);
-      onMetadataUpdated();
     } catch (err) {
-      setActionError(formatApiError(err, "Không thể tạo nhãn mới."));
+      const reason = formatApiError(err, "Không thể tự động gắn vào phiên.");
+      setActionError(
+        `Đã tạo nhãn "${created.name}", nhưng chưa thể gắn vào phiên: ${reason}`
+      );
     } finally {
-      setActionBusy(false);
+      try {
+        await onMetadataUpdated();
+      } finally {
+        setActionBusy(false);
+      }
     }
   };
 
@@ -534,8 +563,9 @@ export function SessionDetail({
         projectId: proj.id || undefined,
         workspacePath: proj.path,
       });
+      onSessionPatched(updated);
       setActionNotice(`Đã chuyển phiên sang dự án "${updated.projectName}".`);
-      onMetadataUpdated();
+      await onMetadataUpdated();
     } catch (err) {
       setActionError(formatApiError(err, "Không thể chuyển dự án cho phiên."));
     } finally {
@@ -551,7 +581,7 @@ export function SessionDetail({
     try {
       await deleteSession(session.id);
       setActionsSheetOpen(false);
-      onSessionDeleted(session.id);
+      await onSessionDeleted(session.id);
     } catch (err) {
       setActionError(formatApiError(err, "Không thể xóa phiên."));
     } finally {

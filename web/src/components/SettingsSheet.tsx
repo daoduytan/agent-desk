@@ -42,7 +42,9 @@ interface SettingsSheetProps {
   authRequired: boolean;
   onKeepAwakeUpdated: (enabled: boolean) => void;
   onAutoApproveUpdated: (config: AutoApproveConfig) => void;
-  onMetadataUpdated: () => void;
+  onLabelUpserted: (label: SessionLabel) => void;
+  onLabelDeleted: (labelId: string) => void;
+  onMetadataUpdated: () => Promise<void>;
   onToggleRemoteIntercept: () => Promise<void>;
   onTogglePush: () => Promise<void>;
   onSendTestPush: () => Promise<void>;
@@ -132,6 +134,8 @@ export function SettingsSheet({
   authRequired,
   onKeepAwakeUpdated,
   onAutoApproveUpdated,
+  onLabelUpserted,
+  onLabelDeleted,
   onMetadataUpdated,
   onToggleRemoteIntercept,
   onTogglePush,
@@ -262,18 +266,20 @@ export function SettingsSheet({
     setLabelError(null);
     try {
       if (editingLabelId) {
-        await updateLabel(editingLabelId, {
+        const updated = await updateLabel(editingLabelId, {
           name: trimmed,
           color: labelColorDraft ?? "slate",
         });
+        onLabelUpserted(updated);
       } else {
-        await createLabel({
+        const created = await createLabel({
           name: trimmed,
           color: labelColorDraft ?? undefined,
         });
+        onLabelUpserted(created);
       }
       resetLabelForm();
-      onMetadataUpdated();
+      await onMetadataUpdated();
     } catch (err) {
       setLabelError(
         formatApiError(
@@ -292,11 +298,12 @@ export function SettingsSheet({
     setLabelError(null);
     try {
       await deleteLabel(labelId);
+      onLabelDeleted(labelId);
       if (editingLabelId === labelId) {
         resetLabelForm();
       }
       setPendingDeleteLabelId(null);
-      onMetadataUpdated();
+      await onMetadataUpdated();
     } catch (err) {
       setLabelError(formatApiError(err, "Không thể xóa nhãn."));
     } finally {
