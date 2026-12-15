@@ -10,6 +10,8 @@ use gpui::{
 };
 
 type SubmitCallback = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
+type EscapeCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
+type NavigateCallback = Rc<dyn Fn(i32, &mut Window, &mut App) + 'static>;
 
 fn clamp_char_boundary(text: &str, offset: usize) -> usize {
     let mut idx = offset.min(text.len());
@@ -385,7 +387,7 @@ impl ComposerState {
     }
 }
 
-/// Returns `true` for app-global shortcuts (`Cmd+Q`, `Cmd+W`, `Cmd+R`, `Cmd+B`)
+/// Returns `true` for app-global shortcuts (`Cmd+Q`, `Cmd+W`, `Cmd+R`, `Cmd+B`, `Cmd+K`)
 /// that `ComposerView::on_key_down` must let propagate to GPUI's global keybindings.
 pub fn should_propagate_global_shortcut(
     key: &str,
@@ -398,7 +400,61 @@ pub fn should_propagate_global_shortcut(
         && !shift
         && !control
         && !alt
-        && matches!(key.to_ascii_lowercase().as_str(), "q" | "w" | "r" | "b")
+        && matches!(
+            key.to_ascii_lowercase().as_str(),
+            "q" | "w" | "r" | "b" | "k"
+        )
+}
+
+/// Normalizes pasted or inserted text for single-line inputs by replacing line breaks with spaces.
+pub fn normalize_single_line_paste(text: &str) -> String {
+    text.replace("\r\n", " ").replace(['\r', '\n'], " ")
+}
+
+/// Pure decision produced for special navigation/action keys inside `ComposerView`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerKeyAction {
+    /// Let macOS IME or subsequent key handlers process the event without stopping propagation.
+    Ignore,
+    /// Consume the key event as a no-op (e.g., `Shift+Enter` when `single_line` is enabled).
+    ConsumeNoOp,
+    InsertNewline,
+    Submit,
+    Escape,
+    Navigate(i32),
+}
+
+/// Pure, GPU-free key routing helper that enforces IME composition guards and single-line newline rules.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_composer_key_action(
+    key: &str,
+    platform: bool,
+    shift: bool,
+    control: bool,
+    alt: bool,
+    single_line: bool,
+    is_composing_ime: bool,
+    has_on_escape: bool,
+    has_on_navigate: bool,
+) -> ComposerKeyAction {
+    if is_composing_ime || platform || control || alt {
+        return ComposerKeyAction::Ignore;
+    }
+
+    match key {
+        "enter" if shift => {
+            if single_line {
+                ComposerKeyAction::ConsumeNoOp
+            } else {
+                ComposerKeyAction::InsertNewline
+            }
+        }
+        "enter" => ComposerKeyAction::Submit,
+        "escape" if !shift && has_on_escape => ComposerKeyAction::Escape,
+        "up" if !shift && has_on_navigate => ComposerKeyAction::Navigate(-1),
+        "down" if !shift && has_on_navigate => ComposerKeyAction::Navigate(1),
+        _ => ComposerKeyAction::Ignore,
+    }
 }
 
 struct LayoutLine {
@@ -408,15 +464,18 @@ struct LayoutLine {
     height: Pixels,
 }
 
-/// GPUI multi-line text input view backed by `ComposerState` and macOS IME (`EntityInputHandler`).
+/// GPUI text input view backed by `ComposerState` and macOS IME (`EntityInputHandler`).
 pub struct ComposerView {
     state: ComposerState,
     placeholder: SharedString,
     disabled: bool,
+    single_line: bool,
     allow_empty_submit: bool,
     clear_on_submit: bool,
     focus_handle: FocusHandle,
     on_submit: SubmitCallback,
+    on_escape: Option<EscapeCallback>,
+    on_navigate: Option<NavigateCallback>,
     last_lines: Vec<LayoutLine>,
     last_bounds: Option<Bounds<Pixels>>,
     last_line_height: Option<Pixels>,
@@ -432,14 +491,46 @@ impl ComposerView {
             state: ComposerState::new(),
             placeholder: placeholder.into(),
             disabled: false,
+            single_line: false,
             allow_empty_submit: false,
             clear_on_submit: true,
             focus_handle: cx.focus_handle(),
             on_submit: Rc::new(on_submit),
+            on_escape: None,
+            on_navigate: None,
             last_lines: Vec::new(),
             last_bounds: None,
             last_line_height: None,
         }
+    }
+
+    // Consumed by `view.rs` in Task 5 for single-line Spotlight, inline rename, and label inputs.
+    #[allow(dead_code)]
+    pub fn set_single_line(&mut self, single_line: bool) {
+        self.single_line = single_line;
+        if single_line && self.state.content().contains(['\r', '\n']) {
+            let normalized = normalize_single_line_paste(self.state.content());
+            self.state.set_text(normalized);
+        }
+    }
+
+    // Consumed by `view.rs` in Task 5.
+    #[allow(dead_code)]
+    pub fn set_on_escape(&mut self, cb: impl Fn(&mut Window, &mut App) + 'static) {
+        self.on_escape = Some(Rc::new(cb));
+    }
+
+    // Consumed by `view.rs` in Task 5.
+    #[allow(dead_code)]
+    pub fn set_on_navigate(&mut self, cb: impl Fn(i32, &mut Window, &mut App) + 'static) {
+        self.on_navigate = Some(Rc::new(cb));
+    }
+
+    // Consumed by `view.rs` in Task 5.
+    #[allow(dead_code)]
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.state.select_all();
+        cx.notify();
     }
 
     pub fn set_allow_empty_submit(&mut self, allow: bool) {
@@ -465,8 +556,21 @@ impl ComposerView {
     }
 
     pub fn restore_text(&mut self, text: String, cx: &mut Context<Self>) {
-        self.state.set_text(text);
+        let normalized = if self.single_line {
+            normalize_single_line_paste(&text)
+        } else {
+            text
+        };
+        self.state.set_text(normalized);
         cx.notify();
+    }
+
+    fn normalize_inserted_text(&self, text: &str) -> String {
+        if self.single_line {
+            normalize_single_line_paste(text)
+        } else {
+            text.replace("\r\n", "\n").replace('\r', "\n")
+        }
     }
 
     pub fn content(&self) -> &str {
@@ -552,13 +656,28 @@ impl ComposerView {
         let cmd_only = mods.platform && !mods.shift && !mods.control && !mods.alt;
         let not_composing = !self.state.is_composing_ime();
 
-        match key {
-            "enter" if no_cmd_ctrl_alt && mods.shift => {
+        match resolve_composer_key_action(
+            key,
+            mods.platform,
+            mods.shift,
+            mods.control,
+            mods.alt,
+            self.single_line,
+            !not_composing,
+            self.on_escape.is_some(),
+            self.on_navigate.is_some(),
+        ) {
+            ComposerKeyAction::ConsumeNoOp => {
+                cx.stop_propagation();
+                return;
+            }
+            ComposerKeyAction::InsertNewline => {
                 self.state.insert_newline();
                 cx.notify();
                 cx.stop_propagation();
+                return;
             }
-            "enter" if no_cmd_ctrl_alt && not_composing => {
+            ComposerKeyAction::Submit => {
                 let maybe_prompt = if self.clear_on_submit && !self.allow_empty_submit {
                     self.take_trimmed_prompt(cx)
                 } else {
@@ -578,7 +697,30 @@ impl ComposerView {
                     });
                 }
                 cx.stop_propagation();
+                return;
             }
+            ComposerKeyAction::Escape => {
+                if let Some(on_escape) = self.on_escape.clone() {
+                    window.defer(cx, move |window, cx| {
+                        on_escape(window, cx);
+                    });
+                }
+                cx.stop_propagation();
+                return;
+            }
+            ComposerKeyAction::Navigate(delta) => {
+                if let Some(on_navigate) = self.on_navigate.clone() {
+                    window.defer(cx, move |window, cx| {
+                        on_navigate(delta, window, cx);
+                    });
+                }
+                cx.stop_propagation();
+                return;
+            }
+            ComposerKeyAction::Ignore => {}
+        }
+
+        match key {
             "backspace" if no_cmd_ctrl_alt && !mods.shift && not_composing => {
                 self.state.backspace();
                 cx.notify();
@@ -640,7 +782,7 @@ impl ComposerView {
             }
             "v" | "V" if cmd_only => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                    let normalized = self.normalize_inserted_text(&text);
                     self.state.insert_text(&normalized);
                     cx.notify();
                 }
@@ -713,7 +855,7 @@ impl EntityInputHandler for ComposerView {
         if self.disabled {
             return;
         }
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized = self.normalize_inserted_text(text);
         self.state
             .replace_text_in_range_utf16(range_utf16, &normalized);
         cx.notify();
@@ -730,7 +872,7 @@ impl EntityInputHandler for ComposerView {
         if self.disabled {
             return;
         }
-        let normalized = new_text.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized = self.normalize_inserted_text(new_text);
         self.state.replace_and_mark_text_in_range_utf16(
             range_utf16,
             &normalized,
@@ -805,12 +947,18 @@ impl Render for ComposerView {
             (rgb(0x18181b), rgb(0x3f3f46), rgb(0xe4e4e7))
         };
 
+        let (min_height, max_height, padding_y) = if self.single_line {
+            (px(30.0), px(34.0), px(5.0))
+        } else {
+            (px(40.0), px(160.0), px(8.0))
+        };
+
         div()
             .w_full()
-            .min_h(px(40.0))
-            .max_h(px(160.0))
+            .min_h(min_height)
+            .max_h(max_height)
             .px(px(12.0))
-            .py(px(8.0))
+            .py(padding_y)
             .rounded(px(8.0))
             .border_1()
             .border_color(border)
@@ -869,7 +1017,7 @@ impl Element for ComposerInputElement {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let line_count = {
             let view = self.input.read(cx);
-            if view.state.is_empty() {
+            if view.single_line || view.state.is_empty() {
                 1usize
             } else {
                 line_byte_ranges(view.state.content()).len().max(1)
@@ -1300,15 +1448,15 @@ mod tests {
     }
 
     #[test]
-    fn global_shortcut_propagation_allows_cmd_q_w_r_b_and_keeps_edit_keys_local() {
-        for key in ["q", "Q", "w", "W", "r", "R", "b", "B"] {
+    fn global_shortcut_propagation_allows_cmd_q_w_r_b_k_and_keeps_edit_keys_local() {
+        for key in ["q", "Q", "w", "W", "r", "R", "b", "B", "k", "K"] {
             assert!(
                 should_propagate_global_shortcut(key, true, false, false, false),
                 "expected cmd-{key} to propagate"
             );
         }
 
-        // Extra modifiers must not match global cmd-q/w/r/b shortcuts.
+        // Extra modifiers must not match global cmd-q/w/r/b/k shortcuts.
         assert!(!should_propagate_global_shortcut(
             "q", true, true, false, false
         ));
@@ -1320,6 +1468,12 @@ mod tests {
         ));
         assert!(!should_propagate_global_shortcut(
             "b", false, false, false, false
+        ));
+        assert!(!should_propagate_global_shortcut(
+            "k", true, true, false, false
+        ));
+        assert!(!should_propagate_global_shortcut(
+            "k", false, false, false, false
         ));
 
         // Local editing & clipboard shortcuts stay local to ComposerView.
@@ -1454,5 +1608,88 @@ mod tests {
             Some("giữ lại".to_string())
         );
         assert_eq!(state.content(), "  giữ lại  ");
+    }
+
+    #[test]
+    fn single_line_mode_blocks_newline_normalizes_paste_and_guards_ime_navigation() {
+        assert_eq!(
+            normalize_single_line_paste("dòng 1\r\ndòng 2"),
+            "dòng 1 dòng 2"
+        );
+        assert_eq!(normalize_single_line_paste("a\rb\nc\r\nd"), "a b c d");
+
+        // While composing IME, Esc / Up / Down / Enter / Shift+Enter must all yield Ignore (no-op).
+        for (key, shift) in [
+            ("escape", false),
+            ("up", false),
+            ("down", false),
+            ("enter", false),
+            ("enter", true),
+        ] {
+            assert_eq!(
+                resolve_composer_key_action(
+                    key, false, shift, false, false, true, true, true, true
+                ),
+                ComposerKeyAction::Ignore,
+                "expected {key} (shift={shift}) to be no-op during IME composition"
+            );
+        }
+
+        // Outside IME composition: single_line blocks Shift+Enter newline; multi-line inserts newline.
+        assert_eq!(
+            resolve_composer_key_action(
+                "enter", false, true, false, false, true, false, true, true
+            ),
+            ComposerKeyAction::ConsumeNoOp
+        );
+        assert_eq!(
+            resolve_composer_key_action(
+                "enter", false, true, false, false, false, false, true, true
+            ),
+            ComposerKeyAction::InsertNewline
+        );
+        assert_eq!(
+            resolve_composer_key_action(
+                "enter", false, false, false, false, true, false, true, true
+            ),
+            ComposerKeyAction::Submit
+        );
+
+        // Esc / Up / Down only trigger when callbacks exist and not composing IME.
+        assert_eq!(
+            resolve_composer_key_action(
+                "escape", false, false, false, false, true, false, true, false
+            ),
+            ComposerKeyAction::Escape
+        );
+        assert_eq!(
+            resolve_composer_key_action(
+                "escape", false, false, false, false, true, false, false, false
+            ),
+            ComposerKeyAction::Ignore
+        );
+        assert_eq!(
+            resolve_composer_key_action("up", false, false, false, false, true, false, false, true),
+            ComposerKeyAction::Navigate(-1)
+        );
+        assert_eq!(
+            resolve_composer_key_action(
+                "down", false, false, false, false, true, false, false, true
+            ),
+            ComposerKeyAction::Navigate(1)
+        );
+        assert_eq!(
+            resolve_composer_key_action(
+                "up", false, false, false, false, true, false, false, false
+            ),
+            ComposerKeyAction::Ignore
+        );
+
+        // select_all selects the full multi-byte Vietnamese string cleanly.
+        let mut state = ComposerState::new();
+        state.set_text("Phiên làm việc 1");
+        state.select_all();
+        assert_eq!(state.selected_text(), "Phiên làm việc 1");
+        assert_eq!(state.selected_range(), 0.."Phiên làm việc 1".len());
     }
 }
