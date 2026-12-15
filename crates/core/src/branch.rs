@@ -1,4 +1,4 @@
-use crate::antigravity::{HANDOFF_END_MARKER, HANDOFF_START_MARKER, strip_handoff_context};
+use crate::antigravity::{HANDOFF_END_MARKER, HANDOFF_START_MARKER};
 use crate::gitdiff::extract_touched_files_from_messages;
 use crate::models::{AgentType, ChatMessage};
 
@@ -47,31 +47,26 @@ pub fn normalize_branch_snapshot(
 }
 
 /// Removes all nested or inline `[AGENT_MANAGER_HANDOFF_START]...[AGENT_MANAGER_HANDOFF_END]`
-/// blocks and stray handoff markers from `text`.
+/// blocks and stray handoff markers from `text` by stripping innermost pairs first.
 pub fn strip_nested_handoff_blocks(text: &str) -> String {
     let mut cur = text.to_string();
-    loop {
-        let next = strip_handoff_context(&cur);
-        if next.len() == cur.len() {
-            break;
-        }
-        cur = next.to_string();
-    }
+    let mut scan_from = 0usize;
 
-    while let Some(start_idx) = cur.find(HANDOFF_START_MARKER) {
-        let after_start_offset = start_idx.saturating_add(HANDOFF_START_MARKER.len());
-        let after_start = &cur[after_start_offset..];
-        let Some(end_rel) = after_start.find(HANDOFF_END_MARKER) else {
-            break;
+    while let Some(rel_end) = cur[scan_from..].find(HANDOFF_END_MARKER) {
+        let end_idx = scan_from.saturating_add(rel_end);
+        let Some(start_idx) = cur[..end_idx].rfind(HANDOFF_START_MARKER) else {
+            scan_from = end_idx.saturating_add(HANDOFF_END_MARKER.len());
+            continue;
         };
+        let after_end = end_idx.saturating_add(HANDOFF_END_MARKER.len());
         let before = cur[..start_idx].trim_end_matches([' ', '\t', '\r', '\n']);
-        let after = after_start[end_rel.saturating_add(HANDOFF_END_MARKER.len())..]
-            .trim_start_matches([' ', '\t', '\r', '\n']);
+        let after = cur[after_end..].trim_start_matches([' ', '\t', '\r', '\n']);
         cur = if !before.is_empty() && !after.is_empty() {
             format!("{before}\n{after}")
         } else {
             format!("{before}{after}")
         };
+        scan_from = 0;
     }
 
     if cur.contains(HANDOFF_START_MARKER) {
@@ -334,6 +329,24 @@ mod tests {
     fn strip_nested_handoff_blocks_removes_leading_inline_and_stray_markers() {
         let input = "[AGENT_MANAGER_HANDOFF_START]\nfirst\n[AGENT_MANAGER_HANDOFF_END]\n\nbefore\n[AGENT_MANAGER_HANDOFF_START]\nmiddle\n[AGENT_MANAGER_HANDOFF_END]\nafter [AGENT_MANAGER_HANDOFF_START] tail";
         assert_eq!(strip_nested_handoff_blocks(input), "before\nafter  tail");
+    }
+
+    #[test]
+    fn strip_nested_handoff_blocks_removes_truly_nested_blocks_innermost_first() {
+        let two_level = "[AGENT_MANAGER_HANDOFF_START]\nouter1\n[AGENT_MANAGER_HANDOFF_START]\ninner\n[AGENT_MANAGER_HANDOFF_END]\nouter2\n[AGENT_MANAGER_HANDOFF_END]\n\nreal";
+        assert_eq!(strip_nested_handoff_blocks(two_level), "real");
+
+        let three_level_with_surrounding = "keep before\n[AGENT_MANAGER_HANDOFF_START]\nl1a\n[AGENT_MANAGER_HANDOFF_START]\nl2a\n[AGENT_MANAGER_HANDOFF_START]\nl3\n[AGENT_MANAGER_HANDOFF_END]\nl2b\n[AGENT_MANAGER_HANDOFF_END]\nl1b\n[AGENT_MANAGER_HANDOFF_END]\nkeep after";
+        assert_eq!(
+            strip_nested_handoff_blocks(three_level_with_surrounding),
+            "keep before\nkeep after"
+        );
+
+        let orphan_end_then_nested = "[AGENT_MANAGER_HANDOFF_END] real1 [AGENT_MANAGER_HANDOFF_START]\nouter\n[AGENT_MANAGER_HANDOFF_START]\ninner\n[AGENT_MANAGER_HANDOFF_END]\nouter_tail\n[AGENT_MANAGER_HANDOFF_END]\nreal2";
+        assert_eq!(
+            strip_nested_handoff_blocks(orphan_end_then_nested),
+            "real1\nreal2"
+        );
     }
 
     #[test]
