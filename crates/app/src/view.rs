@@ -4,28 +4,37 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::AppInfo;
+use agent_desk_core::acp::manager::{SessionCreatedCallback, StartSessionOptions};
 use agent_desk_core::acp::{AcpEvent, AcpManager, PendingPermissionInfo};
 use agent_desk_core::auto_approve::{AutoApproveManager, AutoApproveScope, normalize_project_key};
+use agent_desk_core::branch::{
+    build_branch_handoff_prompt, filter_messages_up_to_step, strip_nested_handoff_blocks,
+};
 use agent_desk_core::gitdiff::{
     DiffFileStatus, DiffLineType, DiffSource, collect_session_diff_scope,
     compute_workspace_diff_summary, compute_workspace_file_diff,
 };
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::metadata::{
-    MAX_LABELS_PER_SESSION, MetadataError, StateOverrides, VALID_LABEL_COLORS, create_label,
-    delete_label, delete_session, ensure_default_labels_seeded, set_session_labels,
-    set_session_lifecycle, set_session_pin, set_session_project, set_session_title, update_label,
+    MAX_GROUP_NAME_CHARS, MAX_LABELS_PER_SESSION, MetadataError, StateOverrides,
+    VALID_LABEL_COLORS, create_group, create_label, delete_group, delete_label, delete_session,
+    ensure_default_labels_seeded, link_new_session_group_raw, link_new_session_parent_raw,
+    rename_group, resolve_root_session_id, save_session_branch_and_parent,
+    session_belongs_to_project, set_group_sessions, set_session_group, set_session_labels,
+    set_session_lifecycle, set_session_parent, set_session_pin, set_session_project,
+    set_session_title, update_label,
 };
 use agent_desk_core::models::{
-    ChatMessage, PromptAttachment, Session, SessionLabel, SessionLifecycleState, SessionStatus,
-    WorkspaceSnapshot,
+    AgentType, ChatMessage, PromptAttachment, Session, SessionBranchOrigin, SessionGroup,
+    SessionLabel, SessionLifecycleState, SessionStatus, WorkspaceSnapshot,
 };
 use agent_desk_core::network::{AccessEndpoint, AccessUrlKind};
 use agent_desk_core::questions::{AskQuestionAnswer, split_recommended_option};
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::discover_installed_skills;
 use agent_desk_core::workspace::{
-    WorkspacePaths, load_session_messages, load_workspace_snapshot_with_store, read_state_overrides,
+    WorkspacePaths, load_session_messages_with_store, load_workspace_snapshot_with_store,
+    read_state_overrides,
 };
 use agent_desk_server::{
     EmbeddedServerHandle, HOOK_PERM_ID_PREFIX, ServerRuntimeStatus, ServerUiEvent,
@@ -57,6 +66,7 @@ gpui::actions!(
 
 const TOOL_SUMMARY_MAX_CHARS: usize = 80;
 const THINKING_PREVIEW_MAX_CHARS: usize = 96;
+const BRANCH_PREVIEW_MAX_CHARS: usize = 72;
 const SERVER_ERROR_MAX_CHARS: usize = 48;
 const PROJECT_AUTO_APPROVE_MAX_CHARS: usize = 20;
 const MAX_DISPLAYED_WARNINGS: usize = 3;
@@ -710,7 +720,11 @@ fn format_warnings_summary(warnings: &[String]) -> Option<String> {
     }
 }
 
-fn ensure_active_session_messages_in(paths: &WorkspacePaths, state: &mut WorkspaceState) {
+fn ensure_active_session_messages_in(
+    paths: &WorkspacePaths,
+    store: Option<&SettingsStore>,
+    state: &mut WorkspaceState,
+) {
     // Clear any prior per-session message error before loading or switching to a cached session.
     if state
         .load_error
@@ -726,7 +740,7 @@ fn ensure_active_session_messages_in(paths: &WorkspacePaths, state: &mut Workspa
     if state.messages_by_session.contains_key(&session.id) {
         return;
     }
-    match load_session_messages(paths, &session) {
+    match load_session_messages_with_store(paths, &session, store) {
         Ok(messages) => {
             state.set_messages(session.id, messages);
         }
@@ -734,6 +748,103 @@ fn ensure_active_session_messages_in(paths: &WorkspacePaths, state: &mut Workspa
             state.load_error = Some(format!("{MSG_LOAD_ERR_PREFIX} {err}"));
         }
     }
+}
+
+fn hydrate_created_session_in(
+    paths: &WorkspacePaths,
+    store: Option<&SettingsStore>,
+    state: &mut WorkspaceState,
+    created_sid: &str,
+) {
+    let was_selected = state.selected_session_id.as_deref() == Some(created_sid);
+    if let Some(store) = store
+        && let Ok((overrides, _warnings)) = read_state_overrides(store)
+    {
+        state.apply_state_overrides_to_synthetics(&overrides);
+    }
+
+    if let Some(created_sess) = state
+        .snapshot
+        .sessions
+        .iter()
+        .find(|sess| sess.id == created_sid)
+        .cloned()
+    {
+        if was_selected {
+            state.selected_session_id = Some(created_sid.to_string());
+            let parent_id = created_sess.parent_session_id.trim();
+            if !parent_id.is_empty() {
+                state.collapsed_parent_ids.remove(parent_id);
+            }
+        }
+        if let Ok(msgs) = load_session_messages_with_store(paths, &created_sess, store)
+            && !msgs.is_empty()
+        {
+            state.set_messages(created_sid.to_string(), msgs);
+        }
+    }
+}
+
+fn group_usage_counts(state: &WorkspaceState) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut seen_sessions: HashSet<&str> = HashSet::new();
+
+    for session in state
+        .synthetic_sessions
+        .values()
+        .chain(state.snapshot.sessions.iter())
+    {
+        if !seen_sessions.insert(session.id.as_str()) {
+            continue;
+        }
+        if !session.parent_session_id.trim().is_empty() {
+            continue;
+        }
+        let gid = session.group_id.trim();
+        if gid.is_empty() {
+            continue;
+        }
+        let count = counts.entry(gid.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    counts
+}
+
+fn branch_preview_snippet(msg: &ChatMessage) -> String {
+    let clean_content = strip_nested_handoff_blocks(&msg.content);
+    let raw = if !clean_content.trim().is_empty() {
+        clean_content
+    } else if !msg.tool_name.trim().is_empty() {
+        tool_summary_text(&msg.tool_name, &msg.tool_args)
+    } else if !msg.thinking.trim().is_empty() {
+        msg.thinking.trim().to_string()
+    } else if let Some(att) = msg.attachments.first() {
+        format!("[file] {}", attachment_display_name(att))
+    } else {
+        String::new()
+    };
+
+    let compact = truncate_chars(&raw, BRANCH_PREVIEW_MAX_CHARS);
+    if compact.is_empty() {
+        "(tin nhắn trống)".to_string()
+    } else {
+        compact
+    }
+}
+
+fn branch_origin_banner_text(origin: &SessionBranchOrigin) -> String {
+    let source_title = if !origin.source_session_title.trim().is_empty() {
+        origin.source_session_title.trim()
+    } else if !origin.source_session_id.trim().is_empty() {
+        origin.source_session_id.trim()
+    } else {
+        "phiên nguồn"
+    };
+    format!(
+        "Nhánh từ {} (bước #{}, {} tin nhắn)",
+        source_title, origin.source_step_index, origin.snapshot_count
+    )
 }
 
 fn label_usage_counts(state: &WorkspaceState) -> HashMap<String, usize> {
@@ -792,6 +903,25 @@ fn format_metadata_error(err: &MetadataError) -> String {
         }
         Some("invalid_session_id") => "ID phiên không hợp lệ.".to_string(),
         Some("session_not_found") => "Không tìm thấy phiên làm việc.".to_string(),
+        Some("invalid_group") => {
+            format!(
+                "Tên nhóm không hợp lệ (1–{MAX_GROUP_NAME_CHARS} ký tự, không chứa ký tự rỗng)."
+            )
+        }
+        Some("duplicate_group") => "Tên nhóm này đã tồn tại trong dự án.".to_string(),
+        Some("group_not_found") => "Không tìm thấy nhóm này (có thể đã bị xóa).".to_string(),
+        Some("project_not_found") => "Không tìm thấy dự án tương ứng.".to_string(),
+        Some("session_project_mismatch") => {
+            "Phiên không thuộc cùng dự án với nhóm đã chọn.".to_string()
+        }
+        Some("invalid_session_parent") => {
+            "Không thể gắn phiên cha (chỉ hỗ trợ tối đa 1 cấp và không tự tham chiếu).".to_string()
+        }
+        Some("invalid_branch") => "Thông tin mốc rẽ nhánh không hợp lệ.".to_string(),
+        Some("empty_branch_snapshot") => {
+            "Không có tin nhắn nguồn nào tại hoặc trước bước đã chọn để rẽ nhánh.".to_string()
+        }
+        Some("unsupported_agent") => "Chỉ hỗ trợ rẽ nhánh sang phiên Antigravity.".to_string(),
         Some(_) => err.to_string(),
         None => match err {
             MetadataError::Core(core_err) => format!("Không thể lưu thay đổi: {core_err}"),
@@ -863,6 +993,31 @@ fn render_label_chip(label: &SessionLabel) -> Div {
         .child(label.name.clone())
 }
 
+fn render_group_pill(name: &str) -> Div {
+    div()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(999.0))
+        .border_1()
+        .border_color(rgb_alpha(0x06b6d4, 0x55))
+        .bg(rgb_alpha(0x06b6d4, 0x1c))
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .text_size(px(10.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(0x67e8f9))
+        .child(
+            div()
+                .w(px(5.0))
+                .h(px(5.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(rgb(0x06b6d4)),
+        )
+        .child(name.to_string())
+}
+
 fn metadata_error_banner(message: &str) -> Div {
     div()
         .px(px(10.0))
@@ -920,7 +1075,7 @@ fn reload_workspace_state_with_store(
     match load_snapshot_and_overrides(paths, store, now_ms) {
         Ok((snapshot, overrides)) => {
             state.replace_snapshot_with_overrides(snapshot, overrides.as_ref());
-            ensure_active_session_messages_in(paths, state);
+            ensure_active_session_messages_in(paths, store, state);
         }
         Err(err) => {
             state.load_error = Some(format!("Không thể tải workspace: {err}"));
@@ -966,6 +1121,7 @@ pub struct AgentDeskView {
     spotlight_input: Entity<ComposerView>,
     rename_input: Entity<ComposerView>,
     label_name_input: Entity<ComposerView>,
+    group_name_input: Entity<ComposerView>,
     active_wizard_perm_id: Option<String>,
     synced_wizard_target: Option<(String, usize)>,
     expanded_perm_args: HashSet<String>,
@@ -978,8 +1134,12 @@ pub struct AgentDeskView {
     sidebar_scroll: ScrollHandle,
     spotlight_scroll: ScrollHandle,
     label_manager_scroll: ScrollHandle,
+    group_manager_scroll: ScrollHandle,
+    group_members_scroll: ScrollHandle,
+    attach_parent_scroll: ScrollHandle,
     move_project_scroll: ScrollHandle,
     labels_popover_scroll: ScrollHandle,
+    group_popover_scroll: ScrollHandle,
     inbox_list: ListState,
     chat_list: ListState,
     diff_list: ListState,
@@ -987,6 +1147,7 @@ pub struct AgentDeskView {
     chat_rows: Vec<ChatRow>,
     diff_rows: Vec<DiffRow>,
     labels_by_id: HashMap<String, SessionLabel>,
+    groups_by_id: HashMap<String, SessionGroup>,
     skills_generation: u64,
 }
 
@@ -1137,6 +1298,29 @@ impl AgentDeskView {
             input
         });
 
+        let group_submit_weak = cx.entity().downgrade();
+        let group_esc_weak = cx.entity().downgrade();
+        let group_name_input = cx.new(|cx| {
+            let mut input = ComposerView::new(
+                format!("Tên nhóm (tối đa {MAX_GROUP_NAME_CHARS} ký tự)..."),
+                move |name, window, cx| {
+                    let _ = group_submit_weak.update(cx, |this, cx| {
+                        this.submit_group_form(name, window, cx);
+                    });
+                },
+                cx,
+            );
+            input.set_single_line(true);
+            input.set_allow_empty_submit(true);
+            input.set_clear_on_submit(false);
+            input.set_on_escape(move |window, cx| {
+                let _ = group_esc_weak.update(cx, |this, cx| {
+                    this.handle_group_input_escape(window, cx);
+                });
+            });
+            input
+        });
+
         let mut rx = acp_rx;
         let acp_pump_task = cx.spawn(async move |this, cx| {
             loop {
@@ -1205,6 +1389,7 @@ impl AgentDeskView {
             spotlight_input,
             rename_input,
             label_name_input,
+            group_name_input,
             active_wizard_perm_id: None,
             synced_wizard_target: None,
             expanded_perm_args: HashSet::new(),
@@ -1217,8 +1402,12 @@ impl AgentDeskView {
             sidebar_scroll: ScrollHandle::new(),
             spotlight_scroll: ScrollHandle::new(),
             label_manager_scroll: ScrollHandle::new(),
+            group_manager_scroll: ScrollHandle::new(),
+            group_members_scroll: ScrollHandle::new(),
+            attach_parent_scroll: ScrollHandle::new(),
             move_project_scroll: ScrollHandle::new(),
             labels_popover_scroll: ScrollHandle::new(),
+            group_popover_scroll: ScrollHandle::new(),
             inbox_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             chat_list: ListState::new(0, ListAlignment::Bottom, px(320.0)),
             diff_list: ListState::new(0, ListAlignment::Top, px(240.0)),
@@ -1226,6 +1415,7 @@ impl AgentDeskView {
             chat_rows: Vec::new(),
             diff_rows: Vec::new(),
             labels_by_id: HashMap::new(),
+            groups_by_id: HashMap::new(),
             skills_generation: 0,
         };
         view.ensure_active_session_messages();
@@ -1247,6 +1437,7 @@ impl AgentDeskView {
         self.state.metadata_error = None;
         self.state.invalidate_all_diffs();
         let prev_editing_label = self.state.label_form.editing_label_id.clone();
+        let prev_editing_group = self.state.group_form.editing_group_id.clone();
         reload_workspace_state_with_store(
             &self.paths,
             self.settings_store.as_deref(),
@@ -1261,6 +1452,7 @@ impl AgentDeskView {
         self.keep_awake_enabled = self.keep_awake.is_enabled();
         self.rebuild_label_index();
         self.reconcile_label_input_after_reload(prev_editing_label, cx);
+        self.reconcile_group_input_after_reload(prev_editing_group, cx);
         self.refresh_spotlight_if_open();
         self.sync_inbox_list(true);
         self.sync_chat_list_reset();
@@ -1456,7 +1648,11 @@ impl AgentDeskView {
     }
 
     fn ensure_active_session_messages(&mut self) {
-        ensure_active_session_messages_in(&self.paths, &mut self.state);
+        ensure_active_session_messages_in(
+            &self.paths,
+            self.settings_store.as_deref(),
+            &mut self.state,
+        );
     }
 
     fn rebuild_label_index(&mut self) {
@@ -1466,6 +1662,13 @@ impl AgentDeskView {
             .labels
             .iter()
             .map(|label| (label.id.clone(), label.clone()))
+            .collect();
+        self.groups_by_id = self
+            .state
+            .snapshot
+            .groups
+            .iter()
+            .map(|group| (group.id.clone(), group.clone()))
             .collect();
     }
 
@@ -1483,6 +1686,7 @@ impl AgentDeskView {
             self.spotlight_input.read(cx).focus_handle(),
             self.rename_input.read(cx).focus_handle(),
             self.label_name_input.read(cx).focus_handle(),
+            self.group_name_input.read(cx).focus_handle(),
         ];
         if !modal_handles.contains(&&current) {
             self.modal_previous_focus = Some(current);
@@ -1519,6 +1723,22 @@ impl AgentDeskView {
         }
     }
 
+    fn reconcile_group_input_after_reload(
+        &mut self,
+        prev_editing_group: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if prev_editing_group.is_some()
+            && self.state.group_form.editing_group_id.is_none()
+            && matches!(self.state.active_modal, ActiveModal::GroupManager { .. })
+        {
+            self.state.group_form.member_session_ids.clear();
+            self.group_name_input.update(cx, |input, cx| {
+                input.restore_text(String::new(), cx);
+            });
+        }
+    }
+
     fn refresh_spotlight_if_open(&mut self) {
         if self.state.active_modal == ActiveModal::Spotlight {
             let query = self.state.spotlight.query.clone();
@@ -1542,6 +1762,7 @@ impl AgentDeskView {
         let prev_selected_id = self.state.selected_session_id.clone();
         let prev_chat_rows = self.chat_rows.clone();
         let prev_editing_label = self.state.label_form.editing_label_id.clone();
+        let prev_editing_group = self.state.group_form.editing_group_id.clone();
         let prev_selected_msgs = prev_selected_id
             .as_deref()
             .and_then(|sid| self.state.messages_by_session.get(sid).cloned());
@@ -1562,6 +1783,7 @@ impl AgentDeskView {
 
         self.rebuild_label_index();
         self.reconcile_label_input_after_reload(prev_editing_label, cx);
+        self.reconcile_group_input_after_reload(prev_editing_group, cx);
         self.refresh_spotlight_if_open();
         self.sync_inbox_list(false);
 
@@ -1683,6 +1905,9 @@ impl AgentDeskView {
             input.restore_text(String::new(), cx);
         });
         self.label_name_input.update(cx, |input, cx| {
+            input.restore_text(String::new(), cx);
+        });
+        self.group_name_input.update(cx, |input, cx| {
             input.restore_text(String::new(), cx);
         });
     }
@@ -2007,6 +2232,240 @@ impl AgentDeskView {
         );
     }
 
+    fn open_group_manager_modal(
+        &mut self,
+        project_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if project_id.trim().is_empty() {
+            return;
+        }
+        self.capture_previous_focus(window, cx);
+        self.state
+            .open_modal(ActiveModal::GroupManager { project_id });
+        self.group_name_input.update(cx, |input, cx| {
+            input.restore_text(String::new(), cx);
+        });
+        let focus_handle = self.group_name_input.read(cx).focus_handle().clone();
+        window.focus(&focus_handle);
+        cx.notify();
+    }
+
+    fn start_edit_group(
+        &mut self,
+        group: SessionGroup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let member_ids: Vec<String> = self
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|sess| {
+                sess.parent_session_id.trim().is_empty() && sess.group_id.trim() == group.id
+            })
+            .map(|sess| sess.id.clone())
+            .collect();
+        self.state.group_form.start_edit(&group, member_ids);
+        self.state.metadata_error = None;
+        self.group_name_input.update(cx, |input, cx| {
+            input.restore_text(group.name, cx);
+            input.select_all(cx);
+        });
+        let focus_handle = self.group_name_input.read(cx).focus_handle().clone();
+        window.focus(&focus_handle);
+        cx.notify();
+    }
+
+    fn cancel_group_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.group_form.reset();
+        self.state.metadata_error = None;
+        self.group_name_input.update(cx, |input, cx| {
+            input.restore_text(String::new(), cx);
+        });
+        let focus_handle = self.group_name_input.read(cx).focus_handle().clone();
+        window.focus(&focus_handle);
+        cx.notify();
+    }
+
+    fn handle_group_input_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.state.active_modal, ActiveModal::GroupManager { .. }) {
+            return;
+        }
+        if self.state.group_form.editing_group_id.is_some() {
+            self.cancel_group_edit(window, cx);
+        } else if self.state.group_form.pending_delete_group_id.is_some() {
+            self.state.group_form.cancel_delete();
+            self.state.metadata_error = None;
+            cx.notify();
+        } else {
+            self.close_active_modal(window, cx);
+        }
+    }
+
+    fn submit_group_form(&mut self, raw_name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let ActiveModal::GroupManager { project_id } = self.state.active_modal.clone() else {
+            return;
+        };
+        if self.state.metadata_pending {
+            return;
+        }
+        if raw_name.trim().is_empty() {
+            self.state.metadata_error = Some("Tên nhóm không được để trống.".to_string());
+            cx.notify();
+            return;
+        }
+        let editing_id = self.state.group_form.editing_group_id.clone();
+        let member_ids: Vec<String> = self
+            .state
+            .group_form
+            .member_session_ids
+            .iter()
+            .cloned()
+            .collect();
+        let snapshot_for_mut = self.state.snapshot.clone();
+
+        self.run_metadata_mutation(
+            move |store, _paths, now_ms| match editing_id {
+                Some(group_id) => {
+                    rename_group(store, &snapshot_for_mut, &group_id, &raw_name, now_ms)?;
+                    set_group_sessions(store, &snapshot_for_mut, &group_id, &member_ids, now_ms)
+                        .map(|_| ())
+                }
+                None => create_group(
+                    store,
+                    &snapshot_for_mut,
+                    &project_id,
+                    &raw_name,
+                    &member_ids,
+                    now_ms,
+                )
+                .map(|_| ()),
+            },
+            |view, window, cx| {
+                view.state.group_form.reset();
+                view.group_name_input.update(cx, |input, cx| {
+                    input.restore_text(String::new(), cx);
+                });
+                if matches!(view.state.active_modal, ActiveModal::GroupManager { .. }) {
+                    let focus_handle = view.group_name_input.read(cx).focus_handle().clone();
+                    window.focus(&focus_handle);
+                }
+            },
+            |_view, _cx| {},
+            window,
+            cx,
+        );
+    }
+
+    fn confirm_delete_group(
+        &mut self,
+        group_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.state.active_modal, ActiveModal::GroupManager { .. })
+            || self.state.metadata_pending
+        {
+            return;
+        }
+        let snapshot_for_mut = self.state.snapshot.clone();
+        let deleting_id = group_id.clone();
+        self.run_metadata_mutation(
+            move |store, _paths, now_ms| delete_group(store, &snapshot_for_mut, &group_id, now_ms),
+            move |view, _window, cx| {
+                if view.state.group_form.editing_group_id.as_deref() == Some(deleting_id.as_str()) {
+                    view.state.group_form.reset();
+                    view.group_name_input.update(cx, |input, cx| {
+                        input.restore_text(String::new(), cx);
+                    });
+                } else {
+                    view.state.group_form.cancel_delete();
+                }
+            },
+            |_view, _cx| {},
+            window,
+            cx,
+        );
+    }
+
+    fn mutate_session_group(
+        &mut self,
+        session_id: String,
+        group_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot_for_mut = self.state.snapshot.clone();
+        self.run_metadata_mutation(
+            move |store, _paths, now_ms| {
+                set_session_group(
+                    store,
+                    &snapshot_for_mut,
+                    &session_id,
+                    group_id.as_deref(),
+                    now_ms,
+                )
+                .map(|_| ())
+            },
+            |view, _window, _cx| {
+                view.state.close_header_popover();
+            },
+            |_view, _cx| {},
+            window,
+            cx,
+        );
+    }
+
+    fn open_attach_parent_modal(
+        &mut self,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.capture_previous_focus(window, cx);
+        self.state
+            .open_modal(ActiveModal::AttachParent { session_id });
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn mutate_session_parent(
+        &mut self,
+        child_id: String,
+        parent_id: Option<String>,
+        close_modal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot_for_mut = self.state.snapshot.clone();
+        let parent_for_expand = parent_id.clone();
+        self.run_metadata_mutation(
+            move |store, _paths, now_ms| {
+                set_session_parent(
+                    store,
+                    &snapshot_for_mut,
+                    &child_id,
+                    parent_id.as_deref(),
+                    now_ms,
+                )
+            },
+            move |view, window, cx| {
+                if let Some(pid) = parent_for_expand.as_deref() {
+                    view.state.collapsed_parent_ids.remove(pid);
+                }
+                if close_modal {
+                    view.close_active_modal(window, cx);
+                }
+            },
+            |_view, _cx| {},
+            window,
+            cx,
+        );
+    }
+
     fn start_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.new_session_draft.is_some() {
             return;
@@ -2308,6 +2767,9 @@ impl AgentDeskView {
                         view.label_name_input.update(cx, |input, cx| {
                             input.restore_text(String::new(), cx);
                         });
+                        view.group_name_input.update(cx, |input, cx| {
+                            input.restore_text(String::new(), cx);
+                        });
                         view.restore_previous_focus(window, cx);
                         if let Some(cfg) = auto_approve_update {
                             view.state.auto_approve = cfg.clone();
@@ -2349,6 +2811,7 @@ impl AgentDeskView {
                 &self.spotlight_input,
                 &self.rename_input,
                 &self.label_name_input,
+                &self.group_name_input,
             ]
             .into_iter()
             .any(|input| {
@@ -2660,6 +3123,10 @@ impl AgentDeskView {
     }
 
     fn handle_acp_event(&mut self, event: AcpEvent, cx: &mut Context<Self>) {
+        let created_session_id = match &event {
+            AcpEvent::SessionCreated { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        };
         let completed_session_id = match &event {
             AcpEvent::TurnCompleted { session_id, .. } => Some(session_id.clone()),
             _ => None,
@@ -2679,6 +3146,16 @@ impl AgentDeskView {
         let prev_load_error = self.state.load_error.clone();
         let prev_selected_id_before_event = self.state.selected_session_id.clone();
         let effect = self.state.apply_acp_event(event, now_ms);
+
+        if let Some(created_sid) = created_session_id {
+            hydrate_created_session_in(
+                &self.paths,
+                self.settings_store.as_deref(),
+                &mut self.state,
+                &created_sid,
+            );
+        }
+
         let new_acp_load_error = if self.state.load_error != prev_load_error {
             self.state.load_error.clone()
         } else {
@@ -2700,6 +3177,7 @@ impl AgentDeskView {
                 .as_deref()
                 .and_then(|sid| self.state.messages_by_session.get(sid).cloned());
             let prev_editing_label = self.state.label_form.editing_label_id.clone();
+            let prev_editing_group = self.state.group_form.editing_group_id.clone();
 
             match load_snapshot_and_overrides(&self.paths, self.settings_store.as_deref(), now_ms) {
                 Ok((snapshot, overrides)) => {
@@ -2723,6 +3201,7 @@ impl AgentDeskView {
                     }
                     self.rebuild_label_index();
                     self.reconcile_label_input_after_reload(prev_editing_label, cx);
+                    self.reconcile_group_input_after_reload(prev_editing_group, cx);
                     self.ensure_active_session_messages();
                     self.sync_inbox_list(false);
                     self.sync_queued_sessions_to_server();
@@ -2748,7 +3227,11 @@ impl AgentDeskView {
                     .messages_by_session
                     .get(&session_id)
                     .is_some_and(|msgs| !msgs.is_empty());
-                match load_session_messages(&self.paths, &session) {
+                match load_session_messages_with_store(
+                    &self.paths,
+                    &session,
+                    self.settings_store.as_deref(),
+                ) {
                     Ok(msgs) => {
                         if !msgs.is_empty() || !had_cached {
                             self.state.set_messages(session_id.clone(), msgs);
@@ -2900,7 +3383,83 @@ impl AgentDeskView {
         cx.notify();
     }
 
+    fn handle_begin_sub_session_draft(
+        &mut self,
+        parent_session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .state
+            .new_session_draft
+            .as_ref()
+            .is_some_and(|draft| draft.submitting)
+        {
+            let focus_handle = self.composer.read(cx).focus_handle().clone();
+            window.focus(&focus_handle);
+            return;
+        }
+        self.flush_wizard_input_to_draft(cx);
+        if self.state.begin_sub_session_draft(&parent_session_id) {
+            self.sync_composer_state(cx);
+            self.sync_wizard_input_to_active_step(cx);
+            let focus_handle = self.composer.read(cx).focus_handle().clone();
+            window.focus(&focus_handle);
+        } else {
+            self.state.load_error =
+                Some("Không thể tạo phiên con cho phiên không có workspace hợp lệ.".to_string());
+        }
+        cx.notify();
+    }
+
+    fn handle_begin_branch_session_draft(
+        &mut self,
+        source_session_id: String,
+        step_index: i64,
+        preview_snippet: String,
+        snapshot_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .state
+            .new_session_draft
+            .as_ref()
+            .is_some_and(|draft| draft.submitting)
+        {
+            let focus_handle = self.composer.read(cx).focus_handle().clone();
+            window.focus(&focus_handle);
+            return;
+        }
+        self.flush_wizard_input_to_draft(cx);
+        if self.state.begin_branch_session_draft(
+            &source_session_id,
+            step_index,
+            preview_snippet,
+            snapshot_count,
+        ) {
+            self.sync_composer_state(cx);
+            self.sync_wizard_input_to_active_step(cx);
+            let focus_handle = self.composer.read(cx).focus_handle().clone();
+            window.focus(&focus_handle);
+        } else {
+            self.state.load_error = Some(
+                "Không thể rẽ nhánh từ tin nhắn này (thiếu lịch sử hoặc workspace hợp lệ)."
+                    .to_string(),
+            );
+        }
+        cx.notify();
+    }
+
     fn handle_cancel_new_session_draft(&mut self, cx: &mut Context<Self>) {
+        if self
+            .state
+            .new_session_draft
+            .as_ref()
+            .is_some_and(|draft| draft.submitting)
+        {
+            return;
+        }
         self.state.cancel_new_session_draft();
         self.ensure_active_session_messages();
         self.sync_chat_list_reset();
@@ -2934,12 +3493,219 @@ impl AgentDeskView {
                 return;
             }
             let model = self.state.effective_model_for_active();
+
+            if let Some(branch_source) = draft.branch_source.clone() {
+                let Some(store) = self.settings_store.clone() else {
+                    self.state.load_error = Some(
+                        "Không thể mở cơ sở dữ liệu state.db để lưu nhánh hội thoại.".to_string(),
+                    );
+                    self.composer.update(cx, |composer, cx| {
+                        composer.restore_text(prompt, cx);
+                    });
+                    self.sync_composer_state(cx);
+                    cx.notify();
+                    return;
+                };
+                let Some(source_sess) = self
+                    .state
+                    .snapshot
+                    .sessions
+                    .iter()
+                    .chain(self.state.synthetic_sessions.values())
+                    .find(|sess| sess.id == branch_source.session_id)
+                    .cloned()
+                else {
+                    self.state.load_error =
+                        Some("Không tìm thấy phiên nguồn để rẽ nhánh.".to_string());
+                    self.composer.update(cx, |composer, cx| {
+                        composer.restore_text(prompt, cx);
+                    });
+                    self.sync_composer_state(cx);
+                    cx.notify();
+                    return;
+                };
+                let effective_parent_id = resolve_root_session_id(
+                    &self.state.snapshot.sessions,
+                    &branch_source.session_id,
+                )
+                .or(draft.parent_session_id.clone())
+                .unwrap_or_else(|| branch_source.session_id.clone());
+
+                self.state.mark_draft_submitting();
+                self.sync_composer_state(cx);
+                cx.notify();
+
+                let paths = self.paths.clone();
+                let acp = Arc::clone(&self.acp);
+                let server_handle = self.server_handle.clone();
+                let workspace_path = draft.workspace_path;
+                let prompt_for_bg = prompt.clone();
+
+                cx.spawn(async move |this, cx| {
+                    let result: Result<(), String> = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let source_msgs = load_session_messages_with_store(
+                                &paths,
+                                &source_sess,
+                                Some(&store),
+                            )
+                            .map_err(|err| format!("Không thể tải lịch sử phiên nguồn: {err}"))?;
+                            let snapshot_msgs =
+                                filter_messages_up_to_step(&source_msgs, branch_source.step_index);
+                            if snapshot_msgs.is_empty() {
+                                return Err(format_metadata_error(&MetadataError::InvalidInput {
+                                    code: "empty_branch_snapshot",
+                                    message: "No source messages found up to step".to_string(),
+                                }));
+                            }
+                            let (dispatched_prompt, has_handoff) = build_branch_handoff_prompt(
+                                AgentType::Antigravity,
+                                &snapshot_msgs,
+                                &prompt_for_bg,
+                            );
+                            let created_at_ms = now_epoch_ms();
+                            let origin = SessionBranchOrigin {
+                                source_session_id: branch_source.session_id,
+                                source_session_title: branch_source.session_title,
+                                source_step_index: branch_source.step_index,
+                                snapshot_count: snapshot_msgs.len(),
+                                created_at_ms,
+                            };
+                            let store_cb = Arc::clone(&store);
+                            let server_cb = server_handle.clone();
+                            acp.start_session_with_options(
+                                workspace_path,
+                                prompt_for_bg,
+                                StartSessionOptions {
+                                    model,
+                                    dispatched_prompt: has_handoff.then_some(dispatched_prompt),
+                                    on_created: Some(Box::new(move |new_sid| {
+                                        if let Err(err) = save_session_branch_and_parent(
+                                            &store_cb,
+                                            new_sid,
+                                            &effective_parent_id,
+                                            origin,
+                                            &snapshot_msgs,
+                                            now_epoch_ms(),
+                                        ) {
+                                            eprintln!(
+                                                "[agent-desk] warning: failed to save branch metadata for session {new_sid}: {err}"
+                                            );
+                                        }
+                                        if let Some(handle) = server_cb {
+                                            handle.broadcast_resync();
+                                        }
+                                    })),
+                                },
+                            )
+                            .map_err(|err| err.to_string())
+                        })
+                        .await;
+
+                    if let Err(err_msg) = result {
+                        let _ = this.update(cx, |view, cx| {
+                            if let Some(active_draft) = &mut view.state.new_session_draft {
+                                active_draft.submitting = false;
+                            }
+                            view.state.load_error = Some(err_msg);
+                            view.composer.update(cx, |composer, cx| {
+                                composer.restore_text(prompt, cx);
+                            });
+                            view.sync_composer_state(cx);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+                return;
+            }
+
+            let clean_parent_id = draft
+                .parent_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let clean_group_id = draft
+                .group_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let on_created = if let Some(parent_id) = clean_parent_id {
+                let Some(store) = self.settings_store.clone() else {
+                    self.state.load_error = Some(
+                        "Không thể mở cơ sở dữ liệu state.db để liên kết phiên con.".to_string(),
+                    );
+                    self.composer.update(cx, |composer, cx| {
+                        composer.restore_text(prompt, cx);
+                    });
+                    self.sync_composer_state(cx);
+                    cx.notify();
+                    return;
+                };
+                let effective_parent_id =
+                    resolve_root_session_id(&self.state.snapshot.sessions, &parent_id)
+                        .unwrap_or(parent_id);
+                let server_cb = self.server_handle.clone();
+                Some(Box::new(move |new_sid: &str| {
+                    if let Err(err) = link_new_session_parent_raw(
+                        &store,
+                        new_sid,
+                        &effective_parent_id,
+                        now_epoch_ms(),
+                    ) {
+                        eprintln!(
+                            "[agent-desk] warning: failed to link parent for new session {new_sid}: {err}"
+                        );
+                    }
+                    if let Some(handle) = server_cb {
+                        handle.broadcast_resync();
+                    }
+                }) as SessionCreatedCallback)
+            } else if let Some(group_id) = clean_group_id {
+                let Some(store) = self.settings_store.clone() else {
+                    self.state.load_error = Some(
+                        "Không thể mở cơ sở dữ liệu state.db để gán nhóm cho phiên mới."
+                            .to_string(),
+                    );
+                    self.composer.update(cx, |composer, cx| {
+                        composer.restore_text(prompt, cx);
+                    });
+                    self.sync_composer_state(cx);
+                    cx.notify();
+                    return;
+                };
+                let server_cb = self.server_handle.clone();
+                Some(Box::new(move |new_sid: &str| {
+                    if let Err(err) =
+                        link_new_session_group_raw(&store, new_sid, &group_id, now_epoch_ms())
+                    {
+                        eprintln!(
+                            "[agent-desk] warning: failed to link group for new session {new_sid}: {err}"
+                        );
+                    }
+                    if let Some(handle) = server_cb {
+                        handle.broadcast_resync();
+                    }
+                }) as SessionCreatedCallback)
+            } else {
+                None
+            };
+
             self.state.mark_draft_submitting();
             self.sync_composer_state(cx);
-            if let Err(err) =
-                self.acp
-                    .start_session_with_model(draft.workspace_path, prompt.clone(), model)
-            {
+            if let Err(err) = self.acp.start_session_with_options(
+                draft.workspace_path,
+                prompt.clone(),
+                StartSessionOptions {
+                    model,
+                    dispatched_prompt: None,
+                    on_created,
+                },
+            ) {
                 if let Some(active_draft) = &mut self.state.new_session_draft {
                     active_draft.submitting = false;
                 }
@@ -3935,6 +4701,7 @@ impl AgentDeskView {
             .selected_project
             .as_deref()
             .map(|name| name.trim().to_lowercase());
+        let group_counts = group_usage_counts(&self.state);
 
         let mut section = div()
             .flex()
@@ -3961,7 +4728,7 @@ impl AgentDeskView {
             section = section.child(
                 sidebar_filter_row(
                     ("sidebar-project", idx),
-                    entry.name,
+                    entry.name.clone(),
                     entry.session_count,
                     is_selected,
                     None,
@@ -3973,7 +4740,106 @@ impl AgentDeskView {
                     });
                 })),
             );
+
+            if is_selected {
+                let groups = self.state.groups_for_project_name(&entry.name);
+                let resolved_project_id = self.state.resolve_project_id_for_name(&entry.name);
+
+                let mut sub_header = div()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x71717a))
+                            .child("Nhóm"),
+                    );
+                if let Some(pid) = resolved_project_id {
+                    sub_header = sub_header.child(
+                        div()
+                            .id("sidebar-manage-groups-btn")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x27272a))
+                            .hover(|style| style.bg(rgb(0x3f3f46)))
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(rgb(0xd4d4d8))
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.open_group_manager_modal(pid.clone(), window, cx);
+                            }))
+                            .child("Quản lý"),
+                    );
+                }
+
+                let mut group_tree = div()
+                    .ml(px(10.0))
+                    .pl(px(8.0))
+                    .mt(px(2.0))
+                    .mb(px(4.0))
+                    .border_l_1()
+                    .border_color(rgb(0x27272a))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(sub_header);
+
+                if groups.is_empty() {
+                    group_tree = group_tree.child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .text_xs()
+                            .text_color(rgb(0x71717a))
+                            .child("Chưa có nhóm"),
+                    );
+                } else {
+                    for (g_idx, grp) in groups.into_iter().enumerate() {
+                        let g_active =
+                            self.state.selected_group_id.as_deref() == Some(grp.id.as_str());
+                        let g_count = group_counts.get(&grp.id).copied().unwrap_or(0);
+                        let gid = grp.id.clone();
+                        group_tree = group_tree.child(
+                            sidebar_filter_row(
+                                ("sidebar-group", g_idx),
+                                grp.name.clone(),
+                                g_count,
+                                g_active,
+                                Some(0x06b6d4),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _event, _window, cx| {
+                                    let target_gid = (!g_active).then(|| gid.clone());
+                                    this.update_selection_and_notify(cx, move |state| {
+                                        state.select_group(target_gid);
+                                    });
+                                },
+                            )),
+                        );
+                    }
+                }
+
+                section = section.child(group_tree);
+            }
         }
+
+        if selected_project_key.is_none() && !self.state.snapshot.groups.is_empty() {
+            section = section.child(
+                div()
+                    .px(px(8.0))
+                    .pt(px(2.0))
+                    .text_xs()
+                    .text_color(rgb(0x71717a))
+                    .child("Chọn một dự án ở trên để lọc theo Nhóm."),
+            );
+        }
+
         section
     }
 
@@ -4250,22 +5116,44 @@ impl AgentDeskView {
                     InboxRow::Session {
                         section_prefix,
                         session_index,
-                        ..
+                        is_child,
+                        child_count,
+                        children_collapsed,
                     } => {
                         let Some(sess) = view.state.snapshot.sessions.get(*session_index) else {
                             return div().into_any_element();
                         };
-                        div()
-                            .w_full()
-                            .pb(px(6.0))
-                            .child(view.render_session_card(
-                                section_prefix,
-                                ix,
-                                sess,
-                                now_ms,
-                                view_entity.clone(),
-                            ))
-                            .into_any_element()
+                        let card = view.render_session_card(
+                            section_prefix,
+                            ix,
+                            sess,
+                            *is_child,
+                            *child_count,
+                            *children_collapsed,
+                            now_ms,
+                            view_entity.clone(),
+                        );
+                        if *is_child {
+                            div()
+                                .w_full()
+                                .pb(px(6.0))
+                                .pl(px(14.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .pl(px(8.0))
+                                        .border_l_2()
+                                        .border_color(if sess.branch_origin.is_some() {
+                                            rgb_alpha(0x06b6d4, 0x66)
+                                        } else {
+                                            rgb(0x3f3f46)
+                                        })
+                                        .child(card),
+                                )
+                                .into_any_element()
+                        } else {
+                            div().w_full().pb(px(6.0)).child(card).into_any_element()
+                        }
                     }
                 }
             })
@@ -4293,11 +5181,15 @@ impl AgentDeskView {
         inbox_col.child(body)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_session_card(
         &self,
         section_prefix: &'static str,
         idx: usize,
         sess: &Session,
+        is_child: bool,
+        child_count: usize,
+        children_collapsed: bool,
         now_ms: i64,
         view_entity: Entity<Self>,
     ) -> Stateful<Div> {
@@ -4348,6 +5240,44 @@ impl AgentDeskView {
                     })
                     .child(title),
             );
+
+        if !is_child && child_count > 0 {
+            let collapse_sid = sess.id.clone();
+            let collapse_entity = view_entity.clone();
+            let collapse_glyph = if children_collapsed { "▸" } else { "▾" };
+            top_row = top_row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "inbox-collapse-{section_prefix}-{idx}-{}",
+                        sess.id
+                    )))
+                    .flex_shrink_0()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x27272a))
+                    .hover(|style| style.bg(rgb(0x3f3f46)))
+                    .cursor_pointer()
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xd4d4d8))
+                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        let pid = collapse_sid.clone();
+                        collapse_entity.update(cx, |this, cx| {
+                            this.update_selection_and_notify(cx, move |state| {
+                                state.toggle_parent_collapsed(&pid);
+                            });
+                        });
+                    })
+                    .child(format!("{collapse_glyph} {child_count}")),
+            );
+        }
 
         if sess.pinned_at_ms.is_some() {
             let unpin_sid = sess.id.clone();
@@ -4401,6 +5331,35 @@ impl AgentDeskView {
             .gap(px(6.0))
             .flex_1()
             .min_w(px(0.0));
+        if is_child {
+            let is_branch = sess.branch_origin.is_some();
+            left_meta = left_meta.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(if is_branch {
+                        rgb_alpha(0x06b6d4, 0x55)
+                    } else {
+                        rgb(0x3f3f46)
+                    })
+                    .bg(if is_branch {
+                        rgb_alpha(0x06b6d4, 0x1a)
+                    } else {
+                        rgb(0x27272a)
+                    })
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if is_branch {
+                        rgb(0x67e8f9)
+                    } else {
+                        rgb(0xd4d4d8)
+                    })
+                    .child(if is_branch { "Nhánh" } else { "Con" }),
+            );
+        }
         let project = sess.project_name.trim();
         if !project.is_empty() {
             left_meta = left_meta.child(
@@ -4460,6 +5419,10 @@ impl AgentDeskView {
                     .child(status_text),
             );
 
+        let root_group = (!is_child && !sess.group_id.trim().is_empty())
+            .then(|| self.groups_by_id.get(sess.group_id.trim()))
+            .flatten();
+
         let mut seen_labels = HashSet::new();
         let matched_labels: Vec<&SessionLabel> = sess
             .label_ids
@@ -4499,8 +5462,11 @@ impl AgentDeskView {
             .child(top_row)
             .child(meta_row);
 
-        if !matched_labels.is_empty() {
+        if root_group.is_some() || !matched_labels.is_empty() {
             let mut chips = div().flex().flex_wrap().gap(px(4.0));
+            if let Some(grp) = root_group {
+                chips = chips.child(render_group_pill(&grp.name));
+            }
             for label in matched_labels {
                 chips = chips.child(render_label_chip(label));
             }
@@ -4632,6 +5598,67 @@ impl AgentDeskView {
             col = col.child(banner);
         }
 
+        if draft.is_none()
+            && self.state.chat_view_mode == ChatViewMode::Chat
+            && let Some(origin) = active_session.and_then(|sess| sess.branch_origin.as_ref())
+        {
+            let source_sid = origin.source_session_id.trim().to_string();
+            let source_exists = !source_sid.is_empty()
+                && self
+                    .state
+                    .snapshot
+                    .sessions
+                    .iter()
+                    .any(|sess| sess.id == source_sid);
+            let mut branch_banner = div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(16.0))
+                .py(px(7.0))
+                .border_b_1()
+                .border_color(rgb_alpha(0x06b6d4, 0x40))
+                .bg(rgb_alpha(0x06b6d4, 0x12))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(0xa5f3fc))
+                        .child(branch_origin_banner_text(origin)),
+                );
+            if source_exists {
+                branch_banner = branch_banner.child(
+                    div()
+                        .id("chat-branch-source-jump-btn")
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(rgb_alpha(0x06b6d4, 0x66))
+                        .bg(rgb_alpha(0x06b6d4, 0x22))
+                        .hover(|style| style.bg(rgb_alpha(0x06b6d4, 0x38)))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0x67e8f9))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            let target_sid = source_sid.clone();
+                            this.update_selection_and_notify(cx, move |state| {
+                                state.select_session_from_spotlight(&target_sid);
+                            });
+                        }))
+                        .child("Mở phiên nguồn"),
+                );
+            }
+            col = col.child(branch_banner);
+        }
+
         let mut body_container = div()
             .relative()
             .flex_1()
@@ -4669,11 +5696,88 @@ impl AgentDeskView {
 
     fn render_draft_empty_state(&self, draft: &NewSessionDraft) -> Div {
         let subtitle = new_session_header_subtitle(draft);
+        let heading = if draft.branch_source.is_some() {
+            "Rẽ nhánh hội thoại mới"
+        } else if draft.parent_session_id.is_some() {
+            "Phiên con Antigravity mới"
+        } else {
+            "Phiên Antigravity mới"
+        };
         let status_note = if draft.submitting {
             "Đang khởi tạo phiên Antigravity qua agy acp..."
         } else {
             "Nhập prompt bên dưới và nhấn Enter (hoặc Gửi) để bắt đầu phiên Antigravity mới."
         };
+        let mut card = div()
+            .w_full()
+            .max_w(px(560.0))
+            .p(px(20.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x111113))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xf4f4f5))
+                    .child(heading),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x93c5fd))
+                    .child(format!("Workspace: {subtitle}")),
+            );
+        if let Some(branch) = draft.branch_source.as_ref() {
+            card = card.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x06b6d4, 0x44))
+                    .bg(rgb_alpha(0x06b6d4, 0x14))
+                    .text_xs()
+                    .text_color(rgb(0xa5f3fc))
+                    .child(format!(
+                        "Rẽ nhánh từ \"{}\" (bước #{}, {} tin nhắn) — {}",
+                        branch.session_title,
+                        branch.step_index,
+                        branch.snapshot_count,
+                        branch.preview_snippet
+                    )),
+            );
+        } else if let Some(parent_title) = draft.parent_session_title.as_deref() {
+            card = card.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x18181b))
+                    .text_xs()
+                    .text_color(rgb(0xd4d4d8))
+                    .child(format!("Phiên con của \"{parent_title}\"")),
+            );
+        } else if let Some(group_name) = draft.group_name.as_deref() {
+            card = card.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x06b6d4, 0x44))
+                    .bg(rgb_alpha(0x06b6d4, 0x14))
+                    .text_xs()
+                    .text_color(rgb(0xa5f3fc))
+                    .child(format!("Thuộc nhóm \"{group_name}\"")),
+            );
+        }
         div()
             .flex_1()
             .min_h(px(0.0))
@@ -4682,33 +5786,7 @@ impl AgentDeskView {
             .flex_col()
             .justify_center()
             .items_center()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(560.0))
-                    .p(px(20.0))
-                    .rounded(px(12.0))
-                    .border_1()
-                    .border_color(rgb(0x27272a))
-                    .bg(rgb(0x111113))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf4f4f5))
-                            .child("Phiên Antigravity mới"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x93c5fd))
-                            .child(format!("Workspace: {subtitle}")),
-                    )
-                    .child(div().text_sm().text_color(rgb(0xa1a1aa)).child(status_note)),
-            )
+            .child(card.child(div().text_sm().text_color(rgb(0xa1a1aa)).child(status_note)))
     }
 
     fn render_chat_header(
@@ -4726,13 +5804,20 @@ impl AgentDeskView {
             .gap(px(2.0));
 
         if let Some(draft) = draft {
+            let draft_heading = if draft.branch_source.is_some() {
+                "Rẽ nhánh hội thoại mới"
+            } else if draft.parent_session_id.is_some() {
+                "Phiên con Antigravity mới"
+            } else {
+                "Phiên Antigravity mới"
+            };
             header_left = header_left
                 .child(
                     div()
                         .truncate()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Phiên Antigravity mới"),
+                        .child(draft_heading),
                 )
                 .child(
                     div()
@@ -4874,14 +5959,14 @@ impl AgentDeskView {
         }
 
         let mut header_right = div().flex().items_center().gap(px(8.0)).flex_shrink_0();
-        if draft.is_some() {
-            header_right = header_right.child(
-                header_button("cancel-new-session-btn", "Hủy", false).on_click(cx.listener(
-                    |this, _event, _window, cx| {
-                        this.handle_cancel_new_session_draft(cx);
-                    },
-                )),
-            );
+        if let Some(draft) = draft {
+            let mut cancel_btn = header_button("cancel-new-session-btn", "Hủy", false);
+            if !draft.submitting {
+                cancel_btn = cancel_btn.on_click(cx.listener(|this, _event, _window, cx| {
+                    this.handle_cancel_new_session_draft(cx);
+                }));
+            }
+            header_right = header_right.child(cancel_btn);
         } else {
             if let Some(sess) = active_session {
                 let effective_status = self.state.effective_session_status(sess);
@@ -5264,6 +6349,7 @@ impl AgentDeskView {
                 }))
                 .child(labels_btn_text);
 
+            let is_child = !sess.parent_session_id.trim().is_empty();
             let mut left_meta = div()
                 .flex_1()
                 .min_w(px(0.0))
@@ -5274,6 +6360,204 @@ impl AgentDeskView {
                 .child(pin_btn)
                 .child(lifecycle_btn)
                 .child(labels_btn);
+
+            if !is_child {
+                let group_open = self.state.active_header_popover == ActiveHeaderPopover::Group;
+                let assigned_group = (!sess.group_id.trim().is_empty())
+                    .then(|| self.groups_by_id.get(sess.group_id.trim()))
+                    .flatten();
+                let group_btn_text = match assigned_group {
+                    Some(grp) => format!("Nhóm: {} ▾", truncate_chars(&grp.name, 20)),
+                    None => "Nhóm ▾".to_string(),
+                };
+                let group_btn = div()
+                    .id("chat-header-group-btn")
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(if group_open {
+                        rgb(0x06b6d4)
+                    } else if assigned_group.is_some() {
+                        rgb_alpha(0x06b6d4, 0x66)
+                    } else {
+                        rgb(0x3f3f46)
+                    })
+                    .bg(if group_open {
+                        rgb_alpha(0x06b6d4, 0x2e)
+                    } else if assigned_group.is_some() {
+                        rgb_alpha(0x06b6d4, 0x1a)
+                    } else {
+                        rgb(0x18181b)
+                    })
+                    .hover(move |style| {
+                        style.bg(if group_open {
+                            rgb_alpha(0x06b6d4, 0x3e)
+                        } else {
+                            rgb(0x27272a)
+                        })
+                    })
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if group_open || assigned_group.is_some() {
+                        rgb(0x67e8f9)
+                    } else {
+                        rgb(0xd4d4d8)
+                    })
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.state.toggle_header_popover(ActiveHeaderPopover::Group);
+                        cx.notify();
+                    }))
+                    .child(group_btn_text);
+                left_meta = left_meta.child(group_btn);
+            }
+
+            let can_create_sub = !sess.workspace_path.trim().is_empty()
+                || resolve_root_session_id(&self.state.snapshot.sessions, &sess.id)
+                    .and_then(|rid| {
+                        self.state
+                            .snapshot
+                            .sessions
+                            .iter()
+                            .find(|candidate| candidate.id == rid)
+                    })
+                    .is_some_and(|root| !root.workspace_path.trim().is_empty());
+            if can_create_sub {
+                let sub_sid = sess.id.clone();
+                left_meta = left_meta.child(
+                    div()
+                        .id("chat-header-sub-session-btn")
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(999.0))
+                        .border_1()
+                        .border_color(rgb(0x3f3f46))
+                        .bg(rgb(0x18181b))
+                        .hover(|style| style.bg(rgb(0x27272a)))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xd4d4d8))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.handle_begin_sub_session_draft(sub_sid.clone(), window, cx);
+                        }))
+                        .child("Phiên con"),
+                );
+            }
+
+            if is_child {
+                let parent_id = sess.parent_session_id.trim().to_string();
+                let parent_title = self
+                    .state
+                    .snapshot
+                    .sessions
+                    .iter()
+                    .find(|candidate| candidate.id == parent_id)
+                    .map(|p| {
+                        if p.title.trim().is_empty() {
+                            p.id.clone()
+                        } else {
+                            p.title.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| parent_id.clone());
+                let jump_pid = parent_id.clone();
+                let detach_cid = sess.id.clone();
+                left_meta = left_meta
+                    .child(
+                        div()
+                            .id("chat-header-parent-jump-btn")
+                            .flex_shrink_0()
+                            .max_w(px(220.0))
+                            .truncate()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(999.0))
+                            .border_1()
+                            .border_color(rgb_alpha(0x3b82f6, 0x55))
+                            .bg(rgb_alpha(0x2563eb, 0x20))
+                            .hover(|style| style.bg(rgb_alpha(0x2563eb, 0x33)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0x93c5fd))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                let target_pid = jump_pid.clone();
+                                this.update_selection_and_notify(cx, move |state| {
+                                    state.select_session_from_spotlight(&target_pid);
+                                });
+                            }))
+                            .child(format!("Cha: {}", truncate_chars(&parent_title, 20))),
+                    )
+                    .child(
+                        div()
+                            .id("chat-header-detach-parent-btn")
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(999.0))
+                            .border_1()
+                            .border_color(rgb(0x3f3f46))
+                            .bg(rgb(0x18181b))
+                            .hover(|style| style.bg(rgb(0x27272a)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xd4d4d8))
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.mutate_session_parent(
+                                    detach_cid.clone(),
+                                    None,
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child("Tách cha"),
+                    );
+            } else if self.state.can_attach_parent(&sess.id) {
+                let attach_sid = sess.id.clone();
+                left_meta = left_meta.child(
+                    div()
+                        .id("chat-header-attach-parent-btn")
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(999.0))
+                        .border_1()
+                        .border_color(rgb(0x3f3f46))
+                        .bg(rgb(0x18181b))
+                        .hover(|style| style.bg(rgb(0x27272a)))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xd4d4d8))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.open_attach_parent_modal(attach_sid.clone(), window, cx);
+                        }))
+                        .child("Gắn cha"),
+                );
+            } else {
+                let child_count = self.state.child_sessions_of(&sess.id).len();
+                if child_count > 0 {
+                    left_meta = left_meta.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(999.0))
+                            .border_1()
+                            .border_color(rgb(0x27272a))
+                            .bg(rgb(0x18181b))
+                            .text_xs()
+                            .text_color(rgb(0xa1a1aa))
+                            .child(format!("{child_count} phiên con")),
+                    );
+                }
+            }
 
             for label in assigned_labels {
                 left_meta = left_meta.child(render_label_chip(label));
@@ -5352,7 +6636,243 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         let card: Div = match self.state.active_header_popover {
-            ActiveHeaderPopover::None | ActiveHeaderPopover::Group => return None,
+            ActiveHeaderPopover::None => return None,
+            ActiveHeaderPopover::Group => {
+                let project_groups = self.state.groups_for_project_name(&sess.project_name);
+                let resolved_project_id =
+                    self.state.resolve_project_id_for_name(&sess.project_name);
+                let current_gid = sess.group_id.trim();
+
+                let mut list_box = div()
+                    .id("group-popover-scroll")
+                    .w_full()
+                    .max_h(px(220.0))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .track_scroll(&self.group_popover_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0));
+
+                let none_selected = current_gid.is_empty();
+                let clear_sid = sess.id.clone();
+                list_box = list_box.child(
+                    div()
+                        .id("header-group-none-opt")
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if none_selected {
+                            rgb_alpha(0x3b82f6, 0x80)
+                        } else {
+                            rgb(0x18181b)
+                        })
+                        .bg(if none_selected {
+                            rgb_alpha(0x2563eb, 0x33)
+                        } else {
+                            rgb(0x18181b)
+                        })
+                        .hover(move |style| {
+                            style.bg(if none_selected {
+                                rgb_alpha(0x2563eb, 0x44)
+                            } else {
+                                rgb(0x27272a)
+                            })
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .text_xs()
+                        .text_color(if none_selected {
+                            rgb(0xffffff)
+                        } else {
+                            rgb(0xe4e4e7)
+                        })
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            if none_selected {
+                                this.state.close_header_popover();
+                                cx.notify();
+                            } else {
+                                this.mutate_session_group(clear_sid.clone(), None, window, cx);
+                            }
+                        }))
+                        .child("Không thuộc nhóm")
+                        .when(none_selected, |el| {
+                            el.child(div().text_color(rgb(0x93c5fd)).child("✓"))
+                        }),
+                );
+
+                if project_groups.is_empty() {
+                    list_box = list_box.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .text_xs()
+                            .text_color(rgb(0x71717a))
+                            .child("Dự án này chưa có nhóm nào."),
+                    );
+                } else {
+                    for (idx, grp) in project_groups.into_iter().enumerate() {
+                        let is_assigned = current_gid == grp.id.as_str();
+                        let sid = sess.id.clone();
+                        let gid = grp.id.clone();
+
+                        list_box = list_box.child(
+                            div()
+                                .id(("header-group-opt", idx))
+                                .w_full()
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(if is_assigned {
+                                    rgb_alpha(0x06b6d4, 0x80)
+                                } else {
+                                    rgb(0x18181b)
+                                })
+                                .bg(if is_assigned {
+                                    rgb_alpha(0x06b6d4, 0x24)
+                                } else {
+                                    rgb(0x18181b)
+                                })
+                                .hover(move |style| {
+                                    style.bg(if is_assigned {
+                                        rgb_alpha(0x06b6d4, 0x33)
+                                    } else {
+                                        rgb(0x27272a)
+                                    })
+                                })
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .on_click(cx.listener(move |this, _event, window, cx| {
+                                    if is_assigned {
+                                        this.state.close_header_popover();
+                                        cx.notify();
+                                    } else {
+                                        this.mutate_session_group(
+                                            sid.clone(),
+                                            Some(gid.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(
+                                            div()
+                                                .w(px(7.0))
+                                                .h(px(7.0))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(rgb(0x06b6d4)),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(rgb(0xe4e4e7))
+                                                .child(grp.name.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if is_assigned {
+                                            rgb(0x67e8f9)
+                                        } else {
+                                            rgb(0x52525b)
+                                        })
+                                        .child(if is_assigned { "✓" } else { " " }),
+                                ),
+                        );
+                    }
+                }
+
+                let mut card = div()
+                    .w(px(270.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x111113))
+                    .p(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xe4e4e7))
+                                    .child("Nhóm phiên"),
+                            )
+                            .child(
+                                div()
+                                    .id("header-group-close-btn")
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .hover(|style| style.bg(rgb(0x27272a)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(0xa1a1aa))
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.state.close_header_popover();
+                                        cx.notify();
+                                    }))
+                                    .child("✕"),
+                            ),
+                    );
+
+                if let Some(err) = self.state.metadata_error.as_deref() {
+                    card = card.child(metadata_error_banner(err));
+                }
+
+                card = card.child(list_box);
+                if let Some(pid) = resolved_project_id {
+                    card = card.child(
+                        div()
+                            .id("header-group-manage-btn")
+                            .pt(px(6.0))
+                            .border_t_1()
+                            .border_color(rgb(0x27272a))
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(0x18181b))
+                            .hover(|style| style.bg(rgb(0x27272a)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0x67e8f9))
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.open_group_manager_modal(pid.clone(), window, cx);
+                            }))
+                            .child("Quản lý nhóm..."),
+                    );
+                }
+                card
+            }
             ActiveHeaderPopover::Lifecycle => {
                 let options = [
                     SessionLifecycleState::Active,
@@ -6408,9 +7928,12 @@ impl AgentDeskView {
             .active_session_error()
             .filter(|sess_err| Some(*sess_err) != error);
         let metadata_error = (self.state.active_modal == ActiveModal::None
-            && self.state.active_header_popover != ActiveHeaderPopover::Labels)
-            .then_some(self.state.metadata_error.as_deref())
-            .flatten();
+            && !matches!(
+                self.state.active_header_popover,
+                ActiveHeaderPopover::Labels | ActiveHeaderPopover::Group
+            ))
+        .then_some(self.state.metadata_error.as_deref())
+        .flatten();
         let warnings_summary = format_warnings_summary(&self.state.snapshot.warnings);
         if error.is_none()
             && session_error.is_none()
@@ -8131,17 +9654,128 @@ impl AgentDeskView {
             .bg(rgb(0x0d0d10))
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .child(toolbar_row)
-            .child(
+            .gap(px(6.0));
+
+        if let Some(draft) = self.state.new_session_draft.as_ref()
+            && (draft.branch_source.is_some()
+                || draft.parent_session_id.is_some()
+                || draft.group_id.is_some())
+        {
+            let (badge_text, detail_text, cancel_text, cancel_id) =
+                if let Some(branch) = draft.branch_source.as_ref() {
+                    (
+                        "Rẽ nhánh",
+                        format!(
+                            "Từ \"{}\" (bước #{}, {} tin nhắn) — {}",
+                            branch.session_title,
+                            branch.step_index,
+                            branch.snapshot_count,
+                            branch.preview_snippet
+                        ),
+                        "Hủy rẽ nhánh",
+                        "composer-cancel-branch-btn",
+                    )
+                } else if let Some(parent_title) = draft.parent_session_title.as_deref() {
+                    (
+                        "Phiên con",
+                        format!("Phiên con của \"{parent_title}\""),
+                        "Hủy phiên con",
+                        "composer-cancel-subsession-btn",
+                    )
+                } else {
+                    let group_label = draft.group_name.as_deref().unwrap_or("Nhóm");
+                    (
+                        "Nhóm",
+                        format!("Tạo phiên mới trong nhóm \"{group_label}\""),
+                        "Hủy",
+                        "composer-cancel-grouped-draft-btn",
+                    )
+                };
+
+            let mut cancel_btn = div()
+                .id(cancel_id)
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(rgb(0x3f3f46))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM);
+            if draft.submitting {
+                cancel_btn = cancel_btn
+                    .bg(rgb(0x18181b))
+                    .text_color(rgb(0x52525b))
+                    .child(cancel_text);
+            } else {
+                cancel_btn = cancel_btn
+                    .bg(rgb(0x18181b))
+                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .cursor_pointer()
+                    .text_color(rgb(0xe4e4e7))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_cancel_new_session_draft(cx);
+                    }))
+                    .child(cancel_text);
+            }
+
+            bar = bar.child(
                 div()
                     .w_full()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x06b6d4, 0x44))
+                    .bg(rgb_alpha(0x06b6d4, 0x12))
                     .flex()
-                    .items_end()
+                    .items_center()
+                    .justify_between()
                     .gap(px(8.0))
-                    .child(div().flex_1().min_w(px(0.0)).child(self.composer.clone()))
-                    .child(action_btn),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(rgb_alpha(0x06b6d4, 0x55))
+                                    .bg(rgb_alpha(0x06b6d4, 0x20))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x67e8f9))
+                                    .child(badge_text),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(0xa5f3fc))
+                                    .child(detail_text),
+                            ),
+                    )
+                    .child(cancel_btn),
             );
+        }
+
+        bar = bar.child(toolbar_row).child(
+            div()
+                .w_full()
+                .flex()
+                .items_end()
+                .gap(px(8.0))
+                .child(div().flex_1().min_w(px(0.0)).child(self.composer.clone()))
+                .child(action_btn),
+        );
 
         if let Some(hint) = composer_disabled_hint(&eligibility) {
             bar = bar.child(div().text_xs().text_color(rgb(0x71717a)).child(hint));
@@ -8198,6 +9832,70 @@ impl AgentDeskView {
             );
         }
 
+        let source_session_id = self
+            .state
+            .selected_session_id
+            .clone()
+            .unwrap_or_else(|| msg.session_id.clone());
+        let can_branch_workspace = self.state.active_session().is_some_and(|sess| {
+            let ws = sess.workspace_path.trim();
+            !ws.is_empty() && !ws.contains('\0') && Path::new(ws).is_dir()
+        });
+        let snapshot_count = if can_branch_workspace {
+            self.state
+                .messages_by_session
+                .get(&source_session_id)
+                .map(|msgs| filter_messages_up_to_step(msgs, msg.step_index).len())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        let mut meta_right = div().flex().items_center().gap(px(8.0)).flex_shrink_0();
+        if !rel_time.is_empty() {
+            meta_right =
+                meta_right.child(div().text_xs().text_color(rgb(0x71717a)).child(rel_time));
+        }
+        if can_branch_workspace && snapshot_count > 0 {
+            let branch_sid = source_session_id;
+            let branch_step = msg.step_index;
+            let branch_preview = branch_preview_snippet(msg);
+            let branch_entity = view_entity.clone();
+            meta_right = meta_right.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "msg-branch-btn-{row_ix}-{}",
+                        msg.id
+                    )))
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x06b6d4, 0x44))
+                    .bg(rgb_alpha(0x06b6d4, 0x16))
+                    .hover(|style| style.bg(rgb_alpha(0x06b6d4, 0x2e)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0x67e8f9))
+                    .on_click(move |_event, window, cx| {
+                        let sid = branch_sid.clone();
+                        let preview = branch_preview.clone();
+                        branch_entity.update(cx, |this, cx| {
+                            this.handle_begin_branch_session_draft(
+                                sid,
+                                branch_step,
+                                preview,
+                                snapshot_count,
+                                window,
+                                cx,
+                            );
+                        });
+                    })
+                    .child("Rẽ nhánh"),
+            );
+        }
+
         let meta_row = div()
             .flex()
             .items_center()
@@ -8205,9 +9903,7 @@ impl AgentDeskView {
             .gap(px(8.0))
             .w_full()
             .child(meta_left)
-            .when(!rel_time.is_empty(), |el| {
-                el.child(div().text_xs().text_color(rgb(0x71717a)).child(rel_time))
-            });
+            .child(meta_right);
 
         let mut bubble = div()
             .w_full()
@@ -8409,17 +10105,23 @@ impl AgentDeskView {
 
     fn render_active_modal(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let (backdrop_id, dialog): (&'static str, Stateful<Div>) = match &self.state.active_modal {
-            ActiveModal::None
-            | ActiveModal::GroupManager { .. }
-            | ActiveModal::AttachParent { .. } => return None,
+            ActiveModal::None => return None,
             ActiveModal::Spotlight => ("spotlight-backdrop", self.render_spotlight_modal(cx)),
             ActiveModal::LabelManager => (
                 "label-manager-backdrop",
                 self.render_label_manager_modal(cx),
             ),
+            ActiveModal::GroupManager { project_id } => (
+                "group-manager-backdrop",
+                self.render_group_manager_modal(project_id, cx),
+            ),
             ActiveModal::MoveProject { session_id } => (
                 "move-project-backdrop",
                 self.render_move_project_modal(session_id, cx),
+            ),
+            ActiveModal::AttachParent { session_id } => (
+                "attach-parent-backdrop",
+                self.render_attach_parent_modal(session_id, cx),
             ),
             ActiveModal::DeleteSessionConfirm { session_id } => (
                 "delete-session-backdrop",
@@ -9143,6 +10845,697 @@ impl AgentDeskView {
             .child(list_box)
     }
 
+    fn render_group_manager_modal(
+        &self,
+        project_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let project = self
+            .state
+            .snapshot
+            .projects
+            .iter()
+            .find(|proj| proj.id == project_id);
+        let project_name = project
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| project_id.to_string());
+        let is_editing = self.state.group_form.editing_group_id.is_some();
+        let submitting = self.state.metadata_pending;
+        let usage_counts = group_usage_counts(&self.state);
+
+        let mut project_groups: Vec<&SessionGroup> = self
+            .state
+            .snapshot
+            .groups
+            .iter()
+            .filter(|grp| grp.project_id == project_id)
+            .collect();
+        project_groups.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let project_roots: Vec<&Session> = match project {
+            Some(proj) => self
+                .state
+                .snapshot
+                .sessions
+                .iter()
+                .filter(|sess| {
+                    sess.parent_session_id.trim().is_empty()
+                        && session_belongs_to_project(sess, proj)
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+
+        let header = div()
+            .px(px(14.0))
+            .py(px(10.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xf4f4f5))
+                    .child(format!("Quản lý nhóm · {project_name}")),
+            )
+            .child(
+                div()
+                    .id("group-manager-close-btn")
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.close_active_modal(window, cx);
+                    }))
+                    .child("✕"),
+            );
+
+        let mut submit_btn = div()
+            .id("group-form-submit-btn")
+            .flex_shrink_0()
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD);
+        if submitting {
+            submit_btn = submit_btn
+                .bg(rgb(0x27272a))
+                .text_color(rgb(0x71717a))
+                .child("Đang lưu...");
+        } else {
+            submit_btn = submit_btn
+                .bg(rgb(0x2563eb))
+                .hover(|style| style.bg(rgb(0x1d4ed8)))
+                .cursor_pointer()
+                .text_color(rgb(0xffffff))
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    let name = this.group_name_input.read(cx).content().to_string();
+                    this.submit_group_form(name, window, cx);
+                }))
+                .child(if is_editing { "Lưu" } else { "Tạo nhóm" });
+        }
+
+        let mut input_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(self.group_name_input.clone()),
+            )
+            .child(submit_btn);
+
+        if is_editing {
+            input_row = input_row.child(
+                div()
+                    .id("group-form-cancel-edit-btn")
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x27272a))
+                    .hover(|style| style.bg(rgb(0x3f3f46)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xe4e4e7))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.cancel_group_edit(window, cx);
+                    }))
+                    .child("Hủy"),
+            );
+        }
+
+        let mut members_box = div()
+            .id("group-members-scroll")
+            .w_full()
+            .max_h(px(136.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.group_members_scroll)
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x111113))
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0));
+
+        if project_roots.is_empty() {
+            members_box = members_box.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .text_xs()
+                    .text_color(rgb(0x71717a))
+                    .child("Chưa có phiên gốc nào trong dự án."),
+            );
+        } else {
+            let editing_gid = self.state.group_form.editing_group_id.as_deref();
+            for (idx, sess) in project_roots.into_iter().enumerate() {
+                let checked = self.state.group_form.member_session_ids.contains(&sess.id);
+                let sess_title = if sess.title.trim().is_empty() {
+                    sess.id.clone()
+                } else {
+                    sess.title.clone()
+                };
+                let other_group_name = (!sess.group_id.trim().is_empty()
+                    && Some(sess.group_id.trim()) != editing_gid)
+                    .then(|| {
+                        self.groups_by_id
+                            .get(sess.group_id.trim())
+                            .map(|g| g.name.clone())
+                    })
+                    .flatten();
+                let toggle_sid = sess.id.clone();
+
+                let mut row = div()
+                    .id(("group-member-opt", idx))
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if checked {
+                        rgb_alpha(0x06b6d4, 0x70)
+                    } else {
+                        rgb(0x18181b)
+                    })
+                    .bg(if checked {
+                        rgb_alpha(0x06b6d4, 0x1c)
+                    } else {
+                        rgb(0x18181b)
+                    })
+                    .hover(move |style| {
+                        style.bg(if checked {
+                            rgb_alpha(0x06b6d4, 0x2b)
+                        } else {
+                            rgb(0x27272a)
+                        })
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.state.group_form.toggle_member(&toggle_sid);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if checked {
+                                        rgb(0x67e8f9)
+                                    } else {
+                                        rgb(0x52525b)
+                                    })
+                                    .child(if checked { "[✓]" } else { "[ ]" }),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(0xe4e4e7))
+                                    .child(sess_title),
+                            ),
+                    );
+                if let Some(other_name) = other_group_name {
+                    row = row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x27272a))
+                            .text_size(px(10.0))
+                            .text_color(rgb(0xa1a1aa))
+                            .child(format!("Nhóm: {}", truncate_chars(&other_name, 14))),
+                    );
+                }
+                members_box = members_box.child(row);
+            }
+        }
+
+        let mut form_box = div()
+            .p(px(12.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x0d0d10))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xa1a1aa))
+                    .child(if is_editing {
+                        "Chỉnh sửa nhóm"
+                    } else {
+                        "Tạo nhóm mới"
+                    }),
+            )
+            .child(input_row)
+            .child(div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
+                "Thành viên nhóm ({} phiên gốc được chọn):",
+                self.state.group_form.member_session_ids.len()
+            )))
+            .child(members_box);
+
+        if let Some(err) = self.state.metadata_error.as_deref() {
+            form_box = form_box.child(metadata_error_banner(err));
+        }
+
+        let mut list_box = div()
+            .id("group-manager-scroll")
+            .flex_1()
+            .min_h(px(100.0))
+            .max_h(px(240.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.group_manager_scroll)
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0));
+
+        if project_groups.is_empty() {
+            list_box = list_box.child(empty_state_card("Dự án này chưa có nhóm nào."));
+        } else {
+            for (idx, grp) in project_groups.into_iter().enumerate() {
+                let count = usage_counts.get(&grp.id).copied().unwrap_or(0);
+                let pending_delete = self.state.group_form.pending_delete_group_id.as_deref()
+                    == Some(grp.id.as_str());
+                let is_being_edited =
+                    self.state.group_form.editing_group_id.as_deref() == Some(grp.id.as_str());
+
+                let mut actions = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+                if pending_delete {
+                    let del_id = grp.id.clone();
+                    actions = actions
+                        .child(
+                            div()
+                                .id(("group-delete-confirm", idx))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .bg(rgb(0xdc2626))
+                                .hover(|style| style.bg(rgb(0xb91c1c)))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xffffff))
+                                .on_click(cx.listener(move |this, _event, window, cx| {
+                                    this.confirm_delete_group(del_id.clone(), window, cx);
+                                }))
+                                .child("Xác nhận xóa"),
+                        )
+                        .child(
+                            div()
+                                .id(("group-delete-cancel", idx))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .bg(rgb(0x27272a))
+                                .hover(|style| style.bg(rgb(0x3f3f46)))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgb(0xe4e4e7))
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.state.group_form.cancel_delete();
+                                    cx.notify();
+                                }))
+                                .child("Hủy"),
+                        );
+                } else {
+                    let edit_group = grp.clone();
+                    let req_del_id = grp.id.clone();
+                    actions = actions
+                        .child(
+                            div()
+                                .id(("group-edit-btn", idx))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .bg(rgb(0x27272a))
+                                .hover(|style| style.bg(rgb(0x3f3f46)))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xe4e4e7))
+                                .on_click(cx.listener(move |this, _event, window, cx| {
+                                    this.start_edit_group(edit_group.clone(), window, cx);
+                                }))
+                                .child("Sửa"),
+                        )
+                        .child(
+                            div()
+                                .id(("group-delete-btn", idx))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .bg(rgb(0x2a1215))
+                                .hover(|style| style.bg(rgb(0x7f1d1d)))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xfca5a5))
+                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                    this.state.group_form.request_delete(req_del_id.clone());
+                                    cx.notify();
+                                }))
+                                .child("Xóa"),
+                        );
+                }
+
+                list_box = list_box.child(
+                    div()
+                        .id(("group-manager-row", idx))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(if is_being_edited {
+                            rgb(0x06b6d4)
+                        } else {
+                            rgb(0x27272a)
+                        })
+                        .bg(rgb(0x18181b))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    div()
+                                        .w(px(9.0))
+                                        .h(px(9.0))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .bg(rgb(0x06b6d4)),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xf4f4f5))
+                                        .child(grp.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(999.0))
+                                        .bg(rgb(0x27272a))
+                                        .text_xs()
+                                        .text_color(rgb(0xa1a1aa))
+                                        .child(format!("{count} phiên")),
+                                ),
+                        )
+                        .child(actions),
+                );
+            }
+        }
+
+        div()
+            .id("group-manager-modal")
+            .w(px(560.0))
+            .max_w_full()
+            .max_h(px(640.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(rgb(0x3f3f46))
+            .bg(rgb(0x111113))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header)
+            .child(form_box)
+            .child(list_box)
+    }
+
+    fn render_attach_parent_modal(
+        &self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let session = self
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .chain(self.state.synthetic_sessions.values())
+            .find(|sess| sess.id == session_id);
+        let session_title = session
+            .map(|s| {
+                if s.title.trim().is_empty() {
+                    s.id.clone()
+                } else {
+                    s.title.clone()
+                }
+            })
+            .unwrap_or_else(|| session_id.to_string());
+        let has_children = !self.state.child_sessions_of(session_id).is_empty();
+        let candidates = self.state.valid_parent_candidates_for(session_id);
+
+        let header = div()
+            .px(px(14.0))
+            .py(px(10.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xf4f4f5))
+                            .child("Gắn làm phiên con của"),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(0xa1a1aa))
+                            .child(session_title),
+                    ),
+            )
+            .child(
+                div()
+                    .id("attach-parent-close-btn")
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.close_active_modal(window, cx);
+                    }))
+                    .child("✕"),
+            );
+
+        let mut modal = div()
+            .id("attach-parent-modal")
+            .w(px(500.0))
+            .max_w_full()
+            .max_h(px(560.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(rgb(0x3f3f46))
+            .bg(rgb(0x111113))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header);
+
+        if has_children {
+            modal = modal.child(
+                div()
+                    .mx(px(12.0))
+                    .mt(px(10.0))
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb(0x78350f))
+                    .bg(rgb(0x271c0c))
+                    .text_xs()
+                    .text_color(rgb(0xfcd34d))
+                    .child("Phiên này đang có phiên con nên không thể gắn làm phiên con (chỉ hỗ trợ tối đa 1 cấp)."),
+            );
+        }
+
+        if let Some(err) = self.state.metadata_error.as_deref() {
+            modal = modal.child(metadata_error_banner(err).mx(px(12.0)).mt(px(10.0)));
+        }
+
+        let mut list_box = div()
+            .id("attach-parent-scroll")
+            .flex_1()
+            .min_h(px(120.0))
+            .max_h(px(380.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.attach_parent_scroll)
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0));
+
+        if candidates.is_empty() {
+            if !has_children {
+                list_box = list_box.child(empty_state_card(
+                    "Không có phiên gốc hợp lệ nào để làm phiên cha.",
+                ));
+            }
+        } else {
+            for (idx, candidate) in candidates.into_iter().enumerate() {
+                let candidate_title = if candidate.title.trim().is_empty() {
+                    candidate.id.clone()
+                } else {
+                    candidate.title.clone()
+                };
+                let subtitle = if candidate.project_name.trim().is_empty() {
+                    candidate.agent_type.display_name().to_string()
+                } else {
+                    format!(
+                        "{} · {}",
+                        candidate.project_name.trim(),
+                        candidate.agent_type.display_name()
+                    )
+                };
+                let group_pill = (!candidate.group_id.trim().is_empty())
+                    .then(|| self.groups_by_id.get(candidate.group_id.trim()))
+                    .flatten();
+                let disabled = self.state.metadata_pending;
+
+                let mut row = div()
+                    .id(("attach-parent-candidate", idx))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb(0x27272a))
+                    .bg(if disabled {
+                        rgb(0x141417)
+                    } else {
+                        rgb(0x18181b)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if disabled {
+                                        rgb(0x71717a)
+                                    } else {
+                                        rgb(0xf4f4f5)
+                                    })
+                                    .child(candidate_title),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(0x71717a))
+                                    .child(subtitle),
+                            ),
+                    );
+
+                if let Some(grp) = group_pill {
+                    row = row.child(render_group_pill(&grp.name));
+                }
+
+                if !disabled {
+                    let target_cid = session_id.to_string();
+                    let target_pid = candidate.id.clone();
+                    row = row
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0x27272a)))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.mutate_session_parent(
+                                target_cid.clone(),
+                                Some(target_pid.clone()),
+                                true,
+                                window,
+                                cx,
+                            );
+                        }));
+                }
+
+                list_box = list_box.child(row);
+            }
+        }
+
+        modal.child(list_box)
+    }
+
     fn render_move_project_modal(&self, session_id: &str, cx: &mut Context<Self>) -> Stateful<Div> {
         let session = self
             .state
@@ -9439,6 +11832,7 @@ impl AgentDeskView {
                     .child("✕"),
             );
 
+        let child_count = self.state.child_sessions_of(session_id).len();
         let mut body = div()
             .p(px(14.0))
             .flex()
@@ -9459,6 +11853,23 @@ impl AgentDeskView {
                         "Phiên sẽ bị ẩn khỏi Agent Desk (Desktop & Mobile). Dữ liệu gốc của Antigravity và tệp trong thư mục dự án trên đĩa vẫn được giữ nguyên.",
                     ),
             );
+
+        if child_count > 0 {
+            body = body.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x06b6d4, 0x44))
+                    .bg(rgb_alpha(0x06b6d4, 0x14))
+                    .text_xs()
+                    .text_color(rgb(0xa5f3fc))
+                    .child(format!(
+                        "Phiên này đang có {child_count} phiên con — khi ẩn, các phiên con sẽ được tách thành phiên độc lập."
+                    )),
+            );
+        }
 
         if is_active {
             body = body.child(
@@ -10798,5 +13209,286 @@ mod tests {
             state.selected_session_id.as_deref(),
             Some("s1"),
         ));
+    }
+
+    #[test]
+    fn format_metadata_error_covers_group_parent_and_branch_codes() {
+        use agent_desk_core::metadata::MetadataError;
+
+        let cases = [
+            (
+                MetadataError::InvalidInput {
+                    code: "invalid_group",
+                    message: "raw invalid_group".into(),
+                },
+                "nhóm",
+            ),
+            (
+                MetadataError::Conflict {
+                    code: "duplicate_group",
+                    message: "raw duplicate_group".into(),
+                },
+                "tồn tại",
+            ),
+            (
+                MetadataError::NotFound {
+                    code: "group_not_found",
+                    message: "raw group_not_found".into(),
+                },
+                "nhóm",
+            ),
+            (
+                MetadataError::InvalidInput {
+                    code: "session_project_mismatch",
+                    message: "raw session_project_mismatch".into(),
+                },
+                "dự án",
+            ),
+            (
+                MetadataError::InvalidInput {
+                    code: "invalid_session_parent",
+                    message: "raw invalid_session_parent".into(),
+                },
+                "cha",
+            ),
+            (
+                MetadataError::InvalidInput {
+                    code: "empty_branch_snapshot",
+                    message: "raw empty_branch_snapshot".into(),
+                },
+                "rẽ nhánh",
+            ),
+            (
+                MetadataError::InvalidInput {
+                    code: "unsupported_agent",
+                    message: "raw unsupported_agent".into(),
+                },
+                "Antigravity",
+            ),
+        ];
+
+        for (err, expected_substr) in cases {
+            let formatted = format_metadata_error(&err);
+            assert!(
+                !formatted.starts_with("raw "),
+                "expected Vietnamese mapping for {:?}, got '{formatted}'",
+                err.code()
+            );
+            assert!(
+                formatted
+                    .to_lowercase()
+                    .contains(&expected_substr.to_lowercase()),
+                "expected '{expected_substr}' in '{formatted}' for {:?}",
+                err.code()
+            );
+        }
+    }
+
+    #[test]
+    fn group_usage_count_counts_root_sessions_and_branch_preview_truncates_utf8_safely() {
+        use agent_desk_core::models::WorkspaceSnapshot;
+
+        let root_overridden = Session {
+            id: "r1".into(),
+            group_id: "grp-a".into(),
+            ..Default::default()
+        };
+        let root_a = Session {
+            id: "r2".into(),
+            group_id: "grp-a".into(),
+            ..Default::default()
+        };
+        let child_with_group = Session {
+            id: "c1".into(),
+            parent_session_id: "r2".into(),
+            group_id: "grp-a".into(),
+            ..Default::default()
+        };
+        let synth_override_r1 = Session {
+            id: "r1".into(),
+            group_id: "grp-b".into(),
+            ..Default::default()
+        };
+        let synth_root_b = Session {
+            id: "r3".into(),
+            group_id: "grp-b".into(),
+            ..Default::default()
+        };
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![root_overridden, root_a, child_with_group],
+            ..Default::default()
+        });
+        state
+            .synthetic_sessions
+            .insert("r1".into(), synth_override_r1);
+        state.synthetic_sessions.insert("r3".into(), synth_root_b);
+
+        let counts = group_usage_counts(&state);
+        assert_eq!(counts.get("grp-a").copied().unwrap_or(0), 1);
+        assert_eq!(counts.get("grp-b").copied().unwrap_or(0), 2);
+        assert_eq!(counts.get("grp-missing").copied().unwrap_or(0), 0);
+
+        let long_vn = ChatMessage {
+            id: "m1".into(),
+            content: "[AGENT_MANAGER_HANDOFF_START]\ninternal\n[AGENT_MANAGER_HANDOFF_END]\n\nĐây là đoạn hội thoại tiếng Việt rất dài về kiến trúc GPUI, xử lý trạng thái bất đồng bộ và cắt chuỗi UTF-8 nhiều byte 🚀 để kiểm tra không bao giờ panic khi tạo nhánh mới.".into(),
+            ..Default::default()
+        };
+        let snippet = branch_preview_snippet(&long_vn);
+        assert!(!snippet.contains("AGENT_MANAGER_HANDOFF_START"));
+        assert!(snippet.ends_with('…'));
+        assert!(snippet.chars().count() <= BRANCH_PREVIEW_MAX_CHARS + 1);
+        assert!(snippet.contains("kiến trúc"));
+
+        let tool_msg = ChatMessage {
+            id: "m2".into(),
+            tool_name: "read_file".into(),
+            tool_args: r#"{"path":"src/main.rs"}"#.into(),
+            ..Default::default()
+        };
+        let tool_snippet = branch_preview_snippet(&tool_msg);
+        assert!(tool_snippet.contains("[Tool] read_file"));
+
+        let empty_msg = ChatMessage {
+            id: "m3".into(),
+            ..Default::default()
+        };
+        assert_eq!(branch_preview_snippet(&empty_msg), "(tin nhắn trống)");
+    }
+
+    #[test]
+    fn branch_origin_banner_text_formats_title_and_fallback() {
+        let origin = SessionBranchOrigin {
+            source_session_id: "src-1".into(),
+            source_session_title: "Thiết kế giao diện".into(),
+            source_step_index: 4,
+            snapshot_count: 5,
+            created_at_ms: 1_000,
+        };
+        assert_eq!(
+            branch_origin_banner_text(&origin),
+            "Nhánh từ Thiết kế giao diện (bước #4, 5 tin nhắn)"
+        );
+
+        let fallback_origin = SessionBranchOrigin {
+            source_session_id: "src-fallback".into(),
+            source_session_title: "   ".into(),
+            source_step_index: -1,
+            snapshot_count: 2,
+            created_at_ms: 2_000,
+        };
+        assert_eq!(
+            branch_origin_banner_text(&fallback_origin),
+            "Nhánh từ src-fallback (bước #-1, 2 tin nhắn)"
+        );
+    }
+
+    #[test]
+    fn session_created_hydration_loads_state_overrides_and_branch_snapshots_immediately() {
+        use agent_desk_core::acp::AcpEvent;
+        use agent_desk_core::metadata::save_session_branch_and_parent;
+        use agent_desk_core::models::WorkspaceSnapshot;
+        use agent_desk_core::settings_store::default_state_db_path;
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "agent-desk-view-branch-hydrate-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let paths = WorkspacePaths::from_home(&dir.0);
+        std::fs::create_dir_all(paths.hub_db.parent().unwrap()).unwrap();
+        let store = SettingsStore::open(default_state_db_path(&dir.0)).unwrap();
+
+        let src_session = Session {
+            id: "src-root".into(),
+            agent_type: AgentType::Antigravity,
+            workspace_path: dir.0.to_string_lossy().into_owned(),
+            project_name: "Repo".into(),
+            title: "Phiên gốc".into(),
+            updated_at_ms: 1_000,
+            ..Default::default()
+        };
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![src_session],
+            ..Default::default()
+        });
+        assert!(state.begin_branch_session_draft("src-root", 2, "Trích đoạn...".into(), 2));
+
+        let source_msgs = vec![
+            ChatMessage {
+                id: "m1".into(),
+                session_id: "src-root".into(),
+                role: "user".into(),
+                content: "Bước 1".into(),
+                step_index: 1,
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "m2".into(),
+                session_id: "src-root".into(),
+                role: "assistant".into(),
+                content: "Bước 2".into(),
+                step_index: 2,
+                ..Default::default()
+            },
+        ];
+        save_session_branch_and_parent(
+            &store,
+            "branch-1",
+            "src-root",
+            SessionBranchOrigin {
+                source_session_id: "src-root".into(),
+                source_session_title: "Phiên gốc".into(),
+                source_step_index: 2,
+                snapshot_count: 2,
+                created_at_ms: 5_000,
+            },
+            &source_msgs,
+            5_000,
+        )
+        .unwrap();
+
+        let _effect = state.apply_acp_event(
+            AcpEvent::SessionCreated {
+                session_id: "branch-1".into(),
+                workspace_path: dir.0.to_string_lossy().into_owned(),
+                project_name: "Repo".into(),
+                prompt: "Thử hướng khác".into(),
+            },
+            5_001,
+        );
+        hydrate_created_session_in(&paths, Some(&store), &mut state, "branch-1");
+
+        assert_eq!(state.selected_session_id.as_deref(), Some("branch-1"));
+        let active = state.active_session().expect("branched session active");
+        assert_eq!(active.parent_session_id, "src-root");
+        let origin = active
+            .branch_origin
+            .as_ref()
+            .expect("branch_origin hydrated");
+        assert_eq!(
+            branch_origin_banner_text(origin),
+            "Nhánh từ Phiên gốc (bước #2, 2 tin nhắn)"
+        );
+
+        let hydrated_msgs = state
+            .messages_by_session
+            .get("branch-1")
+            .expect("branch snapshot messages hydrated immediately before transcript exists");
+        assert_eq!(hydrated_msgs.len(), 2);
+        assert!(hydrated_msgs.iter().all(|m| m.is_branch_context));
+        assert_eq!(hydrated_msgs[0].step_index, -2);
+        assert_eq!(hydrated_msgs[1].step_index, -1);
+
+        let chat_rows = state.build_chat_rows();
+        assert_eq!(chat_rows.len(), 3);
+        assert!(matches!(chat_rows.last(), Some(ChatRow::StreamingTurn)));
     }
 }
