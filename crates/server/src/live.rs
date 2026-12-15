@@ -5,6 +5,7 @@ use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
 use agent_desk_core::auto_approve::AutoApproveConfig;
 use agent_desk_core::models::{AgentType, Session, SessionLifecycleState, SessionStatus};
+use agent_desk_core::workspace::SUBAGENT_STOP_GUARD_MS;
 use serde::Serialize;
 
 const SYNTHETIC_TITLE_MAX_CHARS: usize = 60;
@@ -64,6 +65,7 @@ pub struct ServerLiveState {
     pub available_models: Vec<AgentModelInfo>,
     pub default_model_id: Option<String>,
     pub session_errors: HashMap<String, String>,
+    pub stopped_subagents: HashMap<String, i64>,
 }
 
 impl ServerLiveState {
@@ -219,13 +221,32 @@ impl ServerLiveState {
         }
     }
 
+    /// Records an optimistic stop guard (`SUBAGENT_STOP_GUARD_MS`) for `subagent_id`
+    /// while pruning expired entries.
+    pub fn record_subagent_stopped(&mut self, subagent_id: &str, now_ms: i64) {
+        let sub_id = subagent_id.trim();
+        if sub_id.is_empty() {
+            return;
+        }
+        self.stopped_subagents
+            .retain(|_, stopped_at| now_ms.saturating_sub(*stopped_at) < SUBAGENT_STOP_GUARD_MS);
+        self.stopped_subagents.insert(sub_id.to_string(), now_ms);
+    }
+
+    /// Prunes expired stop guards (`>= SUBAGENT_STOP_GUARD_MS`) and returns active guards.
+    pub fn active_stopped_subagents(&mut self, now_ms: i64) -> HashMap<String, i64> {
+        self.stopped_subagents
+            .retain(|_, stopped_at| now_ms.saturating_sub(*stopped_at) < SUBAGENT_STOP_GUARD_MS);
+        self.stopped_subagents.clone()
+    }
+
     /// Computes live display status with priority:
     /// `WaitingPermission` > `Running` > `Error` > existing session status.
     pub fn effective_status(&self, session: &Session) -> SessionStatus {
         if self
             .pending_permissions
             .values()
-            .any(|perm| perm.session_id == session.id)
+            .any(|perm| perm.belongs_to_session(&session.id))
         {
             SessionStatus::WaitingPermission
         } else if self.streaming_turns.contains_key(&session.id) {
@@ -938,5 +959,43 @@ mod tests {
         let resync_json: Value =
             serde_json::to_value(&WsServerMessage::Resync).expect("resync should serialize");
         assert_eq!(resync_json, serde_json::json!({ "type": "resync" }));
+    }
+
+    #[test]
+    fn stopped_subagents_guard_prunes_after_8000ms_and_effective_status_tracks_child_permissions() {
+        let mut live = ServerLiveState::default();
+        live.record_subagent_stopped("sub-1", 10_000);
+        live.record_subagent_stopped("sub-2", 14_000);
+
+        let active_at_17999 = live.active_stopped_subagents(17_999);
+        assert_eq!(active_at_17999.get("sub-1"), Some(&10_000));
+        assert_eq!(active_at_17999.get("sub-2"), Some(&14_000));
+
+        let active_at_18000 = live.active_stopped_subagents(18_000);
+        assert!(!active_at_18000.contains_key("sub-1"));
+        assert_eq!(active_at_18000.get("sub-2"), Some(&14_000));
+        assert!(!live.stopped_subagents.contains_key("sub-1"));
+
+        let mut child_perm = make_perm("hook-perm-sub", "sub-child", 19_000);
+        child_perm.parent_session_id = Some("parent-1".to_string());
+        child_perm.subagent_name = Some("Auditor".to_string());
+        live.pending_permissions
+            .insert(child_perm.id.clone(), child_perm);
+        live.streaming_turns.insert(
+            "parent-1".to_string(),
+            ServerStreamingTurn {
+                session_id: "parent-1".to_string(),
+                user_prompt: "run".to_string(),
+                assistant_text: String::new(),
+                thought_text: String::new(),
+                started_at_ms: 18_500,
+            },
+        );
+
+        let parent = make_disk_session("parent-1", SessionStatus::Idle, 18_500);
+        assert_eq!(
+            live.effective_status(&parent),
+            SessionStatus::WaitingPermission
+        );
     }
 }

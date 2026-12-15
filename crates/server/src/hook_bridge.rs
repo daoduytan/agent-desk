@@ -100,6 +100,8 @@ impl HookBridge {
     pub fn register_permission(
         &self,
         session_id: String,
+        parent_session_id: Option<String>,
+        subagent_name: Option<String>,
         project_name: Option<String>,
         tool_name: String,
         summary: String,
@@ -112,6 +114,12 @@ impl HookBridge {
         let normalized_project = project_name
             .map(|name| name.trim().to_string())
             .filter(|name| !name.is_empty());
+        let normalized_parent = parent_session_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        let normalized_subagent = subagent_name
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty());
         let info = PendingPermissionInfo {
             id: id.clone(),
             session_id,
@@ -120,8 +128,8 @@ impl HookBridge {
             args_json,
             created_at_ms,
             questions,
-            parent_session_id: None,
-            subagent_name: None,
+            parent_session_id: normalized_parent,
+            subagent_name: normalized_subagent,
         };
         let (tx, rx) = oneshot::channel();
         let mut pending = self.lock_pending();
@@ -165,15 +173,23 @@ impl HookBridge {
             let mut pending = self.lock_pending();
             let mut matched: Vec<(String, HookDecision)> = Vec::new();
             for (perm_id, entry) in pending.iter() {
+                let effective_sid = entry.info.effective_session_id();
                 let project_name = session_projects
-                    .get(&entry.info.session_id)
+                    .get(effective_sid)
                     .map(String::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        session_projects
+                            .get(&entry.info.session_id)
+                            .map(String::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
                     .or(entry.project_name.as_deref());
                 match evaluate_auto_approve(
                     cfg,
-                    &entry.info.session_id,
+                    effective_sid,
                     project_name,
                     &entry.info.tool_name,
                     &entry.info.questions,
@@ -220,6 +236,50 @@ impl HookBridge {
         resolved
     }
 
+    /// Denies all pending hook permissions belonging to `session_id` (directly or via `parent_session_id`).
+    pub fn deny_all_for_session(
+        &self,
+        session_id: &str,
+        reason: &str,
+    ) -> Vec<PendingPermissionInfo> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Vec::new();
+        }
+        let normalized_reason = {
+            let trimmed = reason.trim();
+            if trimmed.is_empty() {
+                "Denied by user".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let to_deny: Vec<HookPendingEntry> = {
+            let mut pending = self.lock_pending();
+            let mut matching_ids: Vec<String> = pending
+                .iter()
+                .filter(|(_, entry)| entry.info.belongs_to_session(sid))
+                .map(|(perm_id, _)| perm_id.clone())
+                .collect();
+            matching_ids.sort();
+            matching_ids
+                .into_iter()
+                .filter_map(|perm_id| pending.remove(&perm_id))
+                .collect()
+        };
+
+        let mut denied = Vec::with_capacity(to_deny.len());
+        for entry in to_deny {
+            let _ = entry.tx.send(HookDecision {
+                allow: false,
+                reason: Some(normalized_reason.clone()),
+                answers: None,
+            });
+            denied.push(entry.info);
+        }
+        denied
+    }
+
     /// Cancels and removes a pending hook permission (idempotent), dropping its oneshot sender.
     pub fn cancel_pending(&self, perm_id: &str) -> Option<PendingPermissionInfo> {
         let entry = {
@@ -237,7 +297,7 @@ impl HookBridge {
         }
         self.lock_pending()
             .values()
-            .any(|entry| entry.info.session_id == sid)
+            .any(|entry| entry.info.belongs_to_session(sid))
     }
 
     fn lock_pending(&self) -> MutexGuard<'_, HashMap<String, HookPendingEntry>> {
@@ -296,6 +356,8 @@ mod tests {
         let bridge = HookBridge::new(true);
         let (info1, rx1) = bridge.register_permission(
             "sess-1".to_string(),
+            None,
+            None,
             Some("ProjectA".to_string()),
             "run_command".to_string(),
             "cargo test".to_string(),
@@ -305,6 +367,8 @@ mod tests {
         );
         let (info2, rx2) = bridge.register_permission(
             "sess-2".to_string(),
+            None,
+            None,
             None,
             "ask_question".to_string(),
             "Proceed?".to_string(),
@@ -353,6 +417,8 @@ mod tests {
         ];
         let (info, rx) = bridge.register_permission(
             "sess-ask".to_string(),
+            None,
+            None,
             Some("Agent-Desk".to_string()),
             "ask_question".to_string(),
             "Pick DB?".to_string(),
@@ -400,6 +466,8 @@ mod tests {
         let bridge = HookBridge::new(true);
         let (p_tool, rx_tool) = bridge.register_permission(
             "s-proj".to_string(),
+            None,
+            None,
             Some("Alpha".to_string()),
             "run_command".to_string(),
             "git push".to_string(),
@@ -409,6 +477,8 @@ mod tests {
         );
         let (p_ask_rec, rx_ask_rec) = bridge.register_permission(
             "s-proj".to_string(),
+            None,
+            None,
             Some("Alpha".to_string()),
             "ask_question".to_string(),
             "Choose?".to_string(),
@@ -429,6 +499,8 @@ mod tests {
         );
         let (p_ask_manual, mut rx_ask_manual) = bridge.register_permission(
             "s-proj".to_string(),
+            None,
+            None,
             Some("Alpha".to_string()),
             "ask_question".to_string(),
             "Manual?".to_string(),
@@ -443,6 +515,8 @@ mod tests {
         let (p_override, rx_override) = bridge.register_permission(
             "s-ext".to_string(),
             None,
+            None,
+            None,
             "run_command".to_string(),
             "cargo test".to_string(),
             "{}".to_string(),
@@ -451,6 +525,8 @@ mod tests {
         );
         let (p_other, mut rx_other) = bridge.register_permission(
             "s-other".to_string(),
+            None,
+            None,
             Some("Beta".to_string()),
             "run_command".to_string(),
             "ls".to_string(),
@@ -522,6 +598,8 @@ mod tests {
         let (info, rx) = bridge.register_permission(
             "sess-cancel".to_string(),
             None,
+            None,
+            None,
             "run_command".to_string(),
             "rm -rf /tmp/demo".to_string(),
             "{}".to_string(),
@@ -543,6 +621,8 @@ mod tests {
 
         let (info, _rx) = bridge.register_permission(
             "sess-1".to_string(),
+            None,
+            None,
             None,
             "run_command".to_string(),
             "ls".to_string(),
@@ -582,5 +662,126 @@ mod tests {
         // Works without a store as well.
         assert!(bridge.set_remote_intercept_persisted(true, None).unwrap());
         assert!(bridge.is_remote_intercept());
+    }
+
+    #[tokio::test]
+    async fn deny_all_for_session_rejects_direct_and_child_subagent_permissions() {
+        let bridge = HookBridge::new(true);
+        let (p_direct, rx_direct) = bridge.register_permission(
+            "p-1".to_string(),
+            None,
+            None,
+            Some("ProjA".to_string()),
+            "run_command".to_string(),
+            "ls".to_string(),
+            "{}".to_string(),
+            Vec::new(),
+            100,
+        );
+        let (p_child, rx_child) = bridge.register_permission(
+            "sub-1".to_string(),
+            Some("p-1".to_string()),
+            Some("Code Auditor".to_string()),
+            Some("ProjA".to_string()),
+            "run_command".to_string(),
+            "cargo check".to_string(),
+            "{}".to_string(),
+            Vec::new(),
+            101,
+        );
+        let (p_other, mut rx_other) = bridge.register_permission(
+            "p-2".to_string(),
+            None,
+            None,
+            Some("ProjB".to_string()),
+            "run_command".to_string(),
+            "pwd".to_string(),
+            "{}".to_string(),
+            Vec::new(),
+            102,
+        );
+
+        assert!(bridge.has_pending_for_session("p-1"));
+        assert!(bridge.has_pending_for_session("sub-1"));
+        assert!(bridge.has_pending_for_session("p-2"));
+
+        let denied = bridge.deny_all_for_session("p-1", "Stopped by user");
+        let denied_ids: Vec<&str> = denied.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(denied.len(), 2);
+        assert!(denied_ids.contains(&p_direct.id.as_str()));
+        assert!(denied_ids.contains(&p_child.id.as_str()));
+
+        assert_eq!(
+            rx_direct.await.unwrap(),
+            HookDecision {
+                allow: false,
+                reason: Some("Stopped by user".to_string()),
+                answers: None,
+            }
+        );
+        assert_eq!(
+            rx_child.await.unwrap(),
+            HookDecision {
+                allow: false,
+                reason: Some("Stopped by user".to_string()),
+                answers: None,
+            }
+        );
+        assert!(rx_other.try_recv().is_err());
+        assert!(!bridge.has_pending_for_session("p-1"));
+        assert!(!bridge.has_pending_for_session("sub-1"));
+        assert!(bridge.has_pending_for_session("p-2"));
+
+        assert_eq!(bridge.decide(&p_other.id, true), Some(p_other));
+    }
+
+    #[tokio::test]
+    async fn sweep_auto_approve_pending_resolves_subagent_by_parent_session_and_project() {
+        use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveScope};
+
+        let bridge = HookBridge::new(true);
+        let (p_sess_sub, rx_sess_sub) = bridge.register_permission(
+            "sub-sess".to_string(),
+            Some("parent-sess".to_string()),
+            Some("Researcher".to_string()),
+            None,
+            "run_command".to_string(),
+            "rg foo".to_string(),
+            "{}".to_string(),
+            Vec::new(),
+            200,
+        );
+        let (p_proj_sub, rx_proj_sub) = bridge.register_permission(
+            "sub-proj".to_string(),
+            Some("parent-proj".to_string()),
+            Some("Builder".to_string()),
+            None,
+            "run_command".to_string(),
+            "cargo test".to_string(),
+            "{}".to_string(),
+            Vec::new(),
+            201,
+        );
+
+        let mut cfg = AutoApproveConfig::default();
+        cfg.apply_scope_change(AutoApproveScope::Session, Some("parent-sess"), true)
+            .unwrap();
+        cfg.apply_scope_change(AutoApproveScope::Project, Some("alpha"), true)
+            .unwrap();
+        let session_projects = HashMap::from([("parent-proj".to_string(), "Alpha".to_string())]);
+
+        let resolved = bridge.sweep_auto_approve_pending(&cfg, &session_projects);
+        let resolved_ids: Vec<&str> = resolved.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(resolved.len(), 2);
+        assert!(resolved_ids.contains(&p_sess_sub.id.as_str()));
+        assert!(resolved_ids.contains(&p_proj_sub.id.as_str()));
+        assert_eq!(
+            rx_sess_sub.await.unwrap().reason.as_deref(),
+            Some("Auto-approved by Agent Desk")
+        );
+        assert_eq!(
+            rx_proj_sub.await.unwrap().reason.as_deref(),
+            Some("Auto-approved by Agent Desk")
+        );
     }
 }

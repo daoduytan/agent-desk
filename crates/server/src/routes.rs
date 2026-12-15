@@ -7,6 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::manager::{SessionCreatedCallback, StartSessionOptions};
 use agent_desk_core::acp::{AcpEvent, AcpManager, AgentModelInfo, PendingPermissionInfo};
+use agent_desk_core::antigravity::resolve_subagent_lineage;
+use agent_desk_core::antigravity_ls::cancel_cascade_direct;
 use agent_desk_core::auto_approve::{
     AutoApproveConfig, AutoApproveManager, AutoApproveScope, AutoApproveVerdict,
     evaluate_auto_approve,
@@ -29,7 +31,7 @@ use agent_desk_core::metadata::{
 };
 use agent_desk_core::models::{
     AgentType, ChatMessage, CoreError, Project, Session, SessionBranchOrigin, SessionGroup,
-    SessionLabel, SessionStatus, WorkspaceSnapshot,
+    SessionLabel, SessionStatus, SubagentInfo, WorkspaceSnapshot,
 };
 use agent_desk_core::network::AccessEndpoint;
 use agent_desk_core::questions::{
@@ -39,9 +41,11 @@ use agent_desk_core::questions::{
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::{SkillInfo, discover_installed_skills, skills_for_workspace};
 use agent_desk_core::workspace::{
-    StateOverrides, WorkspacePaths, apply_state_overrides_to_session,
-    is_deleted_in_state_overrides, load_session_messages_with_store,
-    load_workspace_snapshot_with_store, read_state_overrides,
+    StateOverrides, WorkspacePaths, WorkspaceSnapshotWithMeta, apply_live_subagent_overlay,
+    apply_state_overrides_to_session, is_deleted_in_state_overrides,
+    load_session_messages_with_store, load_subagent_messages_for_parent,
+    load_workspace_snapshot_with_meta, load_workspace_snapshot_with_store, read_state_overrides,
+    resolve_subagent_parent_with_name, subagent_transcript_path,
 };
 use axum::body::Bytes;
 use axum::extract::rejection::{ExtensionRejection, JsonRejection, QueryRejection};
@@ -164,6 +168,14 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         )
         .route("/api/sessions/{id}/prompt", post(send_session_prompt))
         .route("/api/sessions/{id}/stop", post(stop_session))
+        .route(
+            "/api/sessions/{id}/subagents/{subagent_id}/messages",
+            get(get_subagent_messages),
+        )
+        .route(
+            "/api/sessions/{id}/subagents/{subagent_id}/stop",
+            post(stop_subagent_handler),
+        )
         .route("/api/sessions/{id}/diff", get(get_session_diff))
         .route("/api/sessions/{id}/diff/file", get(get_session_diff_file))
         .route("/api/permissions/{id}/decide", post(decide_permission))
@@ -441,8 +453,9 @@ async fn set_auto_approve(
         let now_ms = now_epoch_ms();
         let (mut session_projects, overrides) = tokio::task::spawn_blocking(move || {
             match load_snapshot_and_overrides_blocking(&paths, settings_store.as_deref(), now_ms) {
-                Ok((snapshot, overrides)) => {
-                    let map = snapshot
+                Ok((meta, overrides)) => {
+                    let map = meta
+                        .snapshot
                         .sessions
                         .into_iter()
                         .filter_map(|sess| {
@@ -506,7 +519,18 @@ pub(crate) fn resolve_hook_permission_in_live(
     perm_id: &str,
     session_id: String,
 ) {
-    live.pending_permissions.remove(perm_id);
+    resolve_hook_permission_in_live_inner(live, ws_tx, ui_event_tx, perm_id, session_id, true);
+}
+
+pub(crate) fn resolve_hook_permission_in_live_inner(
+    live: &mut ServerLiveState,
+    ws_tx: &broadcast::Sender<WsServerMessage>,
+    ui_event_tx: &Mutex<Vec<mpsc::Sender<ServerUiEvent>>>,
+    perm_id: &str,
+    session_id: String,
+    emit_subagent_resync: bool,
+) {
+    let removed = live.pending_permissions.remove(perm_id);
     let _ = ws_tx.send(WsServerMessage::AcpEvent {
         event: AcpEvent::PermissionResolved {
             perm_id: perm_id.to_string(),
@@ -520,6 +544,13 @@ pub(crate) fn resolve_hook_permission_in_live(
             session_id,
         },
     );
+    if emit_subagent_resync
+        && removed
+            .as_ref()
+            .is_some_and(|info| info.parent_session_id.is_some())
+    {
+        emit_metadata_resync_parts(ws_tx, ui_event_tx);
+    }
 }
 
 pub(crate) fn sweep_pending_permissions_for_auto_approve(
@@ -730,13 +761,15 @@ async fn get_state(
         push.set_client_visibility(endpoint, true);
     }
 
-    let (snapshot, overrides, project_aliases) = load_workspace_snapshot_with_aliases_blocking(
+    let now_ms = now_epoch_ms();
+    let (meta, overrides, project_aliases) = load_workspace_snapshot_with_aliases_blocking(
         state.paths.clone(),
         state.settings_store.clone(),
-        now_epoch_ms(),
+        now_ms,
     )
     .await?;
 
+    let snapshot = meta.snapshot;
     let disk_ids: HashSet<String> = snapshot
         .sessions
         .iter()
@@ -758,14 +791,18 @@ async fn get_state(
     ) = {
         let mut live = write_unpoisoned(&state.live);
         live.prune_known_sessions(&disk_ids);
+        let _ = live.active_stopped_subagents(now_ms);
         let sessions = merge_live_sessions_with_overrides_aligned(
             &live,
             snapshot.sessions,
+            &meta.base_statuses,
+            &meta.waiting_subagents_hints,
             &overrides,
             &valid_label_ids,
             &snapshot.groups,
             &snapshot.projects,
             &project_aliases,
+            now_ms,
         );
         let pending_permissions = live.sorted_pending_permissions();
         let streaming_turns = live.sorted_streaming_turns();
@@ -917,14 +954,14 @@ async fn get_groups(
     State(state): State<Arc<AppServerState>>,
 ) -> Result<Json<GroupsResponse>, ApiError> {
     let store = require_settings_store(&state)?;
-    let (snapshot, _overrides, _aliases) = load_workspace_snapshot_with_aliases_blocking(
+    let (meta, _overrides, _aliases) = load_workspace_snapshot_with_aliases_blocking(
         state.paths.clone(),
         Some(store),
         now_epoch_ms(),
     )
     .await?;
     Ok(Json(GroupsResponse {
-        groups: snapshot.groups,
+        groups: meta.snapshot.groups,
     }))
 }
 
@@ -1887,15 +1924,235 @@ async fn send_session_prompt(
     Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))).into_response())
 }
 
+/// Result of stopping a runtime subagent across hook permissions, ACP, and Antigravity LS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopSubagentOutcome {
+    pub ok: bool,
+    pub subagent_id: String,
+    pub ls_cancelled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SubagentMessagesResponse {
+    parent_session: Session,
+    subagent: SubagentInfo,
+    messages: Vec<ChatMessage>,
+    has_more: bool,
+    next_before_step: Option<i64>,
+}
+
+async fn get_subagent_messages(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath((session_id, subagent_id)): AxumPath<(String, String)>,
+    query: Result<Query<MessagesQueryRaw>, QueryRejection>,
+) -> Result<Json<SubagentMessagesResponse>, ApiError> {
+    let Query(raw_query) = query.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let limit = parse_limit_param(raw_query.limit.as_deref())?;
+    let before_step = parse_before_step_param(raw_query.before_step.as_deref())?;
+
+    let (mut parent_session, base_status, has_waiting_hint) =
+        resolve_session_with_meta(&state, &session_id).await?;
+    let sub_id = subagent_id.trim().to_string();
+    if subagent_transcript_path(&state.paths, &sub_id).is_none() || sub_id.contains('\0') {
+        return Err(ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "subagent_not_found",
+            "subagent not found",
+        ));
+    }
+
+    let paths = state.paths.clone();
+    let parent_for_load = parent_session.clone();
+    let sub_for_load = sub_id.clone();
+    let now_ms = now_epoch_ms();
+    let Some((sub_info, raw_messages)) = tokio::task::spawn_blocking(move || {
+        load_subagent_messages_for_parent(&paths, &parent_for_load, &sub_for_load, now_ms)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("subagent messages task failed: {err}")))?
+    .map_err(|err| ApiError::internal(err.to_string()))?
+    else {
+        return Err(ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "subagent_not_found",
+            "subagent not found",
+        ));
+    };
+
+    let sync_now_ms = now_epoch_ms();
+    let (synced_parent, synced_sub) = {
+        let live = read_unpoisoned(&state.live);
+        let pending_refs: Vec<&PendingPermissionInfo> = live.pending_permissions.values().collect();
+        apply_live_subagent_overlay(
+            &mut parent_session,
+            base_status,
+            has_waiting_hint,
+            &pending_refs,
+            &live.stopped_subagents,
+            sync_now_ms,
+        );
+        parent_session.status = live.effective_status(&parent_session);
+
+        // Apply live overlay on a single-item holder so fallback-lineage subagents outside the
+        // top-10 idle cap still reflect pending permissions and active stop guards.
+        let mut sub_holder = Session {
+            id: parent_session.id.clone(),
+            subagents: vec![sub_info.clone()],
+            ..Session::default()
+        };
+        apply_live_subagent_overlay(
+            &mut sub_holder,
+            base_status,
+            has_waiting_hint,
+            &pending_refs,
+            &live.stopped_subagents,
+            sync_now_ms,
+        );
+        let synced_sub = sub_holder
+            .subagents
+            .into_iter()
+            .find(|s| s.id == sub_info.id)
+            .unwrap_or(sub_info);
+        (parent_session, synced_sub)
+    };
+
+    let (messages, has_more, next_before_step) =
+        paginate_messages_tail(raw_messages, limit, before_step);
+
+    Ok(Json(SubagentMessagesResponse {
+        parent_session: synced_parent,
+        subagent: synced_sub,
+        messages,
+        has_more,
+        next_before_step,
+    }))
+}
+
+async fn stop_subagent_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath((session_id, subagent_id)): AxumPath<(String, String)>,
+) -> Result<Json<StopSubagentOutcome>, ApiError> {
+    let (_snapshot, parent_session) =
+        resolve_session_with_snapshot(&state, &session_id, true).await?;
+    let sub_id = subagent_id.trim().to_string();
+    if subagent_transcript_path(&state.paths, &sub_id).is_none() || sub_id.contains('\0') {
+        return Err(ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "subagent_not_found",
+            "subagent not found",
+        ));
+    }
+
+    let paths = state.paths.clone();
+    let parent_for_check = parent_session.clone();
+    let sub_for_check = sub_id.clone();
+    let owned = tokio::task::spawn_blocking(move || {
+        verify_subagent_ownership_blocking(&paths, &parent_for_check, &sub_for_check)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("subagent ownership check failed: {err}")))?
+    .map_err(|err| ApiError::internal(err.to_string()))?;
+    if !owned {
+        return Err(ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "subagent_not_found",
+            "subagent not found",
+        ));
+    }
+
+    record_stop_and_deny_subagent_hooks(
+        &state.live,
+        &state.hook_bridge,
+        &state.ws_tx,
+        &state.ui_event_tx,
+        &sub_id,
+        now_epoch_ms(),
+    );
+    let _ = state.acp.cancel_session(&sub_id);
+
+    let agent_type = parent_session.agent_type;
+    let sub_for_ls = sub_id.clone();
+    let (ls_cancelled, warning) = tokio::task::spawn_blocking(move || {
+        cancel_subagent_ls_if_eligible(&agent_type, &sub_for_ls)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("subagent LS cancel task failed: {err}")))?;
+
+    finalize_subagent_stop_and_resync(
+        &state.live,
+        &state.ws_tx,
+        &state.ui_event_tx,
+        std::slice::from_ref(&sub_id),
+        true,
+    );
+
+    Ok(Json(StopSubagentOutcome {
+        ok: true,
+        subagent_id: sub_id,
+        ls_cancelled,
+        warning,
+    }))
+}
+
 async fn stop_session(
     State(state): State<Arc<AppServerState>>,
     AxumPath(session_id): AxumPath<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    stop_session_coordinated(&state, &session_id).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn stop_session_coordinated(
+    state: &Arc<AppServerState>,
+    session_id: &str,
+) -> Result<(), ApiError> {
     state
         .acp
-        .cancel_session(&session_id)
+        .cancel_session(session_id)
         .map_err(map_acp_error)?;
-    Ok(Json(json!({ "ok": true })))
+
+    let sid = session_id.trim().to_string();
+    let (had_denied_hooks, denied_child_sub_ids) = deny_session_hooks_and_collect_children(
+        &state.live,
+        &state.hook_bridge,
+        &state.ws_tx,
+        &state.ui_event_tx,
+        &sid,
+    );
+
+    let parent_opt = load_merged_snapshot(state)
+        .await
+        .ok()
+        .and_then(|(snapshot, _)| snapshot.sessions.into_iter().find(|s| s.id == sid));
+    let (is_antigravity_parent, active_sub_ids) =
+        collect_active_subagents_for_parent_stop(&sid, parent_opt.as_ref(), denied_child_sub_ids);
+
+    if !active_sub_ids.is_empty() {
+        record_subagents_stopped_batch(&state.live, &active_sub_ids, now_epoch_ms());
+        for sub_id in &active_sub_ids {
+            let _ = state.acp.cancel_session(sub_id);
+        }
+        if is_antigravity_parent {
+            let ids_for_ls = active_sub_ids.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                cancel_subagents_ls_best_effort(&ids_for_ls);
+            })
+            .await;
+        }
+    }
+
+    finalize_subagent_stop_and_resync(
+        &state.live,
+        &state.ws_tx,
+        &state.ui_event_tx,
+        &active_sub_ids,
+        !active_sub_ids.is_empty() || had_denied_hooks,
+    );
+    Ok(())
 }
 
 async fn get_session_diff(
@@ -2023,10 +2280,19 @@ async fn decide_permission(
         return Ok(Json(json!({ "ok": true })));
     }
 
+    let had_parent_subagent = {
+        let live = read_unpoisoned(&state.live);
+        live.pending_permissions
+            .get(&perm_id)
+            .is_some_and(|info| info.parent_session_id.is_some())
+    };
     state
         .acp
         .decide_permission(&perm_id, body.allow)
         .map_err(map_acp_error)?;
+    if had_parent_subagent {
+        emit_metadata_resync(&state);
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -2080,8 +2346,18 @@ async fn handle_hook(
 
     match event.as_str() {
         "PreToolUse" => handle_pre_tool_use_hook(state, payload).await,
-        "Stop" => raw_json_ok(r#"{"decision":"allow"}"#),
-        "PostToolUse" | "PostInvocation" | "SessionStart" => raw_json_ok("{}"),
+        "Stop" => {
+            if !payload.conversation_id.trim().is_empty() {
+                emit_metadata_resync(&state);
+            }
+            raw_json_ok(r#"{"decision":"allow"}"#)
+        }
+        "PostToolUse" | "PostInvocation" | "SessionStart" => {
+            if !payload.conversation_id.trim().is_empty() {
+                emit_metadata_resync(&state);
+            }
+            raw_json_ok("{}")
+        }
         _ => raw_json_ok("{}"),
     }
 }
@@ -2094,8 +2370,8 @@ async fn handle_pre_tool_use_hook(
         return raw_json_ok(r#"{"decision":"allow"}"#);
     }
 
-    let session_id = payload.conversation_id.trim();
-    if session_id.is_empty() {
+    let raw_sid = payload.conversation_id.trim().to_string();
+    if raw_sid.is_empty() {
         return raw_json_ok(r#"{"decision":"ask"}"#);
     }
 
@@ -2115,29 +2391,96 @@ async fn handle_pre_tool_use_hook(
         .iter()
         .find_map(|path| extract_project_name_from_path(path))
         .or_else(|| extract_project_name_from_path(&payload.cwd));
+
+    let paths = state.paths.clone();
+    let settings_store = state.settings_store.clone();
+    let raw_sid_for_lookup = raw_sid.clone();
+    let need_store_project = path_project_name.is_none();
+    let (subagent_parent, is_deleted, override_project_name) =
+        tokio::task::spawn_blocking(move || {
+            let resolved = resolve_subagent_parent_with_name(&paths, &raw_sid_for_lookup)
+                .ok()
+                .flatten();
+            let effective_sid = resolved
+                .as_ref()
+                .map(|(pid, _)| pid.as_str())
+                .unwrap_or(&raw_sid_for_lookup);
+            let deleted = settings_store.as_deref().is_some_and(|store| {
+                is_session_deleted_in_store(store, &raw_sid_for_lookup)
+                    || (effective_sid != raw_sid_for_lookup
+                        && is_session_deleted_in_store(store, effective_sid))
+            });
+            let store_proj = if !deleted && need_store_project {
+                settings_store
+                    .as_deref()
+                    .and_then(|store| read_session_project_name_in_store(store, effective_sid))
+            } else {
+                None
+            };
+            (resolved, deleted, store_proj)
+        })
+        .await
+        .unwrap_or((None, false, None));
+
+    if is_deleted {
+        return raw_json_ok(r#"{"decision":"ask"}"#);
+    }
+
+    let (parent_session_id, subagent_name) = match subagent_parent {
+        Some((pid, name)) => (Some(pid), Some(name)),
+        None => (None, None),
+    };
+    let effective_sid = parent_session_id.as_deref().unwrap_or(&raw_sid);
+
     let auto_cfg = state.auto_approve.snapshot();
-    let (is_acp, synth_project_name) = {
+    let (is_acp_direct, is_acp_parent, synth_project_name) = {
         let live = read_unpoisoned(&state.live);
-        let is_acp = live.streaming_turns.contains_key(session_id);
-        let synth_proj = if path_project_name.is_none() {
+        let is_acp_direct = live.streaming_turns.contains_key(&raw_sid);
+        let is_acp_parent = parent_session_id
+            .as_deref()
+            .is_some_and(|pid| live.streaming_turns.contains_key(pid));
+        let synth_proj = if path_project_name.is_none() && override_project_name.is_none() {
             live.synthetic_sessions
-                .get(session_id)
+                .get(effective_sid)
                 .map(|s| s.project_name.trim().to_string())
                 .filter(|name| !name.is_empty())
         } else {
             None
         };
-        (is_acp, synth_proj)
+        (is_acp_direct, is_acp_parent, synth_proj)
     };
-    let project_name = path_project_name.or(synth_project_name);
+    let mut project_name = path_project_name
+        .or(override_project_name)
+        .or(synth_project_name);
+    if project_name.is_none() && !auto_cfg.projects.is_empty() {
+        let paths = state.paths.clone();
+        let settings_store = state.settings_store.clone();
+        let target_sid = effective_sid.to_string();
+        let now_ms = now_epoch_ms();
+        project_name = tokio::task::spawn_blocking(move || {
+            load_workspace_snapshot_with_store(&paths, settings_store.as_deref(), now_ms)
+                .ok()
+                .and_then(|snapshot| {
+                    snapshot
+                        .sessions
+                        .into_iter()
+                        .find(|s| s.id == target_sid)
+                        .map(|s| s.project_name.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                })
+        })
+        .await
+        .ok()
+        .flatten();
+    }
 
-    if is_acp && !is_ask {
+    if is_acp_direct && !is_ask {
         return raw_json_ok(r#"{"decision":"ask"}"#);
     }
 
     match evaluate_auto_approve(
         &auto_cfg,
-        session_id,
+        effective_sid,
         project_name.as_deref(),
         tool_name,
         &questions,
@@ -2168,7 +2511,7 @@ async fn handle_pre_tool_use_hook(
                 .into_response();
         }
         AutoApproveVerdict::Manual => {
-            if !is_acp && !state.hook_bridge.is_remote_intercept() {
+            if !is_acp_direct && !is_acp_parent && !state.hook_bridge.is_remote_intercept() {
                 return raw_json_ok(r#"{"decision":"ask"}"#);
             }
         }
@@ -2185,7 +2528,9 @@ async fn handle_pre_tool_use_hook(
     let (info, decision_rx) = {
         let mut live = write_unpoisoned(&state.live);
         let (info, decision_rx) = state.hook_bridge.register_permission(
-            session_id.to_string(),
+            raw_sid,
+            parent_session_id,
+            subagent_name,
             project_name,
             tool_name.to_string(),
             summary,
@@ -2354,6 +2699,28 @@ fn raw_json_ok(body: &'static str) -> Response {
 }
 
 pub(crate) fn build_permission_push_payload(info: &PendingPermissionInfo) -> PushPayload {
+    if let Some(parent_id) = info
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let sub_label = info
+            .subagent_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Subagent");
+        return PushPayload {
+            title: format!("⚡ Cần duyệt lệnh · {sub_label}"),
+            body: info.summary.clone(),
+            tag: format!("perm-{}", info.id),
+            url: format!("/#/session/{parent_id}/subagent/{}", info.session_id),
+            kind: "warn".to_string(),
+            session_id: parent_id.to_string(),
+        };
+    }
+
     PushPayload {
         title: "⚡ Cần duyệt lệnh".to_string(),
         body: info.summary.clone(),
@@ -2469,15 +2836,193 @@ fn require_settings_store(state: &AppServerState) -> Result<Arc<SettingsStore>, 
 }
 
 fn emit_metadata_resync(state: &AppServerState) {
-    let _ = state.ws_tx.send(WsServerMessage::Resync);
-    state.emit_ui_event(ServerUiEvent::WorkspaceMetadataChanged);
+    emit_metadata_resync_parts(&state.ws_tx, &state.ui_event_tx);
+}
+
+pub(crate) fn emit_metadata_resync_parts(
+    ws_tx: &broadcast::Sender<WsServerMessage>,
+    ui_event_tx: &Mutex<Vec<mpsc::Sender<ServerUiEvent>>>,
+) {
+    let _ = ws_tx.send(WsServerMessage::Resync);
+    emit_ui_event_to(ui_event_tx, ServerUiEvent::WorkspaceMetadataChanged);
+}
+
+fn is_session_deleted_in_store(store: &SettingsStore, session_id: &str) -> bool {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return false;
+    }
+    store
+        .get_kv("deleted_session", sid)
+        .ok()
+        .flatten()
+        .is_some_and(|raw| serde_json::from_str::<Value>(raw.trim()).is_ok())
+}
+
+fn read_session_project_name_in_store(store: &SettingsStore, session_id: &str) -> Option<String> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    let raw = store.get_kv("session_project", sid).ok().flatten()?;
+    let val = serde_json::from_str::<Value>(raw.trim()).ok()?;
+    val.get("projectName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub(crate) fn verify_subagent_ownership_blocking(
+    paths: &WorkspacePaths,
+    parent_session: &Session,
+    sub_id: &str,
+) -> Result<bool, CoreError> {
+    if subagent_transcript_path(paths, sub_id).is_none() || sub_id.contains('\0') {
+        return Ok(false);
+    }
+    if parent_session.subagents.iter().any(|sub| sub.id == sub_id) {
+        return Ok(true);
+    }
+    let Some(lineage) = resolve_subagent_lineage(&paths.antigravity_summaries_db, sub_id)? else {
+        return Ok(false);
+    };
+    Ok(lineage.root_parent_id == parent_session.id)
+}
+
+pub(crate) fn record_stop_and_deny_subagent_hooks(
+    live: &RwLock<ServerLiveState>,
+    hook_bridge: &HookBridge,
+    ws_tx: &broadcast::Sender<WsServerMessage>,
+    ui_event_tx: &Mutex<Vec<mpsc::Sender<ServerUiEvent>>>,
+    sub_id: &str,
+    now_ms: i64,
+) {
+    let mut live_guard = write_unpoisoned(live);
+    live_guard.record_subagent_stopped(sub_id, now_ms);
+    let denied = hook_bridge.deny_all_for_session(sub_id, "Stopped by user");
+    for info in denied {
+        resolve_hook_permission_in_live_inner(
+            &mut live_guard,
+            ws_tx,
+            ui_event_tx,
+            &info.id,
+            info.session_id,
+            false,
+        );
+    }
+}
+
+pub(crate) fn cancel_subagent_ls_if_eligible(
+    agent_type: &AgentType,
+    sub_id: &str,
+) -> (bool, Option<String>) {
+    if *agent_type == AgentType::Antigravity && !sub_id.starts_with("agy-") {
+        match cancel_cascade_direct(sub_id) {
+            Ok(_) => (true, None),
+            Err(err) => (false, Some(err.to_string())),
+        }
+    } else {
+        (false, None)
+    }
+}
+
+pub(crate) fn deny_session_hooks_and_collect_children(
+    live: &RwLock<ServerLiveState>,
+    hook_bridge: &HookBridge,
+    ws_tx: &broadcast::Sender<WsServerMessage>,
+    ui_event_tx: &Mutex<Vec<mpsc::Sender<ServerUiEvent>>>,
+    parent_sid: &str,
+) -> (bool, Vec<String>) {
+    let mut live_guard = write_unpoisoned(live);
+    let denied = hook_bridge.deny_all_for_session(parent_sid, "Stopped by user");
+    let had_denied = !denied.is_empty();
+    let mut child_sub_ids = Vec::new();
+    for info in denied {
+        if info.parent_session_id.as_deref().map(str::trim) == Some(parent_sid)
+            && info.session_id != parent_sid
+        {
+            child_sub_ids.push(info.session_id.clone());
+        }
+        resolve_hook_permission_in_live_inner(
+            &mut live_guard,
+            ws_tx,
+            ui_event_tx,
+            &info.id,
+            info.session_id,
+            false,
+        );
+    }
+    (had_denied, child_sub_ids)
+}
+
+pub(crate) fn collect_active_subagents_for_parent_stop(
+    parent_sid: &str,
+    parent_opt: Option<&Session>,
+    denied_child_sub_ids: Vec<String>,
+) -> (bool, Vec<String>) {
+    let is_antigravity = parent_opt.is_some_and(|p| p.agent_type == AgentType::Antigravity);
+    let mut active_sub_ids = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(parent) = parent_opt {
+        for sub in &parent.subagents {
+            let is_active = matches!(
+                sub.status,
+                SessionStatus::Running | SessionStatus::WaitingPermission
+            ) || sub.has_pending_permission;
+            if is_active && sub.id != parent_sid && seen.insert(sub.id.clone()) {
+                active_sub_ids.push(sub.id.clone());
+            }
+        }
+    }
+
+    for sub_id in denied_child_sub_ids {
+        if sub_id != parent_sid && seen.insert(sub_id.clone()) {
+            active_sub_ids.push(sub_id);
+        }
+    }
+
+    (is_antigravity, active_sub_ids)
+}
+
+pub(crate) fn record_subagents_stopped_batch(
+    live: &RwLock<ServerLiveState>,
+    sub_ids: &[String],
+    now_ms: i64,
+) {
+    if sub_ids.is_empty() {
+        return;
+    }
+    let mut live_guard = write_unpoisoned(live);
+    for sub_id in sub_ids {
+        live_guard.record_subagent_stopped(sub_id, now_ms);
+    }
+}
+
+pub(crate) fn cancel_subagents_ls_best_effort(sub_ids: &[String]) {
+    for sub_id in sub_ids {
+        if !sub_id.starts_with("agy-") {
+            let _ = cancel_cascade_direct(sub_id);
+        }
+    }
+}
+
+pub(crate) fn finalize_subagent_stop_and_resync(
+    live: &RwLock<ServerLiveState>,
+    ws_tx: &broadcast::Sender<WsServerMessage>,
+    ui_event_tx: &Mutex<Vec<mpsc::Sender<ServerUiEvent>>>,
+    sub_ids: &[String],
+    should_resync: bool,
+) {
+    record_subagents_stopped_batch(live, sub_ids, now_epoch_ms());
+    if should_resync {
+        emit_metadata_resync_parts(ws_tx, ui_event_tx);
+    }
 }
 
 fn is_session_active(state: &AppServerState, session: &Session) -> bool {
-    if matches!(
-        session.status,
-        SessionStatus::Running | SessionStatus::WaitingPermission
-    ) {
+    if session.is_status_or_subagent_active() {
         return true;
     }
     let live_active = {
@@ -2486,7 +3031,7 @@ fn is_session_active(state: &AppServerState, session: &Session) -> bool {
             || live
                 .pending_permissions
                 .values()
-                .any(|perm| perm.session_id == session.id)
+                .any(|perm| perm.belongs_to_session(&session.id))
     };
     live_active || state.hook_bridge.has_pending_for_session(&session.id)
 }
@@ -2495,15 +3040,15 @@ fn load_snapshot_and_overrides_blocking(
     paths: &WorkspacePaths,
     settings_store: Option<&SettingsStore>,
     now_ms: i64,
-) -> Result<(WorkspaceSnapshot, StateOverrides), CoreError> {
-    let snapshot = load_workspace_snapshot_with_store(paths, settings_store, now_ms)?;
+) -> Result<(WorkspaceSnapshotWithMeta, StateOverrides), CoreError> {
+    let meta = load_workspace_snapshot_with_meta(paths, settings_store, now_ms)?;
     let overrides = if let Some(store) = settings_store {
         let (overrides, _warnings) = read_state_overrides(store)?;
         overrides
     } else {
         StateOverrides::default()
     };
-    Ok((snapshot, overrides))
+    Ok((meta, overrides))
 }
 
 type CanonicalProjectAliases = HashMap<String, (String, String)>;
@@ -2537,12 +3082,19 @@ async fn load_workspace_snapshot_with_aliases_blocking(
     paths: WorkspacePaths,
     settings_store: Option<Arc<SettingsStore>>,
     now_ms: i64,
-) -> Result<(WorkspaceSnapshot, StateOverrides, CanonicalProjectAliases), ApiError> {
+) -> Result<
+    (
+        WorkspaceSnapshotWithMeta,
+        StateOverrides,
+        CanonicalProjectAliases,
+    ),
+    ApiError,
+> {
     tokio::task::spawn_blocking(move || {
-        let (snapshot, overrides) =
+        let (meta, overrides) =
             load_snapshot_and_overrides_blocking(&paths, settings_store.as_deref(), now_ms)?;
-        let aliases = build_canonical_project_aliases(&snapshot.projects);
-        Ok::<_, CoreError>((snapshot, overrides, aliases))
+        let aliases = build_canonical_project_aliases(&meta.snapshot.projects);
+        Ok::<_, CoreError>((meta, overrides, aliases))
     })
     .await
     .map_err(|err| ApiError::internal(format!("snapshot task failed: {err}")))?
@@ -2558,25 +3110,36 @@ fn merge_live_sessions_with_overrides(
     groups: &[SessionGroup],
     projects: &[Project],
 ) -> Vec<Session> {
+    let base_statuses: HashMap<String, SessionStatus> = disk_sessions
+        .iter()
+        .map(|session| (session.id.clone(), session.status))
+        .collect();
     merge_live_sessions_with_overrides_aligned(
         live,
         disk_sessions,
+        &base_statuses,
+        &HashSet::new(),
         overrides,
         valid_label_ids,
         groups,
         projects,
         &HashMap::new(),
+        now_epoch_ms(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_live_sessions_with_overrides_aligned(
     live: &ServerLiveState,
     disk_sessions: Vec<Session>,
+    base_statuses: &HashMap<String, SessionStatus>,
+    waiting_subagents_hints: &HashSet<String>,
     overrides: &StateOverrides,
     valid_label_ids: &HashSet<String>,
     groups: &[SessionGroup],
     projects: &[Project],
     project_aliases: &CanonicalProjectAliases,
+    now_ms: i64,
 ) -> Vec<Session> {
     let disk_ids: HashSet<String> = disk_sessions
         .iter()
@@ -2616,7 +3179,21 @@ fn merge_live_sessions_with_overrides_aligned(
 
     normalize_session_hierarchy_and_groups(&mut merged, groups, projects);
 
+    let pending_refs: Vec<&PendingPermissionInfo> = live.pending_permissions.values().collect();
     for session in &mut merged {
+        let base_status = base_statuses
+            .get(&session.id)
+            .copied()
+            .unwrap_or(SessionStatus::Idle);
+        let has_waiting_hint = waiting_subagents_hints.contains(&session.id);
+        apply_live_subagent_overlay(
+            session,
+            base_status,
+            has_waiting_hint,
+            &pending_refs,
+            &live.stopped_subagents,
+            now_ms,
+        );
         session.status = live.effective_status(session);
     }
 
@@ -2628,36 +3205,118 @@ fn merge_live_sessions_with_overrides_aligned(
     merged
 }
 
-async fn load_merged_snapshot(
-    state: &Arc<AppServerState>,
-) -> Result<(WorkspaceSnapshot, StateOverrides), ApiError> {
-    let (mut snapshot, overrides, project_aliases) = load_workspace_snapshot_with_aliases_blocking(
-        state.paths.clone(),
-        state.settings_store.clone(),
-        now_epoch_ms(),
-    )
-    .await?;
-
-    let valid_label_ids: HashSet<String> = snapshot
+pub(crate) fn load_merged_snapshot_blocking(
+    paths: &WorkspacePaths,
+    settings_store: Option<&SettingsStore>,
+    live_lock: &RwLock<ServerLiveState>,
+    now_ms: i64,
+) -> Result<(WorkspaceSnapshotWithMeta, StateOverrides), CoreError> {
+    let (mut meta, overrides) =
+        load_snapshot_and_overrides_blocking(paths, settings_store, now_ms)?;
+    let aliases = build_canonical_project_aliases(&meta.snapshot.projects);
+    let valid_label_ids: HashSet<String> = meta
+        .snapshot
         .labels
         .iter()
         .map(|label| label.id.clone())
         .collect();
-    let disk_sessions = std::mem::take(&mut snapshot.sessions);
-    snapshot.sessions = {
+    let disk_sessions = std::mem::take(&mut meta.snapshot.sessions);
+    meta.snapshot.sessions = {
+        let live = read_unpoisoned(live_lock);
+        merge_live_sessions_with_overrides_aligned(
+            &live,
+            disk_sessions,
+            &meta.base_statuses,
+            &meta.waiting_subagents_hints,
+            &overrides,
+            &valid_label_ids,
+            &meta.snapshot.groups,
+            &meta.snapshot.projects,
+            &aliases,
+            now_ms,
+        )
+    };
+    Ok((meta, overrides))
+}
+
+async fn load_merged_snapshot_with_meta(
+    state: &Arc<AppServerState>,
+) -> Result<(WorkspaceSnapshotWithMeta, StateOverrides), ApiError> {
+    let now_ms = now_epoch_ms();
+    let (mut meta, overrides, project_aliases) = load_workspace_snapshot_with_aliases_blocking(
+        state.paths.clone(),
+        state.settings_store.clone(),
+        now_ms,
+    )
+    .await?;
+
+    let valid_label_ids: HashSet<String> = meta
+        .snapshot
+        .labels
+        .iter()
+        .map(|label| label.id.clone())
+        .collect();
+    let disk_sessions = std::mem::take(&mut meta.snapshot.sessions);
+    meta.snapshot.sessions = {
         let live = read_unpoisoned(&state.live);
         merge_live_sessions_with_overrides_aligned(
             &live,
             disk_sessions,
+            &meta.base_statuses,
+            &meta.waiting_subagents_hints,
             &overrides,
             &valid_label_ids,
-            &snapshot.groups,
-            &snapshot.projects,
+            &meta.snapshot.groups,
+            &meta.snapshot.projects,
             &project_aliases,
+            now_ms,
         )
     };
 
-    Ok((snapshot, overrides))
+    Ok((meta, overrides))
+}
+
+async fn load_merged_snapshot(
+    state: &Arc<AppServerState>,
+) -> Result<(WorkspaceSnapshot, StateOverrides), ApiError> {
+    let (meta, overrides) = load_merged_snapshot_with_meta(state).await?;
+    Ok((meta.snapshot, overrides))
+}
+
+async fn resolve_session_with_meta(
+    state: &Arc<AppServerState>,
+    session_id: &str,
+) -> Result<(Session, SessionStatus, bool), ApiError> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            "session not found",
+        ));
+    }
+
+    let (meta, _overrides) = load_merged_snapshot_with_meta(state).await?;
+    let session = meta
+        .snapshot
+        .sessions
+        .iter()
+        .find(|session| session.id == trimmed)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::with_code(
+                StatusCode::NOT_FOUND,
+                "session_not_found",
+                "session not found",
+            )
+        })?;
+    let base_status = meta
+        .base_statuses
+        .get(&session.id)
+        .copied()
+        .unwrap_or(SessionStatus::Idle);
+    let has_waiting_hint = meta.waiting_subagents_hints.contains(&session.id);
+    Ok((session, base_status, has_waiting_hint))
 }
 
 async fn resolve_session_with_snapshot(
@@ -3361,5 +4020,40 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn build_permission_push_payload_deep_links_subagent_and_preserves_direct_session() {
+        let direct = PendingPermissionInfo {
+            id: "hook-perm-1".to_string(),
+            session_id: "root-1".to_string(),
+            tool_name: "run_command".to_string(),
+            summary: "ls".to_string(),
+            args_json: "{}".to_string(),
+            created_at_ms: 100,
+            questions: Vec::new(),
+            parent_session_id: None,
+            subagent_name: None,
+        };
+        let direct_push = build_permission_push_payload(&direct);
+        assert_eq!(direct_push.title, "⚡ Cần duyệt lệnh");
+        assert_eq!(direct_push.url, "/#/session/root-1");
+        assert_eq!(direct_push.session_id, "root-1");
+
+        let sub = PendingPermissionInfo {
+            id: "hook-perm-2".to_string(),
+            session_id: "sub-1".to_string(),
+            tool_name: "run_command".to_string(),
+            summary: "cargo test".to_string(),
+            args_json: "{}".to_string(),
+            created_at_ms: 200,
+            questions: Vec::new(),
+            parent_session_id: Some("root-1".to_string()),
+            subagent_name: Some("Code Auditor".to_string()),
+        };
+        let sub_push = build_permission_push_payload(&sub);
+        assert_eq!(sub_push.title, "⚡ Cần duyệt lệnh · Code Auditor");
+        assert_eq!(sub_push.url, "/#/session/root-1/subagent/sub-1");
+        assert_eq!(sub_push.session_id, "root-1");
     }
 }

@@ -5,23 +5,30 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use agent_desk_core::AppInfo;
-use agent_desk_core::acp::{AcpEvent, AcpManager};
+use agent_desk_core::acp::{AcpEvent, AcpManager, ResolvedSubagentParent};
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::metadata::ensure_default_labels_seeded;
 use agent_desk_core::network::{AccessEndpoint, AccessUrlKind, discover_access_endpoints};
 use agent_desk_core::questions::AskQuestionAnswer;
 use agent_desk_core::settings_store::SettingsStore;
-use agent_desk_core::workspace::WorkspacePaths;
+use agent_desk_core::workspace::{
+    WorkspacePaths, resolve_subagent_parent_with_name, subagent_transcript_path,
+};
 use tokio::sync::{broadcast, mpsc as tokio_mpsc, watch};
 
 use crate::hook_bridge::{HookBridge, HookDecision};
 use crate::live::{ServerLiveState, WsServerMessage};
 use crate::push::{DEFAULT_VAPID_SUBJECT, PushPayload, PushService};
 use crate::routes::{
-    AppServerState, ServerUiEvent, build_permission_push_payload, build_router, emit_ui_event_to,
-    now_epoch_ms, read_unpoisoned, resolve_hook_permission_in_live,
-    sweep_pending_permissions_for_auto_approve, wait_for_shutdown, write_unpoisoned,
+    AppServerState, ServerUiEvent, StopSubagentOutcome, build_permission_push_payload,
+    build_router, cancel_subagent_ls_if_eligible, cancel_subagents_ls_best_effort,
+    collect_active_subagents_for_parent_stop, deny_session_hooks_and_collect_children,
+    emit_ui_event_to, finalize_subagent_stop_and_resync, load_merged_snapshot_blocking,
+    now_epoch_ms, read_unpoisoned, record_stop_and_deny_subagent_hooks,
+    record_subagents_stopped_batch, resolve_hook_permission_in_live,
+    sweep_pending_permissions_for_auto_approve, verify_subagent_ownership_blocking,
+    wait_for_shutdown, write_unpoisoned,
 };
 use crate::{ServerConfig, ServerRuntimeStatus};
 
@@ -40,6 +47,8 @@ pub struct EmbeddedServerHandle {
     hook_bridge: Arc<HookBridge>,
     live: Arc<RwLock<ServerLiveState>>,
     queued_sessions: Arc<RwLock<HashSet<String>>>,
+    paths: WorkspacePaths,
+    settings_store: Option<Arc<SettingsStore>>,
     http_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -177,6 +186,131 @@ impl EmbeddedServerHandle {
         )
     }
 
+    /// Returns active optimistic subagent stop guards (within `SUBAGENT_STOP_GUARD_MS`),
+    /// pruning expired entries from live server state.
+    pub fn active_stopped_subagents(&self) -> HashMap<String, i64> {
+        let mut live = write_unpoisoned(&self.live);
+        live.active_stopped_subagents(now_epoch_ms())
+    }
+
+    /// Coordinated stop for one runtime subagent belonging to `parent_session_id`:
+    /// denies hook permissions, cancels ACP session/permissions, calls Antigravity LS best-effort,
+    /// records the 8s stop guard, and emits `Resync` / `WorkspaceMetadataChanged`.
+    pub fn stop_subagent(
+        &self,
+        parent_session_id: &str,
+        subagent_id: &str,
+    ) -> Result<StopSubagentOutcome, String> {
+        let parent_id = parent_session_id.trim();
+        let sub_id = subagent_id.trim();
+        if parent_id.is_empty() {
+            return Err("session not found".to_string());
+        }
+        if subagent_transcript_path(&self.paths, sub_id).is_none() || sub_id.contains('\0') {
+            return Err("subagent not found".to_string());
+        }
+
+        let (meta, _) = load_merged_snapshot_blocking(
+            &self.paths,
+            self.settings_store.as_deref(),
+            &self.live,
+            now_epoch_ms(),
+        )
+        .map_err(|err| err.to_string())?;
+        let parent_session = meta
+            .snapshot
+            .sessions
+            .into_iter()
+            .find(|s| s.id == parent_id)
+            .ok_or_else(|| "session not found".to_string())?;
+
+        let owned = verify_subagent_ownership_blocking(&self.paths, &parent_session, sub_id)
+            .map_err(|err| err.to_string())?;
+        if !owned {
+            return Err("subagent not found".to_string());
+        }
+
+        record_stop_and_deny_subagent_hooks(
+            &self.live,
+            &self.hook_bridge,
+            &self.ws_tx,
+            &self.ui_event_tx,
+            sub_id,
+            now_epoch_ms(),
+        );
+        let _ = self.acp.cancel_session(sub_id);
+
+        let (ls_cancelled, warning) =
+            cancel_subagent_ls_if_eligible(&parent_session.agent_type, sub_id);
+
+        let sub_owned = sub_id.to_string();
+        finalize_subagent_stop_and_resync(
+            &self.live,
+            &self.ws_tx,
+            &self.ui_event_tx,
+            std::slice::from_ref(&sub_owned),
+            true,
+        );
+
+        Ok(StopSubagentOutcome {
+            ok: true,
+            subagent_id: sub_owned,
+            ls_cancelled,
+            warning,
+        })
+    }
+
+    /// Coordinated stop for a parent session: cancels ACP turns/permissions, denies hook permissions
+    /// matching `belongs_to_session`, and stops active Antigravity subagents without LS-cancelling
+    /// the parent session itself.
+    pub fn stop_session(&self, session_id: &str) -> Result<(), String> {
+        self.acp
+            .cancel_session(session_id)
+            .map_err(|err| err.to_string())?;
+
+        let sid = session_id.trim();
+        let (had_denied_hooks, denied_child_sub_ids) = deny_session_hooks_and_collect_children(
+            &self.live,
+            &self.hook_bridge,
+            &self.ws_tx,
+            &self.ui_event_tx,
+            sid,
+        );
+
+        let parent_opt = load_merged_snapshot_blocking(
+            &self.paths,
+            self.settings_store.as_deref(),
+            &self.live,
+            now_epoch_ms(),
+        )
+        .ok()
+        .and_then(|(meta, _)| meta.snapshot.sessions.into_iter().find(|s| s.id == sid));
+        let (is_antigravity_parent, active_sub_ids) = collect_active_subagents_for_parent_stop(
+            sid,
+            parent_opt.as_ref(),
+            denied_child_sub_ids,
+        );
+
+        if !active_sub_ids.is_empty() {
+            record_subagents_stopped_batch(&self.live, &active_sub_ids, now_epoch_ms());
+            for sub_id in &active_sub_ids {
+                let _ = self.acp.cancel_session(sub_id);
+            }
+            if is_antigravity_parent {
+                cancel_subagents_ls_best_effort(&active_sub_ids);
+            }
+        }
+
+        finalize_subagent_stop_and_resync(
+            &self.live,
+            &self.ws_tx,
+            &self.ui_event_tx,
+            &active_sub_ids,
+            !active_sub_ids.is_empty() || had_denied_hooks,
+        );
+        Ok(())
+    }
+
     /// Idempotently signals graceful shutdown to Axum and all active WebSocket connections,
     /// closes UI event subscribers, and joins the HTTP runtime thread without blocking on the ACP bridge thread.
     pub fn shutdown(&self) {
@@ -281,6 +415,19 @@ fn start_inner(
         auth_enabled: config.has_auth_token(),
     };
 
+    let resolver_paths = paths.clone();
+    acp.set_subagent_resolver(Arc::new(move |conversation_id: &str| {
+        resolve_subagent_parent_with_name(&resolver_paths, conversation_id)
+            .ok()
+            .flatten()
+            .map(
+                |(parent_session_id, subagent_name)| ResolvedSubagentParent {
+                    parent_session_id,
+                    subagent_name,
+                },
+            )
+    }));
+
     let acp_rx = acp.subscribe();
     let (ws_tx, _) = broadcast::channel::<WsServerMessage>(WS_BROADCAST_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -326,6 +473,8 @@ fn start_inner(
     let handle_auto_approve = Arc::clone(&auto_approve);
     let handle_hook_bridge = Arc::clone(&hook_bridge);
     let handle_live = Arc::clone(&live);
+    let handle_paths = paths.clone();
+    let handle_settings_store = settings_store.clone();
 
     let state = Arc::new(AppServerState {
         config,
@@ -483,6 +632,8 @@ fn start_inner(
                 hook_bridge: handle_hook_bridge,
                 live: handle_live,
                 queued_sessions,
+                paths: handle_paths,
+                settings_store: handle_settings_store,
                 http_thread: Mutex::new(Some(http_thread)),
             })
         }
@@ -612,6 +763,111 @@ mod tests {
             assert!(!live.synthetic_sessions.contains_key("s-del"));
             assert!(!live.session_errors.contains_key("s-del"));
         }
+
+        handle.shutdown();
+        acp.shutdown();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn handle_subagent_stop_session_stop_and_active_stopped_subagents_sync_live_state() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-runtime-subagent-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let paths = WorkspacePaths::from_home(&temp_dir);
+        let (acp, _rx) = AcpManager::new(AcpConfig::default_antigravity(Some(&temp_dir)));
+        let acp = Arc::new(acp);
+        let keep_awake = Arc::new(KeepAwakeManager::with_inhibitor(Arc::new(NoopInhibitor)));
+        let auto_approve = Arc::new(AutoApproveManager::new(AutoApproveConfig::default()));
+        let cfg = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            home_dir: Some(temp_dir.clone()),
+            ..Default::default()
+        };
+
+        let handle = start_embedded_server_on_ephemeral_port(
+            cfg,
+            paths,
+            Arc::clone(&acp),
+            AppInfo::default(),
+            keep_awake,
+            None,
+            auto_approve,
+        )
+        .expect("server should start");
+
+        assert!(handle.active_stopped_subagents().is_empty());
+        assert!(handle.stop_subagent("missing-parent", "sub-1").is_err());
+        assert!(handle.stop_session("any-session").is_ok());
+
+        // Seed synthetic parent + child hook perms so stop_subagent and stop_session succeed via handle.
+        let (rx_sub1, rx_sub2) = {
+            let mut live = write_unpoisoned(&handle.live);
+            live.synthetic_sessions.insert(
+                "parent-rt".to_string(),
+                Session {
+                    id: "parent-rt".to_string(),
+                    ..Session::default()
+                },
+            );
+            let (info1, rx1) = handle.hook_bridge.register_permission(
+                "agy-sub-rt".to_string(),
+                Some("parent-rt".to_string()),
+                Some("Worker".to_string()),
+                None,
+                "run_command".to_string(),
+                "ls".to_string(),
+                "{}".to_string(),
+                Vec::new(),
+                now_epoch_ms(),
+            );
+            live.pending_permissions.insert(info1.id.clone(), info1);
+
+            let (info2, rx2) = handle.hook_bridge.register_permission(
+                "agy-sub-rt-2".to_string(),
+                Some("parent-rt".to_string()),
+                Some("Worker 2".to_string()),
+                None,
+                "run_command".to_string(),
+                "pwd".to_string(),
+                "{}".to_string(),
+                Vec::new(),
+                now_epoch_ms(),
+            );
+            live.pending_permissions.insert(info2.id.clone(), info2);
+            (rx1, rx2)
+        };
+
+        let outcome: crate::StopSubagentOutcome = handle
+            .stop_subagent("parent-rt", "agy-sub-rt")
+            .expect("stop_subagent should succeed for live child permission");
+        assert!(outcome.ok);
+        assert_eq!(outcome.subagent_id, "agy-sub-rt");
+        assert!(!outcome.ls_cancelled);
+        assert_eq!(
+            rx_sub1.blocking_recv().unwrap().reason.as_deref(),
+            Some("Stopped by user")
+        );
+        assert!(handle.active_stopped_subagents().contains_key("agy-sub-rt"));
+
+        handle
+            .stop_session("parent-rt")
+            .expect("stop_session should cancel remaining child permissions");
+        assert_eq!(
+            rx_sub2.blocking_recv().unwrap().reason.as_deref(),
+            Some("Stopped by user")
+        );
+        assert!(
+            handle
+                .active_stopped_subagents()
+                .contains_key("agy-sub-rt-2")
+        );
 
         handle.shutdown();
         acp.shutdown();
