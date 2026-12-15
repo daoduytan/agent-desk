@@ -18,7 +18,18 @@ import { PinGate } from "./components/PinGate";
 import { SessionDetail } from "./components/SessionDetail";
 import { SessionInbox } from "./components/SessionInbox";
 import { SettingsSheet } from "./components/SettingsSheet";
+import { SubagentDetail } from "./components/SubagentDetail";
 import {
+  hashForSession,
+  hashForSubagent,
+  parseRouteFromHash,
+  shouldPollForSubagents,
+  SUBAGENT_POLL_INTERVAL_MS,
+  type ParsedHashRoute,
+} from "./lib/subagents";
+import {
+  effectivePermissionSessionId,
+  permissionBelongsToSession,
   resolveRootSession,
   type AccessEndpoint,
   type AcpEvent,
@@ -61,17 +72,6 @@ function normalizeAutoApprove(
     projects: cfg?.projects ? { ...cfg.projects } : {},
     sessions: cfg?.sessions ? { ...cfg.sessions } : {},
   };
-}
-
-function parseSessionIdFromHash(hash: string): string | null {
-  const cleaned = hash.replace(/^#/, "");
-  const match = /^\/session\/([^/?#]+)/.exec(cleaned);
-  if (!match) return null;
-  try {
-    return decodeURIComponent(match[1]);
-  } catch {
-    return match[1];
-  }
 }
 
 function navigateToHash(hash: string) {
@@ -153,8 +153,15 @@ export function App() {
   const [loadingState, setLoadingState] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
 
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(() =>
-    parseSessionIdFromHash(window.location.hash)
+  const [route, setRoute] = useState<ParsedHashRoute>(() =>
+    parseRouteFromHash(window.location.hash)
+  );
+  const activeSessionId = route.sessionId;
+  const activeSubagentId = route.subagentId;
+  const [subagentRefreshSignal, setSubagentRefreshSignal] = useState(0);
+  const [isDocumentVisible, setIsDocumentVisible] = useState(
+    () =>
+      typeof document === "undefined" || document.visibilityState !== "hidden"
   );
   const [sessionRefreshMap, setSessionRefreshMap] = useState<
     Record<string, number>
@@ -170,10 +177,12 @@ export function App() {
 
   const awaitingCreateKindRef = useRef<"new" | "branch" | null>(null);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
+  const activeSubagentIdRef = useRef<string | null>(activeSubagentId);
   const pushEndpointRef = useRef<string | null>(null);
   const sessionsRef = useRef<Session[]>([]);
   const loadGenRef = useRef(0);
   activeSessionIdRef.current = activeSessionId;
+  activeSubagentIdRef.current = activeSubagentId;
   pushEndpointRef.current = pushEndpoint;
   sessionsRef.current = sessions;
 
@@ -292,7 +301,7 @@ export function App() {
   useEffect(() => {
     const onHashChange = () => {
       awaitingCreateKindRef.current = null;
-      setActiveSessionId(parseSessionIdFromHash(window.location.hash));
+      setRoute(parseRouteFromHash(window.location.hash));
     };
     window.addEventListener("hashchange", onHashChange);
 
@@ -303,7 +312,7 @@ export function App() {
         const parsed = new URL(data.url, window.location.origin);
         if (parsed.hash) {
           navigateToHash(parsed.hash);
-          setActiveSessionId(parseSessionIdFromHash(parsed.hash));
+          setRoute(parseRouteFromHash(parsed.hash));
         }
       } catch {
         // Ignore invalid navigation payload.
@@ -391,8 +400,8 @@ export function App() {
             setNewSessionOpen(false);
             setNewSessionPreset(null);
             setPendingCreateError(null);
-            navigateToHash(`#/session/${encodeURIComponent(sessionId)}`);
-            setActiveSessionId(sessionId);
+            navigateToHash(hashForSession(sessionId));
+            setRoute({ sessionId, subagentId: null });
           }
 
           if (!navigatingFromCreate || alreadyMounted) {
@@ -468,29 +477,62 @@ export function App() {
 
         case "permissionRequested": {
           const perm = event.data;
-          const sessionKnown = sessionsRef.current.some(
-            (s) => s.id === perm.sessionId
+          const targetSessionId = effectivePermissionSessionId(perm);
+          const hasParentAttribution = Boolean(perm.parentSessionId?.trim());
+          const matchedParent = sessionsRef.current.find(
+            (s) => s.id === targetSessionId
           );
+          const subagentKnown =
+            !hasParentAttribution ||
+            Boolean(
+              matchedParent?.subagents?.some((sub) => sub.id === perm.sessionId)
+            );
           setPendingPermissions((prev) => {
             const filtered = prev.filter((p) => p.id !== perm.id);
             return [...filtered, perm];
           });
           setSessions((prev) =>
-            prev.map((s) =>
-              s.id === perm.sessionId
-                ? { ...s, status: "waiting_permission", updatedAt: now }
-                : s
-            )
+            prev.map((s) => {
+              if (s.id !== targetSessionId) return s;
+              const nextSubagents =
+                hasParentAttribution && s.subagents
+                  ? s.subagents.map((sub) =>
+                      sub.id === perm.sessionId
+                        ? {
+                            ...sub,
+                            status: "waiting_permission" as const,
+                            hasPendingPermission: true,
+                            updatedAt: now,
+                          }
+                        : sub
+                    )
+                  : s.subagents;
+              return {
+                ...s,
+                status: "waiting_permission",
+                waitingSubagents: hasParentAttribution
+                  ? true
+                  : s.waitingSubagents,
+                subagents: nextSubagents,
+                updatedAt: now,
+              };
+            })
           );
-          if (!sessionKnown) {
+          if (activeSubagentIdRef.current === perm.sessionId) {
+            setSubagentRefreshSignal((prev) => prev + 1);
+          }
+          if (!matchedParent || !subagentKnown) {
             void loadState();
           }
           break;
         }
 
         case "permissionResolved": {
-          const { permId } = event.data;
+          const { permId, sessionId } = event.data;
           setPendingPermissions((prev) => prev.filter((p) => p.id !== permId));
+          if (activeSubagentIdRef.current === sessionId) {
+            setSubagentRefreshSignal((prev) => prev + 1);
+          }
           break;
         }
 
@@ -504,7 +546,9 @@ export function App() {
           });
           setPendingPermissions((prev) =>
             prev.filter(
-              (p) => p.id.startsWith("hook-perm-") || p.sessionId !== sessionId
+              (p) =>
+                p.id.startsWith("hook-perm-") ||
+                !permissionBelongsToSession(p, sessionId)
             )
           );
           if (error) {
@@ -594,6 +638,9 @@ export function App() {
             break;
           case "resync":
             void loadState();
+            if (activeSubagentIdRef.current !== null) {
+              setSubagentRefreshSignal((prev) => prev + 1);
+            }
             break;
         }
       },
@@ -672,6 +719,43 @@ export function App() {
     };
   }, [authenticated, pushEndpoint]);
 
+  // Track document visibility so conditional subagent polling pauses while hidden
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      setIsDocumentVisible(document.visibilityState !== "hidden");
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, []);
+
+  const shouldPollSubagents = useMemo(
+    () =>
+      shouldPollForSubagents({
+        authenticated,
+        isVisible: isDocumentVisible,
+        activeSubagentId,
+        sessions,
+      }),
+    [authenticated, isDocumentVisible, activeSubagentId, sessions]
+  );
+
+  // Conditional 3.5s poll ONLY when tab is visible and a subagent is active or being viewed
+  useEffect(() => {
+    if (!shouldPollSubagents) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      void loadState();
+      if (activeSubagentIdRef.current !== null) {
+        setSubagentRefreshSignal((prev) => prev + 1);
+      }
+    }, SUBAGENT_POLL_INTERVAL_MS);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [shouldPollSubagents, loadState]);
+
   const activeSession = useMemo(() => {
     if (!activeSessionId) return null;
     return sessions.find((s) => s.id === activeSessionId) ?? null;
@@ -686,13 +770,15 @@ export function App() {
       !activeSession
     ) {
       navigateToHash("#/");
-      setActiveSessionId(null);
+      setRoute({ sessionId: null, subagentId: null });
     }
   }, [booting, authenticated, loadingState, activeSessionId, activeSession]);
 
   const activeSessionPermissions = useMemo(() => {
     if (!activeSessionId) return [];
-    return pendingPermissions.filter((p) => p.sessionId === activeSessionId);
+    return pendingPermissions.filter((p) =>
+      permissionBelongsToSession(p, activeSessionId)
+    );
   }, [pendingPermissions, activeSessionId]);
 
   const handleSelectSession = (sessionId: string) => {
@@ -700,9 +786,21 @@ export function App() {
       awaitingCreateKindRef.current = null;
       setPendingCreateError(null);
     }
-    navigateToHash(`#/session/${encodeURIComponent(sessionId)}`);
-    setActiveSessionId(sessionId);
+    navigateToHash(hashForSession(sessionId));
+    setRoute({ sessionId, subagentId: null });
   };
+
+  const handleSelectSubagent = useCallback(
+    (parentSessionId: string, subagentId: string) => {
+      if (awaitingCreateKindRef.current === "branch") {
+        awaitingCreateKindRef.current = null;
+        setPendingCreateError(null);
+      }
+      navigateToHash(hashForSubagent(parentSessionId, subagentId));
+      setRoute({ sessionId: parentSessionId, subagentId });
+    },
+    []
+  );
 
   const handleBackToInbox = () => {
     if (awaitingCreateKindRef.current === "branch") {
@@ -710,8 +808,13 @@ export function App() {
       setPendingCreateError(null);
     }
     navigateToHash("#/");
-    setActiveSessionId(null);
+    setRoute({ sessionId: null, subagentId: null });
   };
+
+  const handleBackToParentSession = useCallback((parentSessionId: string) => {
+    navigateToHash(hashForSession(parentSessionId));
+    setRoute({ sessionId: parentSessionId, subagentId: null });
+  }, []);
 
   const handleMetadataUpdated = useCallback(async () => {
     await loadState();
@@ -800,7 +903,7 @@ export function App() {
           )
       );
       setPendingPermissions((prev) =>
-        prev.filter((p) => p.sessionId !== deletedId)
+        prev.filter((p) => !permissionBelongsToSession(p, deletedId))
       );
       setSessionErrors((prev) => {
         if (!(deletedId in prev)) return prev;
@@ -809,7 +912,7 @@ export function App() {
         return next;
       });
       navigateToHash("#/");
-      setActiveSessionId(null);
+      setRoute({ sessionId: null, subagentId: null });
       await loadState();
     },
     [loadState]
@@ -942,7 +1045,7 @@ export function App() {
     setAuthError(null);
     setAuthenticated(false);
     setAuthRequired(true);
-    setActiveSessionId(null);
+    setRoute({ sessionId: null, subagentId: null });
     navigateToHash("#/");
   };
 
@@ -1002,7 +1105,17 @@ export function App() {
 
   return (
     <div className="app-shell">
-      {activeSession ? (
+      {activeSession && activeSubagentId ? (
+        <SubagentDetail
+          key={`${activeSession.id}:${activeSubagentId}`}
+          parentSession={activeSession}
+          subagentId={activeSubagentId}
+          pendingPermissions={activeSessionPermissions}
+          refreshSignal={subagentRefreshSignal}
+          onBackToParent={() => handleBackToParentSession(activeSession.id)}
+          onSubagentStateChanged={handleMetadataUpdated}
+        />
+      ) : activeSession ? (
         <SessionDetail
           key={activeSession.id}
           session={activeSession}
@@ -1029,6 +1142,7 @@ export function App() {
           onSessionDeleted={handleSessionDeleted}
           onSelectSession={handleSelectSession}
           onOpenSubSession={handleOpenSubSession}
+          onOpenSubagent={handleSelectSubagent}
           onBack={handleBackToInbox}
           onClearSessionError={() => {
             setSessionErrors((prev) => {

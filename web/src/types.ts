@@ -264,6 +264,52 @@ export function formatBranchOriginBanner(origin: SessionBranchOrigin): string {
   return `Nhánh từ ${sourceTitle} (bước #${origin.sourceStepIndex}, ${origin.snapshotCount} tin nhắn)`;
 }
 
+export interface SubagentInfo {
+  id: string;
+  parentId: string;
+  name: string;
+  role?: string;
+  status: SessionStatus;
+  summary?: string;
+  activity?: string;
+  nestingDepth?: number;
+  hasPendingPermission?: boolean;
+  updatedAt: number;
+}
+
+export function isSubagentActive(
+  sub: Pick<SubagentInfo, "status" | "hasPendingPermission">
+): boolean {
+  return (
+    Boolean(sub.hasPendingPermission) ||
+    sub.status === "running" ||
+    sub.status === "waiting_permission"
+  );
+}
+
+export function hasActiveSubagent(
+  session: Pick<Session, "subagents">
+): boolean {
+  return Boolean(session.subagents?.some((sub) => isSubagentActive(sub)));
+}
+
+export function effectivePermissionSessionId(
+  perm: Pick<PendingPermissionInfo, "sessionId" | "parentSessionId">
+): string {
+  const parentId = perm.parentSessionId?.trim() ?? "";
+  return parentId.length > 0 ? parentId : perm.sessionId;
+}
+
+export function permissionBelongsToSession(
+  perm: Pick<PendingPermissionInfo, "sessionId" | "parentSessionId">,
+  sessionId: string
+): boolean {
+  const target = sessionId.trim();
+  if (!target) return false;
+  const parentId = perm.parentSessionId?.trim() ?? "";
+  return perm.sessionId === target || parentId === target;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -295,6 +341,8 @@ export interface Session {
   activity: string;
   parentSessionId: string;
   branchOrigin?: SessionBranchOrigin;
+  subagents?: SubagentInfo[];
+  waitingSubagents?: boolean;
   labelIds: string[];
   groupId: string;
   pinnedAt: number | null;
@@ -350,6 +398,8 @@ export interface PendingPermissionInfo {
   argsJson: string;
   createdAt: number;
   questions?: AskQuestionItem[];
+  parentSessionId?: string;
+  subagentName?: string;
 }
 
 export interface AgentModelInfo {
@@ -604,6 +654,21 @@ export interface MessagesResponse {
   messages: ChatMessage[];
   hasMore: boolean;
   nextBeforeStep: number | null;
+}
+
+export interface SubagentMessagesResponse {
+  parentSession: Session;
+  subagent: SubagentInfo;
+  messages: ChatMessage[];
+  hasMore: boolean;
+  nextBeforeStep: number | null;
+}
+
+export interface StopSubagentResponse {
+  ok: boolean;
+  subagentId: string;
+  lsCancelled: boolean;
+  warning?: string;
 }
 
 export interface KeepAwakeResponse {

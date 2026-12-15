@@ -7,6 +7,10 @@ import {
   type QuestionStepDraft,
   type QuestionWizardDraft,
 } from "../lib/questions";
+import {
+  permissionSubagentBadgeLabel,
+  permissionViewSubagentTarget,
+} from "../lib/subagents";
 import type {
   AskQuestionAnswer,
   AskQuestionItem,
@@ -27,6 +31,8 @@ export interface QuestionWizardCardProps {
     reason: string
   ) => void;
   onSkip: (permId: string) => void;
+  onOpenSubagent?: (parentSessionId: string, subagentId: string) => void;
+  currentSubagentId?: string | null;
 }
 
 export function QuestionWizardCard({
@@ -37,6 +43,8 @@ export function QuestionWizardCard({
   onDraftChange,
   onSubmit,
   onSkip,
+  onOpenSubagent,
+  currentSubagentId,
 }: QuestionWizardCardProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const composingRef = useRef(false);
@@ -165,6 +173,11 @@ export function QuestionWizardCard({
   };
 
   const toolBadge = perm.toolName.trim();
+  const subagentBadge = permissionSubagentBadgeLabel(perm);
+  const subagentTarget = permissionViewSubagentTarget(
+    perm,
+    currentSubagentId
+  );
 
   return (
     <div
@@ -181,6 +194,9 @@ export function QuestionWizardCard({
           </span>
           {current.isMultiSelect && (
             <span className="wizard-multi-pill">Chọn nhiều</span>
+          )}
+          {subagentBadge && (
+            <span className="permission-subagent-pill">{subagentBadge}</span>
           )}
         </div>
         {toolBadge.length > 0 && (
@@ -298,6 +314,22 @@ export function QuestionWizardCard({
         >
           {busy ? "Đang gửi..." : "Bỏ qua"}
         </button>
+
+        {onOpenSubagent && subagentTarget && (
+          <button
+            type="button"
+            className="btn btn--subagent wizard-btn-subagent"
+            disabled={busy}
+            onClick={() =>
+              onOpenSubagent(
+                subagentTarget.parentSessionId,
+                subagentTarget.subagentId
+              )
+            }
+          >
+            Xem subagent
+          </button>
+        )}
       </div>
     </div>
   );

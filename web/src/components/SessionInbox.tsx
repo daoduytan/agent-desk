@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import { matchesSearchQuery } from "../lib/search";
+import { formatActiveSubagentsSummary } from "../lib/subagents";
 import {
+  effectivePermissionSessionId,
   getLabelColorClass,
   getLifecycleLabel,
   groupsForProjectName,
+  hasActiveSubagent,
   isSessionPinned,
   resolveRootSession,
   resolveSessionLabels,
@@ -118,8 +121,18 @@ function effectiveStatus(
   permCount: number,
   hasStreamingTurn: boolean
 ): SessionStatus {
-  if (permCount > 0) return "waiting_permission";
-  if (hasStreamingTurn) return "running";
+  if (
+    permCount > 0 ||
+    session.subagents?.some(
+      (sub) =>
+        sub.status === "waiting_permission" || Boolean(sub.hasPendingPermission)
+    )
+  ) {
+    return "waiting_permission";
+  }
+  if (hasStreamingTurn || hasActiveSubagent(session)) {
+    return "running";
+  }
   return session.status;
 }
 
@@ -218,9 +231,10 @@ export function SessionInbox({
   const permsBySession = useMemo(() => {
     const map = new Map<string, PendingPermissionInfo[]>();
     for (const perm of pendingPermissions) {
-      const list = map.get(perm.sessionId) ?? [];
+      const targetId = effectivePermissionSessionId(perm);
+      const list = map.get(targetId) ?? [];
       list.push(perm);
-      map.set(perm.sessionId, list);
+      map.set(targetId, list);
     }
     return map;
   }, [pendingPermissions]);
@@ -307,6 +321,8 @@ export function SessionInbox({
         const groupName = effectiveGroupId
           ? groupsById.get(effectiveGroupId)?.name
           : undefined;
+        const subagentTerms =
+          sess.subagents?.flatMap((sub) => [sub.name, sub.role ?? ""]) ?? [];
         const matches = matchesSearchQuery(search, [
           sess.title,
           sess.projectName,
@@ -314,6 +330,7 @@ export function SessionInbox({
           sess.summary,
           sess.id,
           ...labelNames,
+          ...subagentTerms,
           ...(groupName ? [groupName] : []),
         ]);
         if (!matches) return false;
@@ -543,12 +560,20 @@ export function SessionInbox({
     const isBranch = Boolean(session.branchOrigin);
     const isSubOrPromotedChild =
       opts.isChild || session.parentSessionId.trim().length > 0;
+    const isWaitingSubagent =
+      st === "running" && Boolean(session.waitingSubagents);
+    const activeSubagentsSummary = formatActiveSubagentsSummary(
+      session.subagents
+    );
+    const firstPermSubagent = perms[0]?.subagentName?.trim() ?? "";
 
     return (
       <div
         key={session.id}
         className={`session-card ${
-          perms.length > 0 ? "session-card--permission" : ""
+          perms.length > 0 || st === "waiting_permission"
+            ? "session-card--permission"
+            : ""
         } ${isDropped ? "session-card--dropped" : ""} ${
           opts.isChild ? "session-card--child" : ""
         }`}
@@ -584,9 +609,13 @@ export function SessionInbox({
                 </span>
               </button>
             )}
-            <span className={`status-pill status-pill--${st}`}>
+            <span
+              className={`status-pill status-pill--${st}${
+                isWaitingSubagent ? " badge-subagent" : ""
+              }`}
+            >
               <span className="status-dot" />
-              {statusLabel(st)}
+              {isWaitingSubagent ? "Chờ subagent" : statusLabel(st)}
             </span>
           </div>
         </div>
@@ -649,10 +678,34 @@ export function SessionInbox({
           </div>
         )}
 
+        {activeSubagentsSummary && (
+          <div
+            className={`subagent-inbox-strip ${
+              activeSubagentsSummary.hasWaitingPermission
+                ? "subagent-inbox-strip--warn"
+                : "subagent-inbox-strip--run"
+            }`}
+          >
+            <span
+              className={`subagent-inbox-dot ${
+                activeSubagentsSummary.hasWaitingPermission
+                  ? "subagent-inbox-dot--warn"
+                  : "subagent-inbox-dot--run"
+              }`}
+              aria-hidden="true"
+            />
+            <span className="subagent-inbox-text">
+              {activeSubagentsSummary.line}
+            </span>
+          </div>
+        )}
+
         {perms.length > 0 && (
           <div className="perm-alert-strip">
             <span>
-              ⚠ {perms.length} quyền chờ duyệt: {perms[0].summary}
+              ⚠ {perms.length} quyền chờ duyệt:{" "}
+              {firstPermSubagent ? `[${firstPermSubagent}] ` : ""}
+              {perms[0].summary}
             </span>
           </div>
         )}
