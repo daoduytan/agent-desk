@@ -12,13 +12,16 @@ use agent_desk_core::metadata::{
 };
 use agent_desk_core::models::{
     AgentType, ChatMessage, Project, Session, SessionBranchOrigin, SessionGroup, SessionLabel,
-    SessionLifecycleState, SessionStatus, WorkspaceSnapshot,
+    SessionLifecycleState, SessionStatus, SubagentInfo, WorkspaceSnapshot,
 };
 use agent_desk_core::questions::{
     AskQuestionAnswer, AskQuestionItem, format_ask_question_answers_summary,
 };
 use agent_desk_core::skills::{SkillInfo, skills_for_workspace};
 use agent_desk_core::spotlight::{normalize_search_text, score_spotlight_match};
+use agent_desk_core::workspace::{
+    SUBAGENT_STOP_GUARD_MS, WorkspaceSnapshotWithMeta, apply_live_subagent_overlay,
+};
 use agent_desk_server::HOOK_PERM_ID_PREFIX;
 
 /// Default number of most recent messages displayed per session before pagination.
@@ -65,12 +68,17 @@ pub enum ChatRow {
     StreamingTurn,
 }
 
-/// Active display mode for Column 3 (Chat stream vs Git diff viewer).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Active display mode for Column 3 (Chat stream, Git diff viewer, or read-only runtime subagent transcript).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ChatViewMode {
     #[default]
     Chat,
     Diff,
+    #[cfg_attr(not(test), allow(dead_code))] // Wired into GPUI subagent viewer in Task 5.
+    Subagent {
+        parent_session_id: String,
+        subagent_id: String,
+    },
 }
 
 /// File scope filter for the session Git diff viewer.
@@ -499,6 +507,13 @@ pub struct WorkspaceState {
     pub session_errors: HashMap<String, String>,
     pub new_session_draft: Option<NewSessionDraft>,
     pub chat_view_mode: ChatViewMode,
+    pub base_session_statuses: HashMap<String, SessionStatus>,
+    pub waiting_subagents_hints: HashSet<String>,
+    pub subagent_messages: HashMap<String, Vec<ChatMessage>>,
+    pub subagent_loading: Option<String>,
+    pub subagent_error: Option<String>,
+    pub subagent_stopping_ids: HashSet<String>,
+    pub stopped_subagents: HashMap<String, i64>,
     pub diff_by_session: HashMap<String, SessionDiffState>,
     pub queued_prompts: HashMap<String, VecDeque<QueuedPrompt>>,
     next_queue_id: u64,
@@ -518,12 +533,21 @@ pub struct WorkspaceState {
     pub metadata_error: Option<String>,
     pub metadata_pending: bool,
     synthetic_base_titles: HashMap<String, String>,
+    last_overlay_now_ms: i64,
+    pre_perm_subagents: HashMap<(String, String), Option<SubagentInfo>>,
+    pre_perm_parent_summaries: HashMap<String, String>,
 }
 
 impl WorkspaceState {
     /// Creates workspace state from a loaded snapshot and selects a default session.
     pub fn new(snapshot: WorkspaceSnapshot) -> Self {
+        let base_session_statuses = snapshot
+            .sessions
+            .iter()
+            .map(|session| (session.id.clone(), session.status))
+            .collect();
         let mut state = Self::empty_with(snapshot, None);
+        state.base_session_statuses = base_session_statuses;
         state.select_default_session();
         state
     }
@@ -558,6 +582,13 @@ impl WorkspaceState {
             session_errors: HashMap::new(),
             new_session_draft: None,
             chat_view_mode: ChatViewMode::Chat,
+            base_session_statuses: HashMap::new(),
+            waiting_subagents_hints: HashSet::new(),
+            subagent_messages: HashMap::new(),
+            subagent_loading: None,
+            subagent_error: None,
+            subagent_stopping_ids: HashSet::new(),
+            stopped_subagents: HashMap::new(),
             diff_by_session: HashMap::new(),
             queued_prompts: HashMap::new(),
             next_queue_id: 1,
@@ -577,13 +608,29 @@ impl WorkspaceState {
             metadata_error: None,
             metadata_pending: false,
             synthetic_base_titles: HashMap::new(),
+            last_overlay_now_ms: 0,
+            pre_perm_subagents: HashMap::new(),
+            pre_perm_parent_summaries: HashMap::new(),
         }
     }
 
     /// Replaces the snapshot, preserves live ACP state and undiscovered synthetic sessions,
     /// clears stale label/modal state when entities disappear, clears cached messages and load errors,
     /// and reconciles selection.
-    pub fn replace_snapshot(&mut self, mut snapshot: WorkspaceSnapshot) {
+    #[cfg_attr(not(test), allow(dead_code))] // Preserved for callers/tests alongside replace_snapshot_with_meta.
+    pub fn replace_snapshot(&mut self, snapshot: WorkspaceSnapshot) {
+        self.base_session_statuses = snapshot
+            .sessions
+            .iter()
+            .map(|session| (session.id.clone(), session.status))
+            .collect();
+        self.waiting_subagents_hints.clear();
+        self.replace_snapshot_inner(snapshot);
+        self.refresh_pre_perm_baselines_from_snapshot();
+        self.apply_subagent_overlays_to_snapshot(self.last_overlay_now_ms);
+    }
+
+    fn replace_snapshot_inner(&mut self, mut snapshot: WorkspaceSnapshot) {
         let disk_ids: HashSet<String> = snapshot
             .sessions
             .iter()
@@ -625,7 +672,33 @@ impl WorkspaceState {
         snapshot: WorkspaceSnapshot,
         overrides: Option<&StateOverrides>,
     ) {
-        self.replace_snapshot(snapshot);
+        let base_statuses = snapshot
+            .sessions
+            .iter()
+            .map(|session| (session.id.clone(), session.status))
+            .collect();
+        self.replace_snapshot_with_meta(
+            WorkspaceSnapshotWithMeta {
+                snapshot,
+                base_statuses,
+                waiting_subagents_hints: HashSet::new(),
+            },
+            overrides,
+            self.last_overlay_now_ms,
+        );
+    }
+
+    /// Replaces the snapshot with pre-rollup `base_statuses` and `waiting_subagents_hints`,
+    /// reconciles `StateOverrides`, and applies live pending-permission and stop-guard overlays.
+    pub fn replace_snapshot_with_meta(
+        &mut self,
+        meta: WorkspaceSnapshotWithMeta,
+        overrides: Option<&StateOverrides>,
+        now_ms: i64,
+    ) {
+        self.base_session_statuses = meta.base_statuses;
+        self.waiting_subagents_hints = meta.waiting_subagents_hints;
+        self.replace_snapshot_inner(meta.snapshot);
         if let Some(ov) = overrides {
             self.prune_deleted_sessions_from_overrides(ov);
             if !ov.deleted_groups.is_empty() {
@@ -646,6 +719,37 @@ impl WorkspaceState {
             self.reconcile_removed_entities();
             self.select_default_session();
         }
+        self.refresh_pre_perm_baselines_from_snapshot();
+        self.apply_subagent_overlays_to_snapshot(now_ms);
+    }
+
+    /// Applies live pending permissions and active `stopped_subagents` stop guards (`< 8_000` ms)
+    /// across all sessions in `self.snapshot.sessions`.
+    pub fn apply_subagent_overlays_to_snapshot(&mut self, now_ms: i64) {
+        self.last_overlay_now_ms = now_ms;
+        self.stopped_subagents
+            .retain(|_, stopped_at| now_ms.saturating_sub(*stopped_at) < SUBAGENT_STOP_GUARD_MS);
+        let pending_refs: Vec<&PendingPermissionInfo> = self.pending_permissions.values().collect();
+        for session in &mut self.snapshot.sessions {
+            let base_status = self
+                .base_session_statuses
+                .get(&session.id)
+                .copied()
+                .unwrap_or_else(|| {
+                    self.synthetic_sessions
+                        .get(&session.id)
+                        .map_or(SessionStatus::Idle, |synth| synth.status)
+                });
+            let has_waiting_hint = self.waiting_subagents_hints.contains(&session.id);
+            apply_live_subagent_overlay(
+                session,
+                base_status,
+                has_waiting_hint,
+                &pending_refs,
+                &self.stopped_subagents,
+                now_ms,
+            );
+        }
     }
 
     fn has_cached_session_state(&self, session_id: &str) -> bool {
@@ -664,7 +768,7 @@ impl WorkspaceState {
             || self
                 .pending_permissions
                 .values()
-                .any(|perm| perm.session_id == session_id)
+                .any(|perm| perm.belongs_to_session(session_id))
             || self.question_drafts.contains_key(session_id)
             || self.selected_session_id.as_deref() == Some(session_id)
             || self
@@ -903,11 +1007,22 @@ impl WorkspaceState {
             }
         }
 
+        let close_stale_subagent = matches!(
+            &self.chat_view_mode,
+            ChatViewMode::Subagent {
+                parent_session_id,
+                ..
+            } if !valid_session_ids.contains(parent_session_id.as_str())
+        );
+
         if close_stale_modal {
             self.close_modal();
         }
         if clear_stale_rename {
             self.inline_rename = None;
+        }
+        if close_stale_subagent {
+            self.close_subagent();
         }
     }
 
@@ -1344,14 +1459,17 @@ impl WorkspaceState {
             self.close_composer_pickers();
             self.active_header_popover = ActiveHeaderPopover::None;
             self.inline_rename = None;
+            self.close_subagent();
         }
     }
 
-    /// Selects a session by ID, exits any active draft, closes composer pickers, and resets pagination when changing selection.
+    /// Selects a session by ID, exits any active draft or subagent viewer, closes composer pickers,
+    /// and resets pagination when changing selection.
     pub fn select_session(&mut self, session_id: String) {
         self.new_session_draft = None;
         self.close_composer_pickers();
         if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
+            self.close_subagent();
             return;
         }
         self.selected_session_id = Some(session_id);
@@ -1359,6 +1477,7 @@ impl WorkspaceState {
         self.active_header_popover = ActiveHeaderPopover::None;
         self.inline_rename = None;
         self.metadata_error = None;
+        self.close_subagent();
     }
 
     /// Computes live display status with priority: `WaitingPermission` > local `Running` > `Error` > disk status.
@@ -1366,7 +1485,7 @@ impl WorkspaceState {
         if self
             .pending_permissions
             .values()
-            .any(|perm| perm.session_id == session.id)
+            .any(|perm| perm.belongs_to_session(&session.id))
         {
             SessionStatus::WaitingPermission
         } else if self.streaming_turns.contains_key(&session.id) {
@@ -1376,6 +1495,120 @@ impl WorkspaceState {
         } else {
             session.status
         }
+    }
+
+    /// Returns `true` when `session` is currently waiting on active or permission-blocked subagents.
+    #[cfg_attr(not(test), allow(dead_code))] // Wired into GPUI Inbox badges in Task 5.
+    pub fn effective_waiting_subagents(&self, session: &Session) -> bool {
+        let sid = session.id.trim();
+        session.waiting_subagents
+            || session.has_active_subagent()
+            || (!sid.is_empty()
+                && self.pending_permissions.values().any(|perm| {
+                    perm.parent_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|parent| !parent.is_empty())
+                        == Some(sid)
+                }))
+    }
+
+    /// Opens the read-only subagent viewer for `(parent_session_id, subagent_id)` in Column 3.
+    #[cfg_attr(not(test), allow(dead_code))] // Wired into GPUI subagent navigation in Task 5.
+    pub fn open_subagent(&mut self, parent_session_id: String, subagent_id: String) {
+        self.select_session(parent_session_id.clone());
+        if self.subagent_loading.as_deref() != Some(subagent_id.as_str()) {
+            self.subagent_loading = None;
+        }
+        self.chat_view_mode = ChatViewMode::Subagent {
+            parent_session_id,
+            subagent_id,
+        };
+        self.subagent_error = None;
+        self.visible_message_limit = DEFAULT_VISIBLE_MESSAGES;
+    }
+
+    /// Exits `ChatViewMode::Subagent` back to `ChatViewMode::Chat` and clears transient subagent viewer state.
+    pub fn close_subagent(&mut self) {
+        if matches!(self.chat_view_mode, ChatViewMode::Subagent { .. }) {
+            self.chat_view_mode = ChatViewMode::Chat;
+            self.subagent_loading = None;
+            self.subagent_error = None;
+            self.visible_message_limit = DEFAULT_VISIBLE_MESSAGES;
+        }
+    }
+
+    /// Returns `(parent_session, optional_subagent_info)` when Column 3 is in `ChatViewMode::Subagent`.
+    #[cfg_attr(not(test), allow(dead_code))] // Wired into GPUI subagent viewer in Task 5.
+    pub fn active_subagent_info(&self) -> Option<(&Session, Option<&SubagentInfo>)> {
+        if self.new_session_draft.is_some() {
+            return None;
+        }
+        let ChatViewMode::Subagent {
+            parent_session_id,
+            subagent_id,
+        } = &self.chat_view_mode
+        else {
+            return None;
+        };
+        let parent = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|sess| sess.id == *parent_session_id)?;
+        let subagent = parent.subagents.iter().find(|sub| sub.id == *subagent_id);
+        Some((parent, subagent))
+    }
+
+    /// Caches loaded transcript messages for a runtime `subagent_id` and clears matching loading state.
+    #[cfg_attr(not(test), allow(dead_code))] // Wired into GPUI subagent transcript loader in Task 5.
+    pub fn set_subagent_messages(&mut self, subagent_id: String, messages: Vec<ChatMessage>) {
+        if self.subagent_loading.as_deref() == Some(subagent_id.as_str()) {
+            self.subagent_loading = None;
+        }
+        self.subagent_messages.insert(subagent_id, messages);
+    }
+
+    /// Returns `true` when background polling should run for active subagents or an open subagent viewer.
+    #[cfg_attr(not(test), allow(dead_code))] // Wired into GPUI conditional polling loop in Task 5.
+    pub fn has_any_active_subagent_for_poll(&self) -> bool {
+        matches!(self.chat_view_mode, ChatViewMode::Subagent { .. })
+            || self
+                .snapshot
+                .sessions
+                .iter()
+                .any(|session| self.effective_waiting_subagents(session))
+    }
+
+    /// Returns `true` when `session_id` or any attached subagent is running or awaiting permission,
+    /// protecting metadata mutations like Move Project and Delete Session.
+    #[cfg_attr(not(test), allow(dead_code))] // Wired into view.rs metadata guard in Task 5.
+    pub fn is_session_active_for_mutation(&self, session_id: &str) -> bool {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return false;
+        }
+        if self.streaming_turns.contains_key(sid)
+            || self
+                .pending_permissions
+                .values()
+                .any(|perm| perm.belongs_to_session(sid))
+        {
+            return true;
+        }
+        self.snapshot
+            .sessions
+            .iter()
+            .chain(self.synthetic_sessions.values())
+            .any(|sess| {
+                sess.id == sid
+                    && (sess.has_active_subagent()
+                        || sess.waiting_subagents
+                        || matches!(
+                            self.effective_session_status(sess),
+                            SessionStatus::Running | SessionStatus::WaitingPermission
+                        ))
+            })
     }
 
     /// Returns the live streaming turn for the currently displayed session, if any.
@@ -1401,12 +1634,16 @@ impl WorkspaceState {
         self.messages_by_session.insert(session_id, messages);
     }
 
-    /// Returns `(tail_slice, hidden_older_count)` for the currently selected session.
+    /// Returns `(tail_slice, hidden_older_count)` for the currently displayed chat or subagent stream.
     pub fn visible_messages(&self) -> (&[ChatMessage], usize) {
-        let Some(session_id) = self.selected_session_id.as_deref() else {
-            return (&[], 0);
+        let messages = match &self.chat_view_mode {
+            ChatViewMode::Subagent { subagent_id, .. } => self.subagent_messages.get(subagent_id),
+            ChatViewMode::Chat | ChatViewMode::Diff => self
+                .selected_session_id
+                .as_deref()
+                .and_then(|session_id| self.messages_by_session.get(session_id)),
         };
-        let Some(messages) = self.messages_by_session.get(session_id) else {
+        let Some(messages) = messages else {
             return (&[], 0);
         };
         let visible_count = self.visible_message_limit.min(messages.len());
@@ -1642,7 +1879,8 @@ impl WorkspaceState {
     /// Flattens visible messages (plus optional `LoadMore` header and live `StreamingTurn`) for virtualized `gpui::list`.
     pub fn build_chat_rows(&self) -> Vec<ChatRow> {
         let (visible, hidden_older) = self.visible_messages();
-        let has_streaming = self.active_streaming_turn().is_some();
+        let has_streaming = !matches!(self.chat_view_mode, ChatViewMode::Subagent { .. })
+            && self.active_streaming_turn().is_some();
         if visible.is_empty() && !has_streaming {
             return Vec::new();
         }
@@ -1720,6 +1958,8 @@ impl WorkspaceState {
             branch_source: None,
         });
         self.chat_view_mode = ChatViewMode::Chat;
+        self.subagent_loading = None;
+        self.subagent_error = None;
         self.close_composer_pickers();
         self.active_header_popover = ActiveHeaderPopover::None;
         self.inline_rename = None;
@@ -1785,6 +2025,8 @@ impl WorkspaceState {
             branch_source: None,
         });
         self.chat_view_mode = ChatViewMode::Chat;
+        self.subagent_loading = None;
+        self.subagent_error = None;
         self.load_error = None;
         self.close_composer_pickers();
         self.active_header_popover = ActiveHeaderPopover::None;
@@ -1852,6 +2094,8 @@ impl WorkspaceState {
             }),
         });
         self.chat_view_mode = ChatViewMode::Chat;
+        self.subagent_loading = None;
+        self.subagent_error = None;
         self.load_error = None;
         self.close_composer_pickers();
         self.active_header_popover = ActiveHeaderPopover::None;
@@ -1913,7 +2157,8 @@ impl WorkspaceState {
         }
     }
 
-    /// Returns pending permission requests for the active session, sorted by `created_at_ms` ASC then `id` ASC.
+    /// Returns pending permission requests for the active session (or active subagent when in
+    /// `ChatViewMode::Subagent`), sorted by `created_at_ms` ASC then `id` ASC.
     pub fn pending_permissions_for_active(&self) -> Vec<&PendingPermissionInfo> {
         if self.new_session_draft.is_some() {
             return Vec::new();
@@ -1921,11 +2166,18 @@ impl WorkspaceState {
         let Some(session_id) = self.selected_session_id.as_deref() else {
             return Vec::new();
         };
-        let mut perms: Vec<&PendingPermissionInfo> = self
-            .pending_permissions
-            .values()
-            .filter(|perm| perm.session_id == session_id)
-            .collect();
+        let mut perms: Vec<&PendingPermissionInfo> = match &self.chat_view_mode {
+            ChatViewMode::Subagent { subagent_id, .. } => self
+                .pending_permissions
+                .values()
+                .filter(|perm| perm.session_id == *subagent_id)
+                .collect(),
+            ChatViewMode::Chat | ChatViewMode::Diff => self
+                .pending_permissions
+                .values()
+                .filter(|perm| perm.belongs_to_session(session_id))
+                .collect(),
+        };
         perms.sort_by(|a, b| {
             a.created_at_ms
                 .cmp(&b.created_at_ms)
@@ -2029,16 +2281,19 @@ impl WorkspaceState {
         (answers, summary)
     }
 
-    /// Inserts a hook permission request and returns `true` iff `info.session_id` is not yet in
-    /// `snapshot.sessions` or `synthetic_sessions`.
+    /// Inserts a hook permission request and returns `true` iff `info.effective_session_id()`
+    /// is not yet in `snapshot.sessions` or `synthetic_sessions`.
     pub fn apply_hook_permission_requested(&mut self, info: PendingPermissionInfo) -> bool {
+        let target_id = info.effective_session_id().to_string();
         let session_known = self
             .snapshot
             .sessions
             .iter()
-            .any(|sess| sess.id == info.session_id)
-            || self.synthetic_sessions.contains_key(&info.session_id);
+            .any(|sess| sess.id == target_id)
+            || self.synthetic_sessions.contains_key(&target_id);
+        self.snapshot_pre_perm_subagent(&info);
         self.pending_permissions.insert(info.id.clone(), info);
+        self.apply_subagent_overlays_to_snapshot(self.last_overlay_now_ms);
         !session_known
     }
 
@@ -2046,6 +2301,8 @@ impl WorkspaceState {
     pub fn apply_hook_permission_resolved(&mut self, perm_id: &str) {
         self.pending_permissions.remove(perm_id);
         self.question_drafts.remove(perm_id);
+        self.restore_resolved_subagent_baselines();
+        self.apply_subagent_overlays_to_snapshot(self.last_overlay_now_ms);
     }
 
     /// Returns the most specific active Auto-Approve scope (`Session` > `Project` > `Global`) for a session.
@@ -2189,12 +2446,14 @@ impl WorkspaceState {
                 if was_draft {
                     self.load_error = None;
                     self.close_composer_pickers();
+                    self.close_subagent();
                     self.selected_session_id = Some(session_id);
                     self.visible_message_limit = DEFAULT_VISIBLE_MESSAGES;
                     effect.chat_reset = true;
                 } else if self.is_active_chat_session(&session_id) {
                     effect.chat_reset = true;
                 }
+                self.apply_subagent_overlays_to_snapshot(now_ms);
                 effect.inbox_changed = true;
             }
             AcpEvent::SessionCreateFailed {
@@ -2221,6 +2480,7 @@ impl WorkspaceState {
                         started_at_ms: now_ms,
                     },
                 );
+                self.apply_subagent_overlays_to_snapshot(now_ms);
                 effect.inbox_changed = true;
                 if self.is_active_chat_session(&session_id) {
                     effect.chat_reset = true;
@@ -2248,7 +2508,9 @@ impl WorkspaceState {
                 }
             }
             AcpEvent::PermissionRequested(info) => {
+                self.snapshot_pre_perm_subagent(&info);
                 self.pending_permissions.insert(info.id.clone(), info);
+                self.apply_subagent_overlays_to_snapshot(now_ms);
                 effect.inbox_changed = true;
             }
             AcpEvent::PermissionResolved {
@@ -2257,6 +2519,8 @@ impl WorkspaceState {
             } => {
                 self.pending_permissions.remove(&perm_id);
                 self.question_drafts.remove(&perm_id);
+                self.restore_resolved_subagent_baselines();
+                self.apply_subagent_overlays_to_snapshot(now_ms);
                 effect.inbox_changed = true;
             }
             AcpEvent::TurnCompleted {
@@ -2266,7 +2530,7 @@ impl WorkspaceState {
             } => {
                 self.streaming_turns.remove(&session_id);
                 self.pending_permissions.retain(|id, perm| {
-                    id.starts_with(HOOK_PERM_ID_PREFIX) || perm.session_id != session_id
+                    id.starts_with(HOOK_PERM_ID_PREFIX) || !perm.belongs_to_session(&session_id)
                 });
                 self.question_drafts
                     .retain(|id, _| self.pending_permissions.contains_key(id));
@@ -2283,6 +2547,9 @@ impl WorkspaceState {
                 if let Some(err) = error {
                     self.session_errors.insert(session_id.clone(), err);
                 }
+
+                self.restore_resolved_subagent_baselines();
+                self.apply_subagent_overlays_to_snapshot(now_ms);
 
                 if !cancelled
                     && !has_error
@@ -2343,6 +2610,8 @@ impl WorkspaceState {
                         .retain(|id, _| id.starts_with(HOOK_PERM_ID_PREFIX));
                     self.question_drafts
                         .retain(|id, _| self.pending_permissions.contains_key(id));
+                    self.restore_resolved_subagent_baselines();
+                    self.apply_subagent_overlays_to_snapshot(now_ms);
                     effect.inbox_changed = true;
                     effect.chat_reset = true;
                     effect.reload_workspace = true;
@@ -2354,7 +2623,118 @@ impl WorkspaceState {
     }
 
     fn is_active_chat_session(&self, session_id: &str) -> bool {
-        self.new_session_draft.is_none() && self.selected_session_id.as_deref() == Some(session_id)
+        !matches!(self.chat_view_mode, ChatViewMode::Subagent { .. })
+            && self.new_session_draft.is_none()
+            && self.selected_session_id.as_deref() == Some(session_id)
+    }
+
+    fn snapshot_pre_perm_subagent(&mut self, info: &PendingPermissionInfo) {
+        let Some(parent_id) = info
+            .parent_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        let parent_id_str = parent_id.to_string();
+        let Some(parent_sess) = self
+            .snapshot
+            .sessions
+            .iter()
+            .find(|sess| sess.id == parent_id_str)
+        else {
+            return;
+        };
+        self.pre_perm_parent_summaries
+            .entry(parent_id_str.clone())
+            .or_insert_with(|| parent_sess.summary.clone());
+        let key = (parent_id_str, info.session_id.clone());
+        self.pre_perm_subagents.entry(key).or_insert_with(|| {
+            parent_sess
+                .subagents
+                .iter()
+                .find(|sub| sub.id == info.session_id)
+                .cloned()
+        });
+    }
+
+    fn refresh_pre_perm_baselines_from_snapshot(&mut self) {
+        self.pre_perm_subagents.clear();
+        self.pre_perm_parent_summaries.clear();
+        let perms: Vec<PendingPermissionInfo> =
+            self.pending_permissions.values().cloned().collect();
+        for perm in &perms {
+            self.snapshot_pre_perm_subagent(perm);
+        }
+    }
+
+    fn restore_resolved_subagent_baselines(&mut self) {
+        let resolved_keys: Vec<(String, String)> = self
+            .pre_perm_subagents
+            .keys()
+            .filter(|(parent_id, sub_id)| {
+                !self.pending_permissions.values().any(|perm| {
+                    perm.parent_session_id.as_deref().map(str::trim) == Some(parent_id.as_str())
+                        && perm.session_id == *sub_id
+                })
+            })
+            .cloned()
+            .collect();
+
+        for key in resolved_keys {
+            let Some(baseline) = self.pre_perm_subagents.remove(&key) else {
+                continue;
+            };
+            let (parent_id, sub_id) = key;
+            if let Some(parent_sess) = self
+                .snapshot
+                .sessions
+                .iter_mut()
+                .find(|sess| sess.id == parent_id)
+            {
+                match baseline {
+                    Some(orig_sub) => {
+                        if let Some(slot) = parent_sess
+                            .subagents
+                            .iter_mut()
+                            .find(|sub| sub.id == sub_id)
+                        {
+                            *slot = orig_sub;
+                        } else {
+                            parent_sess.subagents.push(orig_sub);
+                        }
+                    }
+                    None => {
+                        parent_sess.subagents.retain(|sub| sub.id != sub_id);
+                    }
+                }
+            }
+        }
+
+        let resolved_parents: Vec<String> = self
+            .pre_perm_parent_summaries
+            .keys()
+            .filter(|parent_id| {
+                !self.pending_permissions.values().any(|perm| {
+                    perm.parent_session_id.as_deref().map(str::trim) == Some(parent_id.as_str())
+                })
+            })
+            .cloned()
+            .collect();
+        for parent_id in resolved_parents {
+            if let Some(orig_summary) = self.pre_perm_parent_summaries.remove(&parent_id)
+                && let Some(parent_sess) = self
+                    .snapshot
+                    .sessions
+                    .iter_mut()
+                    .find(|sess| sess.id == parent_id)
+                && orig_summary.trim().is_empty()
+                && parent_sess.summary.starts_with("Chờ duyệt")
+            {
+                parent_sess.summary = orig_summary;
+            }
+        }
     }
 
     fn update_synthetic_session_status(
@@ -2450,9 +2830,13 @@ impl WorkspaceState {
 }
 
 impl WorkspaceState {
-    /// Switches Column 3 between Chat stream and Git diff viewer modes.
+    /// Switches Column 3 between Chat stream, Git diff viewer, and read-only subagent viewer modes.
     pub fn set_chat_view_mode(&mut self, mode: ChatViewMode) {
         self.chat_view_mode = mode;
+        if !matches!(self.chat_view_mode, ChatViewMode::Subagent { .. }) {
+            self.subagent_loading = None;
+            self.subagent_error = None;
+        }
         self.close_composer_pickers();
     }
 
@@ -3076,6 +3460,24 @@ impl WorkspaceState {
             return;
         }
 
+        let deleted_sub_ids: Vec<String> = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|session| session.id == sid)
+            .flat_map(|session| session.subagents.iter().map(|sub| sub.id.clone()))
+            .collect();
+        for sub_id in &deleted_sub_ids {
+            self.subagent_messages.remove(sub_id);
+            self.subagent_stopping_ids.remove(sub_id);
+            self.stopped_subagents.remove(sub_id);
+        }
+        self.base_session_statuses.remove(sid);
+        self.waiting_subagents_hints.remove(sid);
+        self.pre_perm_subagents
+            .retain(|(parent_id, _), _| parent_id != sid);
+        self.pre_perm_parent_summaries.remove(sid);
+
         self.snapshot.sessions.retain(|session| session.id != sid);
         for session in &mut self.snapshot.sessions {
             if session.parent_session_id.trim() == sid {
@@ -3116,7 +3518,7 @@ impl WorkspaceState {
         let perm_ids: Vec<String> = self
             .pending_permissions
             .iter()
-            .filter(|(_, perm)| perm.session_id == sid)
+            .filter(|(_, perm)| perm.belongs_to_session(sid))
             .map(|(perm_id, _)| perm_id.clone())
             .collect();
         for perm_id in perm_ids {
@@ -3140,6 +3542,15 @@ impl WorkspaceState {
                 if modal_sid == sid
         ) {
             self.close_modal();
+        }
+        if matches!(
+            &self.chat_view_mode,
+            ChatViewMode::Subagent {
+                parent_session_id,
+                ..
+            } if parent_session_id == sid
+        ) {
+            self.close_subagent();
         }
         if self.selected_session_id.as_deref() == Some(sid) {
             self.selected_session_id = None;
@@ -9566,5 +9977,468 @@ mod tests {
             &item.kind,
             SpotlightItemKind::Session { session_id, .. } if session_id == "root-billing"
         )));
+    }
+
+    #[test]
+    fn subagent_rollup_demotes_parent_on_stop_guard_and_preserves_raw_running() {
+        use agent_desk_core::models::SubagentInfo;
+        use agent_desk_core::workspace::{SUBAGENT_STOP_GUARD_MS, WorkspaceSnapshotWithMeta};
+
+        let make_running_parent = |id: &str, sub_id: &str, updated_at: i64| {
+            let mut s = make_session(id);
+            s.status = SessionStatus::Running;
+            s.waiting_subagents = true;
+            s.updated_at_ms = updated_at;
+            s.subagents = vec![SubagentInfo {
+                id: sub_id.into(),
+                parent_id: id.into(),
+                name: format!("Worker {sub_id}"),
+                role: "research".into(),
+                status: SessionStatus::Running,
+                activity: "Đang chạy: cargo test".into(),
+                nesting_depth: 1,
+                updated_at_ms: updated_at,
+                ..SubagentInfo::default()
+            }];
+            s
+        };
+
+        let p_hint = make_running_parent("p-hint", "sub-hint", 2_000);
+        let p_raw = make_running_parent("p-raw", "sub-raw", 1_900);
+        let mut p_idle = make_session("p-idle");
+        p_idle.status = SessionStatus::Idle;
+        p_idle.updated_at_ms = 1_800;
+
+        let build_meta = || WorkspaceSnapshotWithMeta {
+            snapshot: WorkspaceSnapshot {
+                sessions: vec![p_hint.clone(), p_raw.clone(), p_idle.clone()],
+                ..WorkspaceSnapshot::default()
+            },
+            base_statuses: HashMap::from([
+                ("p-hint".to_string(), SessionStatus::Idle),
+                ("p-raw".to_string(), SessionStatus::Running),
+                ("p-idle".to_string(), SessionStatus::Idle),
+            ]),
+            waiting_subagents_hints: HashSet::from(["p-hint".to_string()]),
+        };
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.replace_snapshot_with_meta(build_meta(), None, 10_000);
+
+        let hint_before = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "p-hint")
+            .expect("p-hint exists");
+        let raw_before = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "p-raw")
+            .expect("p-raw exists");
+        assert_eq!(
+            state.effective_session_status(hint_before),
+            SessionStatus::Running
+        );
+        assert!(state.effective_waiting_subagents(hint_before));
+        assert_eq!(
+            state.effective_session_status(raw_before),
+            SessionStatus::Running
+        );
+        assert!(state.effective_waiting_subagents(raw_before));
+
+        // Stop both subagents within < 8_000 ms guard window.
+        state.stopped_subagents.insert("sub-hint".into(), 11_000);
+        state.stopped_subagents.insert("sub-raw".into(), 11_000);
+        state.replace_snapshot_with_meta(build_meta(), None, 11_000 + SUBAGENT_STOP_GUARD_MS - 1);
+
+        let hint_stopped = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "p-hint")
+            .expect("p-hint exists");
+        let raw_stopped = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "p-raw")
+            .expect("p-raw exists");
+        assert_eq!(
+            state.effective_session_status(hint_stopped),
+            SessionStatus::Idle
+        );
+        assert!(!state.effective_waiting_subagents(hint_stopped));
+        assert_eq!(hint_stopped.subagents[0].status, SessionStatus::Idle);
+        assert_eq!(hint_stopped.subagents[0].summary, "Đã dừng bởi người dùng");
+
+        assert_eq!(
+            state.effective_session_status(raw_stopped),
+            SessionStatus::Running
+        );
+        assert!(!state.effective_waiting_subagents(raw_stopped));
+        assert_eq!(raw_stopped.subagents[0].status, SessionStatus::Idle);
+
+        // Once the 8_000 ms stop guard expires, disk snapshot resumes driving state.
+        state.replace_snapshot_with_meta(build_meta(), None, 11_000 + SUBAGENT_STOP_GUARD_MS);
+        let hint_expired = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "p-hint")
+            .expect("p-hint exists");
+        assert_eq!(
+            state.effective_session_status(hint_expired),
+            SessionStatus::Running
+        );
+        assert!(state.effective_waiting_subagents(hint_expired));
+        assert!(state.stopped_subagents.is_empty());
+
+        // Hook permission for a subagent immediately marks idle parent as waiting_subagents + WaitingPermission.
+        let reload_needed = state.apply_hook_permission_requested(PendingPermissionInfo {
+            id: "hook-sub-perm-1".into(),
+            session_id: "sub-idle-perm".into(),
+            tool_name: "run_command".into(),
+            summary: "cargo check".into(),
+            args_json: "{}".into(),
+            created_at_ms: 19_500,
+            questions: Vec::new(),
+            parent_session_id: Some("p-idle".into()),
+            subagent_name: Some("Verifier".into()),
+        });
+        assert!(!reload_needed);
+        let idle_with_perm = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "p-idle")
+            .expect("p-idle exists");
+        assert!(state.effective_waiting_subagents(idle_with_perm));
+        assert_eq!(
+            state.effective_session_status(idle_with_perm),
+            SessionStatus::WaitingPermission
+        );
+
+        state.apply_hook_permission_resolved("hook-sub-perm-1");
+        let idle_resolved = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "p-idle")
+            .expect("p-idle exists");
+        assert!(!state.effective_waiting_subagents(idle_resolved));
+        assert_eq!(
+            state.effective_session_status(idle_resolved),
+            SessionStatus::Idle
+        );
+    }
+
+    #[test]
+    fn subagent_permission_routing_and_active_filter_between_chat_and_subagent_modes() {
+        use agent_desk_core::models::SubagentInfo;
+        use agent_desk_core::workspace::WorkspaceSnapshotWithMeta;
+
+        let mut p1 = make_session("p1");
+        p1.title = "Parent 1".into();
+        p1.updated_at_ms = 2_000;
+        p1.subagents = vec![
+            SubagentInfo {
+                id: "sub-1".into(),
+                parent_id: "p1".into(),
+                name: "Researcher".into(),
+                role: "research".into(),
+                status: SessionStatus::Running,
+                updated_at_ms: 2_000,
+                ..SubagentInfo::default()
+            },
+            SubagentInfo {
+                id: "sub-2".into(),
+                parent_id: "p1".into(),
+                name: "Tester".into(),
+                role: "self".into(),
+                status: SessionStatus::Running,
+                updated_at_ms: 1_900,
+                ..SubagentInfo::default()
+            },
+        ];
+        let mut p2 = make_session("p2");
+        p2.title = "Parent 2".into();
+        p2.updated_at_ms = 1_000;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.replace_snapshot_with_meta(
+            WorkspaceSnapshotWithMeta {
+                snapshot: WorkspaceSnapshot {
+                    sessions: vec![p1, p2],
+                    ..WorkspaceSnapshot::default()
+                },
+                base_statuses: HashMap::from([
+                    ("p1".to_string(), SessionStatus::Idle),
+                    ("p2".to_string(), SessionStatus::Idle),
+                ]),
+                waiting_subagents_hints: HashSet::new(),
+            },
+            None,
+            3_000,
+        );
+        state.select_session("p1".into());
+
+        // Parent permission, sub-1 permission, sub-2 permission, and unrelated p2 permission.
+        assert!(
+            !state.apply_hook_permission_requested(PendingPermissionInfo {
+                id: "hook-p1".into(),
+                session_id: "p1".into(),
+                tool_name: "run_command".into(),
+                summary: "parent cmd".into(),
+                args_json: "{}".into(),
+                created_at_ms: 100,
+                questions: Vec::new(),
+                parent_session_id: None,
+                subagent_name: None,
+            })
+        );
+        assert!(
+            !state.apply_hook_permission_requested(PendingPermissionInfo {
+                id: "hook-sub-1".into(),
+                session_id: "sub-1".into(),
+                tool_name: "run_command".into(),
+                summary: "sub-1 cmd".into(),
+                args_json: "{}".into(),
+                created_at_ms: 200,
+                questions: Vec::new(),
+                parent_session_id: Some("p1".into()),
+                subagent_name: Some("Researcher".into()),
+            })
+        );
+        assert!(
+            !state.apply_hook_permission_requested(PendingPermissionInfo {
+                id: "hook-sub-2".into(),
+                session_id: "sub-2".into(),
+                tool_name: "run_command".into(),
+                summary: "sub-2 cmd".into(),
+                args_json: "{}".into(),
+                created_at_ms: 300,
+                questions: Vec::new(),
+                parent_session_id: Some("p1".into()),
+                subagent_name: Some("Tester".into()),
+            })
+        );
+        assert!(
+            !state.apply_hook_permission_requested(PendingPermissionInfo {
+                id: "hook-p2".into(),
+                session_id: "p2".into(),
+                tool_name: "run_command".into(),
+                summary: "p2 cmd".into(),
+                args_json: "{}".into(),
+                created_at_ms: 400,
+                questions: Vec::new(),
+                parent_session_id: None,
+                subagent_name: None,
+            })
+        );
+
+        // Unknown parent triggers reload (returns true).
+        assert!(
+            state.apply_hook_permission_requested(PendingPermissionInfo {
+                id: "hook-unknown".into(),
+                session_id: "sub-unknown".into(),
+                tool_name: "run_command".into(),
+                summary: "unknown".into(),
+                args_json: "{}".into(),
+                created_at_ms: 500,
+                questions: Vec::new(),
+                parent_session_id: Some("p-missing".into()),
+                subagent_name: Some("Ghost".into()),
+            })
+        );
+
+        // Chat mode: pending_permissions_for_active returns parent + sub-1 + sub-2.
+        assert_eq!(state.chat_view_mode, ChatViewMode::Chat);
+        let chat_perm_ids: Vec<&str> = state
+            .pending_permissions_for_active()
+            .into_iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(chat_perm_ids, vec!["hook-p1", "hook-sub-1", "hook-sub-2"]);
+
+        // Parent has streaming turn + messages; sub-1 has 35 messages starting with role == "system".
+        let _ = state.apply_acp_event(
+            AcpEvent::TurnStarted {
+                session_id: "p1".into(),
+                prompt: "Run checks".into(),
+            },
+            3_100,
+        );
+        state.set_messages("p1".into(), vec![make_message("pm1", "p1", 1)]);
+        let mut sub_msgs = vec![ChatMessage {
+            id: "sub-sys-0".into(),
+            session_id: "sub-1".into(),
+            step_index: 0,
+            role: "system".into(),
+            content: "Task brief for Researcher".into(),
+            ..ChatMessage::default()
+        }];
+        for idx in 1..=34 {
+            sub_msgs.push(make_message(&format!("sub-m-{idx}"), "sub-1", idx));
+        }
+        state.subagent_loading = Some("sub-1".into());
+        state.subagent_error = Some("stale error".into());
+        state.set_subagent_messages("sub-1".into(), sub_msgs);
+
+        state.open_subagent("p1".into(), "sub-1".into());
+        assert_eq!(
+            state.chat_view_mode,
+            ChatViewMode::Subagent {
+                parent_session_id: "p1".into(),
+                subagent_id: "sub-1".into(),
+            }
+        );
+        assert_eq!(state.selected_session_id.as_deref(), Some("p1"));
+        assert_eq!(state.subagent_error, None);
+        assert_eq!(state.subagent_loading, None);
+
+        let (active_parent, active_sub) = state
+            .active_subagent_info()
+            .expect("active subagent info available");
+        assert_eq!(active_parent.id, "p1");
+        assert_eq!(active_sub.map(|s| s.id.as_str()), Some("sub-1"));
+
+        // Subagent mode: only sub-1 permissions are shown.
+        let sub_perm_ids: Vec<&str> = state
+            .pending_permissions_for_active()
+            .into_iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        assert_eq!(sub_perm_ids, vec!["hook-sub-1"]);
+
+        // Subagent mode: build_chat_rows reads subagent_messages["sub-1"] with LoadMore and NO StreamingTurn.
+        let rows = state.build_chat_rows();
+        assert!(!rows.contains(&ChatRow::StreamingTurn));
+        assert_eq!(rows.first(), Some(&ChatRow::LoadMore { hidden_older: 5 }));
+        assert_eq!(rows.len(), 1 + DEFAULT_VISIBLE_MESSAGES);
+        assert_eq!(rows.get(1), Some(&ChatRow::Message { message_index: 5 }));
+
+        state.load_more_messages();
+        let expanded_rows = state.build_chat_rows();
+        assert!(!expanded_rows.contains(&ChatRow::StreamingTurn));
+        assert_eq!(expanded_rows.len(), 35);
+        assert_eq!(
+            expanded_rows.first(),
+            Some(&ChatRow::Message { message_index: 0 })
+        );
+    }
+
+    #[test]
+    fn subagent_navigation_polling_and_mutation_guards() {
+        use agent_desk_core::models::SubagentInfo;
+        use agent_desk_core::workspace::WorkspaceSnapshotWithMeta;
+
+        let mut p1 = make_session("p1");
+        p1.title = "Parent".into();
+        p1.updated_at_ms = 2_000;
+        p1.subagents = vec![SubagentInfo {
+            id: "sub-1".into(),
+            parent_id: "p1".into(),
+            name: "Worker".into(),
+            status: SessionStatus::Idle,
+            updated_at_ms: 2_000,
+            ..SubagentInfo::default()
+        }];
+        let mut other = make_session("other");
+        other.title = "Other".into();
+        other.updated_at_ms = 1_000;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.replace_snapshot_with_meta(
+            WorkspaceSnapshotWithMeta {
+                snapshot: WorkspaceSnapshot {
+                    sessions: vec![p1.clone(), other.clone()],
+                    ..WorkspaceSnapshot::default()
+                },
+                base_statuses: HashMap::from([
+                    ("p1".to_string(), SessionStatus::Idle),
+                    ("other".to_string(), SessionStatus::Idle),
+                ]),
+                waiting_subagents_hints: HashSet::new(),
+            },
+            None,
+            5_000,
+        );
+
+        // Idle subagents in Chat or Diff mode do not trigger polling and do not block mutation.
+        assert!(!state.has_any_active_subagent_for_poll());
+        assert!(!state.is_session_active_for_mutation("p1"));
+        state.set_chat_view_mode(ChatViewMode::Diff);
+        assert!(!state.has_any_active_subagent_for_poll());
+
+        // Opening subagent viewer enables polling even when subagent is idle.
+        state.open_subagent("p1".into(), "sub-1".into());
+        state.subagent_loading = Some("sub-1".into());
+        state.subagent_error = Some("warn".into());
+        assert!(state.has_any_active_subagent_for_poll());
+
+        // close_subagent exits Subagent mode cleanly back to Chat.
+        state.close_subagent();
+        assert_eq!(state.chat_view_mode, ChatViewMode::Chat);
+        assert_eq!(state.subagent_loading, None);
+        assert_eq!(state.subagent_error, None);
+        assert!(!state.has_any_active_subagent_for_poll());
+
+        // select_session("other") also exits Subagent mode back to Chat.
+        state.open_subagent("p1".into(), "sub-1".into());
+        assert!(matches!(
+            state.chat_view_mode,
+            ChatViewMode::Subagent { .. }
+        ));
+        state.select_session("other".into());
+        assert_eq!(state.selected_session_id.as_deref(), Some("other"));
+        assert_eq!(state.chat_view_mode, ChatViewMode::Chat);
+        assert!(state.active_subagent_info().is_none());
+
+        // Running subagent makes both polling predicate and mutation guard return true.
+        let mut p1_running = p1.clone();
+        p1_running.status = SessionStatus::Running;
+        p1_running.waiting_subagents = true;
+        p1_running.subagents[0].status = SessionStatus::Running;
+        state.replace_snapshot_with_meta(
+            WorkspaceSnapshotWithMeta {
+                snapshot: WorkspaceSnapshot {
+                    sessions: vec![p1_running.clone(), other.clone()],
+                    ..WorkspaceSnapshot::default()
+                },
+                base_statuses: HashMap::from([
+                    ("p1".to_string(), SessionStatus::Idle),
+                    ("other".to_string(), SessionStatus::Idle),
+                ]),
+                waiting_subagents_hints: HashSet::new(),
+            },
+            None,
+            6_000,
+        );
+        assert!(state.has_any_active_subagent_for_poll());
+        assert!(state.is_session_active_for_mutation("p1"));
+        assert!(!state.is_session_active_for_mutation("other"));
+
+        // Subagent with pending permission also guards parent mutation, and clears immediately when stopped.
+        state.apply_hook_permission_requested(PendingPermissionInfo {
+            id: "hook-sub-block".into(),
+            session_id: "sub-1".into(),
+            tool_name: "run_command".into(),
+            summary: "echo hi".into(),
+            args_json: "{}".into(),
+            created_at_ms: 6_100,
+            questions: Vec::new(),
+            parent_session_id: Some("p1".into()),
+            subagent_name: Some("Worker".into()),
+        });
+        assert!(state.is_session_active_for_mutation("p1"));
+        assert!(state.has_any_active_subagent_for_poll());
+
+        state.stopped_subagents.insert("sub-1".into(), 6_200);
+        state.apply_hook_permission_resolved("hook-sub-block");
+        state.apply_subagent_overlays_to_snapshot(6_200);
+        assert!(!state.is_session_active_for_mutation("p1"));
+        assert!(!state.has_any_active_subagent_for_poll());
     }
 }

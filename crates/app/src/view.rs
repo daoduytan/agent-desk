@@ -479,12 +479,12 @@ fn should_reset_chat_after_reload(
 }
 
 fn should_refresh_diff_after_acp_event(
-    chat_view_mode: ChatViewMode,
+    chat_view_mode: &ChatViewMode,
     prev_selected_id: Option<&str>,
     current_selected_id: Option<&str>,
     completed_session_id: Option<&str>,
 ) -> bool {
-    if chat_view_mode != ChatViewMode::Diff {
+    if *chat_view_mode != ChatViewMode::Diff {
         return false;
     }
     let active_turn_completed =
@@ -497,13 +497,13 @@ fn should_handle_root_escape(focused_composing: bool) -> bool {
 }
 
 fn should_refresh_diff_after_metadata_mutation(
-    chat_view_mode: ChatViewMode,
+    chat_view_mode: &ChatViewMode,
     is_draft: bool,
     prev_selected_id: Option<&str>,
     current_selected_id: Option<&str>,
     invalidated_session_id: Option<&str>,
 ) -> bool {
-    if chat_view_mode != ChatViewMode::Diff || is_draft {
+    if *chat_view_mode != ChatViewMode::Diff || is_draft {
         return false;
     }
     let selection_changed = prev_selected_id != current_selected_id;
@@ -1823,7 +1823,7 @@ impl AgentDeskView {
     ) {
         let current_id = self.state.selected_session_id.clone();
         if should_refresh_diff_after_metadata_mutation(
-            self.state.chat_view_mode,
+            &self.state.chat_view_mode,
             self.state.new_session_draft.is_some(),
             prev_selected_id,
             current_id.as_deref(),
@@ -3045,8 +3045,8 @@ impl AgentDeskView {
             return;
         }
         self.state.set_chat_view_mode(mode);
-        match mode {
-            ChatViewMode::Chat => {
+        match &self.state.chat_view_mode {
+            ChatViewMode::Chat | ChatViewMode::Subagent { .. } => {
                 self.sync_chat_list_reset();
                 cx.notify();
             }
@@ -3343,7 +3343,7 @@ impl AgentDeskView {
         }
 
         if should_refresh_diff_after_acp_event(
-            self.state.chat_view_mode,
+            &self.state.chat_view_mode,
             prev_selected_id_before_event.as_deref(),
             self.state.selected_session_id.as_deref(),
             completed_session_id.as_deref(),
@@ -12651,13 +12651,13 @@ mod tests {
     fn should_refresh_diff_after_acp_event_ignores_inactive_sessions_and_chat_mode() {
         // Never refresh when in Chat mode.
         assert!(!should_refresh_diff_after_acp_event(
-            ChatViewMode::Chat,
+            &ChatViewMode::Chat,
             Some("s1"),
             Some("s1"),
             Some("s1"),
         ));
         assert!(!should_refresh_diff_after_acp_event(
-            ChatViewMode::Chat,
+            &ChatViewMode::Chat,
             Some("s1"),
             Some("s2"),
             None,
@@ -12665,7 +12665,7 @@ mod tests {
 
         // Inactive session TurnCompleted while viewing s1 -> false (preserves scroll).
         assert!(!should_refresh_diff_after_acp_event(
-            ChatViewMode::Diff,
+            &ChatViewMode::Diff,
             Some("s1"),
             Some("s1"),
             Some("s2"),
@@ -12673,7 +12673,7 @@ mod tests {
 
         // ProcessExited / background reload without selection change -> false (preserves scroll).
         assert!(!should_refresh_diff_after_acp_event(
-            ChatViewMode::Diff,
+            &ChatViewMode::Diff,
             Some("s1"),
             Some("s1"),
             None,
@@ -12681,7 +12681,7 @@ mod tests {
 
         // Neither selected nor changed -> false.
         assert!(!should_refresh_diff_after_acp_event(
-            ChatViewMode::Diff,
+            &ChatViewMode::Diff,
             None,
             None,
             None,
@@ -12689,7 +12689,7 @@ mod tests {
 
         // Active session TurnCompleted -> true.
         assert!(should_refresh_diff_after_acp_event(
-            ChatViewMode::Diff,
+            &ChatViewMode::Diff,
             Some("s1"),
             Some("s1"),
             Some("s1"),
@@ -12697,13 +12697,13 @@ mod tests {
 
         // Active selection changed (e.g. SessionCreated or snapshot reconciliation) -> true.
         assert!(should_refresh_diff_after_acp_event(
-            ChatViewMode::Diff,
+            &ChatViewMode::Diff,
             Some("s1"),
             Some("s2"),
             None,
         ));
         assert!(should_refresh_diff_after_acp_event(
-            ChatViewMode::Diff,
+            &ChatViewMode::Diff,
             Some("s1"),
             None,
             None,
@@ -13154,21 +13154,21 @@ mod tests {
     #[test]
     fn metadata_diff_refresh_covers_active_move_invalidation_and_delete_selection_switch() {
         assert!(!should_refresh_diff_after_metadata_mutation(
-            ChatViewMode::Chat,
+            &ChatViewMode::Chat,
             false,
             Some("s1"),
             Some("s2"),
             Some("s1"),
         ));
         assert!(!should_refresh_diff_after_metadata_mutation(
-            ChatViewMode::Diff,
+            &ChatViewMode::Diff,
             true,
             Some("s1"),
             Some("s2"),
             Some("s1"),
         ));
         assert!(!should_refresh_diff_after_metadata_mutation(
-            ChatViewMode::Diff,
+            &ChatViewMode::Diff,
             false,
             Some("s1"),
             Some("s1"),
@@ -13177,7 +13177,7 @@ mod tests {
 
         // Active move invalidation: selection stays on s1, invalidated_session_id == Some("s1").
         assert!(should_refresh_diff_after_metadata_mutation(
-            ChatViewMode::Diff,
+            &ChatViewMode::Diff,
             false,
             Some("s1"),
             Some("s1"),
@@ -13186,14 +13186,14 @@ mod tests {
 
         // Active delete: prev_selected_id was s1 before prune_deleted_session switched to s2.
         assert!(should_refresh_diff_after_metadata_mutation(
-            ChatViewMode::Diff,
+            &ChatViewMode::Diff,
             false,
             Some("s1"),
             Some("s2"),
             Some("s1"),
         ));
         assert!(should_refresh_diff_after_metadata_mutation(
-            ChatViewMode::Diff,
+            &ChatViewMode::Diff,
             false,
             Some("s1"),
             None,
@@ -13257,7 +13257,7 @@ mod tests {
                 .is_some_and(|d| d.summary.is_none())
         );
         assert!(should_refresh_diff_after_metadata_mutation(
-            state.chat_view_mode,
+            &state.chat_view_mode,
             state.new_session_draft.is_some(),
             state.selected_session_id.as_deref(),
             state.selected_session_id.as_deref(),
@@ -13269,7 +13269,7 @@ mod tests {
         state.prune_deleted_session("s1");
         assert_eq!(state.selected_session_id.as_deref(), Some("s2"));
         assert!(should_refresh_diff_after_metadata_mutation(
-            state.chat_view_mode,
+            &state.chat_view_mode,
             state.new_session_draft.is_some(),
             prev_selected_id.as_deref(),
             state.selected_session_id.as_deref(),
