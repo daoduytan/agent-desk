@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::acp::client::{
     AcpProcess, AcpStarter, AcpTransport, DefaultAcpStarter, build_acp_args, resolve_agy_binary,
@@ -28,6 +28,7 @@ use crate::questions::AskQuestionItem;
 const DEFAULT_APP_DATA_DIR: &str = "antigravity";
 const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_PROMPT_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+const ACP_SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const RPC_ERR_METHOD_NOT_FOUND: i64 = -32601;
 const RPC_ERR_INVALID_PARAMS: i64 = -32602;
 
@@ -402,6 +403,62 @@ impl AcpManager {
         {
             let _ = proc.notify("session/cancel", build_session_cancel_params(sid));
         }
+        Ok(())
+    }
+
+    /// Evicts cached process state for an idle session so its next turn reloads with
+    /// up-to-date workspace metadata, and sends a best-effort `session/close` RPC.
+    pub fn invalidate_idle_session(&self, session_id: &str) -> Result<(), CoreError> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Err(CoreError::Acp("session_id must not be empty".to_string()));
+        }
+
+        let proc_to_close = {
+            let mut state = lock_unpoisoned(&self.inner.state);
+            if state.closed || self.inner.shutting_down.load(Ordering::Acquire) {
+                return Err(CoreError::Acp("acp manager closed".to_string()));
+            }
+            if state.active_turns.contains_key(sid) {
+                return Err(CoreError::Acp(format!(
+                    "session `{sid}` already has an active turn"
+                )));
+            }
+            if state
+                .pending_permissions
+                .values()
+                .any(|perm| perm.session_id == sid)
+            {
+                return Err(CoreError::Acp(format!(
+                    "session `{sid}` has pending permissions"
+                )));
+            }
+
+            let was_loaded = state.loaded_sessions.remove(sid);
+            state.session_models.remove(sid);
+            state.session_projects.remove(sid);
+
+            if was_loaded {
+                state
+                    .proc
+                    .as_ref()
+                    .map(|mp| Arc::clone(&mp.proc))
+                    .filter(|proc| !proc.is_closed())
+            } else {
+                None
+            }
+        };
+
+        if let Some(proc) = proc_to_close {
+            let cancel_flag = AtomicBool::new(false);
+            let _ = proc.call_with_cancel(
+                "session/close",
+                json!({ "sessionId": sid }),
+                &cancel_flag,
+                ACP_SESSION_CLOSE_TIMEOUT,
+            );
+        }
+
         Ok(())
     }
 
@@ -4397,6 +4454,454 @@ mod tests {
             manager.sweep_auto_approve_pending(&next_cfg, &HashMap::new()),
             0
         );
+        starter.join_servers();
+    }
+
+    #[test]
+    fn invalidate_idle_session_rejects_busy_or_pending_permission_without_evicting() {
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let load_calls_srv = Arc::clone(&load_calls);
+        let (turn2_in_flight_tx, turn2_in_flight_rx) = mpsc::channel();
+        let (allow_perm_tx, allow_perm_rx) = mpsc::channel::<()>();
+        let allow_perm_rx = Arc::new(Mutex::new(allow_perm_rx));
+
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let load_calls_srv = Arc::clone(&load_calls_srv);
+            let turn2_in_flight_tx = turn2_in_flight_tx.clone();
+            let allow_perm_rx = Arc::clone(&allow_perm_rx);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+
+                // Turn 1: session/load + session/prompt
+                let load_req = read_json_line(&mut reader).expect("turn 1 session/load");
+                assert_eq!(load_req["method"], "session/load");
+                load_calls_srv.fetch_add(1, Ordering::AcqRel);
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": load_req["id"],
+                        "result": {}
+                    }),
+                );
+                let prompt1 = read_json_line(&mut reader).expect("turn 1 session/prompt");
+                assert_eq!(prompt1["method"], "session/prompt");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt1["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+
+                // Turn 2: session/prompt only (session already loaded), blocks then asks permission
+                let prompt2 = read_json_line(&mut reader).expect("turn 2 session/prompt");
+                assert_eq!(prompt2["method"], "session/prompt");
+                let _ = turn2_in_flight_tx.send(());
+                let _ = allow_perm_rx
+                    .lock()
+                    .expect("allow_perm_rx lock")
+                    .recv_timeout(Duration::from_secs(3));
+
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 901,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sess-busy",
+                            "toolCall": {
+                                "toolCallId": "tc-busy-1",
+                                "kind": "run_command",
+                                "title": "echo busy"
+                            },
+                            "options": [
+                                { "optionId": "allow-1", "name": "Allow once", "kind": "allow_once" }
+                            ]
+                        }
+                    }),
+                );
+                let perm_resp = read_json_line(&mut reader).expect("perm resp 901");
+                assert_eq!(perm_resp["id"], 901);
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt2["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+
+                // Turn 3: must still go straight to session/prompt (not evicted)
+                let prompt3 = read_json_line(&mut reader).expect("turn 3 session/prompt");
+                assert_eq!(prompt3["method"], "session/prompt");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt3["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        // Turn 1 loads session once.
+        manager
+            .send_prompt(
+                "sess-busy".to_string(),
+                "/ws/proj-a".to_string(),
+                "turn 1".to_string(),
+            )
+            .expect("turn 1 send_prompt");
+        recv_until(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, AcpEvent::TurnCompleted { session_id, .. } if session_id == "sess-busy"),
+        );
+        assert_eq!(load_calls.load(Ordering::Acquire), 1);
+
+        // Turn 2 is active in flight (before permission arrives).
+        manager
+            .send_prompt(
+                "sess-busy".to_string(),
+                "/ws/proj-a".to_string(),
+                "turn 2".to_string(),
+            )
+            .expect("turn 2 send_prompt");
+        turn2_in_flight_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("turn 2 reached prompt");
+
+        assert!(matches!(
+            manager.invalidate_idle_session("sess-busy"),
+            Err(CoreError::Acp(_))
+        ));
+        {
+            let state = lock_unpoisoned(&manager.inner.state);
+            assert!(state.loaded_sessions.contains("sess-busy"));
+            assert!(state.session_projects.contains_key("sess-busy"));
+        }
+
+        // Now trigger pending permission on the active turn and verify rejection again.
+        allow_perm_tx.send(()).expect("allow perm");
+        let perm_events = recv_until(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, AcpEvent::PermissionRequested(info) if info.session_id == "sess-busy"),
+        );
+        let perm_id = perm_events
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::PermissionRequested(info) => Some(info.id.clone()),
+                _ => None,
+            })
+            .expect("permission id");
+
+        assert!(matches!(
+            manager.invalidate_idle_session("sess-busy"),
+            Err(CoreError::Acp(_))
+        ));
+        {
+            let state = lock_unpoisoned(&manager.inner.state);
+            assert!(state.loaded_sessions.contains("sess-busy"));
+        }
+
+        manager
+            .decide_permission(&perm_id, true)
+            .expect("approve permission");
+        recv_until(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, AcpEvent::TurnCompleted { session_id, .. } if session_id == "sess-busy"),
+        );
+
+        // Also verify pure pending_permissions guard even when active_turns has no entry.
+        {
+            let mut state = lock_unpoisoned(&manager.inner.state);
+            let proc = Arc::clone(&state.proc.as_ref().expect("live proc").proc);
+            state.pending_permissions.insert(
+                "perm-orphan".to_string(),
+                PendingPermission {
+                    proc_seq: 1,
+                    proc,
+                    req_id: json!(999),
+                    session_id: "sess-busy".to_string(),
+                    tool_name: "run_command".to_string(),
+                    questions: Vec::new(),
+                    allow_option_id: "allow".to_string(),
+                    deny_option_id: "deny".to_string(),
+                },
+            );
+        }
+        assert!(matches!(
+            manager.invalidate_idle_session("sess-busy"),
+            Err(CoreError::Acp(_))
+        ));
+        {
+            let mut state = lock_unpoisoned(&manager.inner.state);
+            assert!(state.loaded_sessions.contains("sess-busy"));
+            state.pending_permissions.remove("perm-orphan");
+        }
+
+        // Turn 3 proves loaded_sessions was never evicted.
+        manager
+            .send_prompt(
+                "sess-busy".to_string(),
+                "/ws/proj-a".to_string(),
+                "turn 3".to_string(),
+            )
+            .expect("turn 3 send_prompt");
+        recv_until(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, AcpEvent::TurnCompleted { session_id, .. } if session_id == "sess-busy"),
+        );
+        assert_eq!(load_calls.load(Ordering::Acquire), 1);
+
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn invalidate_idle_session_closes_idle_session_and_reloads_with_new_cwd() {
+        let seen_loads = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen_loads_srv = Arc::clone(&seen_loads);
+        let seen_closes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_closes_srv = Arc::clone(&seen_closes);
+        let (close_arrived_tx, close_arrived_rx) = mpsc::channel();
+        let (close_release_tx, close_release_rx) = mpsc::channel::<()>();
+        let close_release_rx = Arc::new(Mutex::new(close_release_rx));
+
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let seen_loads_srv = Arc::clone(&seen_loads_srv);
+            let seen_closes_srv = Arc::clone(&seen_closes_srv);
+            let close_arrived_tx = close_arrived_tx.clone();
+            let close_release_rx = Arc::clone(&close_release_rx);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                let mut close_count = 0usize;
+                while let Some(req) = read_json_line(&mut reader) {
+                    let method = req["method"].as_str().unwrap_or("");
+                    match method {
+                        "initialize" => {
+                            write_json_line(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req["id"],
+                                    "result": { "protocolVersion": 1 }
+                                }),
+                            );
+                        }
+                        "session/load" => {
+                            let sid = req["params"]["sessionId"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            let cwd = req["params"]["cwd"].as_str().unwrap_or("").to_string();
+                            seen_loads_srv.lock().expect("loads lock").push((sid, cwd));
+                            write_json_line(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req["id"],
+                                    "result": {
+                                        "models": {
+                                            "currentModelId": "model-a",
+                                            "availableModels": [
+                                                { "modelId": "model-a", "name": "Model A" }
+                                            ]
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                        "session/set_model" => {
+                            write_json_line(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req["id"],
+                                    "result": {}
+                                }),
+                            );
+                        }
+                        "session/prompt" => {
+                            write_json_line(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req["id"],
+                                    "result": { "stopReason": "end_turn" }
+                                }),
+                            );
+                        }
+                        "session/close" => {
+                            close_count += 1;
+                            let sid = req["params"]["sessionId"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            seen_closes_srv.lock().expect("closes lock").push(sid);
+                            if close_count == 1 {
+                                let _ = close_arrived_tx.send(());
+                                let _ = close_release_rx
+                                    .lock()
+                                    .expect("close release rx")
+                                    .recv_timeout(Duration::from_secs(3));
+                                write_json_line(
+                                    &mut writer,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "result": {}
+                                    }),
+                                );
+                            } else {
+                                write_json_line(
+                                    &mut writer,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "error": { "code": -32601, "message": "Method not found" }
+                                    }),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        // Empty session_id is rejected and no-process call returns Ok(()).
+        assert!(matches!(
+            manager.invalidate_idle_session("   "),
+            Err(CoreError::Acp(_))
+        ));
+        manager
+            .invalidate_idle_session("sess-move")
+            .expect("invalidate before process spawn succeeds");
+        assert_eq!(starter.start_count(), 0);
+
+        // Turn 1 with workspace_a
+        manager
+            .send_prompt_with_model(
+                "sess-move".to_string(),
+                "/ws/workspace_a".to_string(),
+                "turn 1".to_string(),
+                Some("model-a".to_string()),
+            )
+            .expect("turn 1 send_prompt");
+        recv_until(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, AcpEvent::TurnCompleted { session_id, .. } if session_id == "sess-move"),
+        );
+
+        // Invalidate on a thread so we can assert `state` lock is released before session/close RPC returns.
+        let mgr_ref = &manager;
+        thread::scope(|s| {
+            let handle = s.spawn(|| mgr_ref.invalidate_idle_session("sess-move"));
+            close_arrived_rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("fake server received session/close");
+
+            {
+                let state = manager
+                    .inner
+                    .state
+                    .try_lock()
+                    .expect("state lock must be released before session/close RPC");
+                assert!(!state.loaded_sessions.contains("sess-move"));
+                assert!(!state.session_models.contains_key("sess-move"));
+                assert!(!state.session_projects.contains_key("sess-move"));
+            }
+            manager
+                .cancel_session("other-session")
+                .expect("other manager calls do not block on state during session/close");
+
+            close_release_tx.send(()).expect("release session/close");
+            handle
+                .join()
+                .expect("join invalidate thread")
+                .expect("invalidate_idle_session succeeds");
+        });
+
+        // Turn 2 with workspace_b must trigger a fresh session/load with workspace_b.
+        manager
+            .send_prompt(
+                "sess-move".to_string(),
+                "/ws/workspace_b".to_string(),
+                "turn 2".to_string(),
+            )
+            .expect("turn 2 send_prompt");
+        recv_until(
+            &rx,
+            Duration::from_secs(3),
+            |ev| matches!(ev, AcpEvent::TurnCompleted { session_id, .. } if session_id == "sess-move"),
+        );
+
+        // Second invalidate where fake subprocess returns RPC -32601 error still succeeds & evicts cache.
+        manager
+            .invalidate_idle_session("sess-move")
+            .expect("RPC error on session/close is ignored after cache eviction");
+        {
+            let state = lock_unpoisoned(&manager.inner.state);
+            assert!(!state.loaded_sessions.contains("sess-move"));
+            assert!(!state.session_models.contains_key("sess-move"));
+            assert!(!state.session_projects.contains_key("sess-move"));
+        }
+        // Already evicted -> does not send another session/close.
+        manager
+            .invalidate_idle_session("sess-move")
+            .expect("second invalidate is a clean no-op");
+
+        let loads = seen_loads.lock().expect("loads lock").clone();
+        assert_eq!(
+            loads,
+            vec![
+                ("sess-move".to_string(), "/ws/workspace_a".to_string()),
+                ("sess-move".to_string(), "/ws/workspace_b".to_string()),
+            ]
+        );
+        let closes = seen_closes.lock().expect("closes lock").clone();
+        assert_eq!(
+            closes,
+            vec!["sess-move".to_string(), "sess-move".to_string()]
+        );
+
+        manager.shutdown();
+        assert!(matches!(
+            manager.invalidate_idle_session("sess-move"),
+            Err(CoreError::Acp(_))
+        ));
         starter.join_servers();
     }
 }
