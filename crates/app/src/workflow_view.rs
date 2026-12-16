@@ -20,7 +20,7 @@ use crate::view::{
     normalize_project_path_for_compare, now_epoch_ms, rgb_alpha, truncate_chars,
 };
 use crate::workflow_state::{
-    WORKFLOW_TEMPLATE_VARIABLES, WorkflowAttachCombineMode, WorkflowRunFilter,
+    WORKFLOW_TEMPLATE_VARIABLES, WorkflowAttachCombineMode, WorkflowAttachDraft, WorkflowRunFilter,
     WorkflowRunLauncherDraft, WorkflowRunLauncherMode, WorkflowStepDraft, WorkflowTab,
     WorkflowTemplateEditorDraft, WorkflowUiState, step_display_title, workflow_run_status_label,
     workflow_session_mode_label, workflow_step_status_label,
@@ -1067,12 +1067,24 @@ impl AgentDeskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(attach) = self.state.workflows.attach.as_ref() else {
+        self.open_workflow_attach_modal_with_draft(None, window, cx);
+    }
+
+    pub(crate) fn open_workflow_attach_modal_with_draft(
+        &mut self,
+        replacement: Option<WorkflowAttachDraft>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.workflows.begin_attach_editor(replacement) {
             return;
-        };
-        let is_agent = attach
-            .steps
-            .get(attach.active_step_index)
+        }
+        let is_agent = self
+            .state
+            .workflows
+            .attach
+            .as_ref()
+            .and_then(|attach| attach.steps.get(attach.active_step_index))
             .is_some_and(|step| step.kind == WorkflowStepKind::AgentPrompt);
         self.capture_previous_focus(window, cx);
         self.state.open_modal(ActiveModal::WorkflowAttachEditor);
@@ -1090,16 +1102,10 @@ impl AgentDeskView {
 
     fn save_workflow_attach_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_workflow_modal_inputs_to_draft(cx);
-        let Some(attach) = self.state.workflows.attach.as_mut() else {
-            self.close_active_modal(window, cx);
-            return;
-        };
-        if let Err(err_msg) = attach.validate() {
-            attach.error = Some(err_msg);
+        if self.state.workflows.commit_attach_editor().is_err() {
             cx.notify();
             return;
         }
-        attach.error = None;
         self.close_active_modal(window, cx);
     }
 

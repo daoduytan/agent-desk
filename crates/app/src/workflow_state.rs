@@ -1213,6 +1213,7 @@ pub struct WorkflowUiState {
     pub template_editor: WorkflowTemplateEditorDraft,
     pub run_launcher: WorkflowRunLauncherDraft,
     pub attach: Option<WorkflowAttachDraft>,
+    pub attach_editor_backup: Option<Option<WorkflowAttachDraft>>,
     pub attach_popover_open: bool,
     pub run_editor: Option<WorkflowRunStepsEditorDraft>,
     pub pending_delete_template_id: Option<String>,
@@ -1265,7 +1266,47 @@ impl WorkflowUiState {
     /// Sets or clears the Composer workflow attach draft and closes the attach popover.
     pub fn set_attach(&mut self, draft: Option<WorkflowAttachDraft>) {
         self.attach = draft;
+        self.attach_editor_backup = None;
         self.attach_popover_open = false;
+    }
+
+    /// Snapshots the prior `attach` draft before opening `WorkflowAttachEditor`, optionally
+    /// installing `replacement` (`Custom follow-up steps` / `Hand off`) as the editable draft.
+    pub fn begin_attach_editor(&mut self, replacement: Option<WorkflowAttachDraft>) -> bool {
+        if let Some(next_draft) = replacement {
+            let prev = self.attach.clone();
+            self.set_attach(Some(next_draft));
+            self.attach_editor_backup = Some(prev);
+            true
+        } else if self.attach.is_some() {
+            self.attach_editor_backup = Some(self.attach.clone());
+            self.attach_popover_open = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Validates the active attach draft and clears the cancel backup so edits persist.
+    pub fn commit_attach_editor(&mut self) -> Result<(), String> {
+        let Some(attach) = self.attach.as_mut() else {
+            self.attach_editor_backup = None;
+            return Ok(());
+        };
+        if let Err(err_msg) = attach.validate() {
+            attach.error = Some(err_msg.clone());
+            return Err(err_msg);
+        }
+        attach.error = None;
+        self.attach_editor_backup = None;
+        Ok(())
+    }
+
+    /// Restores the pre-edit attach snapshot when `WorkflowAttachEditor` is cancelled/dismissed.
+    pub fn cancel_attach_editor(&mut self) {
+        if let Some(prev) = self.attach_editor_backup.take() {
+            self.attach = prev;
+        }
     }
 
     /// Toggles the Composer workflow attach popover and clears any stale attach/action error.
@@ -3161,5 +3202,61 @@ mod tests {
         assert_eq!(empty_draft.name, "Empty");
         assert_eq!(empty_draft.steps.len(), 1);
         assert_eq!(empty_draft.steps[0].kind, WorkflowStepKind::AgentPrompt);
+    }
+
+    #[test]
+    fn attach_editor_snapshot_restores_on_cancel_and_commits_on_save() {
+        let mut ui = WorkflowUiState::default();
+        assert_eq!(ui.attach, None);
+
+        // 1. Opening editor with a fresh custom draft from None, then canceling -> restores None.
+        assert!(ui.begin_attach_editor(Some(WorkflowAttachDraft::from_custom())));
+        assert!(ui.attach.is_some());
+        if let Some(draft) = &mut ui.attach {
+            draft.steps[0].title = "Uncommitted".into();
+            draft.error = Some("invalid".into());
+        }
+        ui.cancel_attach_editor();
+        assert_eq!(ui.attach, None);
+
+        // 2. Starting from a valid attach draft, editing to invalid, failing save, then canceling
+        //    restores the exact original valid draft without mutated steps or residual error.
+        let mut original = WorkflowAttachDraft::from_custom();
+        original.steps[0].title = "Original".into();
+        original.steps[0].prompt = "Run cargo test".into();
+        ui.set_attach(Some(original.clone()));
+
+        assert!(ui.begin_attach_editor(None));
+        if let Some(draft) = &mut ui.attach {
+            draft.steps[0].title = "Broken edit".into();
+            draft.steps[0].prompt.clear();
+            draft.add_step(WorkflowStepKind::Checkpoint);
+        }
+        assert!(ui.commit_attach_editor().is_err());
+        assert!(
+            ui.attach
+                .as_ref()
+                .and_then(|d| d.error.as_deref())
+                .is_some()
+        );
+
+        ui.cancel_attach_editor();
+        assert_eq!(ui.attach.as_ref(), Some(&original));
+
+        // 3. Valid edit + commit clears backup so subsequent cancel/close_modal is a no-op.
+        assert!(ui.begin_attach_editor(Some(WorkflowAttachDraft::from_custom())));
+        if let Some(draft) = &mut ui.attach {
+            draft.steps[0].title = "Committed".into();
+            draft.steps[0].prompt = "Summarize diff".into();
+            draft.error = Some("stale".into());
+        }
+        ui.commit_attach_editor()
+            .expect("valid draft commits cleanly");
+        assert_eq!(ui.attach.as_ref().and_then(|d| d.error.as_deref()), None);
+
+        ui.cancel_attach_editor();
+        let saved = ui.attach.as_ref().expect("committed draft remains");
+        assert_eq!(saved.steps[0].title, "Committed");
+        assert_eq!(saved.steps[0].prompt, "Summarize diff");
     }
 }

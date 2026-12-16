@@ -2638,12 +2638,7 @@ impl AgentDeskView {
         if self.state.active_modal == ActiveModal::None {
             return;
         }
-        let was_attach_editor =
-            matches!(self.state.active_modal, ActiveModal::WorkflowAttachEditor);
         self.state.close_modal();
-        if was_attach_editor && let Some(attach) = &mut self.state.workflows.attach {
-            attach.error = None;
-        }
         self.spotlight_input.update(cx, |input, cx| {
             input.restore_text(String::new(), cx);
         });
@@ -11311,10 +11306,11 @@ impl AgentDeskView {
                     .justify_between()
                     .gap(px(8.0))
                     .on_click(cx.listener(|this, _event, window, cx| {
-                        this.state
-                            .workflows
-                            .set_attach(Some(WorkflowAttachDraft::from_custom()));
-                        this.open_workflow_attach_modal(window, cx);
+                        this.open_workflow_attach_modal_with_draft(
+                            Some(WorkflowAttachDraft::from_custom()),
+                            window,
+                            cx,
+                        );
                     }))
                     .child(
                         div()
@@ -11375,10 +11371,11 @@ impl AgentDeskView {
                             .or_else(|| this.state.synthetic_sessions.get(&target_id))
                             .cloned();
                         if let Some(sess) = found {
-                            this.state.workflows.set_attach(Some(
-                                WorkflowAttachDraft::from_existing_session(&sess),
-                            ));
-                            this.open_workflow_attach_modal(window, cx);
+                            this.open_workflow_attach_modal_with_draft(
+                                Some(WorkflowAttachDraft::from_existing_session(&sess)),
+                                window,
+                                cx,
+                            );
                         }
                     }))
                     .child(
