@@ -19,13 +19,13 @@ use agent_desk_core::questions::{
 };
 use agent_desk_core::skills::{SkillInfo, skills_for_workspace};
 use agent_desk_core::spotlight::{normalize_search_text, score_spotlight_match};
-use agent_desk_core::workflow::{WorkflowRun, WorkflowTemplate};
+use agent_desk_core::workflow::{WorkflowRun, WorkflowRunStatus, WorkflowTemplate};
 use agent_desk_core::workspace::{
     SUBAGENT_STOP_GUARD_MS, WorkspaceSnapshotWithMeta, apply_live_subagent_overlay,
 };
 use agent_desk_server::HOOK_PERM_ID_PREFIX;
 
-use crate::workflow_state::{WorkflowTab, WorkflowUiState};
+use crate::workflow_state::{WorkflowTab, WorkflowUiState, workflow_run_status_label};
 
 /// Default number of most recent messages displayed per session before pagination.
 pub const DEFAULT_VISIBLE_MESSAGES: usize = 30;
@@ -299,6 +299,14 @@ pub enum SpotlightItemKind {
     Action {
         action: SpotlightActionKind,
     },
+    WorkflowTemplate {
+        template_id: String,
+    },
+    WorkflowRun {
+        run_id: String,
+        status: WorkflowRunStatus,
+        template_name: String,
+    },
 }
 
 /// Selectable entry displayed in the Spotlight result list.
@@ -321,6 +329,10 @@ impl SpotlightItem {
             SpotlightItemKind::Group { group_id, .. } => format!("group:{group_id}"),
             SpotlightItemKind::Label { label_id, .. } => format!("label:{label_id}"),
             SpotlightItemKind::Action { action } => format!("action:{action:?}"),
+            SpotlightItemKind::WorkflowTemplate { template_id } => {
+                format!("workflow-template:{template_id}")
+            }
+            SpotlightItemKind::WorkflowRun { run_id, .. } => format!("workflow-run:{run_id}"),
         }
     }
 }
@@ -3718,6 +3730,7 @@ impl WorkspaceState {
 }
 
 const SPOTLIGHT_EMPTY_BUCKET_CAP: usize = 6;
+const SPOTLIGHT_EMPTY_WORKFLOW_CAP: usize = 5;
 
 /// Builds flattened Spotlight rows for either empty-query overview sections or scored search results.
 pub fn build_spotlight_rows(
@@ -3789,6 +3802,24 @@ fn build_empty_spotlight_rows(
         rows.push(SpotlightRow::SectionHeader("Dự án".to_string()));
         for entry in projects.into_iter().take(SPOTLIGHT_EMPTY_BUCKET_CAP) {
             rows.push(SpotlightRow::Item(make_project_spotlight_item(entry, 0)));
+        }
+    }
+
+    let mut active_runs: Vec<&WorkflowRun> = state
+        .workflows
+        .runs
+        .iter()
+        .filter(|run| run.status.is_active())
+        .collect();
+    if !active_runs.is_empty() {
+        active_runs.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        rows.push(SpotlightRow::SectionHeader("Workflows".to_string()));
+        for run in active_runs.into_iter().take(SPOTLIGHT_EMPTY_WORKFLOW_CAP) {
+            rows.push(SpotlightRow::Item(make_workflow_run_spotlight_item(run, 0)));
         }
     }
 
@@ -4004,6 +4035,48 @@ fn build_search_spotlight_rows(
         }
     }
 
+    for template in &state.workflows.templates {
+        let title = workflow_template_display_title(template);
+        let mut secondaries: Vec<&str> = Vec::new();
+        let desc = template.description.trim();
+        if !desc.is_empty() {
+            secondaries.push(desc);
+        }
+        let default_proj = template.default_project_name.trim();
+        if !default_proj.is_empty() {
+            secondaries.push(default_proj);
+        }
+        if let Some(score) = score_spotlight_match(query, &title, &secondaries) {
+            scored.push((
+                make_workflow_template_spotlight_item(template, score),
+                0,
+                template.updated_at_ms,
+            ));
+        }
+    }
+
+    for run in &state.workflows.runs {
+        let title = workflow_run_display_title(run);
+        let status_label = workflow_run_status_label(run.status);
+        let mut secondaries: Vec<&str> = Vec::new();
+        let tpl_name = run.template_name.trim();
+        if !tpl_name.is_empty() {
+            secondaries.push(tpl_name);
+        }
+        let proj = run.project_name.trim();
+        if !proj.is_empty() {
+            secondaries.push(proj);
+        }
+        secondaries.push(status_label);
+        if let Some(score) = score_spotlight_match(query, &title, &secondaries) {
+            scored.push((
+                make_workflow_run_spotlight_item(run, score),
+                u8::from(run.status.is_active()),
+                run.updated_at_ms,
+            ));
+        }
+    }
+
     for (action, title, subtitle, secondaries) in
         spotlight_quick_actions(state.sidebar_collapsed, keep_awake, global_auto_approve)
     {
@@ -4103,6 +4176,55 @@ fn make_project_spotlight_item(entry: ProjectEntry, score: u32) -> SpotlightItem
             session_count: entry.session_count,
         },
         title: entry.name,
+        subtitle,
+        score,
+    }
+}
+
+fn workflow_template_display_title(template: &WorkflowTemplate) -> String {
+    let trimmed = template.name.trim();
+    if trimmed.is_empty() {
+        template.id.clone()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn workflow_run_display_title(run: &WorkflowRun) -> String {
+    let trimmed = run.name.trim();
+    if trimmed.is_empty() {
+        run.id.clone()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn make_workflow_template_spotlight_item(template: &WorkflowTemplate, score: u32) -> SpotlightItem {
+    SpotlightItem {
+        kind: SpotlightItemKind::WorkflowTemplate {
+            template_id: template.id.clone(),
+        },
+        title: workflow_template_display_title(template),
+        subtitle: format!("Template · {} bước", template.steps.len()),
+        score,
+    }
+}
+
+fn make_workflow_run_spotlight_item(run: &WorkflowRun, score: u32) -> SpotlightItem {
+    let status_label = workflow_run_status_label(run.status);
+    let project = run.project_name.trim();
+    let subtitle = if project.is_empty() {
+        format!("Run · {status_label}")
+    } else {
+        format!("Run · {status_label} · {project}")
+    };
+    SpotlightItem {
+        kind: SpotlightItemKind::WorkflowRun {
+            run_id: run.id.clone(),
+            status: run.status,
+            template_name: run.template_name.clone(),
+        },
+        title: workflow_run_display_title(run),
         subtitle,
         score,
     }
@@ -11239,5 +11361,286 @@ mod tests {
                 .map(|d| d.steps[0].title.as_str()),
             Some("Updated")
         );
+    }
+
+    #[test]
+    fn spotlight_empty_state_lists_active_workflow_runs_before_actions() {
+        use agent_desk_core::workflow::{
+            WorkflowRun, WorkflowRunStatus, WorkflowStepKind, WorkflowStepSpec, WorkflowTemplate,
+        };
+
+        let mut active_sess = make_session("s-active");
+        active_sess.title = "Active Session".into();
+        active_sess.status = SessionStatus::Running;
+        active_sess.updated_at_ms = 5_000;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![active_sess],
+            ..WorkspaceSnapshot::default()
+        });
+
+        let tpl = WorkflowTemplate {
+            id: "wft-1".into(),
+            name: "Code Review".into(),
+            steps: vec![WorkflowStepSpec {
+                id: "st-1".into(),
+                kind: WorkflowStepKind::AgentPrompt,
+                prompt: "Review".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let active_run = WorkflowRun {
+            id: "wfr-active".into(),
+            name: "Nightly Review".into(),
+            template_name: "Code Review".into(),
+            project_name: "Alpha".into(),
+            status: WorkflowRunStatus::Running,
+            updated_at_ms: 2_000,
+            ..Default::default()
+        };
+        let done_run = WorkflowRun {
+            id: "wfr-done".into(),
+            name: "Completed Run".into(),
+            template_name: "Code Review".into(),
+            project_name: "Alpha".into(),
+            status: WorkflowRunStatus::Completed,
+            updated_at_ms: 9_000,
+            ..Default::default()
+        };
+
+        state.replace_workflows(vec![tpl.clone()], vec![done_run.clone(), active_run]);
+
+        let rows = build_spotlight_rows(&state, false, false, "");
+        let headers: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| match row {
+                SpotlightRow::SectionHeader(title) => Some(title.as_str()),
+                SpotlightRow::Item(_) => None,
+            })
+            .collect();
+        let active_sess_idx = headers
+            .iter()
+            .position(|h| *h == "Đang hoạt động & Đã ghim")
+            .expect("active sessions header");
+        let wf_idx = headers
+            .iter()
+            .position(|h| *h == "Workflows")
+            .expect("Workflows header");
+        let actions_idx = headers
+            .iter()
+            .position(|h| *h == "Lệnh nhanh")
+            .expect("Lệnh nhanh header");
+        assert!(active_sess_idx < wf_idx && wf_idx < actions_idx);
+
+        // Extract items inside the "Workflows" section.
+        let mut in_workflows = false;
+        let mut wf_items = Vec::new();
+        for row in &rows {
+            match row {
+                SpotlightRow::SectionHeader(title) => {
+                    in_workflows = title == "Workflows";
+                }
+                SpotlightRow::Item(item) if in_workflows => {
+                    wf_items.push(item);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(wf_items.len(), 1);
+        assert_eq!(
+            wf_items[0].kind,
+            SpotlightItemKind::WorkflowRun {
+                run_id: "wfr-active".into(),
+                status: WorkflowRunStatus::Running,
+                template_name: "Code Review".into(),
+            }
+        );
+        assert_eq!(wf_items[0].title, "Nightly Review");
+        assert_eq!(wf_items[0].subtitle, "Run · Đang chạy · Alpha");
+
+        // Cap of 5 active runs, sorted by updated_at_ms desc then id asc.
+        let many_runs = vec![
+            WorkflowRun {
+                id: "wfr-b".into(),
+                name: "Run B".into(),
+                status: WorkflowRunStatus::Paused,
+                updated_at_ms: 500,
+                ..Default::default()
+            },
+            WorkflowRun {
+                id: "wfr-a".into(),
+                name: "Run A".into(),
+                status: WorkflowRunStatus::WaitingCheckpoint,
+                updated_at_ms: 500,
+                ..Default::default()
+            },
+            WorkflowRun {
+                id: "wfr-1".into(),
+                name: "Run 1".into(),
+                status: WorkflowRunStatus::Running,
+                updated_at_ms: 100,
+                ..Default::default()
+            },
+            WorkflowRun {
+                id: "wfr-2".into(),
+                name: "Run 2".into(),
+                status: WorkflowRunStatus::Running,
+                updated_at_ms: 200,
+                ..Default::default()
+            },
+            WorkflowRun {
+                id: "wfr-3".into(),
+                name: "Run 3".into(),
+                status: WorkflowRunStatus::Running,
+                updated_at_ms: 300,
+                ..Default::default()
+            },
+            WorkflowRun {
+                id: "wfr-4".into(),
+                name: "Run 4".into(),
+                status: WorkflowRunStatus::Running,
+                updated_at_ms: 400,
+                ..Default::default()
+            },
+            done_run,
+        ];
+        state.replace_workflows(vec![tpl], many_runs);
+        let capped_rows = build_spotlight_rows(&state, false, false, "   ");
+        let mut in_wf = false;
+        let mut capped_ids = Vec::new();
+        for row in &capped_rows {
+            match row {
+                SpotlightRow::SectionHeader(title) => in_wf = title == "Workflows",
+                SpotlightRow::Item(item) if in_wf => {
+                    if let SpotlightItemKind::WorkflowRun { run_id, .. } = &item.kind {
+                        capped_ids.push(run_id.as_str());
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            capped_ids,
+            vec!["wfr-a", "wfr-b", "wfr-4", "wfr-3", "wfr-2"]
+        );
+    }
+
+    #[test]
+    fn spotlight_search_matches_workflow_template_and_run_names() {
+        use agent_desk_core::workflow::{
+            WorkflowRun, WorkflowRunStatus, WorkflowStepKind, WorkflowStepSpec, WorkflowTemplate,
+        };
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        let tpl = WorkflowTemplate {
+            id: "wft-rev".into(),
+            name: "Code Review Flow".into(),
+            description: "Inspect pull request".into(),
+            default_project_name: "Alpha".into(),
+            steps: vec![
+                WorkflowStepSpec {
+                    id: "s1".into(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    prompt: "Read diff".into(),
+                    ..Default::default()
+                },
+                WorkflowStepSpec {
+                    id: "s2".into(),
+                    kind: WorkflowStepKind::Checkpoint,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let run = WorkflowRun {
+            id: "wfr-dep".into(),
+            name: "Deploy Check".into(),
+            template_name: "Release Pipeline".into(),
+            project_name: "Beta".into(),
+            status: WorkflowRunStatus::WaitingCheckpoint,
+            updated_at_ms: 1_000,
+            ..Default::default()
+        };
+        state.replace_workflows(vec![tpl], vec![run]);
+
+        let tpl_rows = build_spotlight_rows(&state, false, false, "review");
+        let tpl_item = tpl_rows
+            .iter()
+            .filter_map(SpotlightRow::as_item)
+            .find(|item| matches!(&item.kind, SpotlightItemKind::WorkflowTemplate { template_id } if template_id == "wft-rev"))
+            .expect("matching workflow template");
+        assert_eq!(tpl_item.title, "Code Review Flow");
+        assert!(tpl_item.subtitle.contains("Template"));
+        assert_eq!(tpl_item.subtitle, "Template · 2 bước");
+
+        let run_rows = build_spotlight_rows(&state, false, false, "deploy");
+        let run_item = run_rows
+            .iter()
+            .filter_map(SpotlightRow::as_item)
+            .find(|item| matches!(&item.kind, SpotlightItemKind::WorkflowRun { run_id, .. } if run_id == "wfr-dep"))
+            .expect("matching workflow run");
+        assert_eq!(run_item.title, "Deploy Check");
+        assert!(run_item.subtitle.contains("Chờ duyệt"));
+        assert_eq!(run_item.subtitle, "Run · Chờ duyệt · Beta");
+
+        // Secondary field matches (project, status label, description).
+        let beta_rows = build_spotlight_rows(&state, false, false, "beta");
+        assert!(beta_rows.iter().any(|row| matches!(
+            row.as_item(),
+            Some(SpotlightItem {
+                kind: SpotlightItemKind::WorkflowRun { run_id, .. },
+                ..
+            }) if run_id == "wfr-dep"
+        )));
+
+        let alpha_rows = build_spotlight_rows(&state, false, false, "alpha");
+        assert!(alpha_rows.iter().any(|row| matches!(
+            row.as_item(),
+            Some(SpotlightItem {
+                kind: SpotlightItemKind::WorkflowTemplate { template_id },
+                ..
+            }) if template_id == "wft-rev"
+        )));
+    }
+
+    #[test]
+    fn spotlight_workflow_identity_keys_are_stable_and_distinct() {
+        use agent_desk_core::workflow::{WorkflowRun, WorkflowRunStatus, WorkflowTemplate};
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        let tpl = WorkflowTemplate {
+            id: "wft-1".into(),
+            name: "Shared Name".into(),
+            ..Default::default()
+        };
+        let run = WorkflowRun {
+            id: "wfr-1".into(),
+            name: "Shared Name".into(),
+            status: WorkflowRunStatus::Running,
+            updated_at_ms: 100,
+            ..Default::default()
+        };
+        state.replace_workflows(vec![tpl], vec![run]);
+
+        let first = build_spotlight_rows(&state, false, false, "shared");
+        let second = build_spotlight_rows(&state, false, false, "shared");
+
+        let keys_first: Vec<String> = first
+            .iter()
+            .filter_map(SpotlightRow::as_item)
+            .map(SpotlightItem::identity_key)
+            .collect();
+        let keys_second: Vec<String> = second
+            .iter()
+            .filter_map(SpotlightRow::as_item)
+            .map(SpotlightItem::identity_key)
+            .collect();
+
+        assert_eq!(keys_first, keys_second);
+        assert!(keys_first.contains(&"workflow-template:wft-1".to_string()));
+        assert!(keys_first.contains(&"workflow-run:wfr-1".to_string()));
+        assert_ne!("workflow-template:wft-1", "workflow-run:wfr-1");
     }
 }
