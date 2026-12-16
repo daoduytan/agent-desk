@@ -1501,6 +1501,7 @@ impl WorkspaceState {
 
         if prev != next_id {
             self.selected_session_id = next_id;
+            self.workflows.set_attach(None);
             self.visible_message_limit = DEFAULT_VISIBLE_MESSAGES;
             self.close_composer_pickers();
             self.active_header_popover = ActiveHeaderPopover::None;
@@ -3476,6 +3477,11 @@ impl WorkspaceState {
             self.close_modal();
             return;
         }
+        if matches!(self.active_modal, ActiveModal::WorkflowAttachEditor)
+            && !matches!(modal, ActiveModal::WorkflowAttachEditor)
+        {
+            self.workflows.cancel_attach_editor();
+        }
         self.active_modal = modal;
         self.close_composer_pickers();
         self.active_header_popover = ActiveHeaderPopover::None;
@@ -3492,6 +3498,9 @@ impl WorkspaceState {
 
     /// Closes the active modal dialog and clears transient modal form/error state.
     pub fn close_modal(&mut self) {
+        if matches!(self.active_modal, ActiveModal::WorkflowAttachEditor) {
+            self.workflows.cancel_attach_editor();
+        }
         self.active_modal = ActiveModal::None;
         self.spotlight = SpotlightState::default();
         self.label_form.reset();
@@ -3699,6 +3708,7 @@ impl WorkspaceState {
         }
         if self.selected_session_id.as_deref() == Some(sid) {
             self.selected_session_id = None;
+            self.workflows.set_attach(None);
             self.active_header_popover = ActiveHeaderPopover::None;
             self.metadata_error = None;
         }
@@ -11150,5 +11160,83 @@ mod tests {
         state.close_modal();
         assert_eq!(state.workflows.run_editor, None);
         assert!(state.workflows.attach.is_some());
+    }
+
+    #[test]
+    fn select_default_session_and_attach_editor_cancel_handle_attach_draft_safely() {
+        use crate::workflow_state::WorkflowAttachDraft;
+
+        let mut s1 = make_session("s1");
+        s1.agent_type = AgentType::Antigravity;
+        s1.project_name = "proj-a".into();
+        s1.workspace_path = "/tmp/proj-a".into();
+
+        let mut s2 = make_session("s2");
+        s2.agent_type = AgentType::Antigravity;
+        s2.project_name = "proj-b".into();
+        s2.workspace_path = "/tmp/proj-b".into();
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s1, s2],
+            ..WorkspaceSnapshot::default()
+        });
+        state.select_session("s1".into());
+
+        let mut valid_draft = WorkflowAttachDraft::from_custom();
+        valid_draft.steps[0].title = "Verify".into();
+        valid_draft.steps[0].prompt = "Run checks".into();
+        state.workflows.set_attach(Some(valid_draft.clone()));
+
+        // Selecting a project that still contains s1 keeps selected_session_id and attach.
+        state.select_project(Some("proj-a".into()));
+        assert_eq!(state.selected_session_id.as_deref(), Some("s1"));
+        assert_eq!(state.workflows.attach.as_ref(), Some(&valid_draft));
+
+        // Selecting a project that filters out s1 switches default session and clears attach.
+        state.select_project(Some("proj-b".into()));
+        assert_eq!(state.selected_session_id.as_deref(), Some("s2"));
+        assert_eq!(state.workflows.attach, None);
+
+        // Opening WorkflowAttachEditor with a new draft and closing modal (Cancel/Esc)
+        // restores None rather than leaving an uncommitted draft attached.
+        assert!(
+            state
+                .workflows
+                .begin_attach_editor(Some(WorkflowAttachDraft::from_custom()))
+        );
+        state.open_modal(ActiveModal::WorkflowAttachEditor);
+        state.close_modal();
+        assert_eq!(state.active_modal, ActiveModal::None);
+        assert_eq!(state.workflows.attach, None);
+
+        // Editing an existing valid draft and closing modal (Cancel/Esc) restores the original.
+        state.workflows.set_attach(Some(valid_draft.clone()));
+        assert!(state.workflows.begin_attach_editor(None));
+        state.open_modal(ActiveModal::WorkflowAttachEditor);
+        if let Some(draft) = &mut state.workflows.attach {
+            draft.steps[0].prompt.clear();
+        }
+        state.close_modal();
+        assert_eq!(state.workflows.attach.as_ref(), Some(&valid_draft));
+
+        // Committing valid edits before close_modal keeps the updated draft.
+        assert!(state.workflows.begin_attach_editor(None));
+        state.open_modal(ActiveModal::WorkflowAttachEditor);
+        if let Some(draft) = &mut state.workflows.attach {
+            draft.steps[0].title = "Updated".into();
+        }
+        state
+            .workflows
+            .commit_attach_editor()
+            .expect("valid edits commit");
+        state.close_modal();
+        assert_eq!(
+            state
+                .workflows
+                .attach
+                .as_ref()
+                .map(|d| d.steps[0].title.as_str()),
+            Some("Updated")
+        );
     }
 }
