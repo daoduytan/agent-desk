@@ -7,12 +7,24 @@ import {
   pauseWorkflowRun,
   resumeWorkflowRun,
   setWorkflowRunAutoApprove,
+  updateWorkflowRunProject,
+  updateWorkflowRunSteps,
 } from "../api";
 import {
+  canEditWorkflowRunSteps,
+  cleanStepSpecForSubmit,
+  collectWorkflowProjectOptions,
+  collectWorkflowTargetSessions,
   countActiveWorkflowRuns,
   filterWorkflowRuns,
+  getEditableStepStartIndex,
   getWorkflowRunDetailActions,
   isActiveWorkflowRun,
+  normalizeWorkspaceForCompare,
+  saveWorkflowRunEdit,
+  syncEditingRunState,
+  toWorkflowStepSpec,
+  validateWorkflowSteps,
   workflowRunProgressLabel,
   workflowRunStatusLabel,
   workflowStepDisplayTitle,
@@ -21,8 +33,18 @@ import {
   type WorkflowRunFilter,
   type WorkflowTab,
 } from "../lib/workflows";
-import type { Session, WorkflowRun, WorkflowTemplate } from "../types";
+import {
+  normalizePathForCompare,
+  type AgentModelInfo,
+  type Project,
+  type ServerStreamingTurn,
+  type Session,
+  type WorkflowRun,
+  type WorkflowStepSpec,
+  type WorkflowTemplate,
+} from "../types";
 import { WorkflowCheckpointCard } from "./WorkflowCheckpointCard";
+import { WorkflowStepEditor } from "./WorkflowTemplateSheet";
 
 export interface WorkflowsViewProps {
   tab: WorkflowTab;
@@ -30,6 +52,10 @@ export interface WorkflowsViewProps {
   templates: WorkflowTemplate[];
   runs: WorkflowRun[];
   sessions: Session[];
+  projects?: Project[];
+  availableModels?: AgentModelInfo[];
+  defaultModelId?: string | null;
+  streamingTurns?: Record<string, ServerStreamingTurn>;
   loading: boolean;
   onBackToInbox: () => void;
   onChangeTab: (tab: WorkflowTab) => void;
@@ -52,6 +78,10 @@ export function WorkflowsView({
   templates,
   runs,
   sessions,
+  projects = [],
+  availableModels = [],
+  defaultModelId = null,
+  streamingTurns,
   loading,
   onBackToInbox,
   onChangeTab,
@@ -74,6 +104,14 @@ export function WorkflowsView({
   const [confirmModal, setConfirmModal] = useState<ConfirmModalState | null>(
     null
   );
+  const [editingRunId, setEditingRunId] = useState<string | null>(null);
+  const [editLockedSteps, setEditLockedSteps] = useState<WorkflowStepSpec[]>([]);
+  const [editSteps, setEditSteps] = useState<WorkflowStepSpec[]>([]);
+  const [editActiveStepIdx, setEditActiveStepIdx] = useState(0);
+  const [editWorkspacePath, setEditWorkspacePath] = useState("");
+  const [editProjectName, setEditProjectName] = useState("");
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
 
   const sessionIdsSet = useMemo(() => {
     const set = new Set<string>();
@@ -104,6 +142,160 @@ export function WorkflowsView({
     () => filterWorkflowRuns(runs, runFilter),
     [runs, runFilter]
   );
+
+  const projectOptions = useMemo(
+    () => collectWorkflowProjectOptions(projects, sessions),
+    [projects, sessions]
+  );
+
+  const editTargetSessions = useMemo(() => {
+    if (!editingRunId) return [];
+    const editingRun = runs.find((r) => r.id === editingRunId);
+    if (!editingRun) return [];
+    return collectWorkflowTargetSessions(sessions, runs, {
+      workspacePath: editWorkspacePath || editingRun.workspacePath,
+      streamingTurns,
+    });
+  }, [editingRunId, runs, sessions, editWorkspacePath, streamingTurns]);
+
+  const closeRunEditor = () => {
+    setEditingRunId(null);
+    setEditLockedSteps([]);
+    setEditSteps([]);
+    setEditActiveStepIdx(0);
+    setEditWorkspacePath("");
+    setEditProjectName("");
+    setEditSaving(false);
+    setEditError(null);
+  };
+
+  const openRunEditor = (run: WorkflowRun) => {
+    if (!canEditWorkflowRunSteps(run) || editSaving) return;
+    const start = getEditableStepStartIndex(run);
+    setEditingRunId(run.id);
+    setEditLockedSteps(run.steps.slice(0, start).map(toWorkflowStepSpec));
+    setEditSteps(run.steps.slice(start).map(toWorkflowStepSpec));
+    setEditActiveStepIdx(0);
+    setEditWorkspacePath(run.workspacePath ?? "");
+    setEditProjectName(run.projectName ?? "");
+    setEditSaving(false);
+    setEditError(null);
+  };
+
+  useEffect(() => {
+    if (!editingRunId || editSaving) return;
+    if (tab !== "runs" || selectedRunId !== editingRunId) {
+      closeRunEditor();
+      return;
+    }
+    const updatedRun = runs.find((r) => r.id === editingRunId);
+    const synced = syncEditingRunState({
+      updatedRun,
+      prevLockedSteps: editLockedSteps,
+      prevEditingSteps: editSteps,
+    });
+    if (synced.closeEditor) {
+      closeRunEditor();
+      return;
+    }
+    if (synced.lockedChanged) {
+      setEditLockedSteps(synced.lockedSteps);
+    }
+    if (synced.pruned) {
+      setEditSteps(synced.editingSteps);
+      setEditActiveStepIdx((prev) =>
+        synced.editingSteps.length === 0
+          ? 0
+          : Math.min(prev, synced.editingSteps.length - 1)
+      );
+    }
+  }, [
+    runs,
+    editingRunId,
+    editSaving,
+    tab,
+    selectedRunId,
+    editLockedSteps,
+    editSteps,
+  ]);
+
+  const handleSaveRunEdit = async (run: WorkflowRun) => {
+    if (editSaving) return;
+
+    const cleanWs = editWorkspacePath.trim();
+    if (!cleanWs) {
+      setEditError("Vui lòng chọn hoặc nhập đường dẫn workspace.");
+      return;
+    }
+
+    const stepError = validateWorkflowSteps(
+      editSteps,
+      false,
+      editLockedSteps.length > 0
+    );
+    if (stepError) {
+      setEditError(stepError);
+      return;
+    }
+
+    const cleanedTailSteps = editSteps.map((step) =>
+      cleanStepSpecForSubmit(step, false)
+    );
+    const workspaceChanged =
+      normalizeWorkspaceForCompare(cleanWs) !==
+      normalizeWorkspaceForCompare(run.workspacePath ?? "");
+    const fallbackProj = cleanWs.split("/").filter(Boolean).pop() ?? "";
+    const resolvedProjectName = editProjectName.trim() || fallbackProj;
+
+    setEditSaving(true);
+    setEditError(null);
+    let savedStepsRun: WorkflowRun | null = null;
+    try {
+      await saveWorkflowRunEdit({
+        workspaceChanged,
+        updateSteps: async () => {
+          const updated = await updateWorkflowRunSteps(run.id, cleanedTailSteps);
+          savedStepsRun = updated;
+          return updated;
+        },
+        updateProject: async () =>
+          updateWorkflowRunProject(run.id, {
+            workspacePath: cleanWs,
+            projectName: resolvedProjectName,
+            ...(run.nodeId?.trim() ? { nodeId: run.nodeId.trim() } : {}),
+          }),
+      });
+      await onRefresh();
+      closeRunEditor();
+    } catch (err) {
+      if (savedStepsRun) {
+        const updatedRun: WorkflowRun = savedStepsRun;
+        const start = getEditableStepStartIndex(updatedRun);
+        const nextLocked = updatedRun.steps.slice(0, start).map(toWorkflowStepSpec);
+        const nextTail = updatedRun.steps.slice(start).map(toWorkflowStepSpec);
+        setEditLockedSteps(nextLocked);
+        setEditSteps(nextTail);
+        setEditActiveStepIdx((prev) =>
+          nextTail.length === 0 ? 0 : Math.min(prev, nextTail.length - 1)
+        );
+        try {
+          await onRefresh();
+        } catch {
+          // Keep the step-2 error visible below so the user can retry project update.
+        }
+      }
+      setEditError(
+        formatApiError(
+          err,
+          savedStepsRun
+            ? "Đã lưu các bước nhưng không thể cập nhật dự án thực thi."
+            : "Không thể cập nhật các bước của workflow."
+        )
+      );
+    } finally {
+      setEditSaving(false);
+    }
+  };
 
   const runAction = async (fn: () => Promise<unknown>, fallbackErr: string) => {
     if (actionBusy) return;
@@ -165,6 +357,8 @@ export function WorkflowsView({
 
   const renderRunDetail = (run: WorkflowRun) => {
     const active = isActiveWorkflowRun(run);
+    const canEdit = canEditWorkflowRunSteps(run);
+    const isEditingRun = editingRunId === run.id;
     const detailActions = getWorkflowRunDetailActions(run);
     const targetSessionId = [
       run.currentSessionId?.trim() ?? "",
@@ -358,6 +552,20 @@ export function WorkflowsView({
               </button>
             )}
 
+            {canEdit && (
+              <button
+                type="button"
+                className={`btn btn--sm ${isEditingRun ? "btn--primary" : ""}`}
+                disabled={actionBusy || editSaving}
+                aria-expanded={isEditingRun}
+                onClick={() =>
+                  isEditingRun ? closeRunEditor() : openRunEditor(run)
+                }
+              >
+                Sửa bước
+              </button>
+            )}
+
             {active ? (
               <button
                 type="button"
@@ -392,6 +600,116 @@ export function WorkflowsView({
             onOpenSession={onOpenSession}
             onAfterDecision={onRefresh}
           />
+        )}
+
+        {isEditingRun && canEdit && (
+          <section
+            className="wf-run-editor"
+            aria-label="Chỉnh sửa bước và dự án"
+          >
+            <div className="wf-run-editor-head">
+              <h3 className="wf-run-editor-title">
+                Chỉnh sửa bước &amp; Dự án
+              </h3>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Đóng trình sửa"
+                disabled={editSaving}
+                onClick={closeRunEditor}
+              >
+                ×
+              </button>
+            </div>
+
+            {editError && (
+              <div
+                className="banner banner--error"
+                style={{ margin: 0 }}
+                role="alert"
+              >
+                <span>{editError}</span>
+              </div>
+            )}
+
+            <div className="wf-run-editor-project field-group">
+              <span className="field-label">Execution project</span>
+              {projectOptions.length > 0 && (
+                <div className="chip-row">
+                  {projectOptions.map((opt) => {
+                    const picked =
+                      normalizePathForCompare(editWorkspacePath) ===
+                      normalizePathForCompare(opt.workspacePath);
+                    return (
+                      <button
+                        key={opt.workspacePath}
+                        type="button"
+                        className={`chip ${picked ? "chip--active" : ""}`}
+                        disabled={editSaving}
+                        onClick={() => {
+                          setEditWorkspacePath(opt.workspacePath);
+                          setEditProjectName(opt.projectName);
+                          setEditError(null);
+                        }}
+                      >
+                        {opt.projectName}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              <input
+                type="text"
+                className="text-input mono"
+                placeholder="/Users/.../my-project"
+                aria-label="Đường dẫn Execution project"
+                value={editWorkspacePath}
+                disabled={editSaving}
+                onChange={(e) => {
+                  setEditWorkspacePath(e.target.value);
+                  setEditProjectName("");
+                  setEditError(null);
+                }}
+              />
+            </div>
+
+            <WorkflowStepEditor
+              steps={editSteps}
+              lockedSteps={editLockedSteps}
+              activeStepIndex={editActiveStepIdx}
+              onSelectStep={setEditActiveStepIdx}
+              onChangeSteps={(next, nextIdx) => {
+                setEditSteps(next);
+                if (nextIdx !== undefined) setEditActiveStepIdx(nextIdx);
+                setEditError(null);
+              }}
+              availableModels={availableModels}
+              defaultModelId={defaultModelId}
+              disabled={editSaving}
+              idPrefix={`wf-run-edit-${run.id}`}
+              allowExistingSession={true}
+              targetSessions={editTargetSessions}
+            />
+
+            <div className="wf-run-editor-actions action-btn-row">
+              <button
+                type="button"
+                className="btn"
+                disabled={editSaving}
+                onClick={closeRunEditor}
+              >
+                Huỷ
+              </button>
+              <button
+                type="button"
+                className="btn btn--primary"
+                disabled={editSaving}
+                onClick={() => void handleSaveRunEdit(run)}
+              >
+                {editSaving ? "Đang lưu..." : "Lưu thay đổi"}
+              </button>
+            </div>
+          </section>
         )}
 
         <div className="wf-timeline-section">

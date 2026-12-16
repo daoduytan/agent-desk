@@ -545,10 +545,11 @@ export function cleanStepSpecForSubmit(
 
 export function validateWorkflowSteps(
   steps: readonly WorkflowStepSpec[] | null | undefined,
-  isTemplate: boolean
+  isTemplate: boolean,
+  allowEmpty = false
 ): string | null {
   if (!Array.isArray(steps) || steps.length === 0) {
-    return "Workflow cần có ít nhất 1 bước.";
+    return allowEmpty ? null : "Workflow cần có ít nhất 1 bước.";
   }
   for (let i = 0; i < steps.length; i += 1) {
     const step = steps[i];
@@ -1147,4 +1148,125 @@ export function pickHandoffTargetSession(
         item.disabledReason === null && (!curId || item.session.id !== curId)
     ) ?? null
   );
+}
+
+export function normalizeWorkspaceForCompare(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length > 0 && /^\/+$/.test(trimmed)) {
+    return "/";
+  }
+  return trimmed.replace(/\/+$/, "");
+}
+
+export function toWorkflowStepSpec(step: WorkflowStepSpec): WorkflowStepSpec {
+  const cleanId = step.id?.trim() ?? "";
+  if (step.kind === "checkpoint") {
+    return {
+      ...(cleanId ? { id: cleanId } : {}),
+      title: step.title ?? "",
+      kind: "checkpoint",
+    };
+  }
+  if (step.kind === "update_task_status") {
+    return {
+      ...(cleanId ? { id: cleanId } : {}),
+      title: step.title ?? "",
+      kind: "update_task_status",
+      targetStatus: step.targetStatus ?? "review",
+    };
+  }
+  const targetSessionId = step.targetSessionId?.trim() ?? "";
+  return {
+    ...(cleanId ? { id: cleanId } : {}),
+    title: step.title ?? "",
+    kind: "agent_prompt",
+    sessionMode: step.sessionMode ?? "continue",
+    ...(targetSessionId ? { targetSessionId } : {}),
+    prompt: step.prompt ?? "",
+    model: step.model ?? "",
+    ...(step.hiddenContext !== undefined ? { hiddenContext: step.hiddenContext } : {}),
+    ...(step.subagentId !== undefined ? { subagentId: step.subagentId } : {}),
+    ...(step.agentType !== undefined ? { agentType: step.agentType } : {}),
+    ...(step.attachments
+      ? { attachments: step.attachments.map((att) => ({ ...att })) }
+      : {}),
+  };
+}
+
+export interface SaveWorkflowRunEditParams<T = WorkflowRun> {
+  updateSteps: () => Promise<T>;
+  updateProject: () => Promise<T>;
+  workspaceChanged: boolean;
+}
+
+export async function saveWorkflowRunEdit<T = WorkflowRun>({
+  updateSteps,
+  updateProject,
+  workspaceChanged,
+}: SaveWorkflowRunEditParams<T>): Promise<T> {
+  const afterSteps = await updateSteps();
+  if (!workspaceChanged) {
+    return afterSteps;
+  }
+  return await updateProject();
+}
+
+export interface SyncEditingRunStateResult {
+  closeEditor: boolean;
+  lockedSteps: WorkflowStepSpec[];
+  editingSteps: WorkflowStepSpec[];
+  lockedChanged: boolean;
+  pruned: boolean;
+}
+
+export function syncEditingRunState(params: {
+  updatedRun: WorkflowRun | null | undefined;
+  prevLockedSteps: readonly WorkflowStepSpec[];
+  prevEditingSteps: readonly WorkflowStepSpec[];
+}): SyncEditingRunStateResult {
+  const { updatedRun, prevLockedSteps, prevEditingSteps } = params;
+  if (!updatedRun || !canEditWorkflowRunSteps(updatedRun)) {
+    return {
+      closeEditor: true,
+      lockedSteps: [],
+      editingSteps: [],
+      lockedChanged: prevLockedSteps.length > 0,
+      pruned: false,
+    };
+  }
+
+  const newStart = getEditableStepStartIndex(updatedRun);
+  const nextLocked = updatedRun.steps.slice(0, newStart).map(toWorkflowStepSpec);
+  const lockedChanged =
+    nextLocked.length !== prevLockedSteps.length ||
+    nextLocked.some(
+      (step, idx) =>
+        (step.id?.trim() ?? "") !== (prevLockedSteps[idx]?.id?.trim() ?? "") ||
+        step.kind !== prevLockedSteps[idx]?.kind ||
+        (step.title ?? "") !== (prevLockedSteps[idx]?.title ?? "")
+    );
+
+  const lockedIds = new Set(
+    nextLocked
+      .map((step) => step.id?.trim() ?? "")
+      .filter((id) => id.length > 0)
+  );
+  const hadSteps = prevEditingSteps.length > 0;
+  const nextTail =
+    lockedIds.size > 0
+      ? prevEditingSteps.filter((step) => {
+          const sid = step.id?.trim() ?? "";
+          return sid.length === 0 || !lockedIds.has(sid);
+        })
+      : [...prevEditingSteps];
+  const pruned = nextTail.length !== prevEditingSteps.length;
+  const closeEditor = hadSteps && pruned && nextTail.length === 0;
+
+  return {
+    closeEditor,
+    lockedSteps: nextLocked,
+    editingSteps: nextTail,
+    lockedChanged,
+    pruned,
+  };
 }

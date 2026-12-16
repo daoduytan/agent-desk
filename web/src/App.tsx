@@ -1293,6 +1293,10 @@ export function App() {
           templates={workflowTemplates}
           runs={workflowRuns}
           sessions={sessions}
+          projects={projects}
+          availableModels={availableModels}
+          defaultModelId={defaultModelId}
+          streamingTurns={streamingTurns}
           loading={loadingState}
           onBackToInbox={handleBackToInbox}
           onChangeTab={(nextTab) =>
