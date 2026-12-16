@@ -9,6 +9,7 @@ import {
   buildStartWorkflowRunInput,
   buildWorkflowTemplateInput,
   canEditWorkflowRunSteps,
+  canSubmitComposer,
   collectWorkflowTargetSessions,
   countActiveWorkflowRuns,
   createAttachedDraftFromTemplate,
@@ -1234,4 +1235,86 @@ test("getEditableStepStartIndex covers waiting turn, pending, running and finish
     ),
     2
   );
+});
+
+test("SessionDetail composer allows empty prompt when a chain draft is attached", () => {
+  const customDraft = createCustomAttachedDraft();
+  assert.equal(
+    canSubmitComposer({ prompt: "", attachDraft: null, sending: false }),
+    false
+  );
+  assert.equal(
+    canSubmitComposer({ prompt: "   \n  ", attachDraft: null, sending: false }),
+    false
+  );
+  assert.equal(
+    canSubmitComposer({ prompt: "Run tests", attachDraft: null, sending: false }),
+    true
+  );
+  assert.equal(
+    canSubmitComposer({ prompt: "", attachDraft: customDraft, sending: false }),
+    true
+  );
+  assert.equal(
+    canSubmitComposer({ prompt: "   ", attachDraft: customDraft, sending: false }),
+    true
+  );
+  assert.equal(
+    canSubmitComposer({ prompt: "Run tests", attachDraft: customDraft, sending: true }),
+    false
+  );
+  assert.equal(
+    canSubmitComposer({ prompt: "", attachDraft: customDraft, sending: true }),
+    false
+  );
+});
+
+test("startWorkflowRun input from SessionDetail attach draft carries attachSessionId", () => {
+  const handoffDraft = createExistingSessionAttachedDraft(
+    makeSession({ id: "sess-target", title: "Review Session" })
+  );
+  handoffDraft.steps[0].prompt = "Review the recent auth refactor";
+
+  const emptyPromptRes = buildAttachedWorkflowRunInput({
+    draft: handoffDraft,
+    prompt: "   ",
+    workspacePath: "/tmp/proj-a",
+    projectName: "proj-a",
+    nodeId: "mac-mini-local",
+    attachSessionId: "sess-current",
+  });
+  assert.equal(emptyPromptRes.error, undefined);
+  assert.ok(emptyPromptRes.input);
+  assert.equal(emptyPromptRes.input.attachSessionId, "sess-current");
+  assert.equal(emptyPromptRes.input.nodeId, "mac-mini-local");
+  assert.equal(emptyPromptRes.input.workspacePath, "/tmp/proj-a");
+  assert.equal(emptyPromptRes.input.projectName, "proj-a");
+  assert.equal(emptyPromptRes.input.inputTitle, undefined);
+  assert.equal(emptyPromptRes.input.inputDescription, undefined);
+  assert.equal(emptyPromptRes.input.steps?.length, 1);
+  assert.equal(emptyPromptRes.input.steps?.[0].sessionMode, "existing");
+  assert.equal(emptyPromptRes.input.steps?.[0].targetSessionId, "sess-target");
+
+  const tplDraft = createAttachedDraftFromTemplate(
+    makeTemplate({
+      id: "wft-follow",
+      name: "Follow-up",
+      steps: [
+        { title: "Verify", kind: "agent_prompt", sessionMode: "continue", prompt: "Verify tests" },
+      ],
+    })
+  );
+  const withPromptRes = buildAttachedWorkflowRunInput({
+    draft: tplDraft,
+    prompt: "Fix bug #42",
+    workspacePath: "/tmp/proj-a",
+    projectName: "proj-a",
+    nodeId: "mac-mini-local",
+    attachSessionId: "sess-current",
+  });
+  assert.equal(withPromptRes.error, undefined);
+  assert.equal(withPromptRes.input?.attachSessionId, "sess-current");
+  assert.equal(withPromptRes.input?.steps?.length, 2);
+  assert.equal(withPromptRes.input?.steps?.[0].prompt, "Fix bug #42");
+  assert.equal(withPromptRes.input?.steps?.[1].title, "Verify");
 });

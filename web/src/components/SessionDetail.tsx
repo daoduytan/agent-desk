@@ -25,6 +25,7 @@ import {
   setSessionLabels,
   setSessionLifecycle,
   setSessionParent,
+  startWorkflowRun,
   stopSession,
   stopSubagent,
 } from "../api";
@@ -40,10 +41,13 @@ import {
   subagentStatusLabel,
 } from "../lib/subagents";
 import {
+  buildAttachedWorkflowRunInput,
+  canSubmitComposer,
   getActiveWorkflowForSession,
   isSessionLockedByWorkflow,
   workflowRunProgressLabel,
   workflowRunStatusLabel,
+  type WorkflowAttachDraft,
 } from "../lib/workflows";
 import {
   countUnicodeChars,
@@ -78,12 +82,17 @@ import {
   type SkillInfo,
   type SubagentInfo,
   type WorkflowRun,
+  type WorkflowTemplate,
 } from "../types";
 import { CollapsibleBlock } from "./CollapsibleBlock";
 import { DiffPanel } from "./DiffPanel";
 import { LabelColorPicker } from "./LabelColorPicker";
 import { PermissionCard } from "./PermissionCard";
 import { QuestionWizardCard } from "./QuestionWizardCard";
+import {
+  WorkflowAttachBar,
+  WorkflowAttachTrigger,
+} from "./WorkflowAttachBar";
 import { WorkflowCheckpointCard } from "./WorkflowCheckpointCard";
 
 export { PermissionCard } from "./PermissionCard";
@@ -112,6 +121,7 @@ interface SessionDetailProps {
   refreshSignal: number;
   autoApprove: AutoApproveConfig;
   workflowRuns: WorkflowRun[];
+  workflowTemplates: WorkflowTemplate[];
   pendingCreateError: string | null;
   onClearPendingCreateError: () => void;
   onMarkBranchSubmitting: (active: boolean) => void;
@@ -323,6 +333,7 @@ export function SessionDetail({
   refreshSignal,
   autoApprove,
   workflowRuns,
+  workflowTemplates,
   pendingCreateError,
   onClearPendingCreateError,
   onMarkBranchSubmitting,
@@ -355,6 +366,10 @@ export function SessionDetail({
     useState(false);
 
   const [draft, setDraft] = useState("");
+  const [attachDraft, setAttachDraft] = useState<WorkflowAttachDraft | null>(
+    null
+  );
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -467,6 +482,13 @@ export function SessionDetail({
     [workflowRuns, session.id]
   );
   const hasActiveWorkflow = Boolean(activeWorkflow);
+
+  useEffect(() => {
+    if (activeWorkflow) {
+      setAttachDraft(null);
+      setAttachMenuOpen(false);
+    }
+  }, [activeWorkflow]);
 
   useEffect(() => {
     if (tab !== "chat") return;
@@ -1042,8 +1064,48 @@ export function SessionDetail({
   };
 
   const handleSend = async () => {
+    if (
+      !canSubmitComposer({ prompt: draft, attachDraft, sending }) ||
+      !canSendPrompt ||
+      workflowLocked
+    ) {
+      return;
+    }
+
+    if (attachDraft && !activeWorkflow) {
+      const built = buildAttachedWorkflowRunInput({
+        draft: attachDraft,
+        prompt: draft,
+        workspacePath: session.workspacePath,
+        projectName: session.projectName,
+        nodeId: session.nodeId,
+        attachSessionId: session.id,
+        defaultAgent: session.agentType,
+      });
+      if (built.error || !built.input) {
+        setLocalError(built.error ?? "Dữ liệu chuỗi workflow không hợp lệ.");
+        return;
+      }
+
+      setSending(true);
+      setLocalError(null);
+      onClearSessionError();
+      try {
+        await startWorkflowRun(built.input);
+        setAttachDraft(null);
+        setAttachMenuOpen(false);
+        setDraft("");
+        await onMetadataUpdated();
+      } catch (err) {
+        setLocalError(formatApiError(err, "Không thể chạy chuỗi workflow."));
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
+
     const prompt = draft.trim();
-    if (!prompt || sending || !canSendPrompt || workflowLocked) return;
+    if (!prompt) return;
     setSending(true);
     setLocalError(null);
     onClearSessionError();
@@ -1795,7 +1857,43 @@ export function SessionDetail({
                   >
                     <span>/ Skill</span>
                   </button>
+                  <WorkflowAttachTrigger
+                    attached={attachDraft !== null}
+                    stepCount={attachDraft?.steps.length ?? 0}
+                    open={attachMenuOpen}
+                    disabled={
+                      sending ||
+                      workflowLocked ||
+                      !canSendPrompt ||
+                      hasActiveWorkflow
+                    }
+                    onClick={() => setAttachMenuOpen((prev) => !prev)}
+                  />
                 </div>
+
+                <WorkflowAttachBar
+                  draft={attachDraft}
+                  templates={workflowTemplates}
+                  sessions={sessions}
+                  runs={workflowRuns}
+                  currentSession={session}
+                  disabled={
+                    sending ||
+                    workflowLocked ||
+                    !canSendPrompt ||
+                    hasActiveWorkflow
+                  }
+                  onChange={setAttachDraft}
+                  prompt={draft}
+                  availableModels={availableModels}
+                  defaultModelId={defaultModelId}
+                  projects={projects}
+                  onTemplateSaved={async () => {
+                    await onMetadataUpdated();
+                  }}
+                  menuOpen={attachMenuOpen}
+                  onMenuOpenChange={setAttachMenuOpen}
+                />
 
                 <div className="composer-row">
                   <textarea
@@ -1822,7 +1920,13 @@ export function SessionDetail({
                     <button
                       type="button"
                       className="btn btn--primary"
-                      disabled={sending || draft.trim().length === 0}
+                      disabled={
+                        !canSubmitComposer({
+                          prompt: draft,
+                          attachDraft,
+                          sending,
+                        })
+                      }
                       onClick={() => void handleSend()}
                       aria-label="Gửi prompt"
                     >

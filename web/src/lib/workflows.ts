@@ -884,6 +884,19 @@ export function validateAttachedWorkflowDraft(
   return validateWorkflowSteps(draft.steps, false);
 }
 
+export function canSubmitComposer({
+  prompt,
+  attachDraft,
+  sending,
+}: {
+  prompt: string;
+  attachDraft: WorkflowAttachDraft | null;
+  sending: boolean;
+}): boolean {
+  if (sending) return false;
+  return prompt.trim().length > 0 || attachDraft !== null;
+}
+
 export function formatAttachedWorkflowPreviewSteps(
   draft: WorkflowAttachDraft,
   prompt: string
