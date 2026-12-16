@@ -1252,6 +1252,7 @@ export function App() {
           refreshSignal={sessionRefreshMap[activeSession.id] ?? 0}
           autoApprove={autoApprove}
           workflowRuns={workflowRuns}
+          workflowTemplates={workflowTemplates}
           pendingCreateError={pendingCreateError}
           onClearPendingCreateError={() => setPendingCreateError(null)}
           onMarkBranchSubmitting={handleMarkBranchSubmitting}

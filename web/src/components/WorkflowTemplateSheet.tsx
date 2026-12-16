@@ -21,11 +21,13 @@ import {
   workflowSessionModeLabel,
   workflowStepDisplayTitle,
   workflowStepKindLabel,
+  type WorkflowTargetSession,
 } from "../lib/workflows";
 import {
   countUnicodeChars,
   MAX_WORKFLOW_NAME_CHARS,
   normalizeProjectKey,
+  sessionDisplayTitle,
   type AgentModelInfo,
   type Project,
   type Session,
@@ -44,12 +46,21 @@ export interface WorkflowStepEditorProps {
   defaultModelId: string | null;
   disabled: boolean;
   idPrefix: string;
+  allowExistingSession?: boolean;
+  targetSessions?: WorkflowTargetSession[];
 }
 
 const EDITABLE_SESSION_MODES: readonly WorkflowSessionMode[] = [
   "continue",
   "new",
   "new_sub",
+];
+
+const EXISTING_SESSION_MODES: readonly WorkflowSessionMode[] = [
+  "continue",
+  "new",
+  "new_sub",
+  "existing",
 ];
 
 function guardImeEnterKeyDown(e: KeyboardEvent<HTMLInputElement>): void {
@@ -67,6 +78,8 @@ export function WorkflowStepEditor({
   defaultModelId,
   disabled,
   idPrefix,
+  allowExistingSession = false,
+  targetSessions = [],
 }: WorkflowStepEditorProps) {
   const safeActiveIdx =
     activeStepIndex >= 0 && activeStepIndex < steps.length ? activeStepIndex : 0;
@@ -236,7 +249,10 @@ export function WorkflowStepEditor({
               <div className="field-group">
                 <span className="field-label">Chế độ phiên</span>
                 <div className="wf-mode-segmented" role="group" aria-label="Chế độ phiên">
-                  {EDITABLE_SESSION_MODES.map((mode) => {
+                  {(allowExistingSession
+                    ? EXISTING_SESSION_MODES
+                    : EDITABLE_SESSION_MODES
+                  ).map((mode) => {
                     const selected =
                       (activeStep.sessionMode ?? "continue") === mode;
                     return (
@@ -257,7 +273,64 @@ export function WorkflowStepEditor({
                 </div>
               </div>
 
-              {(availableModels.length > 0 || hasUnknownModel) && (
+              {allowExistingSession &&
+                (activeStep.sessionMode ?? "continue") === "existing" && (
+                  <div className="field-group">
+                    <label
+                      className="field-label"
+                      htmlFor={`${idPrefix}-step-target-session`}
+                    >
+                      Phiên đích *
+                    </label>
+                    <select
+                      id={`${idPrefix}-step-target-session`}
+                      className="select-input"
+                      value={activeStep.targetSessionId ?? ""}
+                      disabled={disabled}
+                      onChange={(e) =>
+                        patchActiveStep({ targetSessionId: e.target.value })
+                      }
+                    >
+                      <option value="">-- Chọn phiên đích --</option>
+                      {targetSessions.map((item) => {
+                        const label = sessionDisplayTitle(item.session);
+                        const hint = item.disabledReason
+                          ? ` (${item.disabledReason})`
+                          : ` (${item.statusHint})`;
+                        return (
+                          <option
+                            key={item.session.id}
+                            value={item.session.id}
+                            disabled={Boolean(item.disabledReason)}
+                          >
+                            {label}
+                            {hint}
+                          </option>
+                        );
+                      })}
+                      {Boolean(activeStep.targetSessionId?.trim()) &&
+                        !targetSessions.some(
+                          (item) =>
+                            item.session.id ===
+                            activeStep.targetSessionId?.trim()
+                        ) && (
+                          <option value={activeStep.targetSessionId?.trim()}>
+                            {activeStep.targetSessionId?.trim()} (Không rõ
+                            trạng thái)
+                          </option>
+                        )}
+                    </select>
+                    {targetSessions.length === 0 && (
+                      <p className="setting-hint">
+                        Chưa có phiên Antigravity hợp lệ để chuyển tiếp.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+              {(!allowExistingSession ||
+                (activeStep.sessionMode ?? "continue") !== "existing") &&
+                (availableModels.length > 0 || hasUnknownModel) && (
                 <div className="field-group">
                   <label
                     className="field-label"
@@ -338,6 +411,8 @@ export function WorkflowStepEditor({
 export interface WorkflowTemplateSheetProps {
   open: boolean;
   initialTemplate: WorkflowTemplate | null;
+  initialSteps?: WorkflowStepSpec[] | null;
+  initialName?: string;
   projects: Project[];
   sessions: Session[];
   availableModels: AgentModelInfo[];
@@ -349,6 +424,8 @@ export interface WorkflowTemplateSheetProps {
 export function WorkflowTemplateSheet({
   open,
   initialTemplate,
+  initialSteps = null,
+  initialName = "",
   projects,
   sessions,
   availableModels,
@@ -390,15 +467,19 @@ export function WorkflowTemplateSheet({
         setSteps(sanitizeStepsForTemplate(initialTemplate.steps));
         setActiveStepIndex(0);
       } else {
-        setName("");
+        setName(initialName);
         setDescription("");
         setDefaultProjectName("");
         setAutoApprove(false);
-        setSteps([makeDefaultStepSpec("agent_prompt")]);
+        setSteps(
+          initialSteps && initialSteps.length > 0
+            ? sanitizeStepsForTemplate(initialSteps)
+            : [makeDefaultStepSpec("agent_prompt")]
+        );
         setActiveStepIndex(0);
       }
     }
-  }, [open, initialTemplate]);
+  }, [open, initialTemplate, initialSteps, initialName]);
 
   if (!open) return null;
 
