@@ -1246,6 +1246,9 @@ fn spotlight_kind_badge(kind: &SpotlightItemKind) -> (&'static str, u32) {
         SpotlightItemKind::Group { .. } => ("Nhóm", 0x06b6d4),
         SpotlightItemKind::Label { .. } => ("Nhãn", 0xa855f7),
         SpotlightItemKind::Action { .. } => ("Lệnh", 0xf59e0b),
+        SpotlightItemKind::WorkflowTemplate { .. } | SpotlightItemKind::WorkflowRun { .. } => {
+            ("Workflow", 0x0ea5e9)
+        }
     }
 }
 
@@ -2851,6 +2854,18 @@ impl AgentDeskView {
                         self.toggle_auto_approve(AutoApproveScope::Global, None, next, cx);
                     }
                 }
+            }
+            SpotlightItemKind::WorkflowTemplate { template_id } => {
+                self.close_active_modal_without_focus(cx);
+                self.open_workflow_run_modal(Some(template_id), None, window, cx);
+                if self.state.active_modal == ActiveModal::None {
+                    self.restore_previous_focus(window, cx);
+                }
+            }
+            SpotlightItemKind::WorkflowRun { run_id, .. } => {
+                self.close_active_modal_without_focus(cx);
+                self.modal_previous_focus = None;
+                self.handle_open_workflows(WorkflowTab::Runs, Some(run_id), window, cx);
             }
         }
     }
@@ -17570,5 +17585,25 @@ mod tests {
             .expect("busy run present");
         assert!(busy_run.waiting_current_turn);
         assert_eq!(busy_run.current_step_index, -1);
+    }
+
+    #[test]
+    fn spotlight_kind_badge_renders_workflow_badge_for_template_and_run() {
+        use agent_desk_core::workflow::WorkflowRunStatus;
+
+        assert_eq!(
+            spotlight_kind_badge(&SpotlightItemKind::WorkflowTemplate {
+                template_id: "wft-1".into(),
+            }),
+            ("Workflow", 0x0ea5e9)
+        );
+        assert_eq!(
+            spotlight_kind_badge(&SpotlightItemKind::WorkflowRun {
+                run_id: "wfr-1".into(),
+                status: WorkflowRunStatus::Running,
+                template_name: "Review".into(),
+            }),
+            ("Workflow", 0x0ea5e9)
+        );
     }
 }
