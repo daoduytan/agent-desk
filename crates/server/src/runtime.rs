@@ -12,6 +12,7 @@ use agent_desk_core::metadata::ensure_default_labels_seeded;
 use agent_desk_core::network::{AccessEndpoint, AccessUrlKind, discover_access_endpoints};
 use agent_desk_core::questions::AskQuestionAnswer;
 use agent_desk_core::settings_store::SettingsStore;
+use agent_desk_core::workflow::{DEFAULT_WORKFLOW_NODE_ID, WorkflowEngine, WorkflowEngineConfig};
 use agent_desk_core::workspace::{
     WorkspacePaths, resolve_subagent_parent_with_name, subagent_transcript_path,
 };
@@ -22,15 +23,13 @@ use crate::live::{ServerLiveState, WsServerMessage};
 use crate::push::{DEFAULT_VAPID_SUBJECT, PushPayload, PushService};
 use crate::routes::{
     AppServerState, ServerUiEvent, StopSubagentOutcome, build_permission_push_payload,
-    build_router, cancel_subagent_ls_if_eligible, cancel_subagents_ls_best_effort,
-    collect_active_subagents_for_parent_stop, deny_session_hooks_and_collect_children,
-    emit_metadata_resync_parts, emit_ui_event_to, finalize_subagent_stop_and_resync,
-    load_merged_snapshot_blocking, now_epoch_ms, read_unpoisoned,
-    record_stop_and_deny_subagent_hooks, record_subagents_stopped_batch,
-    resolve_hook_permission_in_live, snapshot_live_child_subagent_ids,
-    sweep_pending_permissions_for_auto_approve, verify_subagent_ownership_blocking,
-    wait_for_shutdown, write_unpoisoned,
+    build_router, cancel_subagent_ls_if_eligible, emit_metadata_resync_parts, emit_ui_event_to,
+    finalize_subagent_stop_and_resync, load_merged_snapshot_blocking, now_epoch_ms,
+    read_unpoisoned, record_stop_and_deny_subagent_hooks, resolve_hook_permission_in_live,
+    stop_session_coordinated_blocking, sweep_pending_permissions_for_auto_approve,
+    verify_subagent_ownership_blocking, wait_for_shutdown, write_unpoisoned,
 };
+use crate::workflow_bridge::{AcpBridgeSync, ServerWorkflowNotifier, ServerWorkflowRunner};
 use crate::{ServerConfig, ServerRuntimeStatus};
 
 const WS_BROADCAST_CAPACITY: usize = 256;
@@ -50,6 +49,8 @@ pub struct EmbeddedServerHandle {
     queued_sessions: Arc<RwLock<HashSet<String>>>,
     paths: WorkspacePaths,
     settings_store: Option<Arc<SettingsStore>>,
+    workflow_engine: Arc<WorkflowEngine>,
+    bridge_sync: Arc<AcpBridgeSync>,
     http_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -105,6 +106,11 @@ impl EmbeddedServerHandle {
         &self.auto_approve
     }
 
+    /// Returns the shared [`WorkflowEngine`] owned by this embedded server instance.
+    pub fn workflow_engine(&self) -> Arc<WorkflowEngine> {
+        Arc::clone(&self.workflow_engine)
+    }
+
     /// Resolves a pending hook permission from the desktop UI with optional reason and answers.
     pub fn decide_hook_permission(
         &self,
@@ -157,6 +163,7 @@ impl EmbeddedServerHandle {
         let mut live = write_unpoisoned(&self.live);
         live.synthetic_sessions.remove(sid);
         live.session_errors.remove(sid);
+        live.last_completed_outputs.remove(sid);
     }
 
     /// Replaces the tracked set of session IDs that currently have desktop-queued prompts.
@@ -262,63 +269,33 @@ impl EmbeddedServerHandle {
     }
 
     /// Coordinated stop for a parent session: cancels ACP turns/permissions, denies hook permissions
-    /// matching `belongs_to_session`, and stops active Antigravity subagents without LS-cancelling
-    /// the parent session itself.
+    /// matching `belongs_to_session`, stops active Antigravity subagents without LS-cancelling
+    /// the parent session itself, and notifies the workflow engine.
     pub fn stop_session(&self, session_id: &str) -> Result<(), String> {
         let sid = session_id.trim();
-        let pre_acp_child_sub_ids = snapshot_live_child_subagent_ids(&self.live, sid);
-
-        self.acp
-            .cancel_session(session_id)
-            .map_err(|err| err.to_string())?;
-
-        let (had_denied_hooks, mut denied_child_sub_ids) = deny_session_hooks_and_collect_children(
-            &self.live,
+        stop_session_coordinated_blocking(
+            &self.acp,
             &self.hook_bridge,
+            &self.live,
             &self.ws_tx,
             &self.ui_event_tx,
-            sid,
-        );
-        denied_child_sub_ids.extend(pre_acp_child_sub_ids);
-
-        let parent_opt = load_merged_snapshot_blocking(
             &self.paths,
             self.settings_store.as_deref(),
-            &self.live,
-            now_epoch_ms(),
+            session_id,
         )
-        .ok()
-        .and_then(|(meta, _)| meta.snapshot.sessions.into_iter().find(|s| s.id == sid));
-        let (is_antigravity_parent, active_sub_ids) = collect_active_subagents_for_parent_stop(
-            sid,
-            parent_opt.as_ref(),
-            denied_child_sub_ids,
-        );
-
-        if !active_sub_ids.is_empty() {
-            record_subagents_stopped_batch(&self.live, &active_sub_ids, now_epoch_ms());
-            for sub_id in &active_sub_ids {
-                let _ = self.acp.cancel_session(sub_id);
-            }
-            if is_antigravity_parent {
-                cancel_subagents_ls_best_effort(&active_sub_ids);
-            }
-        }
-
-        finalize_subagent_stop_and_resync(
-            &self.live,
-            &self.ws_tx,
-            &self.ui_event_tx,
-            &active_sub_ids,
-            !active_sub_ids.is_empty() || had_denied_hooks,
-        );
+        .map_err(|err| err.to_string())?;
+        self.workflow_engine
+            .handle_session_stopped(sid, now_epoch_ms());
         Ok(())
     }
 
-    /// Idempotently signals graceful shutdown to Axum and all active WebSocket connections,
-    /// closes UI event subscribers, and joins the HTTP runtime thread without blocking on the ACP bridge thread.
+    /// Idempotently signals graceful shutdown to Axum, workflow workers, and all active WebSocket
+    /// connections, closes UI event subscribers, and joins the HTTP runtime thread without blocking
+    /// on the ACP bridge thread.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        self.bridge_sync.mark_closed();
+        self.workflow_engine.shutdown();
         {
             let mut guard = match self.ui_event_tx.lock() {
                 Ok(guard) => guard,
@@ -479,6 +456,44 @@ fn start_inner(
     let handle_live = Arc::clone(&live);
     let handle_paths = paths.clone();
     let handle_settings_store = settings_store.clone();
+    let bridge_sync = Arc::new(AcpBridgeSync::new());
+
+    let wf_runner = ServerWorkflowRunner {
+        paths: paths.clone(),
+        allowed_roots: config.allowed_roots.clone(),
+        settings_store: settings_store.clone(),
+        acp: Arc::clone(&acp),
+        hook_bridge: Arc::clone(&hook_bridge),
+        live: Arc::clone(&live),
+        queued_sessions: Arc::clone(&queued_sessions),
+        ws_tx: ws_tx.clone(),
+        ui_event_tx: Arc::clone(&ui_event_tx),
+        shutdown_rx: shutdown_rx.clone(),
+        bridge_sync: Arc::clone(&bridge_sync),
+    };
+    let wf_notifier = ServerWorkflowNotifier {
+        paths: paths.clone(),
+        settings_store: settings_store.clone(),
+        acp: Arc::clone(&acp),
+        auto_approve: Arc::clone(&auto_approve),
+        hook_bridge: Arc::clone(&hook_bridge),
+        live: Arc::clone(&live),
+        ws_tx: ws_tx.clone(),
+        ui_event_tx: Arc::clone(&ui_event_tx),
+        push_tx: push_tx.clone(),
+    };
+    let workflow_engine = Arc::new(WorkflowEngine::new(WorkflowEngineConfig {
+        paths: paths.clone(),
+        settings_store: settings_store.clone(),
+        runner: Some(Arc::new(wf_runner)),
+        notifier: Some(Arc::new(wf_notifier)),
+        node_id: DEFAULT_WORKFLOW_NODE_ID.to_string(),
+    }));
+    let engine_for_provider = Arc::clone(&workflow_engine);
+    auto_approve.set_dynamic_session_provider(Arc::new(move || {
+        engine_for_provider.auto_approve_session_snapshot()
+    }));
+    workflow_engine.reconcile_on_startup();
 
     let state = Arc::new(AppServerState {
         config,
@@ -497,6 +512,7 @@ fn start_inner(
         hook_bridge,
         auto_approve,
         queued_sessions: Arc::clone(&queued_sessions),
+        workflow_engine: Some(Arc::clone(&workflow_engine)),
     });
 
     let bridge_live = Arc::clone(&live);
@@ -504,6 +520,8 @@ fn start_inner(
     let bridge_ui_event_tx = Arc::clone(&ui_event_tx);
     let bridge_shutdown_rx = shutdown_rx.clone();
     let bridge_push_tx = push_tx;
+    let bridge_workflow_engine = Arc::clone(&workflow_engine);
+    let bridge_sync_thread = Arc::clone(&bridge_sync);
     thread::Builder::new()
         .name("agent-desk-acp-bridge".to_string())
         .spawn(move || {
@@ -516,10 +534,13 @@ fn start_inner(
                     &bridge_ws_tx,
                     &bridge_ui_event_tx,
                     bridge_push_tx.as_ref(),
+                    Some(&bridge_workflow_engine),
+                    Some(&bridge_sync_thread),
                     event,
                     now_epoch_ms(),
                 );
             }
+            bridge_sync_thread.mark_closed();
         })
         .map_err(|err| format!("failed to spawn agent-desk-acp-bridge thread: {err}"))?;
 
@@ -638,16 +659,22 @@ fn start_inner(
                 queued_sessions,
                 paths: handle_paths,
                 settings_store: handle_settings_store,
+                workflow_engine,
+                bridge_sync,
                 http_thread: Mutex::new(Some(http_thread)),
             })
         }
         Ok(Err(err)) => {
             let _ = shutdown_tx.send(true);
+            bridge_sync.mark_closed();
+            workflow_engine.shutdown();
             let _ = http_thread.join();
             Err(err)
         }
         Err(_) => {
             let _ = shutdown_tx.send(true);
+            bridge_sync.mark_closed();
+            workflow_engine.shutdown();
             let _ = http_thread.join();
             Err("embedded HTTP server thread exited before becoming ready".to_string())
         }
@@ -678,15 +705,35 @@ fn acp_event_clears_subagent_permission(live: &ServerLiveState, event: &AcpEvent
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_acp_bridge_event(
     live: &RwLock<ServerLiveState>,
     ws_tx: &broadcast::Sender<WsServerMessage>,
     ui_event_tx: &Mutex<Vec<mpsc::Sender<ServerUiEvent>>>,
     push_tx: Option<&tokio_mpsc::UnboundedSender<PushPayload>>,
+    workflow_engine: Option<&WorkflowEngine>,
+    bridge_sync: Option<&AcpBridgeSync>,
     event: AcpEvent,
     now_ms: i64,
 ) {
     let maybe_push = push_payload_for_acp_event(&event);
+    let created_sid = match &event {
+        AcpEvent::SessionCreated { session_id, .. } => Some(session_id.clone()),
+        _ => None,
+    };
+    let started_sid = match &event {
+        AcpEvent::TurnStarted { session_id, .. } => Some(session_id.clone()),
+        _ => None,
+    };
+    let completed_info = match &event {
+        AcpEvent::TurnCompleted {
+            session_id,
+            cancelled,
+            error,
+        } => Some((session_id.clone(), *cancelled, error.clone())),
+        _ => None,
+    };
+
     let subagent_perm_cleared = {
         let mut guard = write_unpoisoned(live);
         let cleared = acp_event_clears_subagent_permission(&guard, &event);
@@ -694,10 +741,34 @@ fn handle_acp_bridge_event(
         let _ = ws_tx.send(WsServerMessage::AcpEvent { event });
         cleared
     };
+
+    if let Some(sync) = bridge_sync {
+        if let Some(ref sid) = created_sid {
+            sync.record_session_created(sid);
+        }
+        if let Some(ref sid) = started_sid {
+            sync.record_turn_started(sid);
+        }
+    }
+
     if subagent_perm_cleared {
         emit_metadata_resync_parts(ws_tx, ui_event_tx);
     }
-    if let (Some(tx), Some(payload)) = (push_tx, maybe_push) {
+
+    let workflow_consumed =
+        if let (Some(engine), Some((sid, cancelled, error))) = (workflow_engine, completed_info) {
+            if cancelled {
+                engine.handle_session_stopped(&sid, now_ms)
+            } else if let Some(err) = error {
+                engine.handle_session_error(&sid, &err, now_ms)
+            } else {
+                engine.handle_session_completed(&sid, now_ms)
+            }
+        } else {
+            false
+        };
+
+    if !workflow_consumed && let (Some(tx), Some(payload)) = (push_tx, maybe_push) {
         let _ = tx.send(payload);
     }
 }
@@ -939,6 +1010,8 @@ mod tests {
             &ws_tx,
             &ui_event_tx,
             None,
+            None,
+            None,
             AcpEvent::PermissionRequested(PendingPermissionInfo {
                 id: "acp-direct-1".to_string(),
                 session_id: "parent-1".to_string(),
@@ -963,6 +1036,8 @@ mod tests {
             &ws_tx,
             &ui_event_tx,
             None,
+            None,
+            None,
             AcpEvent::PermissionResolved {
                 perm_id: "acp-direct-1".to_string(),
                 session_id: "parent-1".to_string(),
@@ -984,6 +1059,8 @@ mod tests {
             &ws_tx,
             &ui_event_tx,
             None,
+            None,
+            None,
             AcpEvent::PermissionRequested(PendingPermissionInfo {
                 id: "acp-sub-1".to_string(),
                 session_id: "sub-1".to_string(),
@@ -1003,6 +1080,8 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
+            None,
+            None,
             None,
             AcpEvent::PermissionResolved {
                 perm_id: "acp-sub-1".to_string(),
@@ -1029,6 +1108,8 @@ mod tests {
             &ws_tx,
             &ui_event_tx,
             None,
+            None,
+            None,
             AcpEvent::PermissionRequested(PendingPermissionInfo {
                 id: format!("{HOOK_PERM_ID_PREFIX}sub-only"),
                 session_id: "sub-2".to_string(),
@@ -1047,6 +1128,8 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
+            None,
+            None,
             None,
             AcpEvent::TurnCompleted {
                 session_id: "parent-hook-only".to_string(),
@@ -1069,6 +1152,8 @@ mod tests {
             &ws_tx,
             &ui_event_tx,
             None,
+            None,
+            None,
             AcpEvent::PermissionRequested(PendingPermissionInfo {
                 id: "acp-sub-orphan".to_string(),
                 session_id: "sub-orphan".to_string(),
@@ -1087,6 +1172,8 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
+            None,
+            None,
             None,
             AcpEvent::TurnCompleted {
                 session_id: "parent-2".to_string(),
@@ -1116,5 +1203,237 @@ mod tests {
                 .pending_permissions
                 .contains_key("acp-sub-orphan")
         );
+    }
+
+    #[test]
+    fn acp_bridge_routes_turn_completed_to_workflow_engine_without_holding_live_and_suppresses_generic_push()
+     {
+        use agent_desk_core::models::{AgentType, SessionStatus};
+        use agent_desk_core::workflow::{
+            StartRunInput, WorkflowEngine, WorkflowEngineConfig, WorkflowError, WorkflowNotifier,
+            WorkflowPushAlert, WorkflowRunStatus, WorkflowSessionMode, WorkflowSessionRef,
+            WorkflowSessionRunner, WorkflowStepKind, WorkflowStepSpec, WorkflowStepStatus,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct BridgeTestRunner {
+            live: Arc<RwLock<ServerLiveState>>,
+            saw_unlocked_live: AtomicBool,
+            prompts_sent: Mutex<Vec<String>>,
+        }
+
+        impl WorkflowSessionRunner for BridgeTestRunner {
+            fn validate_workspace_path(
+                &self,
+                raw_path: &str,
+            ) -> Result<(String, String), WorkflowError> {
+                Ok((raw_path.to_string(), "ProjBridge".to_string()))
+            }
+
+            fn get_session(&self, session_id: &str) -> Option<WorkflowSessionRef> {
+                if self.live.try_read().is_ok() {
+                    self.saw_unlocked_live.store(true, Ordering::SeqCst);
+                }
+                Some(WorkflowSessionRef {
+                    id: session_id.to_string(),
+                    workspace_path: "/tmp/proj-bridge".to_string(),
+                    project_name: "ProjBridge".to_string(),
+                    agent_type: AgentType::Antigravity,
+                    status: SessionStatus::Running,
+                    is_local_busy: true,
+                    ..WorkflowSessionRef::default()
+                })
+            }
+
+            fn is_session_busy(&self, _session_id: &str) -> bool {
+                false
+            }
+
+            fn extract_session_output(&self, session_id: &str) -> String {
+                let guard = self
+                    .live
+                    .try_read()
+                    .expect("live lock must be released before calling workflow_engine");
+                self.saw_unlocked_live.store(true, Ordering::SeqCst);
+                guard
+                    .last_completed_outputs
+                    .get(session_id)
+                    .cloned()
+                    .unwrap_or_default()
+            }
+
+            fn start_new_session(
+                &self,
+                _agent_type: AgentType,
+                _workspace_path: &str,
+                prompt: String,
+                _model: Option<String>,
+                _hidden_context: Option<String>,
+                _session_title: Option<String>,
+                _parent_session_id: Option<String>,
+                _group_id: Option<String>,
+            ) -> Result<String, WorkflowError> {
+                self.prompts_sent.lock().unwrap().push(prompt);
+                Ok("s-bridge".to_string())
+            }
+
+            fn send_prompt(
+                &self,
+                _session_id: &str,
+                _workspace_path: &str,
+                prompt: String,
+                _model: Option<String>,
+                _hidden_context: Option<String>,
+            ) -> Result<(), WorkflowError> {
+                self.prompts_sent.lock().unwrap().push(prompt);
+                Ok(())
+            }
+
+            fn stop_session(&self, _session_id: &str) -> bool {
+                true
+            }
+        }
+
+        struct BridgeTestNotifier;
+        impl WorkflowNotifier for BridgeTestNotifier {
+            fn on_state_changed(&self) {}
+            fn on_push(&self, _alert: WorkflowPushAlert) {}
+            fn sweep_auto_approve_for_run(&self) {}
+        }
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-runtime-wf-bridge-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let paths = WorkspacePaths::from_home(&temp_dir);
+        let store =
+            Arc::new(SettingsStore::open(temp_dir.join(".agent-desk").join("state.db")).unwrap());
+        let live = Arc::new(RwLock::new(ServerLiveState::default()));
+        let runner = Arc::new(BridgeTestRunner {
+            live: Arc::clone(&live),
+            saw_unlocked_live: AtomicBool::new(false),
+            prompts_sent: Mutex::new(Vec::new()),
+        });
+        let engine = WorkflowEngine::new(WorkflowEngineConfig {
+            paths,
+            settings_store: Some(store),
+            runner: Some(runner.clone()),
+            notifier: Some(Arc::new(BridgeTestNotifier)),
+            node_id: "mac-mini-local".to_string(),
+        });
+
+        let now_ms = 1_700_000_000_000;
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Bridge Lock Test".to_string(),
+                    workspace_path: "/tmp/proj-bridge".to_string(),
+                    steps: vec![
+                        WorkflowStepSpec {
+                            title: "S0".to_string(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            session_mode: Some(WorkflowSessionMode::New),
+                            prompt: "First".to_string(),
+                            ..WorkflowStepSpec::default()
+                        },
+                        WorkflowStepSpec {
+                            title: "S1".to_string(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            session_mode: Some(WorkflowSessionMode::Continue),
+                            prompt: "Second {{prev_output}}".to_string(),
+                            ..WorkflowStepSpec::default()
+                        },
+                    ],
+                    ..StartRunInput::default()
+                },
+                now_ms,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+
+        let (ws_tx, _ws_rx) = broadcast::channel::<WsServerMessage>(16);
+        let ui_event_tx = Mutex::new(Vec::new());
+        let (push_tx, mut push_rx) = tokio_mpsc::unbounded_channel::<PushPayload>();
+
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&push_tx),
+            Some(&engine),
+            None,
+            AcpEvent::TurnStarted {
+                session_id: "s-bridge".to_string(),
+                prompt: "First".to_string(),
+            },
+            now_ms + 10,
+        );
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&push_tx),
+            Some(&engine),
+            None,
+            AcpEvent::Update {
+                session_id: "s-bridge".to_string(),
+                kind: agent_desk_core::acp::AcpUpdateKind::AgentMessageChunk,
+                text: "Step 0 live output".to_string(),
+            },
+            now_ms + 20,
+        );
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&push_tx),
+            Some(&engine),
+            None,
+            AcpEvent::TurnCompleted {
+                session_id: "s-bridge".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            now_ms + 30,
+        );
+        engine.wait_dispatches_for_test();
+
+        assert!(runner.saw_unlocked_live.load(Ordering::SeqCst));
+        let updated = engine.get_run(&run.id).unwrap();
+        assert_eq!(updated.steps[0].status, WorkflowStepStatus::Completed);
+        assert_eq!(updated.steps[0].output_summary, "Step 0 live output");
+        assert_eq!(
+            updated.steps[1].rendered_prompt,
+            "Second Step 0 live output"
+        );
+        assert_eq!(updated.status, WorkflowRunStatus::Running);
+
+        // Workflow consumed TurnCompleted -> generic completion push MUST be suppressed.
+        assert!(push_rx.try_recv().is_err());
+
+        // Non-workflow session TurnCompleted -> generic completion push IS emitted.
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&push_tx),
+            Some(&engine),
+            None,
+            AcpEvent::TurnCompleted {
+                session_id: "s-unrelated".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            now_ms + 40,
+        );
+        let generic_push = push_rx.try_recv().expect("unrelated turn should emit push");
+        assert_eq!(generic_push.tag, "done-s-unrelated");
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

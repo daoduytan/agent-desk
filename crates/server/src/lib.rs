@@ -5,6 +5,7 @@ pub mod push;
 pub mod routes;
 pub mod runtime;
 pub mod static_ui;
+mod workflow_bridge;
 
 use std::path::PathBuf;
 
