@@ -62,7 +62,7 @@ use crate::workflow_state::{
     WorkflowAttachCombineMode, WorkflowAttachDraft, WorkflowTab, can_send_with_attach,
 };
 use crate::workflow_view::{
-    BackgroundWorkflowReloadResolution, active_attach_workspace_filter,
+    BackgroundWorkflowReloadResolution, WorkflowStepEditorTarget, active_attach_workspace_filter,
     apply_workflow_engine_availability, collect_workflow_attachable_sessions,
     execute_start_run_blocking, format_workflow_error, is_workflow_attach_disabled,
     resolve_background_workflow_reload, session_mutation_workflow_error_code,
@@ -1508,6 +1508,7 @@ pub struct AgentDeskView {
     pub(crate) wf_run_input_desc_input: Entity<ComposerView>,
     pub(crate) wf_step_title_input: Entity<ComposerView>,
     pub(crate) wf_step_prompt_input: Entity<ComposerView>,
+    pub(crate) wf_run_editor_workspace_input: Entity<ComposerView>,
     active_wizard_perm_id: Option<String>,
     synced_wizard_target: Option<(String, usize)>,
     pub(crate) synced_wf_checkpoint_key: Option<(String, isize)>,
@@ -1743,7 +1744,7 @@ impl AgentDeskView {
                     input.set_clear_on_submit(false);
                     input.set_on_escape(move |window, cx| {
                         let _ = esc_weak.update(cx, |this, cx| {
-                            this.close_active_modal(window, cx);
+                            this.handle_wf_escape_or_close_modal(window, cx);
                         });
                     });
                     input
@@ -1778,6 +1779,22 @@ impl AgentDeskView {
             false,
             cx,
         );
+        let wf_run_editor_workspace_input = {
+            let esc_weak = cx.entity().downgrade();
+            cx.new(|cx| {
+                let mut input =
+                    ComposerView::new("Đường dẫn thư mục dự án (workspace)...", |_, _, _| {}, cx);
+                input.set_single_line(true);
+                input.set_allow_empty_submit(true);
+                input.set_clear_on_submit(false);
+                input.set_on_escape(move |window, cx| {
+                    let _ = esc_weak.update(cx, |this, cx| {
+                        this.handle_wf_run_editor_cancel(window, cx);
+                    });
+                });
+                input
+            })
+        };
 
         let wf_observe_subscriptions = vec![
             cx.observe(&wf_tpl_name_input, |this, input, cx| {
@@ -1811,6 +1828,10 @@ impl AgentDeskView {
             cx.observe(&wf_step_prompt_input, |this, input, cx| {
                 let text = input.read(cx).content().to_string();
                 this.handle_wf_step_prompt_changed(text, cx);
+            }),
+            cx.observe(&wf_run_editor_workspace_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_wf_run_editor_workspace_changed(text, cx);
             }),
             cx.observe(&composer, |this, _input, cx| {
                 if this.state.workflows.attach.is_some() {
@@ -1897,6 +1918,7 @@ impl AgentDeskView {
             wf_run_input_desc_input,
             wf_step_title_input,
             wf_step_prompt_input,
+            wf_run_editor_workspace_input,
             active_wizard_perm_id: None,
             synced_wizard_target: None,
             synced_wf_checkpoint_key: None,
@@ -2111,7 +2133,7 @@ impl AgentDeskView {
                             apply_workflow_engine_availability(&mut self.state.workflows, true);
                             match res {
                                 Ok((templates, runs)) => {
-                                    self.state.replace_workflows(templates, runs);
+                                    self.apply_replaced_workflows(templates, runs, cx);
                                 }
                                 Err(err) => {
                                     self.state.workflows.action_error =
@@ -2450,6 +2472,7 @@ impl AgentDeskView {
             self.wf_run_input_desc_input.read(cx).focus_handle(),
             self.wf_step_title_input.read(cx).focus_handle(),
             self.wf_step_prompt_input.read(cx).focus_handle(),
+            self.wf_run_editor_workspace_input.read(cx).focus_handle(),
         ];
         if !modal_handles.contains(&&current) {
             self.modal_previous_focus = Some(current);
@@ -3638,6 +3661,7 @@ impl AgentDeskView {
                 &self.wf_run_input_desc_input,
                 &self.wf_step_title_input,
                 &self.wf_step_prompt_input,
+                &self.wf_run_editor_workspace_input,
             ]
             .into_iter()
             .any(|input| {
@@ -3651,7 +3675,17 @@ impl AgentDeskView {
                 self.state.active_header_popover,
                 &self.state.chat_view_mode,
             ) {
-                RootEscapeAction::Ignore | RootEscapeAction::None => {}
+                RootEscapeAction::Ignore => {}
+                RootEscapeAction::None => {
+                    if self.state.chat_view_mode == ChatViewMode::Workflows
+                        && self.state.workflows.tab == WorkflowTab::Runs
+                        && self.active_step_editor_target()
+                            == Some(WorkflowStepEditorTarget::RunEditor)
+                    {
+                        self.handle_wf_run_editor_cancel(window, cx);
+                        cx.stop_propagation();
+                    }
+                }
                 RootEscapeAction::CloseModal => {
                     self.close_active_modal(window, cx);
                     cx.stop_propagation();
@@ -4408,7 +4442,7 @@ impl AgentDeskView {
                     Ok((run_id, templates, runs)) => {
                         view.workflow_refresh_generation =
                             view.workflow_refresh_generation.saturating_add(1);
-                        view.state.replace_workflows(templates, runs);
+                        view.apply_replaced_workflows(templates, runs, cx);
                         view.state.workflows.set_attach(None);
                         view.state.workflows.select_run(Some(run_id.clone()));
                         view.state.open_workflows(WorkflowTab::Runs, Some(run_id));
