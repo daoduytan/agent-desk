@@ -19,10 +19,13 @@ use agent_desk_core::questions::{
 };
 use agent_desk_core::skills::{SkillInfo, skills_for_workspace};
 use agent_desk_core::spotlight::{normalize_search_text, score_spotlight_match};
+use agent_desk_core::workflow::{WorkflowRun, WorkflowTemplate};
 use agent_desk_core::workspace::{
     SUBAGENT_STOP_GUARD_MS, WorkspaceSnapshotWithMeta, apply_live_subagent_overlay,
 };
 use agent_desk_server::HOOK_PERM_ID_PREFIX;
+
+use crate::workflow_state::{WorkflowTab, WorkflowUiState};
 
 /// Default number of most recent messages displayed per session before pagination.
 pub const DEFAULT_VISIBLE_MESSAGES: usize = 30;
@@ -68,7 +71,7 @@ pub enum ChatRow {
     StreamingTurn,
 }
 
-/// Active display mode for Column 3 (Chat stream, Git diff viewer, or read-only runtime subagent transcript).
+/// Active display mode for Column 3 (Chat stream, Git diff viewer, read-only runtime subagent transcript, or Workflows).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ChatViewMode {
     #[default]
@@ -78,6 +81,8 @@ pub enum ChatViewMode {
         parent_session_id: String,
         subagent_id: String,
     },
+    #[cfg_attr(not(test), allow(dead_code))]
+    Workflows,
 }
 
 /// File scope filter for the session Git diff viewer.
@@ -181,12 +186,13 @@ pub struct QueuedPrompt {
     pub model: Option<String>,
 }
 
-/// Composer input eligibility derived from draft mode, active session metadata, and local turns.
+/// Composer input eligibility derived from draft mode, active session metadata, workflow locks, and local turns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposerEligibility {
     Enabled,
     DisabledNonAntigravity,
     DisabledMultiAgent,
+    DisabledWorkflowLocked,
     QueueWhileBusy,
     DisabledNoWorkspacePath,
     DisabledCreatingSession,
@@ -237,6 +243,15 @@ pub enum ActiveModal {
     },
     DeleteSessionConfirm {
         session_id: String,
+    },
+    #[cfg_attr(not(test), allow(dead_code))]
+    WorkflowTemplateEditor {
+        template_id: Option<String>,
+    },
+    #[cfg_attr(not(test), allow(dead_code))]
+    WorkflowRunLauncher {
+        template_id: Option<String>,
+        attach_session_id: Option<String>,
     },
 }
 
@@ -529,6 +544,7 @@ pub struct WorkspaceState {
     pub inline_rename: Option<InlineRenameState>,
     pub label_form: LabelFormState,
     pub group_form: GroupFormState,
+    pub workflows: WorkflowUiState,
     pub metadata_error: Option<String>,
     pub metadata_pending: bool,
     synthetic_base_titles: HashMap<String, String>,
@@ -604,6 +620,7 @@ impl WorkspaceState {
             inline_rename: None,
             label_form: LabelFormState::default(),
             group_form: GroupFormState::default(),
+            workflows: WorkflowUiState::default(),
             metadata_error: None,
             metadata_pending: false,
             synthetic_base_titles: HashMap::new(),
@@ -1468,6 +1485,9 @@ impl WorkspaceState {
     pub fn select_session(&mut self, session_id: String) {
         self.new_session_draft = None;
         self.close_composer_pickers();
+        if matches!(self.chat_view_mode, ChatViewMode::Workflows) {
+            self.chat_view_mode = ChatViewMode::Chat;
+        }
         if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
             self.close_subagent();
             return;
@@ -1575,14 +1595,15 @@ impl WorkspaceState {
                 .any(|session| self.effective_waiting_subagents(session))
     }
 
-    /// Returns `true` when `session_id` or any attached subagent is running or awaiting permission,
-    /// protecting metadata mutations like Move Project and Delete Session.
+    /// Returns `true` when `session_id` or any attached subagent is running, awaiting permission,
+    /// or bound to an active workflow run, protecting metadata mutations like Move Project and Delete Session.
     pub fn is_session_active_for_mutation(&self, session_id: &str) -> bool {
         let sid = session_id.trim();
         if sid.is_empty() {
             return false;
         }
-        if self.streaming_turns.contains_key(sid)
+        if self.has_active_workflow_for_session(sid)
+            || self.streaming_turns.contains_key(sid)
             || self
                 .pending_permissions
                 .values()
@@ -1632,7 +1653,7 @@ impl WorkspaceState {
     pub fn visible_messages(&self) -> (&[ChatMessage], usize) {
         let messages = match &self.chat_view_mode {
             ChatViewMode::Subagent { subagent_id, .. } => self.subagent_messages.get(subagent_id),
-            ChatViewMode::Chat | ChatViewMode::Diff => self
+            ChatViewMode::Chat | ChatViewMode::Diff | ChatViewMode::Workflows => self
                 .selected_session_id
                 .as_deref()
                 .and_then(|session_id| self.messages_by_session.get(session_id)),
@@ -2141,6 +2162,8 @@ impl WorkspaceState {
                 ComposerEligibility::DisabledMultiAgent
             } else if session.workspace_path.trim().is_empty() {
                 ComposerEligibility::DisabledNoWorkspacePath
+            } else if self.is_session_locked_by_workflow(&session.id) {
+                ComposerEligibility::DisabledWorkflowLocked
             } else if self.is_local_turn_active(&session.id) {
                 ComposerEligibility::QueueWhileBusy
             } else {
@@ -2149,6 +2172,60 @@ impl WorkspaceState {
         } else {
             ComposerEligibility::DisabledNoWorkspacePath
         }
+    }
+
+    /// Replaces cached workflow templates and runs in `self.workflows`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn replace_workflows(&mut self, templates: Vec<WorkflowTemplate>, runs: Vec<WorkflowRun>) {
+        self.workflows.replace_workflows(templates, runs);
+    }
+
+    /// Returns the number of currently active (`Running | WaitingCheckpoint | Paused`) workflow runs.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn active_workflow_runs_count(&self) -> usize {
+        self.workflows.active_runs_count()
+    }
+
+    /// Returns the active workflow run attached to or referencing `session_id`, if any.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn active_workflow_for_session(&self, session_id: &str) -> Option<&WorkflowRun> {
+        self.workflows.active_for_session(session_id)
+    }
+
+    /// Returns `true` when any active workflow run references `session_id`.
+    pub fn has_active_workflow_for_session(&self, session_id: &str) -> bool {
+        self.workflows.has_active_for_session(session_id)
+    }
+
+    /// Returns `true` when `session_id` is currently executing an active `agent_prompt` workflow step.
+    pub fn is_session_locked_by_workflow(&self, session_id: &str) -> bool {
+        self.workflows.is_session_locked(session_id)
+    }
+
+    /// Returns workflow runs matching the active filter (`Active` or `All`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn filtered_workflow_runs(&self) -> Vec<&WorkflowRun> {
+        self.workflows.filtered_runs()
+    }
+
+    /// Lists valid `(step_index, label)` retry targets preceding the current checkpoint of `run`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn checkpoint_retry_targets(run: &WorkflowRun) -> Vec<(usize, String)> {
+        crate::workflow_state::checkpoint_retry_targets(run)
+    }
+
+    /// Switches Column 3 to the Workflows view and focuses `tab` (and optional `run_id`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn open_workflows(&mut self, tab: WorkflowTab, run_id: Option<String>) {
+        self.new_session_draft = None;
+        self.chat_view_mode = ChatViewMode::Workflows;
+        self.subagent_loading = None;
+        self.subagent_error = None;
+        self.active_header_popover = ActiveHeaderPopover::None;
+        self.inline_rename = None;
+        self.metadata_error = None;
+        self.close_composer_pickers();
+        self.workflows.open(tab, run_id);
     }
 
     /// Returns pending permission requests for the active session (or active subagent when in
@@ -2166,7 +2243,7 @@ impl WorkspaceState {
                 .values()
                 .filter(|perm| perm.session_id == *subagent_id)
                 .collect(),
-            ChatViewMode::Chat | ChatViewMode::Diff => self
+            ChatViewMode::Chat | ChatViewMode::Diff | ChatViewMode::Workflows => self
                 .pending_permissions
                 .values()
                 .filter(|perm| perm.belongs_to_session(session_id))
@@ -2548,6 +2625,7 @@ impl WorkspaceState {
 
                 if !cancelled
                     && !has_error
+                    && !self.has_active_workflow_for_session(&session_id)
                     && let Some(next_item) = self.pop_next_queued_prompt(&session_id)
                 {
                     effect.dispatch_next_queued = Some((session_id.clone(), next_item));
@@ -3529,6 +3607,16 @@ impl WorkspaceState {
         {
             self.inline_rename = None;
         }
+        if let ActiveModal::WorkflowRunLauncher {
+            attach_session_id, ..
+        } = &mut self.active_modal
+            && attach_session_id.as_deref() == Some(sid)
+        {
+            *attach_session_id = None;
+        }
+        if self.workflows.run_launcher.attach_session_id.as_deref() == Some(sid) {
+            self.workflows.run_launcher.attach_session_id = None;
+        }
         if matches!(
             &self.active_modal,
             ActiveModal::MoveProject { session_id: modal_sid }
@@ -4119,7 +4207,7 @@ fn resolve_group_project_name(
         .unwrap_or_default()
 }
 
-fn normalize_project_key(name: &str) -> String {
+pub(crate) fn normalize_project_key(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
@@ -4147,7 +4235,7 @@ fn title_from_prompt(prompt: &str) -> String {
     out
 }
 
-fn project_name_from_path(path: &str) -> String {
+pub(crate) fn project_name_from_path(path: &str) -> String {
     Path::new(path.trim())
         .file_name()
         .and_then(|name| name.to_str())
@@ -7628,6 +7716,7 @@ mod tests {
         assert!(ComposerEligibility::QueueWhileBusy.is_editable());
         assert!(!ComposerEligibility::DisabledNonAntigravity.is_editable());
         assert!(!ComposerEligibility::DisabledMultiAgent.is_editable());
+        assert!(!ComposerEligibility::DisabledWorkflowLocked.is_editable());
         assert!(!ComposerEligibility::DisabledNoWorkspacePath.is_editable());
         assert!(!ComposerEligibility::DisabledCreatingSession.is_editable());
 
@@ -10503,5 +10592,360 @@ mod tests {
             SessionStatus::WaitingPermission
         );
         assert!(state.snapshot.sessions[0].subagents[0].has_pending_permission);
+    }
+
+    #[test]
+    fn active_workflow_locks_composer_only_while_step_running_and_holds_desktop_queue_across_active_run()
+     {
+        use agent_desk_core::workflow::{
+            WorkflowRun, WorkflowRunStatus, WorkflowSessionMode, WorkflowStepKind, WorkflowStepRun,
+            WorkflowStepSpec, WorkflowStepStatus,
+        };
+
+        const BASE_TS: i64 = 1_700_000_000_000;
+        let mut s1 = make_session("s1");
+        s1.agent_type = AgentType::Antigravity;
+        s1.workspace_path = "/tmp/ws1".into();
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s1],
+            ..WorkspaceSnapshot::default()
+        });
+        state.select_session("s1".into());
+        state.enqueue_prompt("s1", "queued follow-up".into(), None);
+
+        let make_run = |status: WorkflowRunStatus,
+                        waiting_current_turn: bool,
+                        step_status: WorkflowStepStatus,
+                        step_kind: WorkflowStepKind,
+                        step_idx: isize| WorkflowRun {
+            id: "wfr-1".into(),
+            name: "Run 1".into(),
+            project_name: "ws1".into(),
+            workspace_path: "/tmp/ws1".into(),
+            current_session_id: "s1".into(),
+            session_ids: vec!["s1".into()],
+            status,
+            waiting_current_turn,
+            current_step_index: step_idx,
+            steps: vec![
+                WorkflowStepRun {
+                    spec: WorkflowStepSpec {
+                        id: "wfs-0".into(),
+                        title: "Implement".into(),
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "Build it".into(),
+                        session_mode: Some(WorkflowSessionMode::Continue),
+                        ..Default::default()
+                    },
+                    status: if step_idx == 0 {
+                        step_status
+                    } else {
+                        WorkflowStepStatus::Completed
+                    },
+                    session_id: "s1".into(),
+                    ..Default::default()
+                },
+                WorkflowStepRun {
+                    spec: WorkflowStepSpec {
+                        id: "wfs-1".into(),
+                        title: "Approve".into(),
+                        kind: step_kind,
+                        ..Default::default()
+                    },
+                    status: if step_idx == 1 {
+                        step_status
+                    } else {
+                        WorkflowStepStatus::Pending
+                    },
+                    ..Default::default()
+                },
+            ],
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS + 100,
+            ..Default::default()
+        };
+
+        // 1. Active Running step on s1 (with local ACP turn active) -> DisabledWorkflowLocked
+        //    takes priority over QueueWhileBusy, and TurnCompleted does NOT pop queued_prompts.
+        state.replace_workflows(
+            Vec::new(),
+            vec![make_run(
+                WorkflowRunStatus::Running,
+                false,
+                WorkflowStepStatus::Running,
+                WorkflowStepKind::Checkpoint,
+                0,
+            )],
+        );
+        state.streaming_turns.insert(
+            "s1".into(),
+            StreamingTurn {
+                user_prompt: "Build it".into(),
+                assistant_text: String::new(),
+                thinking_text: String::new(),
+                activity: String::new(),
+                started_at_ms: BASE_TS + 50,
+            },
+        );
+        assert!(state.is_local_turn_active("s1"));
+        assert!(state.is_session_locked_by_workflow("s1"));
+        assert!(state.has_active_workflow_for_session("s1"));
+        assert!(state.is_session_active_for_mutation("s1"));
+        assert_eq!(
+            state.composer_eligibility(),
+            ComposerEligibility::DisabledWorkflowLocked
+        );
+        assert!(!state.composer_eligibility().is_editable());
+
+        let eff_running = state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s1".into(),
+                cancelled: false,
+                error: None,
+            },
+            BASE_TS + 200,
+        );
+        assert_eq!(eff_running.dispatch_next_queued, None);
+        assert_eq!(state.queued_prompts.get("s1").map(|q| q.len()), Some(1));
+
+        // 2. Paused run -> manual chat is Enabled, queue stays held, mutation remains blocked.
+        state.replace_workflows(
+            Vec::new(),
+            vec![make_run(
+                WorkflowRunStatus::Paused,
+                false,
+                WorkflowStepStatus::Failed,
+                WorkflowStepKind::Checkpoint,
+                0,
+            )],
+        );
+        assert!(!state.is_session_locked_by_workflow("s1"));
+        assert!(state.has_active_workflow_for_session("s1"));
+        assert!(state.is_session_active_for_mutation("s1"));
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+
+        let eff_paused = state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s1".into(),
+                cancelled: false,
+                error: None,
+            },
+            BASE_TS + 300,
+        );
+        assert_eq!(eff_paused.dispatch_next_queued, None);
+        assert_eq!(state.queued_prompts.get("s1").map(|q| q.len()), Some(1));
+
+        // 3. WaitingCheckpoint -> manual chat is Enabled, queue stays held, mutation remains blocked.
+        state.replace_workflows(
+            Vec::new(),
+            vec![make_run(
+                WorkflowRunStatus::WaitingCheckpoint,
+                false,
+                WorkflowStepStatus::Waiting,
+                WorkflowStepKind::Checkpoint,
+                1,
+            )],
+        );
+        assert!(!state.is_session_locked_by_workflow("s1"));
+        assert!(state.has_active_workflow_for_session("s1"));
+        assert!(state.is_session_active_for_mutation("s1"));
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+
+        let eff_cp = state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s1".into(),
+                cancelled: false,
+                error: None,
+            },
+            BASE_TS + 400,
+        );
+        assert_eq!(eff_cp.dispatch_next_queued, None);
+        assert_eq!(state.queued_prompts.get("s1").map(|q| q.len()), Some(1));
+
+        // 3b. WaitingCurrentTurn (with local ACP turn active) -> QueueWhileBusy (not locked
+        //     by a workflow step yet), and queue stays held across TurnCompleted.
+        state.replace_workflows(
+            Vec::new(),
+            vec![make_run(
+                WorkflowRunStatus::Running,
+                true,
+                WorkflowStepStatus::Pending,
+                WorkflowStepKind::Checkpoint,
+                -1,
+            )],
+        );
+        state.streaming_turns.insert(
+            "s1".into(),
+            StreamingTurn {
+                user_prompt: "User turn".into(),
+                assistant_text: String::new(),
+                thinking_text: String::new(),
+                activity: String::new(),
+                started_at_ms: BASE_TS + 420,
+            },
+        );
+        assert!(!state.is_session_locked_by_workflow("s1"));
+        assert!(state.has_active_workflow_for_session("s1"));
+        assert_eq!(
+            state.composer_eligibility(),
+            ComposerEligibility::QueueWhileBusy
+        );
+        let eff_waiting_turn = state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s1".into(),
+                cancelled: false,
+                error: None,
+            },
+            BASE_TS + 450,
+        );
+        assert_eq!(eff_waiting_turn.dispatch_next_queued, None);
+        assert_eq!(state.queued_prompts.get("s1").map(|q| q.len()), Some(1));
+
+        // 4. Terminal Completed run -> unlocked, mutation allowed, TurnCompleted dispatches queue.
+        state.replace_workflows(
+            Vec::new(),
+            vec![make_run(
+                WorkflowRunStatus::Completed,
+                false,
+                WorkflowStepStatus::Completed,
+                WorkflowStepKind::Checkpoint,
+                1,
+            )],
+        );
+        assert!(!state.is_session_locked_by_workflow("s1"));
+        assert!(!state.has_active_workflow_for_session("s1"));
+        assert!(!state.is_session_active_for_mutation("s1"));
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+
+        let eff_done = state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s1".into(),
+                cancelled: false,
+                error: None,
+            },
+            BASE_TS + 500,
+        );
+        assert!(eff_done.dispatch_next_queued.is_some());
+        assert!(!state.queued_prompts.contains_key("s1"));
+    }
+
+    #[test]
+    fn open_workflows_switches_view_mode_and_select_session_exits_to_chat() {
+        use crate::workflow_state::{WorkflowRunFilter, WorkflowTab};
+        use agent_desk_core::workflow::{
+            WorkflowRun, WorkflowRunStatus, WorkflowStepKind, WorkflowStepRun, WorkflowStepSpec,
+            WorkflowStepStatus,
+        };
+
+        const BASE_TS: i64 = 1_700_000_000_000;
+        let mut s1 = make_session("s1");
+        s1.agent_type = AgentType::Antigravity;
+        s1.workspace_path = "/tmp/ws1".into();
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s1],
+            ..WorkspaceSnapshot::default()
+        });
+        let active_run = WorkflowRun {
+            id: "wfr-active".into(),
+            name: "Active Run".into(),
+            status: WorkflowRunStatus::WaitingCheckpoint,
+            current_session_id: "s1".into(),
+            current_step_index: 1,
+            steps: vec![
+                WorkflowStepRun {
+                    spec: WorkflowStepSpec {
+                        id: "wfs-0".into(),
+                        title: "Draft".into(),
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "Draft".into(),
+                        ..Default::default()
+                    },
+                    status: WorkflowStepStatus::Completed,
+                    ..Default::default()
+                },
+                WorkflowStepRun {
+                    spec: WorkflowStepSpec {
+                        id: "wfs-1".into(),
+                        title: "Approve".into(),
+                        kind: WorkflowStepKind::Checkpoint,
+                        ..Default::default()
+                    },
+                    status: WorkflowStepStatus::Waiting,
+                    ..Default::default()
+                },
+            ],
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS + 20,
+            ..Default::default()
+        };
+        let done_run = WorkflowRun {
+            id: "wfr-done".into(),
+            name: "Done Run".into(),
+            status: WorkflowRunStatus::Completed,
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS + 10,
+            finished_at_ms: Some(BASE_TS + 10),
+            ..Default::default()
+        };
+        state.replace_workflows(Vec::new(), vec![done_run, active_run]);
+
+        assert_eq!(state.active_workflow_runs_count(), 1);
+        assert_eq!(
+            state
+                .active_workflow_for_session("s1")
+                .map(|r| r.id.as_str()),
+            Some("wfr-active")
+        );
+        assert_eq!(state.filtered_workflow_runs().len(), 1);
+        assert_eq!(
+            WorkspaceState::checkpoint_retry_targets(
+                state.active_workflow_for_session("s1").unwrap()
+            ),
+            vec![(0, "Bước 1: Draft".to_string())]
+        );
+
+        state.open_workflows(WorkflowTab::Templates, None);
+        assert_eq!(state.chat_view_mode, ChatViewMode::Workflows);
+        assert_eq!(state.workflows.tab, WorkflowTab::Templates);
+
+        // Background default selection does not yank user out of Workflows view.
+        state.select_default_session();
+        assert_eq!(state.chat_view_mode, ChatViewMode::Workflows);
+
+        // Opening a specific terminal run reveals it by switching filter to All.
+        state.open_workflows(WorkflowTab::Runs, Some("wfr-done".into()));
+        assert_eq!(state.workflows.tab, WorkflowTab::Runs);
+        assert_eq!(state.workflows.selected_run_id.as_deref(), Some("wfr-done"));
+        assert_eq!(state.workflows.filter, WorkflowRunFilter::All);
+        assert_eq!(state.filtered_workflow_runs().len(), 2);
+
+        // Explicitly selecting the currently selected session exits Workflows back to Chat.
+        state.select_session("s1".into());
+        assert_eq!(state.chat_view_mode, ChatViewMode::Chat);
+
+        // Workflow modals track targets and prune deleted attach sessions safely.
+        state.open_modal(ActiveModal::WorkflowTemplateEditor {
+            template_id: Some("wft-1".into()),
+        });
+        assert!(matches!(
+            state.active_modal,
+            ActiveModal::WorkflowTemplateEditor { .. }
+        ));
+        state.open_modal(ActiveModal::WorkflowRunLauncher {
+            template_id: None,
+            attach_session_id: Some("s1".into()),
+        });
+        state.workflows.run_launcher.attach_session_id = Some("s1".into());
+        state.prune_deleted_session("s1");
+        assert_eq!(
+            state.active_modal,
+            ActiveModal::WorkflowRunLauncher {
+                template_id: None,
+                attach_session_id: None,
+            }
+        );
+        assert_eq!(state.workflows.run_launcher.attach_session_id, None);
     }
 }

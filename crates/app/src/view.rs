@@ -510,6 +510,9 @@ pub fn composer_disabled_hint(eligibility: &ComposerEligibility) -> Option<&'sta
         ComposerEligibility::DisabledMultiAgent => {
             Some("Chưa hỗ trợ gửi tin nhắn trực tiếp cho phiên Multi-Agent.")
         }
+        ComposerEligibility::DisabledWorkflowLocked => Some(
+            "Workflow đang chạy bước trên phiên này — hãy Tạm dừng workflow trước khi gửi tin nhắn tay.",
+        ),
         ComposerEligibility::DisabledNoWorkspacePath => {
             Some("Không có đường dẫn workspace hợp lệ để gửi tin nhắn.")
         }
@@ -1035,6 +1038,14 @@ fn format_metadata_error(err: &MetadataError) -> String {
         }
         Some("session_has_queue") => {
             "Phiên vẫn còn tin nhắn trong hàng chờ — hãy gửi hết hoặc xóa hàng chờ trước."
+                .to_string()
+        }
+        Some("session_in_workflow") => {
+            "Phiên đang gắn với workflow chưa kết thúc — hãy hoàn tất hoặc hủy workflow trước."
+                .to_string()
+        }
+        Some("session_locked_by_workflow") => {
+            "Workflow đang chạy bước trên phiên này — hãy Tạm dừng workflow trước khi gửi tin nhắn tay."
                 .to_string()
         }
         Some("duplicate_label") => "Tên nhãn này đã tồn tại.".to_string(),
@@ -3578,6 +3589,9 @@ impl AgentDeskView {
                 {
                     self.request_diff_summary_load(active_id, false, cx);
                 }
+                cx.notify();
+            }
+            ChatViewMode::Workflows => {
                 cx.notify();
             }
         }
@@ -6408,7 +6422,7 @@ impl AgentDeskView {
                         "Subagent này chưa ghi nhận tin nhắn nào."
                     }
                 }
-                ChatViewMode::Chat | ChatViewMode::Diff => {
+                ChatViewMode::Chat | ChatViewMode::Diff | ChatViewMode::Workflows => {
                     chat_empty_state_text(self.state.load_error.as_deref())
                 }
             };
@@ -6463,16 +6477,17 @@ impl AgentDeskView {
                                 .subagent_messages
                                 .get(subagent_id)
                                 .and_then(|msgs| msgs.get(*message_index)),
-                            ChatViewMode::Chat | ChatViewMode::Diff => view
-                                .state
-                                .selected_session_id
-                                .as_deref()
-                                .and_then(|session_id| {
-                                    view.state
-                                        .messages_by_session
-                                        .get(session_id)
-                                        .and_then(|msgs| msgs.get(*message_index))
-                                }),
+                            ChatViewMode::Chat | ChatViewMode::Diff | ChatViewMode::Workflows => {
+                                view.state
+                                    .selected_session_id
+                                    .as_deref()
+                                    .and_then(|session_id| {
+                                        view.state
+                                            .messages_by_session
+                                            .get(session_id)
+                                            .and_then(|msgs| msgs.get(*message_index))
+                                    })
+                            }
                         };
                         let Some(msg) = msg else {
                             return div().into_any_element();
@@ -11901,6 +11916,14 @@ impl AgentDeskView {
                 "delete-session-backdrop",
                 self.render_delete_session_confirm_modal(session_id, cx),
             ),
+            ActiveModal::WorkflowTemplateEditor { .. } => (
+                "workflow-template-editor-backdrop",
+                div().id("workflow-template-editor-modal"),
+            ),
+            ActiveModal::WorkflowRunLauncher { .. } => (
+                "workflow-run-launcher-backdrop",
+                div().id("workflow-run-launcher-modal"),
+            ),
         };
 
         Some(
@@ -14066,6 +14089,7 @@ mod tests {
         let disabled_cases = [
             ComposerEligibility::DisabledNonAntigravity,
             ComposerEligibility::DisabledMultiAgent,
+            ComposerEligibility::DisabledWorkflowLocked,
             ComposerEligibility::DisabledNoWorkspacePath,
             ComposerEligibility::DisabledCreatingSession,
         ];
@@ -14076,7 +14100,7 @@ mod tests {
             assert!(!hint.trim().is_empty(), "empty hint for {reason:?}");
             assert!(seen.insert(hint), "duplicate hint for {reason:?}: {hint}");
         }
-        assert_eq!(seen.len(), 4);
+        assert_eq!(seen.len(), 5);
     }
 
     #[test]
@@ -14095,6 +14119,7 @@ mod tests {
         for reason in [
             ComposerEligibility::DisabledNonAntigravity,
             ComposerEligibility::DisabledMultiAgent,
+            ComposerEligibility::DisabledWorkflowLocked,
             ComposerEligibility::DisabledNoWorkspacePath,
             ComposerEligibility::DisabledCreatingSession,
         ] {
@@ -15077,6 +15102,20 @@ mod tests {
                     message: "raw unsupported_agent".into(),
                 },
                 "Antigravity",
+            ),
+            (
+                MetadataError::Conflict {
+                    code: "session_in_workflow",
+                    message: "raw session_in_workflow".into(),
+                },
+                "workflow",
+            ),
+            (
+                MetadataError::Conflict {
+                    code: "session_locked_by_workflow",
+                    message: "raw session_locked_by_workflow".into(),
+                },
+                "Tạm dừng workflow",
             ),
         ];
 
