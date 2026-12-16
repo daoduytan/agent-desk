@@ -1217,6 +1217,8 @@ export interface SyncEditingRunStateResult {
   editingSteps: WorkflowStepSpec[];
   lockedChanged: boolean;
   pruned: boolean;
+  tailChanged: boolean;
+  prependedCount: number;
 }
 
 export function syncEditingRunState(params: {
@@ -1232,6 +1234,8 @@ export function syncEditingRunState(params: {
       editingSteps: [],
       lockedChanged: prevLockedSteps.length > 0,
       pruned: false,
+      tailChanged: prevEditingSteps.length > 0,
+      prependedCount: 0,
     };
   }
 
@@ -1252,14 +1256,45 @@ export function syncEditingRunState(params: {
       .filter((id) => id.length > 0)
   );
   const hadSteps = prevEditingSteps.length > 0;
-  const nextTail =
+  const filteredTail =
     lockedIds.size > 0
       ? prevEditingSteps.filter((step) => {
           const sid = step.id?.trim() ?? "";
           return sid.length === 0 || !lockedIds.has(sid);
         })
       : [...prevEditingSteps];
-  const pruned = nextTail.length !== prevEditingSteps.length;
+  const pruned = filteredTail.length !== prevEditingSteps.length;
+
+  const prevLockedIds = new Set(
+    prevLockedSteps
+      .map((step) => step.id?.trim() ?? "")
+      .filter((id) => id.length > 0)
+  );
+  const existingTailIds = new Set(
+    filteredTail
+      .map((step) => step.id?.trim() ?? "")
+      .filter((id) => id.length > 0)
+  );
+  const unlockedSteps: WorkflowStepSpec[] = [];
+  if (prevLockedIds.size > 0) {
+    for (const step of updatedRun.steps.slice(newStart)) {
+      const sid = step.id?.trim() ?? "";
+      if (
+        sid.length > 0 &&
+        prevLockedIds.has(sid) &&
+        !lockedIds.has(sid) &&
+        !existingTailIds.has(sid)
+      ) {
+        unlockedSteps.push(toWorkflowStepSpec(step));
+      }
+    }
+  }
+
+  const nextTail =
+    unlockedSteps.length > 0
+      ? [...unlockedSteps, ...filteredTail]
+      : filteredTail;
+  const tailChanged = pruned || unlockedSteps.length > 0;
   const closeEditor = hadSteps && pruned && nextTail.length === 0;
 
   return {
@@ -1268,5 +1303,7 @@ export function syncEditingRunState(params: {
     editingSteps: nextTail,
     lockedChanged,
     pruned,
+    tailChanged,
+    prependedCount: unlockedSteps.length,
   };
 }

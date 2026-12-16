@@ -1523,3 +1523,84 @@ test("normalizeWorkspaceForCompare, validateWorkflowSteps(allowEmpty), and syncE
   });
   assert.equal(completed.closeEditor, true);
 });
+
+test("syncEditingRunState prepends unlocked step when running step fails and shrinks lockedSteps", () => {
+  const locked0 = toWorkflowStepSpec(
+    makeStepRun({ id: "s0", title: "Analyze", status: "completed" })
+  );
+  const locked1 = toWorkflowStepSpec(
+    makeStepRun({
+      id: "s1",
+      title: "Implement",
+      status: "running",
+      prompt: "Implement feature",
+    })
+  );
+
+  // s1 transitions running -> failed, shrinking getEditableStepStartIndex from 2 to 1.
+  const failedRun = makeRun({
+    status: "failed",
+    currentStepIndex: 1,
+    steps: [
+      makeStepRun({ id: "s0", title: "Analyze", status: "completed" }),
+      makeStepRun({
+        id: "s1",
+        title: "Implement",
+        status: "failed",
+        prompt: "Implement feature",
+      }),
+      makeStepRun({ id: "s2", title: "Verify", status: "pending", prompt: "Verify" }),
+    ],
+  });
+
+  // Case 1: existing tail step (with user edits) + newly added id-less draft step are preserved,
+  // unlocked s1 is prepended without duplicating s2.
+  const synced = syncEditingRunState({
+    updatedRun: failedRun,
+    prevLockedSteps: [locked0, locked1],
+    prevEditingSteps: [
+      { id: "s2", title: "Verify (edited)", kind: "agent_prompt", prompt: "Edited verify" },
+      { id: "", title: "New draft step", kind: "checkpoint" },
+    ],
+  });
+
+  assert.equal(synced.closeEditor, false);
+  assert.equal(synced.lockedChanged, true);
+  assert.equal(synced.pruned, false);
+  assert.equal(synced.tailChanged, true);
+  assert.equal(synced.prependedCount, 1);
+  assert.deepEqual(
+    synced.lockedSteps.map((s) => s.id),
+    ["s0"]
+  );
+  assert.deepEqual(
+    synced.editingSteps.map((s) => ({ id: s.id ?? "", title: s.title })),
+    [
+      { id: "s1", title: "Implement" },
+      { id: "s2", title: "Verify (edited)" },
+      { id: "", title: "New draft step" },
+    ]
+  );
+
+  // Case 2: user had emptied the editable tail while s1 was locked; when s1 fails, s1 becomes editable.
+  const runWithoutTail = makeRun({
+    status: "failed",
+    currentStepIndex: 1,
+    steps: [
+      makeStepRun({ id: "s0", title: "Analyze", status: "completed" }),
+      makeStepRun({ id: "s1", title: "Implement", status: "failed" }),
+    ],
+  });
+  const syncedEmptyTail = syncEditingRunState({
+    updatedRun: runWithoutTail,
+    prevLockedSteps: [locked0, locked1],
+    prevEditingSteps: [],
+  });
+  assert.equal(syncedEmptyTail.closeEditor, false);
+  assert.equal(syncedEmptyTail.tailChanged, true);
+  assert.equal(syncedEmptyTail.prependedCount, 1);
+  assert.deepEqual(
+    syncedEmptyTail.editingSteps.map((s) => s.id),
+    ["s1"]
+  );
+});
