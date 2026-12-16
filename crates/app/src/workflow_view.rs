@@ -312,6 +312,104 @@ pub(crate) fn session_mutation_workflow_error_code(
     }
 }
 
+/// Returns `true` when `err` represents stale workflow state (`InvalidTransition` or `Conflict`)
+/// that should trigger a background workflow refresh.
+pub(crate) fn should_refresh_workflows_on_error(err: &WorkflowError) -> bool {
+    matches!(
+        err,
+        WorkflowError::InvalidTransition { .. } | WorkflowError::Conflict { .. }
+    )
+}
+
+/// Returns `true` when an async workflow refresh response matches the latest expected generation.
+pub(crate) fn should_apply_workflow_refresh(
+    expected_generation: u64,
+    current_generation: u64,
+) -> bool {
+    expected_generation == current_generation
+}
+
+/// Returns `state.workflows.action_error` for Chat view status banners when viewing `Chat` without
+/// an active modal.
+pub(crate) fn workflow_action_error_for_status_banner<'a>(
+    chat_view_mode: &ChatViewMode,
+    active_modal: &ActiveModal,
+    action_error: Option<&'a str>,
+) -> Option<&'a str> {
+    (*chat_view_mode == ChatViewMode::Chat && *active_modal == ActiveModal::None)
+        .then_some(action_error)
+        .flatten()
+}
+
+/// Returns `true` when submitting a workflow modal may safely close the currently open modal.
+pub(crate) fn should_close_workflow_modal_on_submit(
+    active_modal: &ActiveModal,
+    is_template_editor: bool,
+) -> bool {
+    if is_template_editor {
+        matches!(active_modal, ActiveModal::WorkflowTemplateEditor { .. })
+    } else {
+        matches!(active_modal, ActiveModal::WorkflowRunLauncher { .. })
+    }
+}
+
+/// Visible resume/retry/skip controls for a `Paused` or `Failed` workflow run detail header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WorkflowRunDetailActions {
+    pub can_direct_resume: bool,
+    pub can_retry_modes: bool,
+    pub can_skip: bool,
+}
+
+impl WorkflowRunDetailActions {
+    /// Computes which resume/retry/skip actions are valid without duplicating `Reuse` retry and
+    /// generic resume on `Paused + Pending` agent prompt steps.
+    pub(crate) fn for_run(run: &WorkflowRun) -> Option<Self> {
+        if !matches!(
+            run.status,
+            WorkflowRunStatus::Paused | WorkflowRunStatus::Failed
+        ) {
+            return None;
+        }
+        let current_step = usize::try_from(run.current_step_index)
+            .ok()
+            .and_then(|idx| run.steps.get(idx));
+        let can_retry_modes = !run.waiting_current_turn
+            && run.waiting_target_session_id.trim().is_empty()
+            && current_step.is_some_and(|st| {
+                st.spec.kind == WorkflowStepKind::AgentPrompt
+                    && matches!(
+                        st.status,
+                        WorkflowStepStatus::Failed | WorkflowStepStatus::Pending
+                    )
+            });
+        let can_direct_resume = !can_retry_modes
+            && (run.waiting_current_turn
+                || !run.waiting_target_session_id.trim().is_empty()
+                || current_step.is_none_or(|st| {
+                    matches!(
+                        st.status,
+                        WorkflowStepStatus::Running
+                            | WorkflowStepStatus::Pending
+                            | WorkflowStepStatus::Waiting
+                    )
+                }));
+        let can_skip = !run.waiting_current_turn
+            && (!run.waiting_target_session_id.trim().is_empty()
+                || current_step.is_some_and(|st| {
+                    matches!(
+                        st.status,
+                        WorkflowStepStatus::Failed | WorkflowStepStatus::Pending
+                    )
+                }));
+        Some(Self {
+            can_direct_resume,
+            can_retry_modes,
+            can_skip,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkflowStepEditorTarget {
     Template,
@@ -378,6 +476,9 @@ where
 impl AgentDeskView {
     /// Refreshes workflow templates and runs from the shared [`WorkflowEngine`] on the background executor.
     pub(crate) fn refresh_workflows_from_engine(&mut self, cx: &mut Context<Self>) {
+        self.workflow_refresh_generation = self.workflow_refresh_generation.saturating_add(1);
+        let generation = self.workflow_refresh_generation;
+
         let Some(engine) = self.server_handle.as_ref().map(|h| h.workflow_engine()) else {
             apply_workflow_engine_availability(&mut self.state.workflows, false);
             cx.notify();
@@ -396,6 +497,9 @@ impl AgentDeskView {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
+                if !should_apply_workflow_refresh(generation, view.workflow_refresh_generation) {
+                    return;
+                }
                 match result {
                     Ok((templates, runs)) => {
                         view.state.replace_workflows(templates, runs);
@@ -800,6 +904,8 @@ impl AgentDeskView {
             .open_modal(ActiveModal::WorkflowTemplateEditor { template_id });
         self.sync_workflow_template_inputs_from_draft(cx);
         self.sync_workflow_step_inputs_to_active_step(cx);
+        self.wf_modal_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         let focus_handle = self.wf_tpl_name_input.read(cx).focus_handle().clone();
         window.focus(&focus_handle);
         cx.notify();
@@ -833,6 +939,8 @@ impl AgentDeskView {
         });
         self.sync_workflow_run_inputs_from_draft(cx);
         self.sync_workflow_step_inputs_to_active_step(cx);
+        self.wf_modal_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
         let focus_handle = self.wf_run_name_input.read(cx).focus_handle().clone();
         window.focus(&focus_handle);
         cx.notify();
@@ -1032,6 +1140,7 @@ impl AgentDeskView {
         apply_workflow_engine_availability(&mut self.state.workflows, true);
         self.state.workflows.action_pending = true;
         self.state.workflows.action_error = None;
+        self.workflow_refresh_generation = self.workflow_refresh_generation.saturating_add(1);
         cx.notify();
 
         let now_ms = now_epoch_ms();
@@ -1045,6 +1154,8 @@ impl AgentDeskView {
                 view.state.workflows.action_pending = false;
                 match result {
                     Ok((templates, runs)) => {
+                        view.workflow_refresh_generation =
+                            view.workflow_refresh_generation.saturating_add(1);
                         view.state.replace_workflows(templates, runs);
                         view.sync_workflow_checkpoint_note_input(cx);
                         view.sync_composer_state(cx);
@@ -1052,7 +1163,11 @@ impl AgentDeskView {
                     }
                     Err(err) => {
                         let msg = format_workflow_error(&err);
+                        let should_refresh = should_refresh_workflows_on_error(&err);
                         on_error(view, msg, cx);
+                        if should_refresh {
+                            view.refresh_workflows_from_engine(cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -1091,6 +1206,7 @@ impl AgentDeskView {
         self.state.workflows.template_editor.submitting = true;
         self.state.workflows.template_editor.error = None;
         self.state.workflows.action_pending = true;
+        self.workflow_refresh_generation = self.workflow_refresh_generation.saturating_add(1);
         cx.notify();
 
         let now_ms = now_epoch_ms();
@@ -1113,13 +1229,21 @@ impl AgentDeskView {
                 view.state.workflows.action_pending = false;
                 match result {
                     Ok((saved_id, templates, runs)) => {
+                        view.workflow_refresh_generation =
+                            view.workflow_refresh_generation.saturating_add(1);
                         view.state.replace_workflows(templates, runs);
                         view.state.workflows.select_template(Some(saved_id));
-                        view.close_active_modal(window, cx);
+                        view.sync_composer_state(cx);
+                        if should_close_workflow_modal_on_submit(&view.state.active_modal, true) {
+                            view.close_active_modal(window, cx);
+                        }
                     }
                     Err(err) => {
                         view.state.workflows.template_editor.error =
                             Some(format_workflow_error(&err));
+                        if should_refresh_workflows_on_error(&err) {
+                            view.refresh_workflows_from_engine(cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -1157,6 +1281,7 @@ impl AgentDeskView {
         self.state.workflows.run_launcher.submitting = true;
         self.state.workflows.run_launcher.error = None;
         self.state.workflows.action_pending = true;
+        self.workflow_refresh_generation = self.workflow_refresh_generation.saturating_add(1);
         cx.notify();
 
         let now_ms = now_epoch_ms();
@@ -1176,14 +1301,25 @@ impl AgentDeskView {
                 view.state.workflows.action_pending = false;
                 match result {
                     Ok((run_id, templates, runs)) => {
+                        view.workflow_refresh_generation =
+                            view.workflow_refresh_generation.saturating_add(1);
                         view.state.replace_workflows(templates, runs);
-                        view.state.open_workflows(WorkflowTab::Runs, Some(run_id));
-                        view.sync_workflow_checkpoint_note_input(cx);
-                        view.sync_composer_state(cx);
-                        view.close_active_modal(window, cx);
+                        if should_close_workflow_modal_on_submit(&view.state.active_modal, false) {
+                            view.state.open_workflows(WorkflowTab::Runs, Some(run_id));
+                            view.sync_workflow_checkpoint_note_input(cx);
+                            view.sync_composer_state(cx);
+                            view.close_active_modal(window, cx);
+                        } else {
+                            view.state.workflows.select_run(Some(run_id));
+                            view.sync_workflow_checkpoint_note_input(cx);
+                            view.sync_composer_state(cx);
+                        }
                     }
                     Err(err) => {
                         view.state.workflows.run_launcher.error = Some(format_workflow_error(&err));
+                        if should_refresh_workflows_on_error(&err) {
+                            view.refresh_workflows_from_engine(cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -1344,6 +1480,53 @@ impl AgentDeskView {
         );
     }
 
+    /// Renders a dismissible workflow action error banner shared between Chat and Workflows views.
+    pub(crate) fn render_workflow_action_error_banner(
+        &self,
+        dismiss_id: &'static str,
+        message: String,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .flex_shrink_0()
+            .px(px(16.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(rgb(0x7f1d1d))
+            .bg(rgb(0x2a1215))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_xs()
+                    .text_color(rgb(0xfca5a5))
+                    .child(message),
+            )
+            .child(
+                div()
+                    .id(dismiss_id)
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .hover(|style| style.bg(rgb(0x450a0a)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(0xfca5a5))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.state.workflows.action_error = None;
+                        cx.notify();
+                    }))
+                    .child("✕"),
+            )
+    }
+
     /// Renders Column 3 when [`ChatViewMode::Workflows`] is active.
     pub(crate) fn render_workflows_view(&self, _now_ms: i64, cx: &mut Context<Self>) -> Div {
         let ui = &self.state.workflows;
@@ -1445,15 +1628,16 @@ impl AgentDeskView {
                 })),
             );
 
+        let header_disabled = offline || ui.action_pending;
         let create_tpl_btn = workflow_action_button(
             "wf-new-template-btn",
             "+ Tạo Template",
             0x27272a,
             0x3f3f46,
             0xe4e4e7,
-            offline,
+            header_disabled,
         )
-        .when(!offline, |btn| {
+        .when(!header_disabled, |btn| {
             btn.on_click(cx.listener(|this, _event, window, cx| {
                 this.open_workflow_template_modal(None, window, cx);
             }))
@@ -1465,9 +1649,9 @@ impl AgentDeskView {
             0x2563eb,
             0x1d4ed8,
             0xffffff,
-            offline,
+            header_disabled,
         )
-        .when(!offline, |btn| {
+        .when(!header_disabled, |btn| {
             btn.on_click(cx.listener(|this, _event, window, cx| {
                 let preselect_tpl = (this.state.workflows.tab == WorkflowTab::Templates)
                     .then(|| {
@@ -1532,44 +1716,11 @@ impl AgentDeskView {
         }
 
         if let Some(err) = ui.action_error.as_deref() {
-            col = col.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px(px(16.0))
-                    .py(px(8.0))
-                    .border_b_1()
-                    .border_color(rgb(0x7f1d1d))
-                    .bg(rgb(0x2a1215))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_xs()
-                            .text_color(rgb(0xfca5a5))
-                            .child(err.to_string()),
-                    )
-                    .child(
-                        div()
-                            .id("wf-dismiss-action-err")
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .hover(|style| style.bg(rgb(0x450a0a)))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(rgb(0xfca5a5))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.state.workflows.action_error = None;
-                                cx.notify();
-                            }))
-                            .child("✕"),
-                    ),
-            );
+            col = col.child(self.render_workflow_action_error_banner(
+                "wf-dismiss-action-err",
+                err.to_string(),
+                cx,
+            ));
         }
 
         let body: AnyElement = match ui.tab {
@@ -1861,42 +2012,8 @@ impl AgentDeskView {
                     }))
                 }),
             );
-        } else if matches!(
-            run.status,
-            WorkflowRunStatus::Paused | WorkflowRunStatus::Failed
-        ) {
-            let current_step = usize::try_from(run.current_step_index)
-                .ok()
-                .and_then(|idx| run.steps.get(idx));
-            let can_direct_resume = run.waiting_current_turn
-                || !run.waiting_target_session_id.trim().is_empty()
-                || current_step.is_none_or(|st| {
-                    matches!(
-                        st.status,
-                        WorkflowStepStatus::Running
-                            | WorkflowStepStatus::Pending
-                            | WorkflowStepStatus::Waiting
-                    )
-                });
-            let can_retry_modes = !run.waiting_current_turn
-                && run.waiting_target_session_id.trim().is_empty()
-                && current_step.is_some_and(|st| {
-                    st.spec.kind == WorkflowStepKind::AgentPrompt
-                        && matches!(
-                            st.status,
-                            WorkflowStepStatus::Failed | WorkflowStepStatus::Pending
-                        )
-                });
-            let can_skip = !run.waiting_current_turn
-                && (!run.waiting_target_session_id.trim().is_empty()
-                    || current_step.is_some_and(|st| {
-                        matches!(
-                            st.status,
-                            WorkflowStepStatus::Failed | WorkflowStepStatus::Pending
-                        )
-                    }));
-
-            if can_direct_resume {
+        } else if let Some(actions) = WorkflowRunDetailActions::for_run(run) {
+            if actions.can_direct_resume {
                 let rid = run.id.clone();
                 controls_row = controls_row.child(
                     workflow_action_button(
@@ -1919,7 +2036,7 @@ impl AgentDeskView {
                     }),
                 );
             }
-            if can_retry_modes {
+            if actions.can_retry_modes {
                 let rid_reuse = run.id.clone();
                 let rid_new = run.id.clone();
                 controls_row = controls_row
@@ -1964,7 +2081,7 @@ impl AgentDeskView {
                         }),
                     );
             }
-            if can_skip {
+            if actions.can_skip {
                 let rid_skip = run.id.clone();
                 controls_row = controls_row.child(
                     workflow_action_button(
@@ -2194,7 +2311,7 @@ impl AgentDeskView {
         for (idx, step) in run.steps.iter().enumerate() {
             let is_current = run.status.is_active()
                 && !run.waiting_current_turn
-                && run.current_step_index == idx as isize;
+                && isize::try_from(idx).ok() == Some(run.current_step_index);
             let st_label = workflow_step_status_label(step.status);
             let st_color = workflow_step_status_color(step.status);
             let toggle_key = workflow_step_toggle_key(&run.id, &step.spec.id, idx);
@@ -4109,7 +4226,7 @@ mod tests {
         WorkflowStepRun, WorkflowStepSpec, WorkflowStepStatus,
     };
 
-    use crate::state::WorkspaceState;
+    use crate::state::{ActiveModal, ChatViewMode, WorkspaceState};
     use crate::workflow_state::WorkflowUiState;
 
     #[test]
@@ -4288,5 +4405,145 @@ mod tests {
             "wfr-1:wfs-9"
         );
         let _ = WorkflowRetrySessionMode::Reuse;
+    }
+
+    #[test]
+    fn workflow_error_refresh_and_chat_banner_helpers() {
+        assert!(super::should_refresh_workflows_on_error(
+            &WorkflowError::InvalidTransition {
+                code: "invalid_transition",
+                message: "stale".into(),
+            }
+        ));
+        assert!(super::should_refresh_workflows_on_error(
+            &WorkflowError::Conflict {
+                code: "session_in_workflow",
+                message: "conflict".into(),
+            }
+        ));
+        assert!(!super::should_refresh_workflows_on_error(
+            &WorkflowError::NotFound {
+                code: "workflow_run_not_found",
+                message: "missing".into(),
+            }
+        ));
+        assert!(!super::should_refresh_workflows_on_error(
+            &WorkflowError::RunnerUnavailable("down".into())
+        ));
+
+        assert!(super::should_apply_workflow_refresh(3, 3));
+        assert!(!super::should_apply_workflow_refresh(2, 3));
+
+        assert_eq!(
+            super::workflow_action_error_for_status_banner(
+                &ChatViewMode::Chat,
+                &ActiveModal::None,
+                Some("err"),
+            ),
+            Some("err")
+        );
+        assert_eq!(
+            super::workflow_action_error_for_status_banner(
+                &ChatViewMode::Workflows,
+                &ActiveModal::None,
+                Some("err"),
+            ),
+            None
+        );
+        assert_eq!(
+            super::workflow_action_error_for_status_banner(
+                &ChatViewMode::Chat,
+                &ActiveModal::WorkflowRunLauncher {
+                    template_id: None,
+                    attach_session_id: None,
+                },
+                Some("err"),
+            ),
+            None
+        );
+
+        assert!(super::should_close_workflow_modal_on_submit(
+            &ActiveModal::WorkflowTemplateEditor { template_id: None },
+            true,
+        ));
+        assert!(!super::should_close_workflow_modal_on_submit(
+            &ActiveModal::WorkflowRunLauncher {
+                template_id: None,
+                attach_session_id: None,
+            },
+            true,
+        ));
+        assert!(!super::should_close_workflow_modal_on_submit(
+            &ActiveModal::None,
+            false,
+        ));
+        assert!(super::should_close_workflow_modal_on_submit(
+            &ActiveModal::WorkflowRunLauncher {
+                template_id: None,
+                attach_session_id: None,
+            },
+            false,
+        ));
+    }
+
+    #[test]
+    fn workflow_run_detail_actions_deduplicate_paused_pending_resume_and_retry() {
+        let mut run = WorkflowRun {
+            id: "wfr-actions".into(),
+            status: WorkflowRunStatus::Paused,
+            current_step_index: 0,
+            steps: vec![WorkflowStepRun {
+                spec: WorkflowStepSpec {
+                    id: "s0".into(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    prompt: "do work".into(),
+                    ..Default::default()
+                },
+                status: WorkflowStepStatus::Pending,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let paused_pending =
+            super::WorkflowRunDetailActions::for_run(&run).expect("paused run has actions");
+        assert!(!paused_pending.can_direct_resume);
+        assert!(paused_pending.can_retry_modes);
+        assert!(paused_pending.can_skip);
+
+        run.steps[0].status = WorkflowStepStatus::Running;
+        let paused_running = super::WorkflowRunDetailActions::for_run(&run)
+            .expect("paused running step has actions");
+        assert!(paused_running.can_direct_resume);
+        assert!(!paused_running.can_retry_modes);
+        assert!(!paused_running.can_skip);
+
+        run.steps[0].status = WorkflowStepStatus::Pending;
+        run.waiting_current_turn = true;
+        let paused_waiting_turn = super::WorkflowRunDetailActions::for_run(&run)
+            .expect("paused waiting turn has actions");
+        assert!(paused_waiting_turn.can_direct_resume);
+        assert!(!paused_waiting_turn.can_retry_modes);
+        assert!(!paused_waiting_turn.can_skip);
+
+        run.waiting_current_turn = false;
+        run.steps[0].spec.kind = WorkflowStepKind::UpdateTaskStatus;
+        let paused_task_step =
+            super::WorkflowRunDetailActions::for_run(&run).expect("paused task step has actions");
+        assert!(paused_task_step.can_direct_resume);
+        assert!(!paused_task_step.can_retry_modes);
+        assert!(paused_task_step.can_skip);
+
+        run.status = WorkflowRunStatus::Failed;
+        run.steps[0].spec.kind = WorkflowStepKind::AgentPrompt;
+        run.steps[0].status = WorkflowStepStatus::Failed;
+        let failed_agent =
+            super::WorkflowRunDetailActions::for_run(&run).expect("failed step has actions");
+        assert!(!failed_agent.can_direct_resume);
+        assert!(failed_agent.can_retry_modes);
+        assert!(failed_agent.can_skip);
+
+        run.status = WorkflowRunStatus::Running;
+        assert!(super::WorkflowRunDetailActions::for_run(&run).is_none());
     }
 }
