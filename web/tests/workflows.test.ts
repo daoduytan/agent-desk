@@ -26,6 +26,7 @@ import {
   isActiveWorkflowRun,
   isSessionLockedByWorkflow,
   parseWorkflowRouteFromHash,
+  pickHandoffTargetSession,
   validateAttachedWorkflowDraft,
   validateWorkflowSteps,
   workflowRunProgressLabel,
@@ -1317,4 +1318,69 @@ test("startWorkflowRun input from SessionDetail attach draft carries attachSessi
   assert.equal(withPromptRes.input?.steps?.length, 2);
   assert.equal(withPromptRes.input?.steps?.[0].prompt, "Fix bug #42");
   assert.equal(withPromptRes.input?.steps?.[1].title, "Verify");
+});
+
+test("handoff target excludes currentSession even when newest idle and returns null when none else eligible", () => {
+  const current = makeSession({
+    id: "sess-current",
+    title: "Current Session",
+    workspacePath: "/tmp/proj-a",
+    status: "idle",
+    updatedAt: 9999,
+  });
+  const otherIdle = makeSession({
+    id: "sess-other",
+    title: "Other Session",
+    workspacePath: "/tmp/proj-a",
+    status: "idle",
+    updatedAt: 500,
+  });
+  const externalRunning = makeSession({
+    id: "sess-busy",
+    title: "Busy IDE Session",
+    workspacePath: "/tmp/proj-a",
+    status: "running",
+    updatedAt: 8000,
+  });
+
+  // Even without excludeSessionId, pickHandoffTargetSession must skip currentSession.id
+  const unfilteredTargets = collectWorkflowTargetSessions(
+    [current, externalRunning, otherIdle],
+    [],
+    { workspacePath: "/tmp/proj-a" }
+  );
+  assert.equal(unfilteredTargets[0]?.session.id, "sess-current");
+  const picked = pickHandoffTargetSession(unfilteredTargets, "sess-current");
+  assert.equal(picked?.session.id, "sess-other");
+
+  // With excludeSessionId, currentSession is also excluded from target dropdown options
+  const filteredTargets = collectWorkflowTargetSessions(
+    [current, externalRunning, otherIdle],
+    [],
+    { workspacePath: "/tmp/proj-a", excludeSessionId: "sess-current" }
+  );
+  assert.deepEqual(
+    filteredTargets.map((t) => t.session.id),
+    ["sess-other", "sess-busy"]
+  );
+  assert.equal(
+    pickHandoffTargetSession(filteredTargets, "sess-current")?.session.id,
+    "sess-other"
+  );
+
+  // When currentSession is the only eligible session, returns null
+  const onlyCurrent = collectWorkflowTargetSessions([current, externalRunning], [], {
+    workspacePath: "/tmp/proj-a",
+  });
+  assert.equal(pickHandoffTargetSession(onlyCurrent, "sess-current"), null);
+
+  const onlyCurrentExcluded = collectWorkflowTargetSessions(
+    [current, externalRunning],
+    [],
+    { workspacePath: "/tmp/proj-a", excludeSessionId: "sess-current" }
+  );
+  assert.equal(
+    pickHandoffTargetSession(onlyCurrentExcluded, "sess-current"),
+    null
+  );
 });

@@ -5,6 +5,7 @@ import {
   createCustomAttachedDraft,
   createExistingSessionAttachedDraft,
   formatAttachedWorkflowPreviewSteps,
+  pickHandoffTargetSession,
   validateAttachedWorkflowDraft,
   validateWorkflowSteps,
   type WorkflowAttachDraft,
@@ -154,13 +155,20 @@ export function WorkflowAttachBar({
       collectWorkflowTargetSessions(sessions, runs, {
         workspacePath: currentSession.workspacePath,
         streamingTurns,
+        excludeSessionId: currentSession.id,
       }),
-    [sessions, runs, currentSession.workspacePath, streamingTurns]
+    [
+      sessions,
+      runs,
+      currentSession.id,
+      currentSession.workspacePath,
+      streamingTurns,
+    ]
   );
 
   const firstSelectableTarget = useMemo(
-    () => targetSessions.find((item) => item.disabledReason === null) ?? null,
-    [targetSessions]
+    () => pickHandoffTargetSession(targetSessions, currentSession.id),
+    [targetSessions, currentSession.id]
   );
 
   const previewSteps = useMemo(
