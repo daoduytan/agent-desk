@@ -5,6 +5,7 @@ use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
 use agent_desk_core::auto_approve::AutoApproveConfig;
 use agent_desk_core::models::{AgentType, Session, SessionLifecycleState, SessionStatus};
+use agent_desk_core::workflow::{MAX_PREV_OUTPUT_CHARS, is_tool_only_message_content, tail_chars};
 use agent_desk_core::workspace::SUBAGENT_STOP_GUARD_MS;
 use serde::Serialize;
 
@@ -66,6 +67,7 @@ pub struct ServerLiveState {
     pub default_model_id: Option<String>,
     pub session_errors: HashMap<String, String>,
     pub stopped_subagents: HashMap<String, i64>,
+    pub last_completed_outputs: HashMap<String, String>,
 }
 
 impl ServerLiveState {
@@ -101,6 +103,7 @@ impl ServerLiveState {
                 self.synthetic_sessions
                     .insert(session_id.clone(), synthetic);
                 self.session_errors.remove(session_id);
+                self.last_completed_outputs.remove(session_id);
                 self.streaming_turns.insert(
                     session_id.clone(),
                     ServerStreamingTurn {
@@ -117,6 +120,7 @@ impl ServerLiveState {
             }
             AcpEvent::TurnStarted { session_id, prompt } => {
                 self.session_errors.remove(session_id);
+                self.last_completed_outputs.remove(session_id);
                 self.streaming_turns.insert(
                     session_id.clone(),
                     ServerStreamingTurn {
@@ -161,10 +165,22 @@ impl ServerLiveState {
             }
             AcpEvent::TurnCompleted {
                 session_id,
-                cancelled: _,
+                cancelled,
                 error,
             } => {
-                self.streaming_turns.remove(session_id);
+                let finished_turn = self.streaming_turns.remove(session_id);
+                if !*cancelled
+                    && error.is_none()
+                    && let Some(turn) = finished_turn
+                {
+                    let trimmed = turn.assistant_text.trim();
+                    if !trimmed.is_empty() && !is_tool_only_message_content(trimmed) {
+                        self.last_completed_outputs.insert(
+                            session_id.clone(),
+                            tail_chars(trimmed, MAX_PREV_OUTPUT_CHARS),
+                        );
+                    }
+                }
                 self.pending_permissions.retain(|id, perm| {
                     id.starts_with(crate::hook_bridge::HOOK_PERM_ID_PREFIX)
                         || !perm.belongs_to_session(session_id)
@@ -1052,5 +1068,101 @@ mod tests {
             SessionStatus::Idle
         );
         assert_eq!(live.synthetic_sessions["s-parent"].updated_at_ms, 1_600);
+    }
+
+    #[test]
+    fn turn_completed_caches_non_tool_assistant_output_and_turn_started_clears_it() {
+        let mut live = ServerLiveState::default();
+        let long_prefix = "x".repeat(50);
+        let tail_vn: String = "ăâêôơưđ".chars().cycle().take(4_000).collect();
+        let full_answer = format!("{long_prefix}{tail_vn}");
+
+        live.apply_acp_event(
+            &AcpEvent::TurnStarted {
+                session_id: "s-live".to_string(),
+                prompt: "First".to_string(),
+            },
+            1_000,
+        );
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-live".to_string(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: full_answer,
+            },
+            1_050,
+        );
+        live.apply_acp_event(
+            &AcpEvent::TurnCompleted {
+                session_id: "s-live".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            1_100,
+        );
+        assert!(!live.streaming_turns.contains_key("s-live"));
+        assert_eq!(
+            live.last_completed_outputs
+                .get("s-live")
+                .map(String::as_str),
+            Some(tail_vn.as_str())
+        );
+
+        // TurnStarted clears prior cached output.
+        live.apply_acp_event(
+            &AcpEvent::TurnStarted {
+                session_id: "s-live".to_string(),
+                prompt: "Second".to_string(),
+            },
+            1_200,
+        );
+        assert!(!live.last_completed_outputs.contains_key("s-live"));
+
+        // Tool-only assistant text is not cached.
+        live.apply_acp_event(
+            &AcpEvent::Update {
+                session_id: "s-live".to_string(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "Running command: cargo test".to_string(),
+            },
+            1_250,
+        );
+        live.apply_acp_event(
+            &AcpEvent::TurnCompleted {
+                session_id: "s-live".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            1_300,
+        );
+        assert!(!live.last_completed_outputs.contains_key("s-live"));
+
+        // Cancelled and errored turns are not cached.
+        for (cancelled, error) in [(true, None), (false, Some("boom".to_string()))] {
+            live.apply_acp_event(
+                &AcpEvent::TurnStarted {
+                    session_id: "s-live".to_string(),
+                    prompt: "Retry".to_string(),
+                },
+                1_400,
+            );
+            live.apply_acp_event(
+                &AcpEvent::Update {
+                    session_id: "s-live".to_string(),
+                    kind: AcpUpdateKind::AgentMessageChunk,
+                    text: "Should not cache".to_string(),
+                },
+                1_450,
+            );
+            live.apply_acp_event(
+                &AcpEvent::TurnCompleted {
+                    session_id: "s-live".to_string(),
+                    cancelled,
+                    error,
+                },
+                1_500,
+            );
+            assert!(!live.last_completed_outputs.contains_key("s-live"));
+        }
     }
 }

@@ -40,6 +40,11 @@ use agent_desk_core::questions::{
 };
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::{SkillInfo, discover_installed_skills, skills_for_workspace};
+use agent_desk_core::workflow::{
+    CancelRunInput, CheckpointDecisionInput, MAX_FINISHED_WORKFLOW_RUNS_IN_STATE, ResumeRunInput,
+    StartRunInput, TemplateInput, WorkflowEngine, WorkflowError, WorkflowRun, WorkflowStepSpec,
+    WorkflowTemplate,
+};
 use agent_desk_core::workspace::{
     StateOverrides, WorkspacePaths, WorkspaceSnapshotWithMeta, apply_live_subagent_overlay,
     apply_state_overrides_to_session, is_deleted_in_state_overrides,
@@ -48,13 +53,14 @@ use agent_desk_core::workspace::{
     resolve_subagent_parent_with_name, subagent_transcript_path,
 };
 use axum::body::Bytes;
-use axum::extract::rejection::{ExtensionRejection, JsonRejection, QueryRejection};
+use axum::extract::DefaultBodyLimit;
+use axum::extract::rejection::{BytesRejection, ExtensionRejection, JsonRejection, QueryRejection};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -72,6 +78,7 @@ use crate::static_ui;
 const DEFAULT_MESSAGES_LIMIT: usize = 30;
 const MIN_MESSAGES_LIMIT: usize = 1;
 const MAX_MESSAGES_LIMIT: usize = 200;
+const MAX_WORKFLOW_BODY_BYTES: usize = 1024 * 1024;
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Out-of-band server events delivered to the desktop GPUI shell over `std::sync::mpsc`.
@@ -103,6 +110,7 @@ pub struct AppServerState {
     pub hook_bridge: Arc<HookBridge>,
     pub auto_approve: Arc<AutoApproveManager>,
     pub queued_sessions: Arc<RwLock<HashSet<String>>>,
+    pub workflow_engine: Option<Arc<WorkflowEngine>>,
 }
 
 impl AppServerState {
@@ -125,6 +133,53 @@ pub(crate) fn emit_ui_event_to(
 
 /// Builds the complete Axum router with public and PIN-protected REST/WebSocket routes.
 pub fn build_router(state: Arc<AppServerState>) -> Router {
+    let workflow_routes = Router::new()
+        .route(
+            "/api/workflows/templates",
+            get(list_workflow_templates_handler).post(create_workflow_template_handler),
+        )
+        .route(
+            "/api/workflows/templates/{id}",
+            get(get_workflow_template_handler)
+                .patch(update_workflow_template_handler)
+                .delete(delete_workflow_template_handler),
+        )
+        .route(
+            "/api/workflows/runs",
+            get(list_workflow_runs_handler).post(start_workflow_run_handler),
+        )
+        .route(
+            "/api/workflows/runs/{id}",
+            get(get_workflow_run_handler)
+                .patch(update_workflow_run_project_handler)
+                .delete(delete_workflow_run_handler),
+        )
+        .route(
+            "/api/workflows/runs/{id}/steps",
+            patch(update_workflow_run_steps_handler),
+        )
+        .route(
+            "/api/workflows/runs/{id}/pause",
+            post(pause_workflow_run_handler),
+        )
+        .route(
+            "/api/workflows/runs/{id}/resume",
+            post(resume_workflow_run_handler),
+        )
+        .route(
+            "/api/workflows/runs/{id}/checkpoint",
+            post(decide_workflow_checkpoint_handler),
+        )
+        .route(
+            "/api/workflows/runs/{id}/cancel",
+            post(cancel_workflow_run_handler),
+        )
+        .route(
+            "/api/workflows/runs/{id}/auto-approve",
+            post(set_workflow_run_auto_approve_handler),
+        )
+        .layer(DefaultBodyLimit::max(MAX_WORKFLOW_BODY_BYTES));
+
     let protected = Router::new()
         .route("/api/state", get(get_state))
         .route("/api/labels", get(get_labels).post(create_label_handler))
@@ -179,6 +234,7 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         .route("/api/sessions/{id}/diff", get(get_session_diff))
         .route("/api/sessions/{id}/diff/file", get(get_session_diff_file))
         .route("/api/permissions/{id}/decide", post(decide_permission))
+        .merge(workflow_routes)
         .route("/ws", get(ws_upgrade))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -199,10 +255,10 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
 }
 
 #[derive(Debug)]
-struct ApiError {
-    status: StatusCode,
-    code: Option<&'static str>,
-    message: String,
+pub(crate) struct ApiError {
+    pub(crate) status: StatusCode,
+    pub(crate) code: Option<&'static str>,
+    pub(crate) message: String,
 }
 
 impl ApiError {
@@ -450,54 +506,27 @@ async fn set_auto_approve(
     if body.enabled {
         let paths = state.paths.clone();
         let settings_store = state.settings_store.clone();
+        let live = Arc::clone(&state.live);
         let now_ms = now_epoch_ms();
-        let (mut session_projects, overrides) = tokio::task::spawn_blocking(move || {
-            match load_snapshot_and_overrides_blocking(&paths, settings_store.as_deref(), now_ms) {
-                Ok((meta, overrides)) => {
-                    let map = meta
-                        .snapshot
-                        .sessions
-                        .into_iter()
-                        .filter_map(|sess| {
-                            let project = sess.project_name.trim().to_string();
-                            (!project.is_empty()).then_some((sess.id, project))
-                        })
-                        .collect::<HashMap<String, String>>();
-                    (map, overrides)
-                }
-                Err(_) => (HashMap::new(), StateOverrides::default()),
-            }
+        let session_projects = tokio::task::spawn_blocking(move || {
+            collect_session_projects_for_auto_approve(
+                &paths,
+                settings_store.as_deref(),
+                &live,
+                now_ms,
+            )
         })
         .await
         .unwrap_or_default();
 
-        {
-            let live = read_unpoisoned(&state.live);
-            for (sid, synth) in &live.synthetic_sessions {
-                if is_deleted_in_state_overrides(&overrides, sid) {
-                    continue;
-                }
-                let project = overrides
-                    .session_projects
-                    .get(sid)
-                    .map(|ovr| ovr.project_name.trim())
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or_else(|| synth.project_name.trim());
-                if !project.is_empty() {
-                    session_projects
-                        .entry(sid.clone())
-                        .or_insert_with(|| project.to_string());
-                }
-            }
-        }
-
+        let effective_cfg = state.auto_approve.effective_config();
         let _ = sweep_pending_permissions_for_auto_approve(
             &state.acp,
             &state.hook_bridge,
             &state.live,
             &state.ws_tx,
             &state.ui_event_tx,
-            &next_cfg,
+            &effective_cfg,
             &session_projects,
         );
     }
@@ -781,6 +810,8 @@ struct StateResponse {
     auto_approve: AutoApproveConfig,
     push_supported: bool,
     access_urls: Vec<AccessEndpoint>,
+    workflow_templates: Vec<WorkflowTemplate>,
+    workflow_runs: Vec<WorkflowRun>,
 }
 
 async fn get_state(
@@ -866,6 +897,21 @@ async fn get_state(
     let push_supported = state.push.is_some();
     let access_urls = read_unpoisoned(&state.access_urls).clone();
 
+    let (workflow_templates, workflow_runs) =
+        if let (Some(engine), Some(_store)) = (&state.workflow_engine, &state.settings_store) {
+            let engine = Arc::clone(engine);
+            tokio::task::spawn_blocking(move || {
+                let templates = engine.list_templates()?;
+                let runs = engine.list_runs_for_state(MAX_FINISHED_WORKFLOW_RUNS_IN_STATE)?;
+                Ok::<_, WorkflowError>((templates, runs))
+            })
+            .await
+            .map_err(|err| ApiError::internal(format!("workflow state task failed: {err}")))?
+            .map_err(map_workflow_error)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
     Ok(Json(StateResponse {
         app: state.app_info.clone(),
         sessions,
@@ -883,6 +929,8 @@ async fn get_state(
         auto_approve,
         push_supported,
         access_urls,
+        workflow_templates,
+        workflow_runs,
     }))
 }
 
@@ -1343,6 +1391,7 @@ async fn set_session_project_handler(
 ) -> Result<Json<Session>, ApiError> {
     let (store, body) = parse_json_with_store(&state, payload)?;
     let (snapshot, session) = resolve_session_with_snapshot(&state, &session_id, true).await?;
+    ensure_session_not_in_workflow(&state, &session.id).await?;
     let is_active = is_session_active(&state, &session);
     let has_queue = read_unpoisoned(&state.queued_sessions).contains(&session.id);
 
@@ -1375,6 +1424,7 @@ async fn delete_session_handler(
 ) -> Result<Json<Value>, ApiError> {
     let store = require_settings_store(&state)?;
     let (_snapshot, session) = resolve_session_with_snapshot(&state, &session_id, true).await?;
+    ensure_session_not_in_workflow(&state, &session.id).await?;
     let is_active = is_session_active(&state, &session);
     let sid = session.id;
     let sid_for_write = sid.clone();
@@ -1398,6 +1448,7 @@ async fn delete_session_handler(
         let mut live = write_unpoisoned(&state.live);
         live.synthetic_sessions.remove(&sid);
         live.session_errors.remove(&sid);
+        live.last_completed_outputs.remove(&sid);
     }
 
     if let Some(next_cfg) = auto_approve_update {
@@ -1723,6 +1774,7 @@ async fn prepare_branched_session_launch(
             model: normalized_model,
             dispatched_prompt: Some(dispatched_prompt),
             on_created: Some(on_created),
+            ..Default::default()
         },
     })
 }
@@ -1850,11 +1902,12 @@ async fn prepare_standard_session_launch(
             model: normalized_model,
             dispatched_prompt: None,
             on_created,
+            ..Default::default()
         },
     })
 }
 
-fn canonical_workspace_matches_project(canonical_ws: &Path, proj: &Project) -> bool {
+pub(crate) fn canonical_workspace_matches_project(canonical_ws: &Path, proj: &Project) -> bool {
     let raw_proj_path = proj.path.trim();
     if !raw_proj_path.is_empty()
         && !raw_proj_path.contains('\0')
@@ -1938,6 +1991,7 @@ async fn send_session_prompt(
     }
 
     let session = resolve_session(&state, &session_id).await?;
+    ensure_session_not_locked_by_workflow(&state, &session.id).await?;
     if session.agent_type != AgentType::Antigravity
         || session.is_multi_agent
         || session.workspace_path.trim().is_empty()
@@ -1952,15 +2006,49 @@ async fn send_session_prompt(
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty());
 
+    let ws_rx_opt = state
+        .workflow_engine
+        .as_ref()
+        .map(|_| state.ws_tx.subscribe());
+
     state
         .acp
         .send_prompt_with_model(
-            session.id,
+            session.id.clone(),
             session.workspace_path,
             body.prompt,
             normalized_model,
         )
         .map_err(map_acp_error)?;
+
+    if let Some(mut ws_rx) = ws_rx_opt {
+        let sid = session.id;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        loop {
+            {
+                let live = read_unpoisoned(&state.live);
+                if live.streaming_turns.contains_key(&sid) {
+                    break;
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match tokio::time::timeout(deadline.saturating_duration_since(now), ws_rx.recv()).await
+            {
+                Ok(Ok(WsServerMessage::AcpEvent {
+                    event:
+                        AcpEvent::TurnStarted { session_id, .. }
+                        | AcpEvent::TurnCompleted { session_id, .. },
+                })) if session_id == sid => break,
+                Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    continue;
+                }
+                _ => break,
+            }
+        }
+    }
 
     Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))).into_response())
 }
@@ -2142,47 +2230,81 @@ async fn stop_session_coordinated(
     session_id: &str,
 ) -> Result<(), ApiError> {
     let sid = session_id.trim().to_string();
-    let pre_acp_child_sub_ids = snapshot_live_child_subagent_ids(&state.live, &sid);
+    let acp = Arc::clone(&state.acp);
+    let hook_bridge = Arc::clone(&state.hook_bridge);
+    let live = Arc::clone(&state.live);
+    let ws_tx = state.ws_tx.clone();
+    let ui_event_tx = Arc::clone(&state.ui_event_tx);
+    let paths = state.paths.clone();
+    let settings_store = state.settings_store.clone();
+    let sid_for_stop = sid.clone();
 
-    state
-        .acp
-        .cancel_session(session_id)
-        .map_err(map_acp_error)?;
+    tokio::task::spawn_blocking(move || {
+        stop_session_coordinated_blocking(
+            &acp,
+            &hook_bridge,
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            &paths,
+            settings_store.as_deref(),
+            &sid_for_stop,
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("stop session task failed: {err}")))?
+    .map_err(map_acp_error)?;
 
-    let (had_denied_hooks, mut denied_child_sub_ids) = deny_session_hooks_and_collect_children(
-        &state.live,
-        &state.hook_bridge,
-        &state.ws_tx,
-        &state.ui_event_tx,
-        &sid,
-    );
+    if let Some(engine) = state.workflow_engine.clone() {
+        let now_ms = now_epoch_ms();
+        let _ = tokio::task::spawn_blocking(move || {
+            engine.handle_session_stopped(&sid, now_ms);
+        })
+        .await;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stop_session_coordinated_blocking(
+    acp: &AcpManager,
+    hook_bridge: &HookBridge,
+    live: &RwLock<ServerLiveState>,
+    ws_tx: &broadcast::Sender<WsServerMessage>,
+    ui_event_tx: &Mutex<Vec<mpsc::Sender<ServerUiEvent>>>,
+    paths: &WorkspacePaths,
+    settings_store: Option<&SettingsStore>,
+    session_id: &str,
+) -> Result<(), CoreError> {
+    let sid = session_id.trim();
+    let pre_acp_child_sub_ids = snapshot_live_child_subagent_ids(live, sid);
+
+    acp.cancel_session(session_id)?;
+
+    let (had_denied_hooks, mut denied_child_sub_ids) =
+        deny_session_hooks_and_collect_children(live, hook_bridge, ws_tx, ui_event_tx, sid);
     denied_child_sub_ids.extend(pre_acp_child_sub_ids);
 
-    let parent_opt = load_merged_snapshot(state)
-        .await
+    let parent_opt = load_merged_snapshot_blocking(paths, settings_store, live, now_epoch_ms())
         .ok()
-        .and_then(|(snapshot, _)| snapshot.sessions.into_iter().find(|s| s.id == sid));
+        .and_then(|(meta, _)| meta.snapshot.sessions.into_iter().find(|s| s.id == sid));
     let (is_antigravity_parent, active_sub_ids) =
-        collect_active_subagents_for_parent_stop(&sid, parent_opt.as_ref(), denied_child_sub_ids);
+        collect_active_subagents_for_parent_stop(sid, parent_opt.as_ref(), denied_child_sub_ids);
 
     if !active_sub_ids.is_empty() {
-        record_subagents_stopped_batch(&state.live, &active_sub_ids, now_epoch_ms());
+        record_subagents_stopped_batch(live, &active_sub_ids, now_epoch_ms());
         for sub_id in &active_sub_ids {
-            let _ = state.acp.cancel_session(sub_id);
+            let _ = acp.cancel_session(sub_id);
         }
         if is_antigravity_parent {
-            let ids_for_ls = active_sub_ids.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                cancel_subagents_ls_best_effort(&ids_for_ls);
-            })
-            .await;
+            cancel_subagents_ls_best_effort(&active_sub_ids);
         }
     }
 
     finalize_subagent_stop_and_resync(
-        &state.live,
-        &state.ws_tx,
-        &state.ui_event_tx,
+        live,
+        ws_tx,
+        ui_event_tx,
         &active_sub_ids,
         !active_sub_ids.is_empty() || had_denied_hooks,
     );
@@ -2465,7 +2587,7 @@ async fn handle_pre_tool_use_hook(
     };
     let effective_sid = parent_session_id.as_deref().unwrap_or(&raw_sid);
 
-    let auto_cfg = state.auto_approve.snapshot();
+    let auto_cfg = state.auto_approve.effective_config();
     let (is_acp_direct, is_acp_parent, synth_project_name) = {
         let live = read_unpoisoned(&state.live);
         let is_acp_direct = live.streaming_turns.contains_key(&raw_sid);
@@ -2667,7 +2789,7 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn extract_project_name_from_path(raw: &str) -> Option<String> {
+pub(crate) fn extract_project_name_from_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
         return None;
@@ -3449,7 +3571,7 @@ fn map_metadata_error(err: MetadataError) -> ApiError {
     }
 }
 
-fn validate_workspace_dir(
+pub(crate) fn validate_workspace_dir(
     raw_workspace: &str,
     allowed_roots: Option<&[PathBuf]>,
 ) -> Result<PathBuf, ApiError> {
@@ -3587,6 +3709,421 @@ fn paginate_messages_tail(
     let page: Vec<ChatMessage> = filtered.into_iter().skip(start).collect();
     let next_before_step = page.first().map(|msg| msg.step_index);
     (page, has_more, next_before_step)
+}
+
+pub(crate) fn collect_session_projects_for_auto_approve(
+    paths: &WorkspacePaths,
+    settings_store: Option<&SettingsStore>,
+    live_lock: &RwLock<ServerLiveState>,
+    now_ms: i64,
+) -> HashMap<String, String> {
+    let (mut session_projects, overrides) =
+        match load_snapshot_and_overrides_blocking(paths, settings_store, now_ms) {
+            Ok((meta, overrides)) => {
+                let map = meta
+                    .snapshot
+                    .sessions
+                    .into_iter()
+                    .filter_map(|sess| {
+                        let project = sess.project_name.trim().to_string();
+                        (!project.is_empty()).then_some((sess.id, project))
+                    })
+                    .collect::<HashMap<String, String>>();
+                (map, overrides)
+            }
+            Err(_) => (HashMap::new(), StateOverrides::default()),
+        };
+
+    let live = read_unpoisoned(live_lock);
+    for (sid, synth) in &live.synthetic_sessions {
+        if is_deleted_in_state_overrides(&overrides, sid) {
+            continue;
+        }
+        let project = overrides
+            .session_projects
+            .get(sid)
+            .map(|ovr| ovr.project_name.trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| synth.project_name.trim());
+        if !project.is_empty() {
+            session_projects
+                .entry(sid.clone())
+                .or_insert_with(|| project.to_string());
+        }
+    }
+    session_projects
+}
+
+fn require_workflow_engine(state: &AppServerState) -> Result<Arc<WorkflowEngine>, ApiError> {
+    let _ = require_settings_store(state)?;
+    state
+        .workflow_engine
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| ApiError::service_unavailable("workflow engine is unavailable"))
+}
+
+fn map_workflow_error(err: WorkflowError) -> ApiError {
+    match err {
+        WorkflowError::NotFound { code, message } => {
+            ApiError::with_code(StatusCode::NOT_FOUND, code, message)
+        }
+        WorkflowError::InvalidInput { code, message } => {
+            ApiError::with_code(StatusCode::BAD_REQUEST, code, message)
+        }
+        WorkflowError::Conflict { code, message }
+        | WorkflowError::InvalidTransition { code, message } => {
+            ApiError::with_code(StatusCode::CONFLICT, code, message)
+        }
+        WorkflowError::RunnerUnavailable(message) => ApiError::service_unavailable(message),
+        WorkflowError::Storage(core_err) => ApiError::internal(core_err.to_string()),
+    }
+}
+
+fn check_workflow_bytes(body: Result<Bytes, BytesRejection>) -> Result<Bytes, ApiError> {
+    let bytes = body.map_err(|err| {
+        if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::with_code(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "request body exceeds 1 MiB limit",
+            )
+        } else {
+            ApiError::bad_request(err.body_text())
+        }
+    })?;
+    if bytes.len() > MAX_WORKFLOW_BODY_BYTES {
+        return Err(ApiError::with_code(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "request body exceeds 1 MiB limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn parse_workflow_json<T: serde::de::DeserializeOwned>(
+    body: Result<Bytes, BytesRejection>,
+) -> Result<T, ApiError> {
+    let bytes = check_workflow_bytes(body)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|err| ApiError::bad_request(format!("invalid JSON body: {err}")))
+}
+
+fn parse_optional_workflow_json<T: Default + serde::de::DeserializeOwned>(
+    body: Result<Bytes, BytesRejection>,
+) -> Result<T, ApiError> {
+    let bytes = check_workflow_bytes(body)?;
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|err| ApiError::bad_request(format!("invalid JSON body: {err}")))
+}
+
+async fn ensure_session_not_locked_by_workflow(
+    state: &AppServerState,
+    session_id: &str,
+) -> Result<(), ApiError> {
+    let Some(engine) = state.workflow_engine.clone() else {
+        return Ok(());
+    };
+    let sid = session_id.to_string();
+    let locked =
+        tokio::task::spawn_blocking(move || engine.is_session_locked_by_running_step(&sid))
+            .await
+            .map_err(|err| ApiError::internal(format!("workflow lock check failed: {err}")))?;
+    if locked {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "session_locked_by_workflow",
+            "Workflow đang chạy bước trên phiên này — hãy Tạm dừng workflow trước khi gửi tin nhắn tay",
+        ));
+    }
+    Ok(())
+}
+
+async fn ensure_session_not_in_workflow(
+    state: &AppServerState,
+    session_id: &str,
+) -> Result<(), ApiError> {
+    let Some(engine) = state.workflow_engine.clone() else {
+        return Ok(());
+    };
+    let sid = session_id.to_string();
+    let in_workflow = tokio::task::spawn_blocking(move || engine.has_active_run_for_session(&sid))
+        .await
+        .map_err(|err| ApiError::internal(format!("workflow active check failed: {err}")))?;
+    if in_workflow {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "session_in_workflow",
+            "Cannot mutate a session attached to an active workflow",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkflowTemplatesResponse {
+    templates: Vec<WorkflowTemplate>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkflowRunsResponse {
+    runs: Vec<WorkflowRun>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListWorkflowRunsQuery {
+    status: Option<String>,
+    project: Option<String>,
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateRunStepsRequest {
+    #[serde(default)]
+    steps: Vec<WorkflowStepSpec>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetRunAutoApproveRequest {
+    enabled: bool,
+}
+
+async fn list_workflow_templates_handler(
+    State(state): State<Arc<AppServerState>>,
+) -> Result<Json<WorkflowTemplatesResponse>, ApiError> {
+    let engine = require_workflow_engine(&state)?;
+    let templates = tokio::task::spawn_blocking(move || engine.list_templates())
+        .await
+        .map_err(|err| ApiError::internal(format!("list templates task failed: {err}")))?
+        .map_err(map_workflow_error)?;
+    Ok(Json(WorkflowTemplatesResponse { templates }))
+}
+
+async fn create_workflow_template_handler(
+    State(state): State<Arc<AppServerState>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<(StatusCode, Json<WorkflowTemplate>), ApiError> {
+    let engine = require_workflow_engine(&state)?;
+    let input: TemplateInput = parse_workflow_json(body)?;
+    let now_ms = now_epoch_ms();
+    let created = tokio::task::spawn_blocking(move || engine.create_template(input, now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("create template task failed: {err}")))?
+        .map_err(map_workflow_error)?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn get_workflow_template_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<WorkflowTemplate>, ApiError> {
+    let engine = require_workflow_engine(&state)?;
+    let tpl = tokio::task::spawn_blocking(move || engine.get_template(&id))
+        .await
+        .map_err(|err| ApiError::internal(format!("get template task failed: {err}")))?
+        .map_err(map_workflow_error)?;
+    Ok(Json(tpl))
+}
+
+async fn update_workflow_template_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<WorkflowTemplate>, ApiError> {
+    let engine = require_workflow_engine(&state)?;
+    let input: TemplateInput = parse_workflow_json(body)?;
+    let now_ms = now_epoch_ms();
+    let updated = tokio::task::spawn_blocking(move || engine.update_template(&id, input, now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("update template task failed: {err}")))?
+        .map_err(map_workflow_error)?;
+    Ok(Json(updated))
+}
+
+async fn delete_workflow_template_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let engine = require_workflow_engine(&state)?;
+    let now_ms = now_epoch_ms();
+    tokio::task::spawn_blocking(move || engine.delete_template(&id, now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("delete template task failed: {err}")))?
+        .map_err(map_workflow_error)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn list_workflow_runs_handler(
+    State(state): State<Arc<AppServerState>>,
+    query: Result<Query<ListWorkflowRunsQuery>, QueryRejection>,
+) -> Result<Json<WorkflowRunsResponse>, ApiError> {
+    let engine = require_workflow_engine(&state)?;
+    let Query(params) = query.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let runs = tokio::task::spawn_blocking(move || {
+        engine.list_runs(
+            params.status.as_deref(),
+            params.project.as_deref(),
+            params.session_id.as_deref(),
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("list runs task failed: {err}")))?
+    .map_err(map_workflow_error)?;
+    Ok(Json(WorkflowRunsResponse { runs }))
+}
+
+async fn start_workflow_run_handler(
+    State(state): State<Arc<AppServerState>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<(StatusCode, Json<WorkflowRun>), ApiError> {
+    let engine = require_workflow_engine(&state)?;
+    let input: StartRunInput = parse_workflow_json(body)?;
+    let now_ms = now_epoch_ms();
+    let run = tokio::task::spawn_blocking(move || engine.start_run(input, now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("start run task failed: {err}")))?
+        .map_err(map_workflow_error)?;
+    Ok((StatusCode::CREATED, Json(run)))
+}
+
+async fn get_workflow_run_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<WorkflowRun>, ApiError> {
+    let engine = require_workflow_engine(&state)?;
+    let run = tokio::task::spawn_blocking(move || engine.get_run(&id))
+        .await
+        .map_err(|err| ApiError::internal(format!("get run task failed: {err}")))?
+        .map_err(map_workflow_error)?;
+    Ok(Json(run))
+}
+
+async fn update_workflow_run_project_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<WorkflowRun>, ApiError> {
+    let engine = require_workflow_engine(&state)?;
+    let input: agent_desk_core::workflow::UpdateRunProjectInput = parse_workflow_json(body)?;
+    let now_ms = now_epoch_ms();
+    let run = tokio::task::spawn_blocking(move || engine.update_run_project(&id, input, now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("update run project task failed: {err}")))?
+        .map_err(map_workflow_error)?;
+    Ok(Json(run))
+}
+
+async fn delete_workflow_run_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let engine = require_workflow_engine(&state)?;
+    let now_ms = now_epoch_ms();
+    tokio::task::spawn_blocking(move || engine.delete_run(&id, now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("delete run task failed: {err}")))?
+        .map_err(map_workflow_error)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn update_workflow_run_steps_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<WorkflowRun>, ApiError> {
+    let engine = require_workflow_engine(&state)?;
+    let req: UpdateRunStepsRequest = parse_workflow_json(body)?;
+    let now_ms = now_epoch_ms();
+    let run = tokio::task::spawn_blocking(move || engine.update_run_steps(&id, req.steps, now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("update run steps task failed: {err}")))?
+        .map_err(map_workflow_error)?;
+    Ok(Json(run))
+}
+
+async fn pause_workflow_run_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<WorkflowRun>, ApiError> {
+    let engine = require_workflow_engine(&state)?;
+    let _: Value = parse_optional_workflow_json(body)?;
+    let now_ms = now_epoch_ms();
+    let run = tokio::task::spawn_blocking(move || engine.pause_run(&id, now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("pause run task failed: {err}")))?
+        .map_err(map_workflow_error)?;
+    Ok(Json(run))
+}
+
+async fn resume_workflow_run_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<WorkflowRun>, ApiError> {
+    let engine = require_workflow_engine(&state)?;
+    let input: ResumeRunInput = parse_optional_workflow_json(body)?;
+    let now_ms = now_epoch_ms();
+    let run = tokio::task::spawn_blocking(move || engine.resume_run(&id, input, now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("resume run task failed: {err}")))?
+        .map_err(map_workflow_error)?;
+    Ok(Json(run))
+}
+
+async fn decide_workflow_checkpoint_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<WorkflowRun>, ApiError> {
+    let engine = require_workflow_engine(&state)?;
+    let input: CheckpointDecisionInput = parse_workflow_json(body)?;
+    let now_ms = now_epoch_ms();
+    let run = tokio::task::spawn_blocking(move || engine.decide_checkpoint(&id, input, now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("decide checkpoint task failed: {err}")))?
+        .map_err(map_workflow_error)?;
+    Ok(Json(run))
+}
+
+async fn cancel_workflow_run_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<WorkflowRun>, ApiError> {
+    let engine = require_workflow_engine(&state)?;
+    let input: CancelRunInput = parse_optional_workflow_json(body)?;
+    let now_ms = now_epoch_ms();
+    let run = tokio::task::spawn_blocking(move || engine.cancel_run(&id, input, now_ms))
+        .await
+        .map_err(|err| ApiError::internal(format!("cancel run task failed: {err}")))?
+        .map_err(map_workflow_error)?;
+    Ok(Json(run))
+}
+
+async fn set_workflow_run_auto_approve_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<WorkflowRun>, ApiError> {
+    let engine = require_workflow_engine(&state)?;
+    let req: SetRunAutoApproveRequest = parse_workflow_json(body)?;
+    let now_ms = now_epoch_ms();
+    let run =
+        tokio::task::spawn_blocking(move || engine.set_run_auto_approve(&id, req.enabled, now_ms))
+            .await
+            .map_err(|err| ApiError::internal(format!("set run auto-approve task failed: {err}")))?
+            .map_err(map_workflow_error)?;
+    Ok(Json(run))
 }
 
 fn map_acp_error(err: CoreError) -> ApiError {

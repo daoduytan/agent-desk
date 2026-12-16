@@ -42,6 +42,8 @@ export const MAX_SESSION_TITLE_CHARS = 200;
 export const MAX_LABEL_NAME_CHARS = 32;
 export const MAX_LABELS_PER_SESSION = 10;
 export const MAX_GROUP_NAME_CHARS = 48;
+export const MAX_WORKFLOW_NAME_CHARS = 120;
+export const MAX_WORKFLOW_STEP_TITLE_CHARS = 120;
 
 export interface SessionLabel {
   id: string;
@@ -626,6 +628,169 @@ export interface StateResponse {
   autoApprove: AutoApproveConfig;
   pushSupported: boolean;
   accessUrls: AccessEndpoint[];
+  workflowTemplates: WorkflowTemplate[];
+  workflowRuns: WorkflowRun[];
+}
+
+export type WorkflowStepKind =
+  | "agent_prompt"
+  | "checkpoint"
+  | "update_task_status";
+
+export type WorkflowSessionMode = "continue" | "new" | "new_sub" | "existing";
+
+export type WorkflowRetrySessionMode = "reuse" | "new";
+
+export type WorkflowStepStatus =
+  | "pending"
+  | "running"
+  | "waiting"
+  | "completed"
+  | "failed"
+  | "skipped";
+
+export type WorkflowRunStatus =
+  | "running"
+  | "waiting_checkpoint"
+  | "paused"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface WorkflowStepSpec {
+  id?: string;
+  title?: string;
+  kind: WorkflowStepKind;
+  prompt?: string;
+  attachments?: PromptAttachment[];
+  sessionMode?: WorkflowSessionMode;
+  targetSessionId?: string;
+  subagentId?: string;
+  agentType?: AgentType | null;
+  model?: string;
+  hiddenContext?: string;
+  targetStatus?: string;
+}
+
+export interface WorkflowTemplate {
+  id: string;
+  name: string;
+  description?: string;
+  defaultProjectName?: string;
+  defaultAgent?: AgentType | null;
+  autoApprove: boolean;
+  steps: WorkflowStepSpec[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WorkflowStepRun extends WorkflowStepSpec {
+  id: string;
+  status: WorkflowStepStatus;
+  renderedPrompt?: string;
+  sessionId?: string;
+  outputSummary?: string;
+  note?: string;
+  pendingRetryNote?: string;
+  pendingRetryMode?: WorkflowRetrySessionMode;
+  errorMessage?: string;
+  attempts: number;
+  startedAt?: number | null;
+  finishedAt?: number | null;
+}
+
+export interface WorkflowRun {
+  id: string;
+  templateId?: string;
+  templateName?: string;
+  name: string;
+  nodeId: string;
+  projectName: string;
+  workspacePath: string;
+  taskId?: string;
+  attachedSessionId?: string;
+  parentSessionId?: string;
+  groupId?: string;
+  sessionTitle?: string;
+  defaultAgent: AgentType;
+  autoApprove: boolean;
+  inputTitle?: string;
+  inputDescription?: string;
+  initialOutput?: string;
+  status: WorkflowRunStatus;
+  currentStepIndex: number;
+  waitingCurrentTurn: boolean;
+  waitingTargetSessionId?: string;
+  currentSessionId?: string;
+  sessionIds?: string[];
+  pauseReason?: string;
+  errorMessage?: string;
+  steps: WorkflowStepRun[];
+  createdAt: number;
+  updatedAt: number;
+  finishedAt?: number | null;
+}
+
+export interface WorkflowTemplateInput {
+  name: string;
+  description?: string;
+  defaultProjectName?: string;
+  defaultAgent?: AgentType | null;
+  autoApprove?: boolean;
+  steps: WorkflowStepSpec[];
+}
+
+export interface StartWorkflowRunInput {
+  name?: string;
+  templateId?: string;
+  nodeId?: string;
+  workspacePath: string;
+  projectName?: string;
+  taskId?: string;
+  attachSessionId?: string;
+  parentSessionId?: string;
+  groupId?: string;
+  sessionTitle?: string;
+  defaultAgent?: AgentType | null;
+  autoApprove?: boolean;
+  inputTitle?: string;
+  inputDescription?: string;
+  steps?: WorkflowStepSpec[];
+}
+
+export type ResumeWorkflowRunAction = "retry" | "skip";
+
+export interface ResumeWorkflowRunInput {
+  action?: ResumeWorkflowRunAction;
+  retrySessionMode?: WorkflowRetrySessionMode;
+  note?: string;
+}
+
+export type CheckpointDecisionAction = "continue" | "retry" | "cancel";
+
+export interface CheckpointDecisionInput {
+  action: CheckpointDecisionAction;
+  targetStepIndex?: number;
+  retrySessionMode?: WorkflowRetrySessionMode;
+  note?: string;
+}
+
+export interface CancelWorkflowRunInput {
+  stopActiveSession?: boolean;
+}
+
+export interface UpdateWorkflowRunProjectInput {
+  workspacePath: string;
+  projectName?: string;
+  nodeId?: string;
+}
+
+export interface WorkflowTemplatesResponse {
+  templates: WorkflowTemplate[];
+}
+
+export interface WorkflowRunsResponse {
+  runs: WorkflowRun[];
 }
 
 export interface LabelsResponse {

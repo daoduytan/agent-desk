@@ -15,8 +15,10 @@ import {
   getSessionMessages,
   getSkills,
   moveSessionProject,
+  pauseWorkflowRun,
   pinSession,
   renameSession,
+  resumeWorkflowRun,
   sendSessionPrompt,
   setAutoApprove,
   setSessionGroup,
@@ -37,6 +39,12 @@ import {
   subagentDisplayName,
   subagentStatusLabel,
 } from "../lib/subagents";
+import {
+  getActiveWorkflowForSession,
+  isSessionLockedByWorkflow,
+  workflowRunProgressLabel,
+  workflowRunStatusLabel,
+} from "../lib/workflows";
 import {
   countUnicodeChars,
   formatBranchOriginBanner,
@@ -69,12 +77,14 @@ import {
   type SessionLifecycleState,
   type SkillInfo,
   type SubagentInfo,
+  type WorkflowRun,
 } from "../types";
 import { CollapsibleBlock } from "./CollapsibleBlock";
 import { DiffPanel } from "./DiffPanel";
 import { LabelColorPicker } from "./LabelColorPicker";
 import { PermissionCard } from "./PermissionCard";
 import { QuestionWizardCard } from "./QuestionWizardCard";
+import { WorkflowCheckpointCard } from "./WorkflowCheckpointCard";
 
 export { PermissionCard } from "./PermissionCard";
 
@@ -101,6 +111,7 @@ interface SessionDetailProps {
   sessionError: string | null;
   refreshSignal: number;
   autoApprove: AutoApproveConfig;
+  workflowRuns: WorkflowRun[];
   pendingCreateError: string | null;
   onClearPendingCreateError: () => void;
   onMarkBranchSubmitting: (active: boolean) => void;
@@ -112,6 +123,8 @@ interface SessionDetailProps {
   onSelectSession: (sessionId: string) => void;
   onOpenSubSession: (parentSession: Session) => void;
   onOpenSubagent: (parentSessionId: string, subagentId: string) => void;
+  onOpenWorkflowRun: (runId: string) => void;
+  onOpenRunWorkflow: (attachSessionId: string) => void;
   onBack: () => void;
   onClearSessionError: () => void;
 }
@@ -309,6 +322,7 @@ export function SessionDetail({
   sessionError,
   refreshSignal,
   autoApprove,
+  workflowRuns,
   pendingCreateError,
   onClearPendingCreateError,
   onMarkBranchSubmitting,
@@ -320,6 +334,8 @@ export function SessionDetail({
   onSelectSession,
   onOpenSubSession,
   onOpenSubagent,
+  onOpenWorkflowRun,
+  onOpenRunWorkflow,
   onBack,
   onClearSessionError,
 }: SessionDetailProps) {
@@ -347,6 +363,7 @@ export function SessionDetail({
     Record<string, QuestionWizardDraft>
   >({});
   const [togglingAutoApprove, setTogglingAutoApprove] = useState(false);
+  const [workflowActionBusy, setWorkflowActionBusy] = useState(false);
 
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
   const [skillSheetOpen, setSkillSheetOpen] = useState(false);
@@ -441,6 +458,16 @@ export function SessionDetail({
     }
   }, [refreshSignal, loadLatestMessages]);
 
+  const activeWorkflow = useMemo(
+    () => getActiveWorkflowForSession(workflowRuns, session.id),
+    [workflowRuns, session.id]
+  );
+  const workflowLocked = useMemo(
+    () => isSessionLockedByWorkflow(workflowRuns, session.id),
+    [workflowRuns, session.id]
+  );
+  const hasActiveWorkflow = Boolean(activeWorkflow);
+
   useEffect(() => {
     if (tab !== "chat") return;
     chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -450,6 +477,8 @@ export function SessionDetail({
     streamingTurn?.assistantText,
     streamingTurn?.thoughtText,
     pendingPermissions.length,
+    activeWorkflow?.status,
+    activeWorkflow?.currentStepIndex,
   ]);
 
   useEffect(() => {
@@ -532,6 +561,14 @@ export function SessionDetail({
     }
     return map;
   }, [sessions]);
+
+  const workflowStepSessionId = useMemo(() => {
+    const sid = activeWorkflow?.currentSessionId?.trim() ?? "";
+    if (!sid || sid === session.id || !sessionsById.has(sid)) {
+      return null;
+    }
+    return sid;
+  }, [activeWorkflow, session.id, sessionsById]);
 
   const rootSession = useMemo(
     () => resolveRootSession(sessionsById, session),
@@ -1006,7 +1043,7 @@ export function SessionDetail({
 
   const handleSend = async () => {
     const prompt = draft.trim();
-    if (!prompt || sending || !canSendPrompt) return;
+    if (!prompt || sending || !canSendPrompt || workflowLocked) return;
     setSending(true);
     setLocalError(null);
     onClearSessionError();
@@ -1017,9 +1054,40 @@ export function SessionDetail({
       });
       setDraft("");
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : "Gửi prompt thất bại.");
+      setLocalError(formatApiError(err, "Gửi prompt thất bại."));
     } finally {
       setSending(false);
+    }
+  };
+
+  const handlePauseActiveWorkflow = async () => {
+    if (!activeWorkflow || workflowActionBusy) return;
+    setWorkflowActionBusy(true);
+    setLocalError(null);
+    try {
+      await pauseWorkflowRun(activeWorkflow.id);
+      await onMetadataUpdated();
+    } catch (err) {
+      setLocalError(formatApiError(err, "Không thể tạm dừng Workflow."));
+    } finally {
+      setWorkflowActionBusy(false);
+    }
+  };
+
+  const handleResumeActiveWorkflow = async () => {
+    if (!activeWorkflow || workflowActionBusy) return;
+    setWorkflowActionBusy(true);
+    setLocalError(null);
+    try {
+      await resumeWorkflowRun(activeWorkflow.id, {
+        action: "retry",
+        retrySessionMode: "reuse",
+      });
+      await onMetadataUpdated();
+    } catch (err) {
+      setLocalError(formatApiError(err, "Không thể tiếp tục Workflow."));
+    } finally {
+      setWorkflowActionBusy(false);
     }
   };
 
@@ -1389,6 +1457,64 @@ export function SessionDetail({
         <DiffPanel sessionId={session.id} refreshSignal={refreshSignal} />
       ) : (
         <>
+          {activeWorkflow && (
+            <div
+              className={`chat-workflow-bar chat-workflow-bar--${activeWorkflow.status}`}
+              role="region"
+              aria-label="Workflow đang gắn"
+            >
+              <div className="chat-workflow-bar-info">
+                <span className={`wf-pill wf-pill--${activeWorkflow.status}`}>
+                  {workflowRunStatusLabel(activeWorkflow.status)}
+                </span>
+                <span className="chat-workflow-bar-title">
+                  {activeWorkflow.name || activeWorkflow.id} ·{" "}
+                  {workflowRunProgressLabel(activeWorkflow)}
+                </span>
+              </div>
+
+              <div className="chat-workflow-bar-actions">
+                {workflowStepSessionId && (
+                  <button
+                    type="button"
+                    className="btn btn--subagent btn--sm"
+                    onClick={() => onSelectSession(workflowStepSessionId)}
+                  >
+                    Mở phiên bước →
+                  </button>
+                )}
+                {activeWorkflow.status === "running" && (
+                  <button
+                    type="button"
+                    className="btn btn--sm wf-btn-warn"
+                    disabled={workflowActionBusy}
+                    onClick={() => void handlePauseActiveWorkflow()}
+                  >
+                    {workflowActionBusy ? "..." : "Tạm dừng"}
+                  </button>
+                )}
+                {(activeWorkflow.status === "paused" ||
+                  activeWorkflow.status === "failed") && (
+                  <button
+                    type="button"
+                    className="btn btn--primary btn--sm"
+                    disabled={workflowActionBusy}
+                    onClick={() => void handleResumeActiveWorkflow()}
+                  >
+                    {workflowActionBusy ? "..." : "Tiếp tục"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  onClick={() => onOpenWorkflowRun(activeWorkflow.id)}
+                >
+                  Mở Workflow
+                </button>
+              </div>
+            </div>
+          )}
+
           {session.branchOrigin && (
             <div
               className="branch-origin-banner"
@@ -1608,12 +1734,50 @@ export function SessionDetail({
               );
             })}
 
+            {activeWorkflow &&
+              activeWorkflow.status === "waiting_checkpoint" && (
+                <WorkflowCheckpointCard
+                  run={activeWorkflow}
+                  compact
+                  onOpenSession={
+                    workflowStepSessionId
+                      ? (sid) => onSelectSession(sid)
+                      : undefined
+                  }
+                  onAfterDecision={onMetadataUpdated}
+                />
+              )}
+
             <div ref={chatEndRef} />
           </div>
 
           <div className="composer">
             {!canSendPrompt ? (
               <div className="composer-hint">{disabledHint}</div>
+            ) : workflowLocked && activeWorkflow ? (
+              <div className="composer-workflow-lock" role="status">
+                <div className="composer-workflow-lock-text">
+                  Workflow đang chạy bước trên phiên này — hãy Tạm dừng nếu muốn
+                  gửi tin nhắn tay.
+                </div>
+                <div className="composer-workflow-lock-actions">
+                  <button
+                    type="button"
+                    className="btn btn--sm wf-btn-warn"
+                    disabled={workflowActionBusy}
+                    onClick={() => void handlePauseActiveWorkflow()}
+                  >
+                    {workflowActionBusy ? "..." : "⏸ Tạm dừng Workflow"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    onClick={() => onOpenWorkflowRun(activeWorkflow.id)}
+                  >
+                    Mở Workflow
+                  </button>
+                </div>
+              </div>
             ) : (
               <>
                 <div className="composer-toolbar">
@@ -1878,6 +2042,19 @@ export function SessionDetail({
                     {pinned ? "📌 Bỏ ghim phiên" : "📌 Ghim phiên lên đầu"}
                   </span>
                 </button>
+                {canSendPrompt && !hasActiveWorkflow && (
+                  <button
+                    type="button"
+                    className="btn action-full-btn"
+                    disabled={actionBusy}
+                    onClick={() => {
+                      setActionsSheetOpen(false);
+                      onOpenRunWorkflow(session.id);
+                    }}
+                  >
+                    <span>▶ Chạy Workflow từ phiên này</span>
+                  </button>
+                )}
               </div>
 
               <div className="action-section">
@@ -2320,11 +2497,18 @@ export function SessionDetail({
 
               <div className="action-section" ref={projectSectionRef}>
                 <span className="field-label">Chuyển dự án</span>
-                {isBusyActive && (
+                {hasActiveWorkflow ? (
                   <p className="setting-hint setting-hint--warn">
-                    Phiên đang chạy hoặc chờ duyệt — hãy dừng phiên trước khi
-                    chuyển dự án.
+                    Phiên đang gắn với workflow chưa kết thúc — hãy hoàn tất
+                    hoặc hủy workflow trước khi chuyển dự án.
                   </p>
+                ) : (
+                  isBusyActive && (
+                    <p className="setting-hint setting-hint--warn">
+                      Phiên đang chạy hoặc chờ duyệt — hãy dừng phiên trước khi
+                      chuyển dự án.
+                    </p>
+                  )
                 )}
                 {projects.length === 0 ? (
                   <p className="empty-state-desc">
@@ -2349,7 +2533,12 @@ export function SessionDetail({
                           className={`option-item ${
                             isCurrent ? "option-item--selected" : ""
                           }`}
-                          disabled={actionBusy || isCurrent || isBusyActive}
+                          disabled={
+                            actionBusy ||
+                            isCurrent ||
+                            isBusyActive ||
+                            hasActiveWorkflow
+                          }
                           onClick={() => void handleMoveProject(proj)}
                         >
                           <div className="option-main">
@@ -2375,18 +2564,25 @@ export function SessionDetail({
                   gốc của Antigravity và tệp trong thư mục dự án trên đĩa vẫn
                   được giữ nguyên.
                 </p>
-                {isBusyActive && (
+                {hasActiveWorkflow ? (
                   <p className="setting-hint setting-hint--warn">
-                    Phiên đang chạy hoặc chờ duyệt — hãy dừng phiên trước khi
-                    xóa.
+                    Phiên đang gắn với workflow chưa kết thúc — hãy hoàn tất
+                    hoặc hủy workflow trước khi xóa.
                   </p>
+                ) : (
+                  isBusyActive && (
+                    <p className="setting-hint setting-hint--warn">
+                      Phiên đang chạy hoặc chờ duyệt — hãy dừng phiên trước khi
+                      xóa.
+                    </p>
+                  )
                 )}
 
                 {!deleteConfirmOpen ? (
                   <button
                     type="button"
                     className="btn btn--danger action-full-btn"
-                    disabled={actionBusy || isBusyActive}
+                    disabled={actionBusy || isBusyActive || hasActiveWorkflow}
                     onClick={() => {
                       setActionError(null);
                       setDeleteConfirmOpen(true);

@@ -486,12 +486,24 @@ where
     Ok(map_str(&raw.trim().to_ascii_lowercase()))
 }
 
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Default + Deserialize<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+pub(crate) fn deserialize_opt_agent_type<'de, D>(
+    deserializer: D,
+) -> Result<Option<AgentType>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(raw) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    Ok(AgentType::from_non_empty_str(&raw))
 }
 
 struct OptTimestampVisitor;
@@ -535,14 +547,14 @@ impl<'de> de::Visitor<'de> for OptTimestampVisitor {
     }
 }
 
-fn deserialize_opt_timestamp_ms<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+pub(crate) fn deserialize_opt_timestamp_ms<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
 where
     D: Deserializer<'de>,
 {
     deserializer.deserialize_any(OptTimestampVisitor)
 }
 
-fn deserialize_timestamp_ms<'de, D>(deserializer: D) -> Result<i64, D::Error>
+pub(crate) fn deserialize_timestamp_ms<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
     D: Deserializer<'de>,
 {

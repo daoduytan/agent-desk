@@ -2048,6 +2048,7 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
         hook_bridge: Arc::new(HookBridge::new(true)),
         auto_approve: make_default_auto_approve(),
         queued_sessions: Arc::new(RwLock::new(HashSet::new())),
+        workflow_engine: None,
     });
     let bare_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bare_addr = bare_listener.local_addr().unwrap();
@@ -7200,6 +7201,1367 @@ async fn desktop_acp_decide_subagent_permission_emits_resync_and_workspace_metad
 }
 
 #[tokio::test]
+async fn workflow_templates_and_runs_crud_enforce_auth_limits_and_state_response() {
+    let temp = TempDir::new("wf-crud-api");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj_a = temp.path().join("repos").join("ProjWfCrudA");
+    let proj_b = temp.path().join("repos").join("ProjWfCrudB");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+    let store =
+        Arc::new(SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap());
+    let acp = make_fake_acp("s-wf-crud", "noop");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("wf-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg.clone(),
+        paths.clone(),
+        Arc::clone(&acp),
+        AppInfo::default(),
+        Arc::clone(&keep_awake),
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer wf-pin");
+    let json_ct = ("Content-Type", "application/json");
+
+    // 1. Auth enforcement on workflow endpoints.
+    for (method, path) in [
+        ("GET", "/api/workflows/templates"),
+        ("POST", "/api/workflows/templates"),
+        ("GET", "/api/workflows/runs"),
+        ("POST", "/api/workflows/runs"),
+    ] {
+        let unauth = send_http(addr, method, path, &[], None).await;
+        assert_eq!(unauth.status, 401, "{method} {path} should require auth");
+    }
+
+    // 2. Reject `existing` step in reusable template (400), and > 1 MiB body (413).
+    let bad_tpl = send_http(
+        addr,
+        "POST",
+        "/api/workflows/templates",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "name": "Bad Template",
+                "steps": [{
+                    "kind": "agent_prompt",
+                    "sessionMode": "existing",
+                    "targetSessionId": "s-1",
+                    "prompt": "do it"
+                }]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(bad_tpl.status, 400, "body={}", bad_tpl.body);
+
+    let big_prompt = "x".repeat(1024 * 1024 + 128);
+    let too_large_body = json!({
+        "name": "Huge",
+        "steps": [{ "kind": "agent_prompt", "prompt": big_prompt }]
+    })
+    .to_string();
+    let too_large = send_http(
+        addr,
+        "POST",
+        "/api/workflows/templates",
+        &[auth_header, json_ct],
+        Some(&too_large_body),
+    )
+    .await;
+    assert_eq!(too_large.status, 413, "body={}", too_large.body);
+
+    // 3. Template CRUD.
+    let created_tpl_resp = send_http(
+        addr,
+        "POST",
+        "/api/workflows/templates",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "name": "Code & Check",
+                "description": "Two step template",
+                "defaultProjectName": "ProjWfCrudA",
+                "autoApprove": false,
+                "steps": [
+                    { "title": "Inspect", "kind": "agent_prompt", "sessionMode": "new", "prompt": "Inspect {{title}}" },
+                    { "title": "Approve", "kind": "checkpoint" }
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        created_tpl_resp.status, 201,
+        "body={}",
+        created_tpl_resp.body
+    );
+    let tpl_json = created_tpl_resp.json();
+    let tpl_id = tpl_json["id"].as_str().unwrap().to_string();
+    assert!(tpl_json["createdAt"].as_i64().unwrap() >= 1_700_000_000_000);
+
+    let list_tpl_resp = send_http(
+        addr,
+        "GET",
+        "/api/workflows/templates",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(list_tpl_resp.status, 200);
+    assert_eq!(list_tpl_resp.json()["templates"][0]["id"], tpl_id);
+
+    let patch_tpl_resp = send_http(
+        addr,
+        "PATCH",
+        &format!("/api/workflows/templates/{tpl_id}"),
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "name": "Code & Check v2",
+                "description": "Updated",
+                "steps": [
+                    { "title": "Inspect", "kind": "agent_prompt", "sessionMode": "new", "prompt": "Inspect {{title}}" },
+                    { "title": "Approve", "kind": "checkpoint" }
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(patch_tpl_resp.status, 200, "body={}", patch_tpl_resp.body);
+    assert_eq!(patch_tpl_resp.json()["name"], "Code & Check v2");
+
+    // 4. Start run from template + check GET /api/state + run queries + patch project/steps + delete guards.
+    let start_run_resp = send_http(
+        addr,
+        "POST",
+        "/api/workflows/runs",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "name": "Run One",
+                "templateId": tpl_id,
+                "workspacePath": proj_a.display().to_string(),
+                "inputTitle": "Fix edge"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(start_run_resp.status, 201, "body={}", start_run_resp.body);
+    let run_id = start_run_resp.json()["id"].as_str().unwrap().to_string();
+
+    let state_resp = send_http(addr, "GET", "/api/state", &[auth_header], None).await;
+    assert_eq!(state_resp.status, 200);
+    let state_json = state_resp.json();
+    assert_eq!(state_json["workflowTemplates"][0]["id"], tpl_id);
+    assert_eq!(state_json["workflowRuns"][0]["id"], run_id);
+
+    let filtered_runs = send_http(
+        addr,
+        "GET",
+        "/api/workflows/runs?status=active&project=ProjWfCrudA",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(filtered_runs.status, 200);
+    assert_eq!(filtered_runs.json()["runs"][0]["id"], run_id);
+
+    let patch_proj = send_http(
+        addr,
+        "PATCH",
+        &format!("/api/workflows/runs/{run_id}"),
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": proj_b.display().to_string(),
+                "projectName": "ProjWfCrudB"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(patch_proj.status, 200, "body={}", patch_proj.body);
+    assert_eq!(patch_proj.json()["projectName"], "ProjWfCrudB");
+
+    let patch_steps = send_http(
+        addr,
+        "PATCH",
+        &format!("/api/workflows/runs/{run_id}/steps"),
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "steps": [
+                    { "title": "Edited Tail", "kind": "checkpoint" }
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(patch_steps.status, 200, "body={}", patch_steps.body);
+
+    let del_active = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/workflows/runs/{run_id}"),
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(del_active.status, 409, "body={}", del_active.body);
+
+    let cancel_resp = send_http(
+        addr,
+        "POST",
+        &format!("/api/workflows/runs/{run_id}/cancel"),
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(cancel_resp.status, 200, "body={}", cancel_resp.body);
+    assert_eq!(cancel_resp.json()["status"], "cancelled");
+
+    let del_done = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/workflows/runs/{run_id}"),
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(del_done.status, 200, "body={}", del_done.body);
+    assert_eq!(
+        send_http(
+            addr,
+            "GET",
+            &format!("/api/workflows/runs/{run_id}"),
+            &[auth_header],
+            None,
+        )
+        .await
+        .status,
+        404
+    );
+
+    let del_tpl = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/workflows/templates/{tpl_id}"),
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(del_tpl.status, 200);
+    assert_eq!(
+        send_http(
+            addr,
+            "GET",
+            &format!("/api/workflows/templates/{tpl_id}"),
+            &[auth_header],
+            None,
+        )
+        .await
+        .status,
+        404
+    );
+
+    // 5. Missing settings_store returns 503 on workflow endpoints.
+    let handle_503 = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        None,
+        make_default_auto_approve(),
+    )
+    .expect("503 server should start");
+    let unavail = send_http(
+        handle_503.local_addr(),
+        "GET",
+        "/api/workflows/templates",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(unavail.status, 503, "body={}", unavail.body);
+    handle_503.shutdown();
+
+    handle.shutdown();
+    acp.shutdown();
+}
+
+struct RecordingWorkflowAcpStarter {
+    session_id: String,
+    step_replies: Arc<Mutex<Vec<String>>>,
+    captured_prompts: Arc<Mutex<Vec<String>>>,
+}
+
+impl AcpStarter for RecordingWorkflowAcpStarter {
+    fn start(&self, _binary: &str, _args: &[String]) -> Result<AcpTransport, CoreError> {
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+        let session_id = self.session_id.clone();
+        let step_replies = Arc::clone(&self.step_replies);
+        let captured_prompts = Arc::clone(&self.captured_prompts);
+        let out_tx_shutdown = out_tx.clone();
+        let shutdown_guard: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> =
+            Arc::new(Mutex::new(Some(out_tx_shutdown)));
+        let shutdown_guard_for_cb = Arc::clone(&shutdown_guard);
+        let prompt_idx = AtomicUsize::new(0);
+
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(PipeReader::new(in_rx));
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = msg.get("id").cloned();
+
+                match method {
+                    "initialize" => {
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "protocolVersion": 1 }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    "session/new" => {
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "sessionId": session_id }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    "session/prompt" => {
+                        let sid = msg
+                            .pointer("/params/sessionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&session_id);
+                        let text = msg
+                            .pointer("/params/prompt/0/text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        captured_prompts.lock().unwrap().push(text);
+
+                        let idx = prompt_idx.fetch_add(1, Ordering::Relaxed);
+                        let reply = {
+                            let replies = step_replies.lock().unwrap();
+                            replies
+                                .get(idx)
+                                .cloned()
+                                .unwrap_or_else(|| format!("reply-{idx}"))
+                        };
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": reply }
+                                }
+                            }
+                        });
+                        let _ = out_tx.send(format!("{notif}\n").into_bytes());
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    _ => {
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {}
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                }
+            }
+            if let Ok(mut guard) = shutdown_guard.lock() {
+                guard.take();
+            }
+        });
+
+        Ok(AcpTransport {
+            stdin: Box::new(PipeWriter { tx: in_tx }),
+            stdout: Box::new(PipeReader::new(out_rx)),
+            stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            shutdown: Box::new(move || {
+                if let Ok(mut guard) = shutdown_guard_for_cb.lock() {
+                    guard.take();
+                }
+            }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn workflow_multi_step_advances_on_acp_turn_completed_uses_live_output_and_pushes_checkpoint()
+{
+    let temp = TempDir::new("wf-multi-step");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj_dir = temp.path().join("repos").join("ProjWfMulti");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let store =
+        Arc::new(SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap());
+
+    let captured_pushes: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let push_cap = Arc::clone(&captured_pushes);
+    let gw_router = Router::new().route(
+        "/push/wf",
+        post(move |body: Bytes| {
+            let push_cap = Arc::clone(&push_cap);
+            async move {
+                push_cap.lock().unwrap().push(body.to_vec());
+                StatusCode::CREATED
+            }
+        }),
+    );
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_task = tokio::spawn(async move {
+        let _ = axum::serve(gw_listener, gw_router).await;
+    });
+
+    let captured_prompts = Arc::new(Mutex::new(Vec::new()));
+    let step_replies = Arc::new(Mutex::new(vec![
+        "First draft live output".to_string(),
+        "Step 0 live output after retry".to_string(),
+        "Final step 2 output".to_string(),
+    ]));
+    let acp_cfg = AcpConfig {
+        binary_path: Some(PathBuf::from("fake-agy")),
+        app_data_dir: "antigravity".to_string(),
+        disable_sandbox: true,
+        starter: Arc::new(RecordingWorkflowAcpStarter {
+            session_id: "s-wf-multi".to_string(),
+            step_replies,
+            captured_prompts: Arc::clone(&captured_prompts),
+        }),
+    };
+    let (acp, _rx) = AcpManager::new(acp_cfg);
+    let acp = Arc::new(acp);
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("wf-multi-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer wf-multi-pin");
+    let json_ct = ("Content-Type", "application/json");
+
+    let (ua_secret, ua_pub, ua_auth, p256dh_b64, auth_b64) = make_test_ua_keys();
+    let sub_resp = send_http(
+        addr,
+        "POST",
+        "/api/push/subscribe",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "endpoint": format!("http://{gw_addr}/push/wf"),
+                "keys": { "p256dh": p256dh_b64, "auth": auth_b64 }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(sub_resp.status, 200);
+
+    // No transcript.jsonl exists on disk: Step 2 must read `{{prev_output}}` from `last_completed_outputs`.
+    let start_resp = send_http(
+        addr,
+        "POST",
+        "/api/workflows/runs",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "name": "Multi Step Run",
+                "workspacePath": proj_dir.display().to_string(),
+                "inputTitle": "Edge Check",
+                "steps": [
+                    { "title": "Draft", "kind": "agent_prompt", "sessionMode": "new", "prompt": "Write {{title}}" },
+                    { "title": "Gate", "kind": "checkpoint" },
+                    { "title": "Polish", "kind": "agent_prompt", "sessionMode": "continue", "prompt": "Prev={{prev_output}} Note={{checkpoint_note}}" }
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(start_resp.status, 201, "body={}", start_resp.body);
+    let run_id = start_resp.json()["id"].as_str().unwrap().to_string();
+
+    // Wait until Step 1 Checkpoint reaches `waiting_checkpoint`.
+    let cp_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let run_json = send_http(
+            addr,
+            "GET",
+            &format!("/api/workflows/runs/{run_id}"),
+            &[auth_header],
+            None,
+        )
+        .await
+        .json();
+        if run_json["status"] == "waiting_checkpoint" {
+            assert_eq!(
+                run_json["steps"][0]["outputSummary"],
+                "First draft live output"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < cp_deadline,
+            "timed out waiting for checkpoint; last={run_json}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Verify checkpoint push arrived and NO generic "done-..." push was emitted.
+    let push_deadline = Instant::now() + Duration::from_secs(3);
+    while captured_pushes.lock().unwrap().is_empty() {
+        assert!(
+            Instant::now() < push_deadline,
+            "timed out waiting for checkpoint push"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let decoded_cp: Vec<Value> = captured_pushes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|raw| {
+            let plain = decrypt_aes128gcm_for_test(&ua_secret, &ua_pub, &ua_auth, raw);
+            serde_json::from_slice(&plain).unwrap()
+        })
+        .collect();
+    assert!(
+        decoded_cp
+            .iter()
+            .any(|p| p["tag"].as_str().is_some_and(|t| t.starts_with("wf-cp-"))),
+        "expected wf-cp-* push, got {decoded_cp:?}"
+    );
+    assert!(
+        !decoded_cp
+            .iter()
+            .any(|p| p["tag"].as_str().is_some_and(|t| t.starts_with("done-"))),
+        "generic completion push must be suppressed, got {decoded_cp:?}"
+    );
+
+    // Exercise `decision` alias with retry first, then `action: continue`.
+    let retry_cp = send_http(
+        addr,
+        "POST",
+        &format!("/api/workflows/runs/{run_id}/checkpoint"),
+        &[auth_header, json_ct],
+        Some(r#"{"decision":"retry","retrySessionMode":"reuse","note":"tighten"}"#),
+    )
+    .await;
+    assert_eq!(retry_cp.status, 200, "body={}", retry_cp.body);
+
+    let cp2_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let run_json = send_http(
+            addr,
+            "GET",
+            &format!("/api/workflows/runs/{run_id}"),
+            &[auth_header],
+            None,
+        )
+        .await
+        .json();
+        if run_json["status"] == "waiting_checkpoint"
+            && run_json["steps"][0]["attempts"].as_u64() == Some(2)
+        {
+            assert_eq!(
+                run_json["steps"][0]["outputSummary"],
+                "Step 0 live output after retry"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < cp2_deadline,
+            "timed out waiting for second checkpoint; last={run_json}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let approve_cp = send_http(
+        addr,
+        "POST",
+        &format!("/api/workflows/runs/{run_id}/checkpoint"),
+        &[auth_header, json_ct],
+        Some(r#"{"action":"continue","note":"check edge"}"#),
+    )
+    .await;
+    assert_eq!(approve_cp.status, 200, "body={}", approve_cp.body);
+
+    let done_deadline = Instant::now() + Duration::from_secs(5);
+    let done_json = loop {
+        let run_json = send_http(
+            addr,
+            "GET",
+            &format!("/api/workflows/runs/{run_id}"),
+            &[auth_header],
+            None,
+        )
+        .await
+        .json();
+        if run_json["status"] == "completed" {
+            break run_json;
+        }
+        assert!(
+            Instant::now() < done_deadline,
+            "timed out waiting for completion; last={run_json}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        done_json["steps"][2]["outputSummary"],
+        "Final step 2 output"
+    );
+    assert_eq!(
+        done_json["steps"][2]["renderedPrompt"],
+        "Prev=Step 0 live output after retry Note=check edge"
+    );
+
+    let prompts = captured_prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 3);
+    assert_eq!(
+        prompts[2],
+        "Prev=Step 0 live output after retry Note=check edge"
+    );
+
+    let done_push_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let decoded_all: Vec<Value> = captured_pushes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|raw| {
+                let plain = decrypt_aes128gcm_for_test(&ua_secret, &ua_pub, &ua_auth, raw);
+                serde_json::from_slice(&plain).unwrap()
+            })
+            .collect();
+        if decoded_all
+            .iter()
+            .any(|p| p["tag"].as_str().is_some_and(|t| t.starts_with("wf-done-")))
+        {
+            assert!(
+                !decoded_all
+                    .iter()
+                    .any(|p| p["tag"].as_str().is_some_and(|t| t.starts_with("done-"))),
+                "generic completion push must remain suppressed, got {decoded_all:?}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < done_push_deadline,
+            "timed out waiting for wf-done push"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    gw_task.abort();
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn workflow_session_guards_block_manual_prompt_delete_project_and_queue_attach() {
+    let temp = TempDir::new("wf-session-guards");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj_a = temp.path().join("repos").join("ProjGuardA");
+    let proj_b = temp.path().join("repos").join("ProjGuardB");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+
+    {
+        let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
+        for (pid, name, dir) in [
+            ("p-guard-a", "ProjGuardA", &proj_a),
+            ("p-guard-b", "ProjGuardB", &proj_b),
+        ] {
+            hub_store
+                .set_kv(
+                    "project",
+                    pid,
+                    &json!({
+                        "id": pid,
+                        "name": name,
+                        "path": dir.display().to_string(),
+                        "nodeId": "n1",
+                        "source": "local"
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+        }
+    }
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let ext_ws = serde_json::to_string(&vec![format!("file://{}", proj_a.display())]).unwrap();
+    seed_antigravity_summaries_db(
+        &paths.antigravity_summaries_db,
+        &format!(
+            "INSERT INTO conversation_summaries VALUES ('ext-ide-busy', 'IDE Active', '{ext_ws}', 'CASCADE_RUN_STATUS_RUNNING', 'p1', '', 0, 1, 0, {now_ms});\n"
+        ),
+    );
+
+    let store =
+        Arc::new(SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap());
+    let (acp, harness) = make_controllable_acp("s-guard", "guard reply", true);
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("wf-guard-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer wf-guard-pin");
+    let json_ct = ("Content-Type", "application/json");
+
+    // Start run while ACP prompt is held -> Step 0 is Running on `s-guard`.
+    let start_resp = send_http(
+        addr,
+        "POST",
+        "/api/workflows/runs",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "name": "Guard Run",
+                "workspacePath": proj_a.display().to_string(),
+                "steps": [
+                    { "title": "Step 0", "kind": "agent_prompt", "sessionMode": "new", "prompt": "Run 0" },
+                    { "title": "Gate", "kind": "checkpoint" },
+                    { "title": "Step 2", "kind": "agent_prompt", "sessionMode": "continue", "prompt": "Run 2" }
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(start_resp.status, 201, "body={}", start_resp.body);
+    let run_id = start_resp.json()["id"].as_str().unwrap().to_string();
+
+    let step0_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let r = send_http(
+            addr,
+            "GET",
+            &format!("/api/workflows/runs/{run_id}"),
+            &[auth_header],
+            None,
+        )
+        .await
+        .json();
+        if r["steps"][0]["status"] == "running" && r["currentSessionId"] == "s-guard" {
+            break;
+        }
+        assert!(Instant::now() < step0_deadline, "last={r}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 1. While Running: manual prompt -> 409 session_locked_by_workflow; delete & move -> 409 session_in_workflow.
+    let prompt_locked = send_http(
+        addr,
+        "POST",
+        "/api/sessions/s-guard/prompt",
+        &[auth_header, json_ct],
+        Some(r#"{"prompt":"manual"}"#),
+    )
+    .await;
+    assert_eq!(prompt_locked.status, 409, "body={}", prompt_locked.body);
+    assert_eq!(prompt_locked.json()["code"], "session_locked_by_workflow");
+
+    let del_running = send_http(
+        addr,
+        "DELETE",
+        "/api/sessions/s-guard",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(del_running.status, 409, "body={}", del_running.body);
+    assert_eq!(del_running.json()["code"], "session_in_workflow");
+
+    let move_running = send_http(
+        addr,
+        "PUT",
+        "/api/sessions/s-guard/project",
+        &[auth_header, json_ct],
+        Some(r#"{"projectId":"p-guard-b"}"#),
+    )
+    .await;
+    assert_eq!(move_running.status, 409, "body={}", move_running.body);
+    assert_eq!(move_running.json()["code"], "session_in_workflow");
+
+    // 2. Pause run, release prompt so run enters Paused before Step 1 -> manual prompt allowed, delete/move still blocked!
+    let pause_resp = send_http(
+        addr,
+        "POST",
+        &format!("/api/workflows/runs/{run_id}/pause"),
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(pause_resp.status, 200);
+    harness.set_held(false);
+
+    let paused_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let r = send_http(
+            addr,
+            "GET",
+            &format!("/api/workflows/runs/{run_id}"),
+            &[auth_header],
+            None,
+        )
+        .await
+        .json();
+        if r["status"] == "paused" && r["steps"][0]["status"] == "completed" {
+            break;
+        }
+        assert!(Instant::now() < paused_deadline, "last={r}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let prompt_paused = send_http(
+        addr,
+        "POST",
+        "/api/sessions/s-guard/prompt",
+        &[auth_header, json_ct],
+        Some(r#"{"prompt":"manual while paused"}"#),
+    )
+    .await;
+    assert_eq!(prompt_paused.status, 202, "body={}", prompt_paused.body);
+    let idle_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let state_json = send_http(addr, "GET", "/api/state", &[auth_header], None)
+            .await
+            .json();
+        if state_json["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "s-guard" && s["status"] == "idle")
+        {
+            break;
+        }
+        assert!(Instant::now() < idle_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert_eq!(
+        send_http(
+            addr,
+            "DELETE",
+            "/api/sessions/s-guard",
+            &[auth_header],
+            None
+        )
+        .await
+        .json()["code"],
+        "session_in_workflow"
+    );
+    assert_eq!(
+        send_http(
+            addr,
+            "PUT",
+            "/api/sessions/s-guard/project",
+            &[auth_header, json_ct],
+            Some(r#"{"projectId":"p-guard-b"}"#),
+        )
+        .await
+        .json()["code"],
+        "session_in_workflow"
+    );
+
+    // 3. Resume into WaitingCheckpoint -> manual prompt allowed, delete/move still blocked!
+    let resume_resp = send_http(
+        addr,
+        "POST",
+        &format!("/api/workflows/runs/{run_id}/resume"),
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(resume_resp.status, 200, "body={}", resume_resp.body);
+    assert_eq!(resume_resp.json()["status"], "waiting_checkpoint");
+
+    let prompt_cp = send_http(
+        addr,
+        "POST",
+        "/api/sessions/s-guard/prompt",
+        &[auth_header, json_ct],
+        Some(r#"{"prompt":"manual while checkpoint"}"#),
+    )
+    .await;
+    assert_eq!(prompt_cp.status, 202, "body={}", prompt_cp.body);
+    let idle2_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let state_json = send_http(addr, "GET", "/api/state", &[auth_header], None)
+            .await
+            .json();
+        if state_json["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "s-guard" && s["status"] == "idle")
+        {
+            break;
+        }
+        assert!(Instant::now() < idle2_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        send_http(
+            addr,
+            "DELETE",
+            "/api/sessions/s-guard",
+            &[auth_header],
+            None
+        )
+        .await
+        .json()["code"],
+        "session_in_workflow"
+    );
+
+    // Cancel workflow so `s-guard` is no longer in an active run.
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            &format!("/api/workflows/runs/{run_id}/cancel"),
+            &[auth_header],
+            None,
+        )
+        .await
+        .status,
+        200
+    );
+
+    // 4. `queued_sessions` blocks attachSessionId with 409 session_has_queue; external IDE busy blocks with 409 session_active.
+    handle.set_queued_sessions(HashSet::from(["s-guard".to_string()]));
+    let attach_queued = send_http(
+        addr,
+        "POST",
+        "/api/workflows/runs",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "name": "Attach Queued",
+                "attachSessionId": "s-guard",
+                "steps": [{ "kind": "agent_prompt", "prompt": "Next" }]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(attach_queued.status, 409, "body={}", attach_queued.body);
+    assert_eq!(attach_queued.json()["code"], "session_has_queue");
+    handle.set_queued_sessions(HashSet::new());
+
+    let attach_ext = send_http(
+        addr,
+        "POST",
+        "/api/workflows/runs",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "name": "Attach IDE Busy",
+                "attachSessionId": "ext-ide-busy",
+                "steps": [{ "kind": "agent_prompt", "prompt": "Next" }]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(attach_ext.status, 409, "body={}", attach_ext.body);
+    assert_eq!(attach_ext.json()["code"], "session_active");
+
+    // 5. Attach to a locally running ACP turn (`waitingCurrentTurn: true`), then stop via `/api/sessions/{id}/stop`
+    //    pauses the workflow; resuming completes Step 0 (`new_sub` 1-level child with custom sessionTitle).
+    harness.set_held(true);
+    let manual_start = send_http(
+        addr,
+        "POST",
+        "/api/sessions/s-guard/prompt",
+        &[auth_header, json_ct],
+        Some(r#"{"prompt":"Running before workflow attach"}"#),
+    )
+    .await;
+    assert_eq!(manual_start.status, 202, "body={}", manual_start.body);
+
+    let attach_running = send_http(
+        addr,
+        "POST",
+        "/api/workflows/runs",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "name": "Attach Local Running",
+                "sessionTitle": "Child Review",
+                "attachSessionId": "s-guard",
+                "steps": [
+                    { "title": "Review Sub", "kind": "agent_prompt", "sessionMode": "new_sub", "prompt": "Review {{prev_output}}" }
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(attach_running.status, 201, "body={}", attach_running.body);
+    let attached_run_json = attach_running.json();
+    let attached_run_id = attached_run_json["id"].as_str().unwrap().to_string();
+    assert_eq!(attached_run_json["waitingCurrentTurn"], true);
+    assert_eq!(attached_run_json["currentStepIndex"], -1);
+
+    let stop_attached = send_http(
+        addr,
+        "POST",
+        "/api/sessions/s-guard/stop",
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(stop_attached.status, 200, "body={}", stop_attached.body);
+
+    let paused_attached = send_http(
+        addr,
+        "GET",
+        &format!("/api/workflows/runs/{attached_run_id}"),
+        &[auth_header],
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(paused_attached["status"], "paused");
+
+    harness.set_held(false);
+    let resume_attached = send_http(
+        addr,
+        "POST",
+        &format!("/api/workflows/runs/{attached_run_id}/resume"),
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(resume_attached.status, 200, "body={}", resume_attached.body);
+
+    let attached_done_deadline = Instant::now() + Duration::from_secs(5);
+    let attached_done = loop {
+        let r = send_http(
+            addr,
+            "GET",
+            &format!("/api/workflows/runs/{attached_run_id}"),
+            &[auth_header],
+            None,
+        )
+        .await
+        .json();
+        if r["status"] == "completed" {
+            break r;
+        }
+        assert!(Instant::now() < attached_done_deadline, "last={r}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let sub_sid = attached_done["steps"][0]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let final_state = send_http(addr, "GET", "/api/state", &[auth_header], None)
+        .await
+        .json();
+    let child_sess = final_state["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == sub_sid)
+        .expect("new_sub session should appear in /api/state");
+    assert_eq!(child_sess["parentSessionId"], "s-guard");
+    assert_eq!(child_sess["title"], "Child Review — Review Sub");
+
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn workflow_auto_approve_sweeps_pending_and_inherits_subagent_without_mutating_snapshot() {
+    let _env_lock = LS_ENV_LOCK.lock().await;
+    let closed_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let _ls_guard = LsEnvGuard::set(&format!("127.0.0.1:{closed_port}"), "unused-csrf");
+
+    let temp = TempDir::new("wf-auto-approve-sweep");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj_dir = temp.path().join("repos").join("ProjWfAa");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let ws_uri = serde_json::to_string(&vec![format!("file://{}", proj_dir.display())]).unwrap();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let sql = format!(
+        "INSERT INTO conversation_summaries VALUES ('acp-parent-live', 'WF Parent', '{ws_uri}', 'CASCADE_RUN_STATUS_IDLE', 'p1', '', 0, 1, 0, {now_ms});\n\
+         INSERT INTO conversation_summaries VALUES ('acp-sub-live', 'WF ACP Sub', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', 'acp-parent-live', 1, 0, 0, {now_ms});\n\
+         INSERT INTO conversation_summaries VALUES ('hook-sub-wf', 'WF Hook Sub', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', 'acp-parent-live', 1, 0, 0, {now_ms});\n"
+    );
+    seed_antigravity_summaries_db(&paths.antigravity_summaries_db, &sql);
+
+    let store =
+        Arc::new(SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap());
+    let acp_cfg = AcpConfig {
+        binary_path: Some(PathBuf::from("fake-agy")),
+        app_data_dir: "antigravity".to_string(),
+        disable_sandbox: true,
+        starter: Arc::new(SubagentAcpPermissionStarter),
+    };
+    let (acp, _rx) = AcpManager::new(acp_cfg);
+    let acp = Arc::new(acp);
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("wf-aa-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer wf-aa-pin");
+    let json_ct = ("Content-Type", "application/json");
+
+    let mut ws = RawWsClient::connect(addr, "/ws?token=wf-aa-pin")
+        .await
+        .expect("ws connect");
+    let _hello = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .unwrap();
+
+    // Start a 2-step workflow (`autoApprove: false`) on `acp-parent-live` followed by a checkpoint
+    // so the run stays active while we test post-sweep hook inheritance too.
+    let start_resp = send_http(
+        addr,
+        "POST",
+        "/api/workflows/runs",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "name": "Auto Approve Run",
+                "workspacePath": proj_dir.display().to_string(),
+                "autoApprove": false,
+                "steps": [
+                    { "title": "Step 0", "kind": "agent_prompt", "sessionMode": "new", "prompt": "Run subagent" },
+                    { "title": "Hold", "kind": "checkpoint" }
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(start_resp.status, 201, "body={}", start_resp.body);
+    let run_id = start_resp.json()["id"].as_str().unwrap().to_string();
+
+    // Wait for pending ACP subagent permission (`acp-sub-live` under `acp-parent-live`).
+    let acp_perm_ws = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent"
+            && v["event"]["kind"] == "permissionRequested"
+            && v["event"]["data"]["sessionId"] == "acp-sub-live"
+    })
+    .await;
+    assert_eq!(
+        acp_perm_ws["event"]["data"]["parentSessionId"],
+        "acp-parent-live"
+    );
+
+    // Send a pending Hook PreToolUse from `hook-sub-wf` (whose parent is `acp-parent-live`).
+    let hook_payload = json!({
+        "conversationId": "hook-sub-wf",
+        "workspacePaths": [proj_dir.display().to_string()],
+        "hookEventName": "PreToolUse",
+        "toolCall": {
+            "name": "run_command",
+            "args": { "BypassSandbox": true, "CommandLine": "cargo check" }
+        }
+    })
+    .to_string();
+    let hook_task = tokio::spawn(async move {
+        send_http(
+            addr,
+            "POST",
+            "/hook/PreToolUse",
+            &[json_ct],
+            Some(&hook_payload),
+        )
+        .await
+    });
+
+    let _hook_perm_ws = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent"
+            && v["event"]["kind"] == "permissionRequested"
+            && v["event"]["data"]["sessionId"] == "hook-sub-wf"
+    })
+    .await;
+
+    // Enable workflow run auto-approve -> sweeps BOTH ACP and Hook subagent permissions immediately!
+    let aa_resp = send_http(
+        addr,
+        "POST",
+        &format!("/api/workflows/runs/{run_id}/auto-approve"),
+        &[auth_header, json_ct],
+        Some(r#"{"enabled":true}"#),
+    )
+    .await;
+    assert_eq!(aa_resp.status, 200, "body={}", aa_resp.body);
+    assert_eq!(aa_resp.json()["autoApprove"], true);
+
+    let hook_resp = tokio::time::timeout(Duration::from_secs(3), hook_task)
+        .await
+        .expect("pending hook should resolve on workflow auto-approve sweep")
+        .unwrap();
+    assert_eq!(hook_resp.status, 200);
+    assert_eq!(hook_resp.json()["decision"], "allow");
+
+    // Step 0 finishes and enters Step 1 checkpoint (`waiting_checkpoint`, still active).
+    let cp_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let r = send_http(
+            addr,
+            "GET",
+            &format!("/api/workflows/runs/{run_id}"),
+            &[auth_header],
+            None,
+        )
+        .await
+        .json();
+        if r["status"] == "waiting_checkpoint" {
+            break;
+        }
+        assert!(Instant::now() < cp_deadline, "last={r}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Subsequent Hook PreToolUse on subagent `hook-sub-wf` inherits workflow autoApprove via effective_config().
+    let next_hook = send_http(
+        addr,
+        "POST",
+        "/hook/PreToolUse",
+        &[json_ct],
+        Some(
+            &json!({
+                "conversationId": "hook-sub-wf",
+                "workspacePaths": [proj_dir.display().to_string()],
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": { "BypassSandbox": true, "CommandLine": "cargo test" }
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(next_hook.status, 200);
+    assert_eq!(next_hook.json()["decision"], "allow");
+
+    // Persisted AutoApprove snapshot (`GET /api/state`) MUST remain clean (`sessions` empty)!
+    let state_json = send_http(addr, "GET", "/api/state", &[auth_header], None)
+        .await
+        .json();
+    assert_eq!(state_json["autoApprove"]["sessions"], json!({}));
+
+    drop(ws);
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
 async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() {
     let _env_lock = LS_ENV_LOCK.lock().await;
     let closed_port = {
@@ -7291,6 +8653,7 @@ async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() 
         hook_bridge: Arc::new(HookBridge::new(true)),
         auto_approve: make_default_auto_approve(),
         queued_sessions: Arc::new(RwLock::new(HashSet::new())),
+        workflow_engine: None,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
