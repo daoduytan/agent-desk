@@ -70,7 +70,9 @@ export function WorkflowCheckpointCard({
   const submittingRef = useRef(false);
 
   useEffect(() => {
+    setNote("");
     setTargetStepIndex(defaultTargetIndex);
+    setRetrySessionMode("reuse");
     setShowRetry(false);
     setConfirmCancel(false);
     setShowFullPreview(false);
@@ -84,11 +86,12 @@ export function WorkflowCheckpointCard({
       : defaultTargetIndex;
 
   const previewLimit = compact ? 220 : 420;
-  const previewTruncated = prevOutput.length > previewLimit;
+  const previewChars = useMemo(() => Array.from(prevOutput), [prevOutput]);
+  const previewTruncated = previewChars.length > previewLimit;
   const shownPreview =
     !previewTruncated || showFullPreview
       ? prevOutput
-      : `${Array.from(prevOutput).slice(0, previewLimit).join("")}…`;
+      : `${previewChars.slice(0, previewLimit).join("")}…`;
 
   const submitDecision = async (action: CheckpointDecisionAction) => {
     if (submittingRef.current) return;

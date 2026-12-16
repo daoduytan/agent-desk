@@ -426,9 +426,7 @@ impl WorkflowEngine {
                     ResumeStep::NeedFetch { ids, need_output }
                 } else if run.waiting_current_turn {
                     let sess_opt = cache.get_session(&run.current_session_id);
-                    if let Some(ref sess) = sess_opt
-                        && sess.is_local_busy
-                    {
+                    if cache.is_session_busy(&run.current_session_id) {
                         run.status = WorkflowRunStatus::Running;
                         run.pause_reason.clear();
                         run.error_message.clear();
@@ -731,9 +729,7 @@ impl WorkflowEngine {
                                     let sid = run.steps[idx].session_id.trim().to_string();
                                     let sess_opt = cache.get_session(&sid);
 
-                                    if let Some(ref sess) = sess_opt
-                                        && sess.is_local_busy
-                                    {
+                                    if cache.is_session_busy(&sid) {
                                         run.status = WorkflowRunStatus::Running;
                                         run.pause_reason.clear();
                                         run.error_message.clear();
@@ -1454,6 +1450,12 @@ impl WorkflowEngine {
             return Err(WorkflowError::InvalidInput {
                 code: "invalid_workspace",
                 message: "workspacePath is required".to_string(),
+            });
+        }
+        if input.project_name.contains('\0') || input.node_id.contains('\0') {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_input",
+                message: "Workflow fields cannot contain NUL bytes".to_string(),
             });
         }
         let (clean_ws, resolved_proj) = runner.validate_workspace_path(raw_ws)?;

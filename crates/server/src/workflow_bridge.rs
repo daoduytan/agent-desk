@@ -42,6 +42,7 @@ struct BridgeSyncInner {
     closed: bool,
     session_created_counts: HashMap<String, usize>,
     turn_started_counts: HashMap<String, usize>,
+    pending_workflow_sessions: HashMap<String, usize>,
 }
 
 /// Synchronizes workflow session launches and prompt dispatches with `agent-desk-acp-bridge`
@@ -90,6 +91,44 @@ impl AcpBridgeSync {
             .or_insert(0);
         *entry = entry.saturating_add(1);
         self.cv.notify_all();
+    }
+
+    pub(crate) fn mark_pending_workflow_session(&self, session_id: &str) {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = guard
+            .pending_workflow_sessions
+            .entry(sid.to_string())
+            .or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    pub(crate) fn clear_pending_workflow_session(&self, session_id: &str) -> bool {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return false;
+        }
+        let mut guard = self
+            .mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.pending_workflow_sessions.get_mut(sid) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                true
+            }
+            Some(_) => {
+                guard.pending_workflow_sessions.remove(sid);
+                true
+            }
+            None => false,
+        }
     }
 
     pub(crate) fn mark_closed(&self) {
@@ -467,6 +506,7 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
             if updated_metadata {
                 emit_metadata_resync_parts(&ws_tx, &ui_event_tx);
             }
+            bridge_sync.mark_pending_workflow_session(new_sid);
             let seq_before = bridge_sync.session_created_seq(new_sid);
             let _ = tx_ok.send(Ok((new_sid.to_string(), seq_before)));
         });

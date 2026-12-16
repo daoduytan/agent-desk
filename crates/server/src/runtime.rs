@@ -616,6 +616,8 @@ fn start_inner(
         Ok(handle) => handle,
         Err(err) => {
             let _ = shutdown_tx.send(true);
+            bridge_sync.mark_closed();
+            workflow_engine.shutdown();
             return Err(format!("failed to spawn agent-desk-http thread: {err}"));
         }
     };
@@ -757,13 +759,16 @@ fn handle_acp_bridge_event(
 
     let workflow_consumed =
         if let (Some(engine), Some((sid, cancelled, error))) = (workflow_engine, completed_info) {
-            if cancelled {
+            let pending_new_workflow_turn =
+                bridge_sync.is_some_and(|sync| sync.clear_pending_workflow_session(&sid));
+            let handled = if cancelled {
                 engine.handle_session_stopped(&sid, now_ms)
             } else if let Some(err) = error {
                 engine.handle_session_error(&sid, &err, now_ms)
             } else {
                 engine.handle_session_completed(&sid, now_ms)
-            }
+            };
+            handled || pending_new_workflow_turn
         } else {
             false
         };
@@ -1432,6 +1437,46 @@ mod tests {
         );
         let generic_push = push_rx.try_recv().expect("unrelated turn should emit push");
         assert_eq!(generic_push.tag, "done-s-unrelated");
+
+        // Early TurnCompleted for a pending workflow-created new session suppresses generic push
+        // even before `finish_new_session_dispatch` binds the session ID, and cleans up after once.
+        let sync = AcpBridgeSync::new();
+        sync.mark_pending_workflow_session("s-early-new");
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&push_tx),
+            Some(&engine),
+            Some(&sync),
+            AcpEvent::TurnCompleted {
+                session_id: "s-early-new".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            now_ms + 50,
+        );
+        assert!(push_rx.try_recv().is_err());
+
+        // Subsequent manual turn on the same session (once no longer pending/active) is NOT suppressed.
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            Some(&push_tx),
+            Some(&engine),
+            Some(&sync),
+            AcpEvent::TurnCompleted {
+                session_id: "s-early-new".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            now_ms + 60,
+        );
+        let manual_push = push_rx
+            .try_recv()
+            .expect("subsequent manual turn emits push");
+        assert_eq!(manual_push.tag, "done-s-early-new");
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&temp_dir);

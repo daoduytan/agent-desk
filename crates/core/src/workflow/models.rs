@@ -547,7 +547,14 @@ pub fn validate_workflow_step_specs(
     let mut normalized = Vec::with_capacity(steps.len());
 
     for (idx, sp) in steps.iter().enumerate() {
-        if sp.title.contains('\0') || sp.prompt.contains('\0') {
+        if sp.title.contains('\0')
+            || sp.prompt.contains('\0')
+            || sp.target_session_id.contains('\0')
+            || sp.model.contains('\0')
+            || sp.hidden_context.contains('\0')
+            || sp.subagent_id.contains('\0')
+            || sp.target_status.contains('\0')
+        {
             return Err(WorkflowError::InvalidInput {
                 code: "invalid_step",
                 message: format!("Step {} contains invalid NUL bytes", idx.saturating_add(1)),
@@ -992,6 +999,47 @@ mod tests {
             Err(WorkflowError::InvalidInput { .. })
         ));
         assert!(validate_workflow_step_specs(&[codex_step], false, false, false).is_ok());
+
+        // NUL bytes in secondary step fields are rejected.
+        let bad_target = WorkflowStepSpec {
+            kind: WorkflowStepKind::AgentPrompt,
+            prompt: "Run".to_string(),
+            session_mode: Some(WorkflowSessionMode::Existing),
+            target_session_id: "sess\0bad".to_string(),
+            ..Default::default()
+        };
+        let bad_model = WorkflowStepSpec {
+            kind: WorkflowStepKind::AgentPrompt,
+            prompt: "Run".to_string(),
+            model: "sonnet\0bad".to_string(),
+            ..Default::default()
+        };
+        let bad_ctx = WorkflowStepSpec {
+            kind: WorkflowStepKind::AgentPrompt,
+            prompt: "Run".to_string(),
+            hidden_context: "ctx\0bad".to_string(),
+            ..Default::default()
+        };
+        let bad_sub = WorkflowStepSpec {
+            kind: WorkflowStepKind::AgentPrompt,
+            prompt: "Run".to_string(),
+            subagent_id: "sub\0bad".to_string(),
+            ..Default::default()
+        };
+        let bad_status = WorkflowStepSpec {
+            kind: WorkflowStepKind::UpdateTaskStatus,
+            target_status: "done\0bad".to_string(),
+            ..Default::default()
+        };
+        for bad in [bad_target, bad_model, bad_ctx, bad_sub, bad_status] {
+            assert!(matches!(
+                validate_workflow_step_specs(&[bad], false, false, true),
+                Err(WorkflowError::InvalidInput {
+                    code: "invalid_step",
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]
