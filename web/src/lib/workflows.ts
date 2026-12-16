@@ -754,6 +754,7 @@ export interface WorkflowTargetSession {
 export interface CollectWorkflowTargetSessionsContext {
   workspacePath?: string;
   streamingTurns?: Readonly<Record<string, ServerStreamingTurn>>;
+  excludeSessionId?: string;
 }
 
 export interface BuildAttachedWorkflowRunParams {
@@ -1058,6 +1059,7 @@ export function collectWorkflowTargetSessions(
     ? normalizePathForCompare(ctx.workspacePath)
     : "";
   const hasStreamingMap = ctx.streamingTurns !== undefined;
+  const excludeId = ctx.excludeSessionId?.trim() ?? "";
 
   const entries: Array<{
     wsMatches: boolean;
@@ -1066,6 +1068,7 @@ export function collectWorkflowTargetSessions(
 
   for (const session of sessions) {
     if (
+      (excludeId && session.id === excludeId) ||
       session.agentType !== "antigravity" ||
       session.isMultiAgent ||
       session.workspacePath.trim().length === 0
@@ -1128,4 +1131,20 @@ export function collectWorkflowTargetSessions(
   });
 
   return entries.map((entry) => entry.item);
+}
+
+export function pickHandoffTargetSession(
+  targetSessions: readonly WorkflowTargetSession[] | null | undefined,
+  currentSessionId?: string | null
+): WorkflowTargetSession | null {
+  if (!Array.isArray(targetSessions) || targetSessions.length === 0) {
+    return null;
+  }
+  const curId = currentSessionId?.trim() ?? "";
+  return (
+    targetSessions.find(
+      (item) =>
+        item.disabledReason === null && (!curId || item.session.id !== curId)
+    ) ?? null
+  );
 }
