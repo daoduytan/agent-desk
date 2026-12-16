@@ -25,8 +25,12 @@ import {
   hashForWorkflows,
   isActiveWorkflowRun,
   isSessionLockedByWorkflow,
+  normalizeWorkspaceForCompare,
   parseWorkflowRouteFromHash,
   pickHandoffTargetSession,
+  saveWorkflowRunEdit,
+  syncEditingRunState,
+  toWorkflowStepSpec,
   validateAttachedWorkflowDraft,
   validateWorkflowSteps,
   workflowRunProgressLabel,
@@ -1383,4 +1387,139 @@ test("handoff target excludes currentSession even when newest idle and returns n
     pickHandoffTargetSession(onlyCurrentExcluded, "sess-current"),
     null
   );
+});
+
+test("saveWorkflowRunEdit saves steps before project and skips project when workspace unchanged", async () => {
+  const order: string[] = [];
+  const afterSteps = makeRun({ id: "wfr-edit", workspacePath: "/tmp/old" });
+  const afterProject = makeRun({ id: "wfr-edit", workspacePath: "/tmp/new" });
+
+  const changedResult = await saveWorkflowRunEdit({
+    workspaceChanged: true,
+    updateSteps: async () => {
+      order.push("steps:start");
+      await Promise.resolve();
+      order.push("steps:end");
+      return afterSteps;
+    },
+    updateProject: async () => {
+      order.push("project");
+      return afterProject;
+    },
+  });
+  assert.deepEqual(order, ["steps:start", "steps:end", "project"]);
+  assert.equal(changedResult, afterProject);
+
+  const unchangedOrder: string[] = [];
+  let projectCalls = 0;
+  const unchangedResult = await saveWorkflowRunEdit({
+    workspaceChanged: false,
+    updateSteps: async () => {
+      unchangedOrder.push("steps");
+      return afterSteps;
+    },
+    updateProject: async () => {
+      projectCalls += 1;
+      return afterProject;
+    },
+  });
+  assert.deepEqual(unchangedOrder, ["steps"]);
+  assert.equal(projectCalls, 0);
+  assert.equal(unchangedResult, afterSteps);
+});
+
+test("saveWorkflowRunEdit stops before project when steps update fails", async () => {
+  let projectCalls = 0;
+  await assert.rejects(
+    () =>
+      saveWorkflowRunEdit({
+        workspaceChanged: true,
+        updateSteps: async () => {
+          throw new ApiRequestError(409, "conflict", "invalid_step_edit");
+        },
+        updateProject: async () => {
+          projectCalls += 1;
+          return makeRun();
+        },
+      }),
+    (err: unknown) => err instanceof ApiRequestError && err.code === "invalid_step_edit"
+  );
+  assert.equal(projectCalls, 0);
+});
+
+test("normalizeWorkspaceForCompare, validateWorkflowSteps(allowEmpty), and syncEditingRunState handle run tail edits", () => {
+  assert.equal(normalizeWorkspaceForCompare("  /tmp/repo///  "), "/tmp/repo");
+  assert.equal(normalizeWorkspaceForCompare("  /// "), "/");
+  assert.equal(normalizeWorkspaceForCompare("/tmp/Repo"), "/tmp/Repo");
+
+  assert.match(validateWorkflowSteps([], false) ?? "", /ít nhất 1 bước/i);
+  assert.equal(validateWorkflowSteps([], false, true), null);
+
+  const locked0 = toWorkflowStepSpec(
+    makeStepRun({ id: "s0", title: "Analyze", status: "completed", outputSummary: "done" })
+  );
+  assert.deepEqual(locked0, {
+    id: "s0",
+    title: "Analyze",
+    kind: "agent_prompt",
+    sessionMode: "continue",
+    prompt: "Do work",
+    model: "",
+  });
+
+  // While running advances s1 -> running, s1 moves into locked prefix and is pruned from editingSteps,
+  // while newly added draft steps (no id) remain intact.
+  const updatedRun = makeRun({
+    status: "running",
+    currentStepIndex: 1,
+    steps: [
+      makeStepRun({ id: "s0", title: "Analyze", status: "completed" }),
+      makeStepRun({ id: "s1", title: "Implement", status: "running" }),
+      makeStepRun({ id: "s2", title: "Verify", status: "pending" }),
+    ],
+  });
+  const synced = syncEditingRunState({
+    updatedRun,
+    prevLockedSteps: [locked0],
+    prevEditingSteps: [
+      { id: "s1", title: "Implement", kind: "agent_prompt", prompt: "Do" },
+      { id: "", title: "New tail", kind: "checkpoint" },
+      { id: "s2", title: "Verify", kind: "agent_prompt", prompt: "Test" },
+    ],
+  });
+  assert.equal(synced.closeEditor, false);
+  assert.equal(synced.lockedChanged, true);
+  assert.equal(synced.pruned, true);
+  assert.deepEqual(
+    synced.lockedSteps.map((s) => s.id),
+    ["s0", "s1"]
+  );
+  assert.deepEqual(
+    synced.editingSteps.map((s) => s.title),
+    ["New tail", "Verify"]
+  );
+
+  // If pruning empties all remaining tail steps (hadSteps && pruned && nextTail.length === 0), close editor.
+  const allLockedRun = makeRun({
+    status: "running",
+    currentStepIndex: 1,
+    steps: [
+      makeStepRun({ id: "s0", status: "completed" }),
+      makeStepRun({ id: "s1", status: "running" }),
+    ],
+  });
+  const emptied = syncEditingRunState({
+    updatedRun: allLockedRun,
+    prevLockedSteps: [locked0],
+    prevEditingSteps: [{ id: "s1", title: "Last", kind: "agent_prompt", prompt: "Do" }],
+  });
+  assert.equal(emptied.closeEditor, true);
+
+  // Terminal run closes editor.
+  const completed = syncEditingRunState({
+    updatedRun: makeRun({ status: "completed" }),
+    prevLockedSteps: [locked0],
+    prevEditingSteps: [],
+  });
+  assert.equal(completed.closeEditor, true);
 });

@@ -4024,3 +4024,103 @@ button:disabled {
     min-height: 36px;
   }
 }
+
+/* Locked Steps & Inline Workflow Run Tail Editor */
+.wf-locked-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 12px;
+  background: var(--bg-deep);
+  border: 1px dashed var(--border-strong);
+}
+
+.wf-locked-steps-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wf-locked-steps-note {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.wf-locked-steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wf-locked-step-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  opacity: 0.85;
+}
+
+.wf-locked-step-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.wf-step-empty {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px dashed var(--border-hairline);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.wf-run-editor {
+  width: 100%;
+  background: var(--bg-surface);
+  border: 1px solid var(--accent-primary-border);
+  border-radius: 16px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.wf-run-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wf-run-editor-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.wf-run-editor-project {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wf-run-editor-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
