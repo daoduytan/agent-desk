@@ -365,8 +365,8 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer git commit -m "feat(app
 
 **Files:**
 - Modify: `crates/app/src/workflow_view.rs` (`render_workflow_run_detail` ~1941, `WorkflowStepEditorTarget` ~441, `render_workflow_step_editor_section` ~3841, `handle_wf_step_*`, thêm `render_workflow_run_editor_section`, `handle_wf_run_editor_*`)
-- Modify: `crates/app/src/workflow_state.rs` (prune integration helper nếu cần)
-- Test: `crates/app/src/workflow_view.rs` (test thuần cho thứ tự lưu)
+- Modify: `crates/app/src/workflow_state.rs` (hàm thuần `run_editor_save_plan` + helper prune nếu cần)
+- Test: `crates/app/src/workflow_state.rs` (test thuần cho thứ tự lưu)
 
 **Interfaces:**
 - Consumes: Task 2 `WorkflowRunStepsEditorDraft`, `WorkflowEngine::update_run_steps`/`update_run_project`, `collect_workflow_project_options`, `collect_workflow_attachable_sessions`, `WorkflowAttachSessionOption`.
@@ -404,7 +404,7 @@ Expected: FAIL.
   - `Locked steps (n)` read-only từ `run_editor.locked_steps` (badge trạng thái lấy từ `run.steps[..start]`);
   - phần đuôi dùng `render_workflow_step_editor_section(RunEditor, ..)`; chế độ phiên thêm `Existing` + select từ `collect_workflow_attachable_sessions`, option `disabled_reason.is_some()` bị disable, hiển thị `status_hint`;
   - footer `Huỷ` / `Lưu thay đổi`, disable khi `submitting` hoặc `offline_unavailable`.
-- `handle_wf_run_editor_save`: `build_steps()` → lỗi hiển thị; nếu ok, chạy trên background executor theo `run_editor_save_plan(true, dirty)`:
+- `handle_wf_run_editor_save`: `build_steps()` → lỗi hiển thị; nếu ok, chạy trên background executor theo `run_editor_save_plan(dirty)`:
   `engine.update_run_steps(...)` rồi (nếu dirty) `engine.update_run_project(run_id, UpdateRunProjectInput { workspace_path, project_name, node_id: run.node_id.clone() }, now_ms)`; refresh `templates`+`runs`; đóng editor; lỗi bước nào báo bước đó.
 - `refresh_workflows_from_engine` / `replace_workflows` path: việc prune đã nằm trong `WorkflowUiState::replace_workflows` (Task 2), nên UI chỉ cần gọi refresh như hiện tại.
 
