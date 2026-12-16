@@ -8,8 +8,11 @@ use crate::models::{SessionStatus, deserialize_null_default};
 
 use super::WorkflowError;
 use super::engine::{
-    ERR_MSG_SESSION_ERROR, WorkflowEngine, append_unique_string, current_epoch_ms,
+    AdvanceEffects, AdvanceOutcome, BusyCheckOutcome, ERR_MSG_SESSION_ERROR, WorkflowEngine,
+    append_effects, append_unique_string, collect_missing_with_ancestors, collect_run_session_ids,
+    collect_spec_target_session_ids, current_epoch_ms, extract_output_from_cache,
     fail_step_and_run_locked, same_workspace_path, valid_step_index,
+    validate_existing_step_guards_from_cache,
 };
 use super::models::{
     WorkflowRetrySessionMode, WorkflowRun, WorkflowRunStatus, WorkflowStepKind, WorkflowStepSpec,
@@ -147,83 +150,131 @@ impl WorkflowEngine {
         };
         let now_ms = current_epoch_ms();
 
-        let changed = {
-            let guard = self.lock_mu();
+        let mut cache = self.new_session_cache();
+        let initial_ids = {
+            let _guard = self.lock_mu();
             let Ok(runs) = list_workflow_runs(&self.inner.paths, store) else {
                 return;
             };
-            let mut changed = false;
-
-            for waiters_only in [false, true] {
-                for mut run in runs.clone() {
-                    if run.status != WorkflowRunStatus::Running {
-                        continue;
-                    }
-                    let wait_target = run.waiting_target_session_id.trim().to_string();
-                    let is_waiter = !wait_target.is_empty();
-                    if is_waiter != waiters_only {
-                        continue;
-                    }
-
-                    let session_live = if is_waiter {
-                        self.inner
-                            .runner
-                            .as_ref()
-                            .and_then(|r| r.get_session(&wait_target))
-                            .is_some()
-                            && self.is_session_busy_for_target_locked(
-                                &guard,
-                                store,
-                                &wait_target,
-                                &run.id,
-                            )
-                    } else {
-                        let sid = run.current_session_id.trim();
-                        let is_local_busy = !sid.is_empty()
-                            && self
-                                .inner
-                                .runner
-                                .as_ref()
-                                .and_then(|r| r.get_session(sid))
-                                .is_some_and(|s| s.is_local_busy);
-                        if !is_local_busy {
-                            false
-                        } else if run.waiting_current_turn {
-                            true
-                        } else {
-                            valid_step_index(&run).is_some_and(|idx| {
-                                let active = &run.steps[idx];
-                                active.status == WorkflowStepStatus::Running
-                                    && active.session_id.trim() == sid
-                            })
-                        }
-                    };
-
-                    if session_live {
-                        continue;
-                    }
-
-                    if !run.waiting_current_turn
-                        && !is_waiter
-                        && let Some(idx) = valid_step_index(&run)
-                        && run.steps[idx].status == WorkflowStepStatus::Running
-                    {
-                        run.steps[idx].status = WorkflowStepStatus::Failed;
-                        run.steps[idx].error_message = ERR_MSG_SERVER_RESTART.to_string();
-                        run.steps[idx].finished_at_ms = Some(now_ms);
-                    }
-                    run.status = WorkflowRunStatus::Paused;
-                    run.pause_reason = PAUSE_REASON_SERVER_RESTART.to_string();
-                    run.updated_at_ms = now_ms;
-                    if upsert_workflow_run(store, &run).is_ok() {
-                        changed = true;
-                    }
+            let mut ids = Vec::new();
+            for r in &runs {
+                if r.status == WorkflowRunStatus::Running {
+                    ids.extend(collect_run_session_ids(r));
                 }
             }
-
-            self.rebuild_auto_approve_sessions_locked(store);
-            changed
+            ids
         };
+        if !initial_ids.is_empty() {
+            self.populate_cache(&mut cache, &initial_ids, false);
+        }
+
+        let mut changed = false;
+        for _ in 0..16 {
+            enum ReconcileStep {
+                Done(bool),
+                NeedIds(Vec<String>),
+            }
+
+            let step = {
+                let guard = self.lock_mu();
+                let Ok(runs) = list_workflow_runs(&self.inner.paths, store) else {
+                    return;
+                };
+
+                let mut missing = Vec::new();
+                if cache.has_runner {
+                    for r in &runs {
+                        if r.status == WorkflowRunStatus::Running {
+                            for id in collect_run_session_ids(r) {
+                                if !cache.contains(&id) {
+                                    append_unique_string(&mut missing, &id);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !missing.is_empty() {
+                    ReconcileStep::NeedIds(missing)
+                } else {
+                    let mut pass_changed = false;
+
+                    for waiters_only in [false, true] {
+                        for mut run in runs.clone() {
+                            if run.status != WorkflowRunStatus::Running {
+                                continue;
+                            }
+                            let wait_target = run.waiting_target_session_id.trim().to_string();
+                            let is_waiter = !wait_target.is_empty();
+                            if is_waiter != waiters_only {
+                                continue;
+                            }
+
+                            let session_live = if is_waiter {
+                                cache.session_exists(&wait_target)
+                                    && matches!(
+                                        self.is_session_busy_for_target_locked(
+                                            &guard,
+                                            store,
+                                            &cache,
+                                            &wait_target,
+                                            &run.id,
+                                        ),
+                                        BusyCheckOutcome::Busy
+                                    )
+                            } else {
+                                let sid = run.current_session_id.trim();
+                                let is_local_busy =
+                                    !sid.is_empty() && cache.is_session_local_busy(sid);
+                                if !is_local_busy {
+                                    false
+                                } else if run.waiting_current_turn {
+                                    true
+                                } else {
+                                    valid_step_index(&run).is_some_and(|idx| {
+                                        let active = &run.steps[idx];
+                                        active.status == WorkflowStepStatus::Running
+                                            && active.session_id.trim() == sid
+                                    })
+                                }
+                            };
+
+                            if session_live {
+                                continue;
+                            }
+
+                            if !run.waiting_current_turn
+                                && !is_waiter
+                                && let Some(idx) = valid_step_index(&run)
+                                && run.steps[idx].status == WorkflowStepStatus::Running
+                            {
+                                run.steps[idx].status = WorkflowStepStatus::Failed;
+                                run.steps[idx].error_message = ERR_MSG_SERVER_RESTART.to_string();
+                                run.steps[idx].finished_at_ms = Some(now_ms);
+                            }
+                            run.status = WorkflowRunStatus::Paused;
+                            run.pause_reason = PAUSE_REASON_SERVER_RESTART.to_string();
+                            run.updated_at_ms = now_ms;
+                            if upsert_workflow_run(store, &run).is_ok() {
+                                pass_changed = true;
+                            }
+                        }
+                    }
+
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    ReconcileStep::Done(pass_changed)
+                }
+            };
+
+            match step {
+                ReconcileStep::Done(pass_changed) => {
+                    changed = pass_changed;
+                    break;
+                }
+                ReconcileStep::NeedIds(missing) => {
+                    self.populate_cache(&mut cache, &missing, false);
+                }
+            }
+        }
 
         if changed {
             self.notify_state_changed();
@@ -297,303 +348,573 @@ impl WorkflowEngine {
             .unwrap_or(WorkflowRetrySessionMode::Reuse);
         let note = input.note.trim().to_string();
 
-        let (run_out, eff_opt, pushes) = {
-            let mut guard = self.lock_mu();
-            if guard.closed {
-                return Err(WorkflowError::RunnerUnavailable(
-                    "Workflow engine is shutting down".to_string(),
-                ));
-            }
-            let mut run = get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
-                WorkflowError::NotFound {
-                    code: "workflow_run_not_found",
-                    message: format!("Workflow run '{rid}' not found"),
-                }
-            })?;
-            if !matches!(
-                run.status,
-                WorkflowRunStatus::Paused | WorkflowRunStatus::Failed
-            ) {
-                return Err(WorkflowError::InvalidTransition {
-                    code: "invalid_transition",
-                    message: format!(
-                        "Cannot resume workflow run in status '{}'",
-                        run.status.as_str()
-                    ),
-                });
-            }
+        let mut cache = self.new_session_cache();
 
-            if run.waiting_current_turn {
-                let sess_opt = self
-                    .inner
-                    .runner
-                    .as_ref()
-                    .and_then(|r| r.get_session(&run.current_session_id));
-                if let Some(ref sess) = sess_opt
-                    && sess.is_local_busy
-                {
-                    run.status = WorkflowRunStatus::Running;
-                    run.pause_reason.clear();
-                    run.error_message.clear();
-                    run.updated_at_ms = now_ms;
-                    upsert_workflow_run(store, &run)?;
-                    self.rebuild_auto_approve_sessions_locked(store);
-                    (run, None, Vec::new())
-                } else {
-                    let fallback = sess_opt.as_ref().map(|s| s.summary.as_str()).unwrap_or("");
-                    run.initial_output =
-                        self.extract_session_output_with_runner(&run.current_session_id, fallback);
-                    run.waiting_current_turn = false;
-                    run.current_step_index = 0;
-                    run.status = WorkflowRunStatus::Running;
-                    run.pause_reason.clear();
-                    run.error_message.clear();
-                    run.updated_at_ms = now_ms;
-                    upsert_workflow_run(store, &run)?;
-                    let eff = self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
-                    self.rebuild_auto_approve_sessions_locked(store);
-                    (run, Some(eff), Vec::new())
+        enum ResumeStep {
+            NeedFetch {
+                ids: Vec<String>,
+                need_output: bool,
+            },
+            Done {
+                run: Box<WorkflowRun>,
+                eff: Option<AdvanceEffects>,
+                need_advance: Option<Vec<String>>,
+                pushes: Vec<super::engine::WorkflowPushAlert>,
+            },
+        }
+
+        let mut step_result = None;
+        for _ in 0..16 {
+            let step = {
+                let mut guard = self.lock_mu();
+                if guard.closed {
+                    return Err(WorkflowError::RunnerUnavailable(
+                        "Workflow engine is shutting down".to_string(),
+                    ));
                 }
-            } else if !run.waiting_target_session_id.trim().is_empty() {
-                let wait_target = run.waiting_target_session_id.trim().to_string();
-                if action == ResumeRunAction::Skip
-                    && let Some(idx) = valid_step_index(&run)
-                {
-                    run.waiting_target_session_id.clear();
-                    let step = &mut run.steps[idx];
-                    step.status = WorkflowStepStatus::Skipped;
-                    step.finished_at_ms = Some(now_ms);
-                    step.note = note;
-                    step.pending_retry_note.clear();
-                    step.pending_retry_mode = None;
-                    run.current_step_index = run.current_step_index.saturating_add(1);
-                    run.status = WorkflowRunStatus::Running;
-                    run.pause_reason.clear();
-                    run.error_message.clear();
-                    run.updated_at_ms = now_ms;
-                    upsert_workflow_run(store, &run)?;
-                    let eff = self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
-                    self.rebuild_auto_approve_sessions_locked(store);
-                    (run, Some(eff), Vec::new())
-                } else {
-                    let target_exists = self
-                        .inner
-                        .runner
-                        .as_ref()
-                        .and_then(|r| r.get_session(&wait_target))
-                        .is_some();
-                    if target_exists
-                        && self.is_session_busy_for_target_locked(
-                            &guard,
-                            store,
-                            &wait_target,
-                            &run.id,
-                        )
-                    {
-                        run.status = WorkflowRunStatus::Running;
-                        run.pause_reason.clear();
-                        run.error_message.clear();
-                        run.updated_at_ms = now_ms;
-                        upsert_workflow_run(store, &run)?;
-                        self.rebuild_auto_approve_sessions_locked(store);
-                        (run, None, Vec::new())
-                    } else {
-                        run.waiting_target_session_id.clear();
-                        if let Some(idx) = valid_step_index(&run)
-                            && run.steps[idx].status == WorkflowStepStatus::Waiting
-                        {
-                            run.steps[idx].status = WorkflowStepStatus::Pending;
-                            run.steps[idx].note.clear();
+                let mut run =
+                    get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
+                        WorkflowError::NotFound {
+                            code: "workflow_run_not_found",
+                            message: format!("Workflow run '{rid}' not found"),
                         }
+                    })?;
+                if !matches!(
+                    run.status,
+                    WorkflowRunStatus::Paused | WorkflowRunStatus::Failed
+                ) {
+                    return Err(WorkflowError::InvalidTransition {
+                        code: "invalid_transition",
+                        message: format!(
+                            "Cannot resume workflow run in status '{}'",
+                            run.status.as_str()
+                        ),
+                    });
+                }
+
+                // Collect any uncached session info / output BEFORE mutating `run` or holding `mu`
+                // across any `WorkflowSessionRunner` call.
+                let needed_fetch = if !cache.has_runner {
+                    None
+                } else if run.waiting_current_turn
+                    && !cache.has_entry(&run.current_session_id, true)
+                {
+                    Some((vec![run.current_session_id.clone()], true))
+                } else if !run.waiting_target_session_id.trim().is_empty()
+                    && action != ResumeRunAction::Skip
+                    && !cache.has_entry(&run.waiting_target_session_id, false)
+                {
+                    Some((vec![run.waiting_target_session_id.clone()], false))
+                } else if action != ResumeRunAction::Skip
+                    && !guard.in_flight_dispatch.contains_key(&run.id)
+                    && let Some(idx) = valid_step_index(&run)
+                    && run.steps[idx].status == WorkflowStepStatus::Running
+                    && !run.steps[idx].session_id.trim().is_empty()
+                    && !cache.has_entry(&run.steps[idx].session_id, true)
+                {
+                    Some((vec![run.steps[idx].session_id.clone()], true))
+                } else {
+                    let missing = collect_missing_with_ancestors(
+                        &cache,
+                        &collect_run_session_ids(&run),
+                        false,
+                    );
+                    (!missing.is_empty()).then_some((missing, false))
+                };
+
+                if let Some((ids, need_output)) = needed_fetch {
+                    ResumeStep::NeedFetch { ids, need_output }
+                } else if run.waiting_current_turn {
+                    let sess_opt = cache.get_session(&run.current_session_id);
+                    if let Some(ref sess) = sess_opt
+                        && sess.is_local_busy
+                    {
                         run.status = WorkflowRunStatus::Running;
                         run.pause_reason.clear();
                         run.error_message.clear();
                         run.updated_at_ms = now_ms;
                         upsert_workflow_run(store, &run)?;
-                        let eff = self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
                         self.rebuild_auto_approve_sessions_locked(store);
-                        (run, Some(eff), Vec::new())
+                        ResumeStep::Done {
+                            run: Box::new(run),
+                            eff: None,
+                            need_advance: None,
+                            pushes: Vec::new(),
+                        }
+                    } else {
+                        let fallback = sess_opt.as_ref().map(|s| s.summary.as_str()).unwrap_or("");
+                        run.initial_output =
+                            extract_output_from_cache(&cache, &run.current_session_id, fallback);
+                        run.waiting_current_turn = false;
+                        run.current_step_index = 0;
+                        run.status = WorkflowRunStatus::Running;
+                        run.pause_reason.clear();
+                        run.error_message.clear();
+                        run.updated_at_ms = now_ms;
+                        upsert_workflow_run(store, &run)?;
+                        match self.advance_run_locked_with_cache(
+                            &mut guard, store, &cache, &mut run, now_ms,
+                        )? {
+                            AdvanceOutcome::Ready(eff) => {
+                                self.rebuild_auto_approve_sessions_locked(store);
+                                ResumeStep::Done {
+                                    run: Box::new(run),
+                                    eff: Some(eff),
+                                    need_advance: None,
+                                    pushes: Vec::new(),
+                                }
+                            }
+                            AdvanceOutcome::NeedSessionInfo(missing) => {
+                                self.rebuild_auto_approve_sessions_locked(store);
+                                ResumeStep::Done {
+                                    run: Box::new(run),
+                                    eff: None,
+                                    need_advance: Some(missing),
+                                    pushes: Vec::new(),
+                                }
+                            }
+                        }
                     }
-                }
-            } else if run.current_step_index >= run.steps.len() as isize {
-                run.status = WorkflowRunStatus::Running;
-                run.pause_reason.clear();
-                run.error_message.clear();
-                run.updated_at_ms = now_ms;
-                upsert_workflow_run(store, &run)?;
-                let eff = self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
-                self.rebuild_auto_approve_sessions_locked(store);
-                (run, Some(eff), Vec::new())
-            } else if run.current_step_index < 0 {
-                return Err(WorkflowError::InvalidTransition {
-                    code: "invalid_transition",
-                    message: format!("Invalid currentStepIndex {}", run.current_step_index),
-                });
-            } else {
-                let idx = run.current_step_index as usize;
-                let step_status = run.steps[idx].status;
-
-                if action == ResumeRunAction::Skip {
-                    if !matches!(
-                        step_status,
-                        WorkflowStepStatus::Failed | WorkflowStepStatus::Pending
-                    ) {
-                        return Err(WorkflowError::InvalidTransition {
-                            code: "invalid_transition",
-                            message: format!(
-                                "Cannot skip step in status '{}'",
-                                step_status.as_str()
-                            ),
-                        });
-                    }
+                } else if !run.waiting_target_session_id.trim().is_empty() {
+                    let wait_target = run.waiting_target_session_id.trim().to_string();
+                    if action == ResumeRunAction::Skip
+                        && let Some(idx) = valid_step_index(&run)
                     {
+                        run.waiting_target_session_id.clear();
                         let step = &mut run.steps[idx];
                         step.status = WorkflowStepStatus::Skipped;
-                        if !note.is_empty() {
-                            step.note = note;
-                        }
-                        step.error_message.clear();
+                        step.finished_at_ms = Some(now_ms);
+                        step.note = note.clone();
                         step.pending_retry_note.clear();
                         step.pending_retry_mode = None;
-                        step.finished_at_ms = Some(now_ms);
-                    }
-                    run.current_step_index = run.current_step_index.saturating_add(1);
-                    run.status = WorkflowRunStatus::Running;
-                    run.pause_reason.clear();
-                    run.error_message.clear();
-                    run.updated_at_ms = now_ms;
-                    upsert_workflow_run(store, &run)?;
-                    let eff = self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
-                    self.rebuild_auto_approve_sessions_locked(store);
-                    (run, Some(eff), Vec::new())
-                } else {
-                    match step_status {
-                        WorkflowStepStatus::Failed | WorkflowStepStatus::Pending => {
-                            {
-                                let step = &mut run.steps[idx];
-                                if step.spec.kind == WorkflowStepKind::AgentPrompt {
-                                    if !note.is_empty() {
-                                        step.pending_retry_note = note;
-                                    }
-                                    step.pending_retry_mode = Some(retry_mode);
+                        run.current_step_index = run.current_step_index.saturating_add(1);
+                        run.status = WorkflowRunStatus::Running;
+                        run.pause_reason.clear();
+                        run.error_message.clear();
+                        run.updated_at_ms = now_ms;
+                        upsert_workflow_run(store, &run)?;
+                        match self.advance_run_locked_with_cache(
+                            &mut guard, store, &cache, &mut run, now_ms,
+                        )? {
+                            AdvanceOutcome::Ready(eff) => {
+                                self.rebuild_auto_approve_sessions_locked(store);
+                                ResumeStep::Done {
+                                    run: Box::new(run),
+                                    eff: Some(eff),
+                                    need_advance: None,
+                                    pushes: Vec::new(),
                                 }
-                                step.status = WorkflowStepStatus::Pending;
-                                step.error_message.clear();
-                                step.finished_at_ms = None;
+                            }
+                            AdvanceOutcome::NeedSessionInfo(missing) => {
+                                self.rebuild_auto_approve_sessions_locked(store);
+                                ResumeStep::Done {
+                                    run: Box::new(run),
+                                    eff: None,
+                                    need_advance: Some(missing),
+                                    pushes: Vec::new(),
+                                }
+                            }
+                        }
+                    } else {
+                        let target_exists = cache.session_exists(&wait_target);
+                        let is_busy = if target_exists {
+                            matches!(
+                                self.is_session_busy_for_target_locked(
+                                    &guard,
+                                    store,
+                                    &cache,
+                                    &wait_target,
+                                    &run.id,
+                                ),
+                                BusyCheckOutcome::Busy
+                            )
+                        } else {
+                            false
+                        };
+                        if target_exists && is_busy {
+                            run.status = WorkflowRunStatus::Running;
+                            run.pause_reason.clear();
+                            run.error_message.clear();
+                            run.updated_at_ms = now_ms;
+                            upsert_workflow_run(store, &run)?;
+                            self.rebuild_auto_approve_sessions_locked(store);
+                            ResumeStep::Done {
+                                run: Box::new(run),
+                                eff: None,
+                                need_advance: None,
+                                pushes: Vec::new(),
+                            }
+                        } else {
+                            run.waiting_target_session_id.clear();
+                            if let Some(idx) = valid_step_index(&run)
+                                && run.steps[idx].status == WorkflowStepStatus::Waiting
+                            {
+                                run.steps[idx].status = WorkflowStepStatus::Pending;
+                                run.steps[idx].note.clear();
                             }
                             run.status = WorkflowRunStatus::Running;
                             run.pause_reason.clear();
                             run.error_message.clear();
                             run.updated_at_ms = now_ms;
                             upsert_workflow_run(store, &run)?;
-                            let eff =
-                                self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
-                            self.rebuild_auto_approve_sessions_locked(store);
-                            (run, Some(eff), Vec::new())
+                            match self.advance_run_locked_with_cache(
+                                &mut guard, store, &cache, &mut run, now_ms,
+                            )? {
+                                AdvanceOutcome::Ready(eff) => {
+                                    self.rebuild_auto_approve_sessions_locked(store);
+                                    ResumeStep::Done {
+                                        run: Box::new(run),
+                                        eff: Some(eff),
+                                        need_advance: None,
+                                        pushes: Vec::new(),
+                                    }
+                                }
+                                AdvanceOutcome::NeedSessionInfo(missing) => {
+                                    self.rebuild_auto_approve_sessions_locked(store);
+                                    ResumeStep::Done {
+                                        run: Box::new(run),
+                                        eff: None,
+                                        need_advance: Some(missing),
+                                        pushes: Vec::new(),
+                                    }
+                                }
+                            }
                         }
-                        WorkflowStepStatus::Running => {
-                            if guard.in_flight_dispatch.contains_key(&run.id) {
+                    }
+                } else if run.current_step_index >= run.steps.len() as isize {
+                    run.status = WorkflowRunStatus::Running;
+                    run.pause_reason.clear();
+                    run.error_message.clear();
+                    run.updated_at_ms = now_ms;
+                    upsert_workflow_run(store, &run)?;
+                    match self.advance_run_locked_with_cache(
+                        &mut guard, store, &cache, &mut run, now_ms,
+                    )? {
+                        AdvanceOutcome::Ready(eff) => {
+                            self.rebuild_auto_approve_sessions_locked(store);
+                            ResumeStep::Done {
+                                run: Box::new(run),
+                                eff: Some(eff),
+                                need_advance: None,
+                                pushes: Vec::new(),
+                            }
+                        }
+                        AdvanceOutcome::NeedSessionInfo(missing) => {
+                            self.rebuild_auto_approve_sessions_locked(store);
+                            ResumeStep::Done {
+                                run: Box::new(run),
+                                eff: None,
+                                need_advance: Some(missing),
+                                pushes: Vec::new(),
+                            }
+                        }
+                    }
+                } else if run.current_step_index < 0 {
+                    return Err(WorkflowError::InvalidTransition {
+                        code: "invalid_transition",
+                        message: format!("Invalid currentStepIndex {}", run.current_step_index),
+                    });
+                } else {
+                    let idx = run.current_step_index as usize;
+                    let step_status = run.steps[idx].status;
+
+                    if action == ResumeRunAction::Skip {
+                        if !matches!(
+                            step_status,
+                            WorkflowStepStatus::Failed | WorkflowStepStatus::Pending
+                        ) {
+                            return Err(WorkflowError::InvalidTransition {
+                                code: "invalid_transition",
+                                message: format!(
+                                    "Cannot skip step in status '{}'",
+                                    step_status.as_str()
+                                ),
+                            });
+                        }
+                        {
+                            let step = &mut run.steps[idx];
+                            step.status = WorkflowStepStatus::Skipped;
+                            if !note.is_empty() {
+                                step.note = note.clone();
+                            }
+                            step.error_message.clear();
+                            step.pending_retry_note.clear();
+                            step.pending_retry_mode = None;
+                            step.finished_at_ms = Some(now_ms);
+                        }
+                        run.current_step_index = run.current_step_index.saturating_add(1);
+                        run.status = WorkflowRunStatus::Running;
+                        run.pause_reason.clear();
+                        run.error_message.clear();
+                        run.updated_at_ms = now_ms;
+                        upsert_workflow_run(store, &run)?;
+                        match self.advance_run_locked_with_cache(
+                            &mut guard, store, &cache, &mut run, now_ms,
+                        )? {
+                            AdvanceOutcome::Ready(eff) => {
+                                self.rebuild_auto_approve_sessions_locked(store);
+                                ResumeStep::Done {
+                                    run: Box::new(run),
+                                    eff: Some(eff),
+                                    need_advance: None,
+                                    pushes: Vec::new(),
+                                }
+                            }
+                            AdvanceOutcome::NeedSessionInfo(missing) => {
+                                self.rebuild_auto_approve_sessions_locked(store);
+                                ResumeStep::Done {
+                                    run: Box::new(run),
+                                    eff: None,
+                                    need_advance: Some(missing),
+                                    pushes: Vec::new(),
+                                }
+                            }
+                        }
+                    } else {
+                        match step_status {
+                            WorkflowStepStatus::Failed | WorkflowStepStatus::Pending => {
+                                {
+                                    let step = &mut run.steps[idx];
+                                    if step.spec.kind == WorkflowStepKind::AgentPrompt {
+                                        if !note.is_empty() {
+                                            step.pending_retry_note = note.clone();
+                                        }
+                                        step.pending_retry_mode = Some(retry_mode);
+                                    }
+                                    step.status = WorkflowStepStatus::Pending;
+                                    step.error_message.clear();
+                                    step.finished_at_ms = None;
+                                }
                                 run.status = WorkflowRunStatus::Running;
                                 run.pause_reason.clear();
                                 run.error_message.clear();
                                 run.updated_at_ms = now_ms;
                                 upsert_workflow_run(store, &run)?;
-                                self.rebuild_auto_approve_sessions_locked(store);
-                                (run, None, Vec::new())
-                            } else {
-                                let sid = run.steps[idx].session_id.trim().to_string();
-                                let sess_opt = (!sid.is_empty())
-                                    .then(|| {
-                                        self.inner.runner.as_ref().and_then(|r| r.get_session(&sid))
-                                    })
-                                    .flatten();
-
-                                if let Some(ref sess) = sess_opt
-                                    && sess.is_local_busy
-                                {
-                                    run.status = WorkflowRunStatus::Running;
-                                    run.pause_reason.clear();
-                                    run.error_message.clear();
-                                    run.updated_at_ms = now_ms;
-                                    upsert_workflow_run(store, &run)?;
-                                    self.rebuild_auto_approve_sessions_locked(store);
-                                    (run, None, Vec::new())
-                                } else if let Some(ref sess) = sess_opt
-                                    && sess.status == SessionStatus::Idle
-                                {
-                                    let output = self
-                                        .extract_session_output_with_runner(&sid, &sess.summary);
-                                    run.status = WorkflowRunStatus::Running;
-                                    run.pause_reason.clear();
-                                    run.error_message.clear();
-                                    super::engine::complete_step_locked(
-                                        &mut run, idx, output, now_ms,
-                                    );
-                                    upsert_workflow_run(store, &run)?;
-                                    let eff = self
-                                        .advance_run_locked(&mut guard, store, &mut run, now_ms)?;
-                                    self.rebuild_auto_approve_sessions_locked(store);
-                                    (run, Some(eff), Vec::new())
-                                } else if let Some(ref sess) = sess_opt
-                                    && sess.status == SessionStatus::Error
-                                {
-                                    let msg = if sess.summary.trim().is_empty() {
-                                        ERR_MSG_SESSION_ERROR
-                                    } else {
-                                        sess.summary.trim()
-                                    };
-                                    let alert =
-                                        fail_step_and_run_locked(&mut run, idx, msg, now_ms);
-                                    upsert_workflow_run(store, &run)?;
-                                    self.rebuild_auto_approve_sessions_locked(store);
-                                    (run, None, vec![alert])
-                                } else {
-                                    {
-                                        let step = &mut run.steps[idx];
-                                        if step.spec.kind == WorkflowStepKind::AgentPrompt {
-                                            if !note.is_empty() {
-                                                step.pending_retry_note = note;
-                                            }
-                                            step.pending_retry_mode = Some(retry_mode);
+                                match self.advance_run_locked_with_cache(
+                                    &mut guard, store, &cache, &mut run, now_ms,
+                                )? {
+                                    AdvanceOutcome::Ready(eff) => {
+                                        self.rebuild_auto_approve_sessions_locked(store);
+                                        ResumeStep::Done {
+                                            run: Box::new(run),
+                                            eff: Some(eff),
+                                            need_advance: None,
+                                            pushes: Vec::new(),
                                         }
-                                        step.session_id.clear();
-                                        step.status = WorkflowStepStatus::Pending;
-                                        step.error_message.clear();
-                                        step.finished_at_ms = None;
                                     }
-                                    run.status = WorkflowRunStatus::Running;
-                                    run.pause_reason.clear();
-                                    run.error_message.clear();
-                                    run.updated_at_ms = now_ms;
-                                    upsert_workflow_run(store, &run)?;
-                                    let eff = self
-                                        .advance_run_locked(&mut guard, store, &mut run, now_ms)?;
-                                    self.rebuild_auto_approve_sessions_locked(store);
-                                    (run, Some(eff), Vec::new())
+                                    AdvanceOutcome::NeedSessionInfo(missing) => {
+                                        self.rebuild_auto_approve_sessions_locked(store);
+                                        ResumeStep::Done {
+                                            run: Box::new(run),
+                                            eff: None,
+                                            need_advance: Some(missing),
+                                            pushes: Vec::new(),
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        WorkflowStepStatus::Completed | WorkflowStepStatus::Skipped => {
-                            run.status = WorkflowRunStatus::Running;
-                            run.pause_reason.clear();
-                            run.error_message.clear();
-                            run.updated_at_ms = now_ms;
-                            upsert_workflow_run(store, &run)?;
-                            let eff =
-                                self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
-                            self.rebuild_auto_approve_sessions_locked(store);
-                            (run, Some(eff), Vec::new())
-                        }
-                        WorkflowStepStatus::Waiting => {
-                            return Err(WorkflowError::InvalidTransition {
-                                code: "invalid_transition",
-                                message: "Cannot resume step in 'waiting' status".to_string(),
-                            });
+                            WorkflowStepStatus::Running => {
+                                if guard.in_flight_dispatch.contains_key(&run.id) {
+                                    run.status = WorkflowRunStatus::Running;
+                                    run.pause_reason.clear();
+                                    run.error_message.clear();
+                                    run.updated_at_ms = now_ms;
+                                    upsert_workflow_run(store, &run)?;
+                                    self.rebuild_auto_approve_sessions_locked(store);
+                                    ResumeStep::Done {
+                                        run: Box::new(run),
+                                        eff: None,
+                                        need_advance: None,
+                                        pushes: Vec::new(),
+                                    }
+                                } else {
+                                    let sid = run.steps[idx].session_id.trim().to_string();
+                                    let sess_opt = cache.get_session(&sid);
+
+                                    if let Some(ref sess) = sess_opt
+                                        && sess.is_local_busy
+                                    {
+                                        run.status = WorkflowRunStatus::Running;
+                                        run.pause_reason.clear();
+                                        run.error_message.clear();
+                                        run.updated_at_ms = now_ms;
+                                        upsert_workflow_run(store, &run)?;
+                                        self.rebuild_auto_approve_sessions_locked(store);
+                                        ResumeStep::Done {
+                                            run: Box::new(run),
+                                            eff: None,
+                                            need_advance: None,
+                                            pushes: Vec::new(),
+                                        }
+                                    } else if let Some(ref sess) = sess_opt
+                                        && sess.status == SessionStatus::Idle
+                                    {
+                                        let output =
+                                            extract_output_from_cache(&cache, &sid, &sess.summary);
+                                        run.status = WorkflowRunStatus::Running;
+                                        run.pause_reason.clear();
+                                        run.error_message.clear();
+                                        super::engine::complete_step_locked(
+                                            &mut run, idx, output, now_ms,
+                                        );
+                                        upsert_workflow_run(store, &run)?;
+                                        match self.advance_run_locked_with_cache(
+                                            &mut guard, store, &cache, &mut run, now_ms,
+                                        )? {
+                                            AdvanceOutcome::Ready(eff) => {
+                                                self.rebuild_auto_approve_sessions_locked(store);
+                                                ResumeStep::Done {
+                                                    run: Box::new(run),
+                                                    eff: Some(eff),
+                                                    need_advance: None,
+                                                    pushes: Vec::new(),
+                                                }
+                                            }
+                                            AdvanceOutcome::NeedSessionInfo(missing) => {
+                                                self.rebuild_auto_approve_sessions_locked(store);
+                                                ResumeStep::Done {
+                                                    run: Box::new(run),
+                                                    eff: None,
+                                                    need_advance: Some(missing),
+                                                    pushes: Vec::new(),
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(ref sess) = sess_opt
+                                        && sess.status == SessionStatus::Error
+                                    {
+                                        let msg = if sess.summary.trim().is_empty() {
+                                            ERR_MSG_SESSION_ERROR
+                                        } else {
+                                            sess.summary.trim()
+                                        };
+                                        let alert =
+                                            fail_step_and_run_locked(&mut run, idx, msg, now_ms);
+                                        upsert_workflow_run(store, &run)?;
+                                        self.rebuild_auto_approve_sessions_locked(store);
+                                        ResumeStep::Done {
+                                            run: Box::new(run),
+                                            eff: None,
+                                            need_advance: None,
+                                            pushes: vec![alert],
+                                        }
+                                    } else {
+                                        {
+                                            let step = &mut run.steps[idx];
+                                            if step.spec.kind == WorkflowStepKind::AgentPrompt {
+                                                if !note.is_empty() {
+                                                    step.pending_retry_note = note.clone();
+                                                }
+                                                step.pending_retry_mode = Some(retry_mode);
+                                            }
+                                            step.session_id.clear();
+                                            step.status = WorkflowStepStatus::Pending;
+                                            step.error_message.clear();
+                                            step.finished_at_ms = None;
+                                        }
+                                        run.status = WorkflowRunStatus::Running;
+                                        run.pause_reason.clear();
+                                        run.error_message.clear();
+                                        run.updated_at_ms = now_ms;
+                                        upsert_workflow_run(store, &run)?;
+                                        match self.advance_run_locked_with_cache(
+                                            &mut guard, store, &cache, &mut run, now_ms,
+                                        )? {
+                                            AdvanceOutcome::Ready(eff) => {
+                                                self.rebuild_auto_approve_sessions_locked(store);
+                                                ResumeStep::Done {
+                                                    run: Box::new(run),
+                                                    eff: Some(eff),
+                                                    need_advance: None,
+                                                    pushes: Vec::new(),
+                                                }
+                                            }
+                                            AdvanceOutcome::NeedSessionInfo(missing) => {
+                                                self.rebuild_auto_approve_sessions_locked(store);
+                                                ResumeStep::Done {
+                                                    run: Box::new(run),
+                                                    eff: None,
+                                                    need_advance: Some(missing),
+                                                    pushes: Vec::new(),
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            WorkflowStepStatus::Completed | WorkflowStepStatus::Skipped => {
+                                run.status = WorkflowRunStatus::Running;
+                                run.pause_reason.clear();
+                                run.error_message.clear();
+                                run.updated_at_ms = now_ms;
+                                upsert_workflow_run(store, &run)?;
+                                match self.advance_run_locked_with_cache(
+                                    &mut guard, store, &cache, &mut run, now_ms,
+                                )? {
+                                    AdvanceOutcome::Ready(eff) => {
+                                        self.rebuild_auto_approve_sessions_locked(store);
+                                        ResumeStep::Done {
+                                            run: Box::new(run),
+                                            eff: Some(eff),
+                                            need_advance: None,
+                                            pushes: Vec::new(),
+                                        }
+                                    }
+                                    AdvanceOutcome::NeedSessionInfo(missing) => {
+                                        self.rebuild_auto_approve_sessions_locked(store);
+                                        ResumeStep::Done {
+                                            run: Box::new(run),
+                                            eff: None,
+                                            need_advance: Some(missing),
+                                            pushes: Vec::new(),
+                                        }
+                                    }
+                                }
+                            }
+                            WorkflowStepStatus::Waiting => {
+                                return Err(WorkflowError::InvalidTransition {
+                                    code: "invalid_transition",
+                                    message: "Cannot resume step in 'waiting' status".to_string(),
+                                });
+                            }
                         }
                     }
                 }
+            };
+
+            match step {
+                ResumeStep::NeedFetch { ids, need_output } => {
+                    self.populate_cache(&mut cache, &ids, need_output);
+                }
+                ResumeStep::Done {
+                    run,
+                    eff,
+                    need_advance,
+                    pushes,
+                } => {
+                    step_result = Some((*run, eff, need_advance, pushes));
+                    break;
+                }
             }
-        };
+        }
+
+        let (mut run_out, mut eff_opt, need_advance, pushes) = step_result.ok_or_else(|| {
+            WorkflowError::RunnerUnavailable(
+                "Workflow session resolution retry limit reached".into(),
+            )
+        })?;
+
+        if let Some(missing) = need_advance {
+            self.populate_cache(&mut cache, &missing, false);
+            if let Some((advanced_run, extra_eff)) =
+                self.advance_persisted_run_loop(&run_out.id, now_ms, &mut cache)
+            {
+                run_out = advanced_run;
+                let mut combined = eff_opt.unwrap_or_default();
+                append_effects(&mut combined, extra_eff);
+                eff_opt = Some(combined);
+            }
+        }
 
         self.notify_state_changed();
         for alert in pushes {
@@ -631,143 +952,248 @@ impl WorkflowEngine {
             .retry_session_mode
             .unwrap_or(WorkflowRetrySessionMode::Reuse);
 
-        let (run_out, eff_opt) = {
-            let mut guard = self.lock_mu();
-            if guard.closed {
-                return Err(WorkflowError::RunnerUnavailable(
-                    "Workflow engine is shutting down".to_string(),
-                ));
-            }
-            let mut run = get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
-                WorkflowError::NotFound {
-                    code: "workflow_run_not_found",
-                    message: format!("Workflow run '{rid}' not found"),
-                }
-            })?;
-            if run.status != WorkflowRunStatus::WaitingCheckpoint {
-                return Err(WorkflowError::InvalidTransition {
-                    code: "invalid_transition",
-                    message: format!(
-                        "Workflow run is not waiting at a checkpoint (status='{}')",
-                        run.status.as_str()
-                    ),
-                });
-            }
-            let Some(cp_idx) = valid_step_index(&run) else {
-                return Err(WorkflowError::InvalidTransition {
-                    code: "invalid_transition",
-                    message: format!("Invalid checkpoint step index {}", run.current_step_index),
-                });
-            };
-            if run.steps[cp_idx].spec.kind != WorkflowStepKind::Checkpoint {
-                return Err(WorkflowError::InvalidTransition {
-                    code: "invalid_transition",
-                    message: format!("Current step {cp_idx} is not a checkpoint"),
-                });
-            }
+        let mut cache = self.new_session_cache();
 
-            match input.action {
-                CheckpointDecisionAction::Cancel => {
+        enum CheckpointStep {
+            NeedFetch(Vec<String>),
+            Done {
+                run: Box<WorkflowRun>,
+                eff: Option<AdvanceEffects>,
+                need_advance: Option<Vec<String>>,
+            },
+        }
+
+        let mut step_result = None;
+        for _ in 0..16 {
+            let step = {
+                let mut guard = self.lock_mu();
+                if guard.closed {
+                    return Err(WorkflowError::RunnerUnavailable(
+                        "Workflow engine is shutting down".to_string(),
+                    ));
+                }
+                let mut run =
+                    get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
+                        WorkflowError::NotFound {
+                            code: "workflow_run_not_found",
+                            message: format!("Workflow run '{rid}' not found"),
+                        }
+                    })?;
+                if run.status != WorkflowRunStatus::WaitingCheckpoint {
+                    return Err(WorkflowError::InvalidTransition {
+                        code: "invalid_transition",
+                        message: format!(
+                            "Workflow run is not waiting at a checkpoint (status='{}')",
+                            run.status.as_str()
+                        ),
+                    });
+                }
+                let Some(cp_idx) = valid_step_index(&run) else {
+                    return Err(WorkflowError::InvalidTransition {
+                        code: "invalid_transition",
+                        message: format!(
+                            "Invalid checkpoint step index {}",
+                            run.current_step_index
+                        ),
+                    });
+                };
+                if run.steps[cp_idx].spec.kind != WorkflowStepKind::Checkpoint {
+                    return Err(WorkflowError::InvalidTransition {
+                        code: "invalid_transition",
+                        message: format!("Current step {cp_idx} is not a checkpoint"),
+                    });
+                }
+
+                if input.action != CheckpointDecisionAction::Cancel {
+                    let missing = collect_missing_with_ancestors(
+                        &cache,
+                        &collect_run_session_ids(&run),
+                        false,
+                    );
+                    if !missing.is_empty() {
+                        // Drop `guard` at block end and fetch outside `mu`.
+                        CheckpointStep::NeedFetch(missing)
+                    } else {
+                        match input.action {
+                            CheckpointDecisionAction::Cancel => unreachable!(),
+                            CheckpointDecisionAction::Continue => {
+                                {
+                                    let cp_step = &mut run.steps[cp_idx];
+                                    cp_step.status = WorkflowStepStatus::Completed;
+                                    cp_step.note = note.clone();
+                                    cp_step.error_message.clear();
+                                    cp_step.finished_at_ms = Some(now_ms);
+                                }
+                                run.current_step_index =
+                                    isize::try_from(cp_idx.saturating_add(1)).unwrap_or(isize::MAX);
+                                run.status = WorkflowRunStatus::Running;
+                                run.pause_reason.clear();
+                                run.error_message.clear();
+                                run.updated_at_ms = now_ms;
+                                upsert_workflow_run(store, &run)?;
+                                match self.advance_run_locked_with_cache(
+                                    &mut guard, store, &cache, &mut run, now_ms,
+                                )? {
+                                    AdvanceOutcome::Ready(eff) => {
+                                        self.rebuild_auto_approve_sessions_locked(store);
+                                        CheckpointStep::Done {
+                                            run: Box::new(run),
+                                            eff: Some(eff),
+                                            need_advance: None,
+                                        }
+                                    }
+                                    AdvanceOutcome::NeedSessionInfo(missing) => {
+                                        self.rebuild_auto_approve_sessions_locked(store);
+                                        CheckpointStep::Done {
+                                            run: Box::new(run),
+                                            eff: None,
+                                            need_advance: Some(missing),
+                                        }
+                                    }
+                                }
+                            }
+                            CheckpointDecisionAction::Retry => {
+                                let target_idx = if let Some(explicit_idx) = input.target_step_index
+                                {
+                                    if explicit_idx >= cp_idx
+                                        || run.steps[explicit_idx].spec.kind
+                                            != WorkflowStepKind::AgentPrompt
+                                    {
+                                        return Err(WorkflowError::InvalidInput {
+                                            code: "invalid_target_step_index",
+                                            message: format!(
+                                                "targetStepIndex {explicit_idx} must reference a prior agent_prompt step"
+                                            ),
+                                        });
+                                    }
+                                    explicit_idx
+                                } else {
+                                    (0..cp_idx)
+                                        .rev()
+                                        .find(|&i| {
+                                            run.steps[i].spec.kind == WorkflowStepKind::AgentPrompt
+                                        })
+                                        .ok_or_else(|| WorkflowError::InvalidInput {
+                                            code: "no_retry_target",
+                                            message:
+                                                "No prior agent_prompt step available to retry"
+                                                    .to_string(),
+                                        })?
+                                };
+
+                                // Keep target's session_id intact so RetrySessionMode::Reuse continues there.
+                                {
+                                    let target = &mut run.steps[target_idx];
+                                    target.status = WorkflowStepStatus::Pending;
+                                    target.pending_retry_note = note.clone();
+                                    target.pending_retry_mode = Some(retry_mode);
+                                    target.output_summary.clear();
+                                    target.error_message.clear();
+                                    target.started_at_ms = None;
+                                    target.finished_at_ms = None;
+                                }
+
+                                for mid in &mut run.steps[target_idx.saturating_add(1)..cp_idx] {
+                                    mid.status = WorkflowStepStatus::Pending;
+                                    mid.session_id.clear();
+                                    mid.rendered_prompt.clear();
+                                    mid.output_summary.clear();
+                                    mid.note.clear();
+                                    mid.error_message.clear();
+                                    mid.pending_retry_note.clear();
+                                    mid.pending_retry_mode = None;
+                                    mid.started_at_ms = None;
+                                    mid.finished_at_ms = None;
+                                }
+
+                                {
+                                    let cp_step = &mut run.steps[cp_idx];
+                                    cp_step.status = WorkflowStepStatus::Pending;
+                                    if !note.is_empty() {
+                                        cp_step.note = note.clone();
+                                    }
+                                    cp_step.error_message.clear();
+                                    cp_step.started_at_ms = None;
+                                    cp_step.finished_at_ms = None;
+                                }
+
+                                run.current_step_index = isize::try_from(target_idx).unwrap_or(0);
+                                run.status = WorkflowRunStatus::Running;
+                                run.pause_reason.clear();
+                                run.error_message.clear();
+                                run.updated_at_ms = now_ms;
+                                upsert_workflow_run(store, &run)?;
+                                match self.advance_run_locked_with_cache(
+                                    &mut guard, store, &cache, &mut run, now_ms,
+                                )? {
+                                    AdvanceOutcome::Ready(eff) => {
+                                        self.rebuild_auto_approve_sessions_locked(store);
+                                        CheckpointStep::Done {
+                                            run: Box::new(run),
+                                            eff: Some(eff),
+                                            need_advance: None,
+                                        }
+                                    }
+                                    AdvanceOutcome::NeedSessionInfo(missing) => {
+                                        self.rebuild_auto_approve_sessions_locked(store);
+                                        CheckpointStep::Done {
+                                            run: Box::new(run),
+                                            eff: None,
+                                            need_advance: Some(missing),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
                     if !note.is_empty() {
-                        run.steps[cp_idx].note = note;
+                        run.steps[cp_idx].note = note.clone();
                     }
                     cancel_run_locked(&mut run, now_ms);
                     upsert_workflow_run(store, &run)?;
                     guard.in_flight_dispatch.remove(&run.id);
                     self.rebuild_auto_approve_sessions_locked(store);
-                    (run, None)
+                    CheckpointStep::Done {
+                        run: Box::new(run),
+                        eff: None,
+                        need_advance: None,
+                    }
                 }
-                CheckpointDecisionAction::Continue => {
-                    {
-                        let cp_step = &mut run.steps[cp_idx];
-                        cp_step.status = WorkflowStepStatus::Completed;
-                        cp_step.note = note;
-                        cp_step.error_message.clear();
-                        cp_step.finished_at_ms = Some(now_ms);
-                    }
-                    run.current_step_index =
-                        isize::try_from(cp_idx.saturating_add(1)).unwrap_or(isize::MAX);
-                    run.status = WorkflowRunStatus::Running;
-                    run.pause_reason.clear();
-                    run.error_message.clear();
-                    run.updated_at_ms = now_ms;
-                    upsert_workflow_run(store, &run)?;
-                    let eff = self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
-                    self.rebuild_auto_approve_sessions_locked(store);
-                    (run, Some(eff))
+            };
+
+            match step {
+                CheckpointStep::NeedFetch(missing) => {
+                    self.populate_cache(&mut cache, &missing, false);
                 }
-                CheckpointDecisionAction::Retry => {
-                    let target_idx = if let Some(explicit_idx) = input.target_step_index {
-                        if explicit_idx >= cp_idx
-                            || run.steps[explicit_idx].spec.kind != WorkflowStepKind::AgentPrompt
-                        {
-                            return Err(WorkflowError::InvalidInput {
-                                code: "invalid_target_step_index",
-                                message: format!(
-                                    "targetStepIndex {explicit_idx} must reference a prior agent_prompt step"
-                                ),
-                            });
-                        }
-                        explicit_idx
-                    } else {
-                        (0..cp_idx)
-                            .rev()
-                            .find(|&i| run.steps[i].spec.kind == WorkflowStepKind::AgentPrompt)
-                            .ok_or_else(|| WorkflowError::InvalidInput {
-                                code: "no_retry_target",
-                                message: "No prior agent_prompt step available to retry"
-                                    .to_string(),
-                            })?
-                    };
-
-                    // Keep target's session_id intact so RetrySessionMode::Reuse continues there.
-                    {
-                        let target = &mut run.steps[target_idx];
-                        target.status = WorkflowStepStatus::Pending;
-                        target.pending_retry_note = note.clone();
-                        target.pending_retry_mode = Some(retry_mode);
-                        target.output_summary.clear();
-                        target.error_message.clear();
-                        target.started_at_ms = None;
-                        target.finished_at_ms = None;
-                    }
-
-                    for mid in &mut run.steps[target_idx.saturating_add(1)..cp_idx] {
-                        mid.status = WorkflowStepStatus::Pending;
-                        mid.session_id.clear();
-                        mid.rendered_prompt.clear();
-                        mid.output_summary.clear();
-                        mid.note.clear();
-                        mid.error_message.clear();
-                        mid.pending_retry_note.clear();
-                        mid.pending_retry_mode = None;
-                        mid.started_at_ms = None;
-                        mid.finished_at_ms = None;
-                    }
-
-                    {
-                        let cp_step = &mut run.steps[cp_idx];
-                        cp_step.status = WorkflowStepStatus::Pending;
-                        if !note.is_empty() {
-                            cp_step.note = note;
-                        }
-                        cp_step.error_message.clear();
-                        cp_step.started_at_ms = None;
-                        cp_step.finished_at_ms = None;
-                    }
-
-                    run.current_step_index = isize::try_from(target_idx).unwrap_or(0);
-                    run.status = WorkflowRunStatus::Running;
-                    run.pause_reason.clear();
-                    run.error_message.clear();
-                    run.updated_at_ms = now_ms;
-                    upsert_workflow_run(store, &run)?;
-                    let eff = self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
-                    self.rebuild_auto_approve_sessions_locked(store);
-                    (run, Some(eff))
+                CheckpointStep::Done {
+                    run,
+                    eff,
+                    need_advance,
+                } => {
+                    step_result = Some((*run, eff, need_advance));
+                    break;
                 }
             }
-        };
+        }
+
+        let (mut run_out, mut eff_opt, need_advance) = step_result.ok_or_else(|| {
+            WorkflowError::RunnerUnavailable(
+                "Workflow session resolution retry limit reached".into(),
+            )
+        })?;
+
+        if let Some(missing) = need_advance {
+            self.populate_cache(&mut cache, &missing, false);
+            if let Some((advanced_run, extra_eff)) =
+                self.advance_persisted_run_loop(&run_out.id, now_ms, &mut cache)
+            {
+                run_out = advanced_run;
+                let mut combined = eff_opt.unwrap_or_default();
+                append_effects(&mut combined, extra_eff);
+                eff_opt = Some(combined);
+            }
+        }
 
         self.notify_state_changed();
         if let Some(eff) = eff_opt {
@@ -793,7 +1219,7 @@ impl WorkflowEngine {
             });
         }
 
-        let (run_out, session_to_stop, wake_eff) = {
+        let (run_out, session_to_stop, wake_sid) = {
             let mut guard = self.lock_mu();
             let mut run = get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
                 WorkflowError::NotFound {
@@ -817,18 +1243,14 @@ impl WorkflowEngine {
             } else {
                 None
             };
+            let wake_sid =
+                (!input.stop_active_session && !released_sid.is_empty()).then_some(released_sid);
 
             cancel_run_locked(&mut run, now_ms);
             upsert_workflow_run(store, &run)?;
             guard.in_flight_dispatch.remove(&run.id);
-
-            let wake_eff = if !input.stop_active_session && !released_sid.is_empty() {
-                self.wake_waiting_target_run_locked(&mut guard, store, &released_sid, now_ms)
-            } else {
-                None
-            };
             self.rebuild_auto_approve_sessions_locked(store);
-            (run, session_to_stop, wake_eff)
+            (run, session_to_stop, wake_sid)
         };
 
         if let Some(ref sid) = session_to_stop
@@ -836,6 +1258,13 @@ impl WorkflowEngine {
         {
             let _ = runner.stop_session(sid);
         }
+        let wake_eff = if let Some(ref sid) = wake_sid {
+            let mut cache = self.new_session_cache();
+            let (woke, eff) = self.wake_waiting_target_loop(sid, now_ms, &mut cache);
+            woke.then_some(eff)
+        } else {
+            None
+        };
         self.notify_state_changed();
         if let Some(eff) = wake_eff {
             self.execute_effects(eff);
@@ -859,69 +1288,143 @@ impl WorkflowEngine {
             });
         }
 
-        let (run_out, eff_opt) = {
-            let mut guard = self.lock_mu();
-            let mut run = get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
-                WorkflowError::NotFound {
-                    code: "workflow_run_not_found",
-                    message: format!("Workflow run '{rid}' not found"),
+        let mut cache = self.new_session_cache();
+        let raw_target_ids = collect_spec_target_session_ids(&steps);
+        if !raw_target_ids.is_empty() {
+            self.populate_cache(&mut cache, &raw_target_ids, false);
+        }
+
+        enum UpdateStepsPhase {
+            NeedFetch(Vec<String>),
+            Done {
+                run: Box<WorkflowRun>,
+                eff: Option<AdvanceEffects>,
+                need_advance: Option<Vec<String>>,
+            },
+        }
+
+        let mut step_result = None;
+        for _ in 0..16 {
+            let phase = {
+                let mut guard = self.lock_mu();
+                let mut run =
+                    get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
+                        WorkflowError::NotFound {
+                            code: "workflow_run_not_found",
+                            message: format!("Workflow run '{rid}' not found"),
+                        }
+                    })?;
+                if !is_editable_run_status(run.status) {
+                    return Err(WorkflowError::InvalidTransition {
+                        code: "invalid_transition",
+                        message: format!(
+                            "Cannot edit steps for workflow run in status '{}'",
+                            run.status.as_str()
+                        ),
+                    });
                 }
-            })?;
-            if !is_editable_run_status(run.status) {
-                return Err(WorkflowError::InvalidTransition {
-                    code: "invalid_transition",
-                    message: format!(
-                        "Cannot edit steps for workflow run in status '{}'",
-                        run.status.as_str()
-                    ),
-                });
-            }
 
-            let editable_start = Self::find_editable_step_start_index(&run);
-            let allow_empty = editable_start > 0;
-            let mut norm_specs = validate_workflow_step_specs(&steps, allow_empty, false, true)?;
-            if let Some(ref runner) = self.inner.runner {
-                self.validate_existing_step_guards(runner.as_ref(), &norm_specs)?;
-            }
+                let editable_start = Self::find_editable_step_start_index(&run);
+                let allow_empty = editable_start > 0;
+                let mut norm_specs =
+                    validate_workflow_step_specs(&steps, allow_empty, false, true)?;
+                let should_advance = !run.waiting_target_session_id.trim().is_empty()
+                    && isize::try_from(editable_start).unwrap_or(isize::MAX)
+                        <= run.current_step_index
+                    && run.status == WorkflowRunStatus::Running;
 
-            let mut locked_ids: HashSet<String> = run.steps[..editable_start]
-                .iter()
-                .map(|s| s.spec.id.clone())
-                .collect();
-            for sp in &mut norm_specs {
-                while locked_ids.contains(&sp.id) {
-                    sp.id = next_step_id(now_ms);
+                let mut needed_ids = collect_spec_target_session_ids(&norm_specs);
+                if should_advance {
+                    for sid in collect_run_session_ids(&run) {
+                        append_unique_string(&mut needed_ids, &sid);
+                    }
                 }
-                locked_ids.insert(sp.id.clone());
-            }
+                let missing = collect_missing_with_ancestors(&cache, &needed_ids, false);
+                if !missing.is_empty() {
+                    UpdateStepsPhase::NeedFetch(missing)
+                } else {
+                    if cache.has_runner {
+                        validate_existing_step_guards_from_cache(&cache, &norm_specs)?;
+                    }
 
-            let mut updated_steps =
-                Vec::with_capacity(editable_start.saturating_add(norm_specs.len()));
-            updated_steps.extend(run.steps[..editable_start].iter().cloned());
-            updated_steps.extend(step_specs_to_runs(&norm_specs));
+                    let mut locked_ids: HashSet<String> = run.steps[..editable_start]
+                        .iter()
+                        .map(|s| s.spec.id.clone())
+                        .collect();
+                    for sp in &mut norm_specs {
+                        while locked_ids.contains(&sp.id) {
+                            sp.id = next_step_id(now_ms);
+                        }
+                        locked_ids.insert(sp.id.clone());
+                    }
 
-            run.steps = updated_steps;
-            run.updated_at_ms = now_ms;
+                    let mut updated_steps =
+                        Vec::with_capacity(editable_start.saturating_add(norm_specs.len()));
+                    updated_steps.extend(run.steps[..editable_start].iter().cloned());
+                    updated_steps.extend(step_specs_to_runs(&norm_specs));
 
-            let mut should_advance = false;
-            if !run.waiting_target_session_id.trim().is_empty()
-                && isize::try_from(editable_start).unwrap_or(isize::MAX) <= run.current_step_index
-            {
-                run.waiting_target_session_id.clear();
-                if run.status == WorkflowRunStatus::Running {
-                    should_advance = true;
+                    run.steps = updated_steps;
+                    run.updated_at_ms = now_ms;
+
+                    if !run.waiting_target_session_id.trim().is_empty()
+                        && isize::try_from(editable_start).unwrap_or(isize::MAX)
+                            <= run.current_step_index
+                    {
+                        run.waiting_target_session_id.clear();
+                    }
+
+                    upsert_workflow_run(store, &run)?;
+                    let (eff, need_advance) = if should_advance {
+                        match self.advance_after_event_locked_with_cache(
+                            &mut guard, store, &cache, &mut run, now_ms,
+                        ) {
+                            AdvanceOutcome::Ready(e) => (Some(e), None),
+                            AdvanceOutcome::NeedSessionInfo(m) => (None, Some(m)),
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    UpdateStepsPhase::Done {
+                        run: Box::new(run),
+                        eff,
+                        need_advance,
+                    }
                 }
-            }
-
-            upsert_workflow_run(store, &run)?;
-            let eff_opt = if should_advance {
-                Some(self.advance_after_event_locked(&mut guard, store, &mut run, now_ms))
-            } else {
-                None
             };
-            self.rebuild_auto_approve_sessions_locked(store);
-            (run, eff_opt)
-        };
+
+            match phase {
+                UpdateStepsPhase::NeedFetch(missing) => {
+                    self.populate_cache(&mut cache, &missing, false);
+                }
+                UpdateStepsPhase::Done {
+                    run,
+                    eff,
+                    need_advance,
+                } => {
+                    step_result = Some((*run, eff, need_advance));
+                    break;
+                }
+            }
+        }
+
+        let (mut run_out, mut eff_opt, need_advance) = step_result.ok_or_else(|| {
+            WorkflowError::RunnerUnavailable(
+                "Workflow session resolution retry limit reached".into(),
+            )
+        })?;
+
+        if let Some(missing) = need_advance {
+            self.populate_cache(&mut cache, &missing, false);
+            if let Some((advanced_run, extra_eff)) =
+                self.advance_persisted_run_loop(&run_out.id, now_ms, &mut cache)
+            {
+                run_out = advanced_run;
+                let mut combined = eff_opt.unwrap_or_default();
+                append_effects(&mut combined, extra_eff);
+                eff_opt = Some(combined);
+            }
+        }
 
         self.notify_state_changed();
         if let Some(eff) = eff_opt {
@@ -966,57 +1469,133 @@ impl WorkflowEngine {
         };
         let node_id = input.node_id.trim().to_string();
 
-        let (run_out, eff_opt) = {
-            let mut guard = self.lock_mu();
-            let mut run = get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
-                WorkflowError::NotFound {
-                    code: "workflow_run_not_found",
-                    message: format!("Workflow run '{rid}' not found"),
+        let mut cache = self.new_session_cache();
+
+        enum UpdateProjectPhase {
+            NeedFetch(Vec<String>),
+            Done {
+                run: Box<WorkflowRun>,
+                eff: Option<AdvanceEffects>,
+                need_advance: Option<Vec<String>>,
+            },
+        }
+
+        let mut step_result = None;
+        for _ in 0..16 {
+            let phase = {
+                let mut guard = self.lock_mu();
+                let mut run =
+                    get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
+                        WorkflowError::NotFound {
+                            code: "workflow_run_not_found",
+                            message: format!("Workflow run '{rid}' not found"),
+                        }
+                    })?;
+                if !is_editable_run_status(run.status) {
+                    return Err(WorkflowError::InvalidTransition {
+                        code: "invalid_transition",
+                        message: format!(
+                            "Cannot change project for workflow run in status '{}'",
+                            run.status.as_str()
+                        ),
+                    });
                 }
-            })?;
-            if !is_editable_run_status(run.status) {
-                return Err(WorkflowError::InvalidTransition {
-                    code: "invalid_transition",
-                    message: format!(
-                        "Cannot change project for workflow run in status '{}'",
-                        run.status.as_str()
-                    ),
-                });
-            }
 
-            let workspace_changed = !same_workspace_path(&run.workspace_path, &clean_ws);
-            if workspace_changed && !run.waiting_target_session_id.trim().is_empty() {
-                run.waiting_target_session_id.clear();
-                if let Some(idx) = valid_step_index(&run)
-                    && run.steps[idx].status == WorkflowStepStatus::Waiting
-                {
-                    run.steps[idx].status = WorkflowStepStatus::Pending;
-                    run.steps[idx].note.clear();
+                let workspace_changed = !same_workspace_path(&run.workspace_path, &clean_ws);
+                let will_advance = workspace_changed
+                    && run.status == WorkflowRunStatus::Running
+                    && !run.waiting_current_turn
+                    && valid_step_index(&run).is_some_and(|idx| {
+                        let st = run.steps[idx].status;
+                        st == WorkflowStepStatus::Pending
+                            || (!run.waiting_target_session_id.trim().is_empty()
+                                && st == WorkflowStepStatus::Waiting)
+                    });
+                let missing = if will_advance {
+                    collect_missing_with_ancestors(&cache, &collect_run_session_ids(&run), false)
+                } else {
+                    Vec::new()
+                };
+
+                if !missing.is_empty() {
+                    UpdateProjectPhase::NeedFetch(missing)
+                } else {
+                    if workspace_changed && !run.waiting_target_session_id.trim().is_empty() {
+                        run.waiting_target_session_id.clear();
+                        if let Some(idx) = valid_step_index(&run)
+                            && run.steps[idx].status == WorkflowStepStatus::Waiting
+                        {
+                            run.steps[idx].status = WorkflowStepStatus::Pending;
+                            run.steps[idx].note.clear();
+                        }
+                    }
+
+                    run.workspace_path = clean_ws.clone();
+                    run.project_name = project_name.clone();
+                    if !node_id.is_empty() {
+                        run.node_id = node_id.clone();
+                    }
+                    run.updated_at_ms = now_ms;
+                    upsert_workflow_run(store, &run)?;
+
+                    let should_advance = workspace_changed
+                        && run.status == WorkflowRunStatus::Running
+                        && !run.waiting_current_turn
+                        && run.waiting_target_session_id.trim().is_empty()
+                        && valid_step_index(&run).is_some_and(|idx| {
+                            run.steps[idx].status == WorkflowStepStatus::Pending
+                        });
+                    let (eff, need_advance) = if should_advance {
+                        match self.advance_after_event_locked_with_cache(
+                            &mut guard, store, &cache, &mut run, now_ms,
+                        ) {
+                            AdvanceOutcome::Ready(e) => (Some(e), None),
+                            AdvanceOutcome::NeedSessionInfo(m) => (None, Some(m)),
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    UpdateProjectPhase::Done {
+                        run: Box::new(run),
+                        eff,
+                        need_advance,
+                    }
                 }
-            }
-
-            run.workspace_path = clean_ws;
-            run.project_name = project_name;
-            if !node_id.is_empty() {
-                run.node_id = node_id;
-            }
-            run.updated_at_ms = now_ms;
-            upsert_workflow_run(store, &run)?;
-
-            let eff_opt = if workspace_changed
-                && run.status == WorkflowRunStatus::Running
-                && !run.waiting_current_turn
-                && run.waiting_target_session_id.trim().is_empty()
-                && valid_step_index(&run)
-                    .is_some_and(|idx| run.steps[idx].status == WorkflowStepStatus::Pending)
-            {
-                Some(self.advance_after_event_locked(&mut guard, store, &mut run, now_ms))
-            } else {
-                None
             };
-            self.rebuild_auto_approve_sessions_locked(store);
-            (run, eff_opt)
-        };
+
+            match phase {
+                UpdateProjectPhase::NeedFetch(missing) => {
+                    self.populate_cache(&mut cache, &missing, false);
+                }
+                UpdateProjectPhase::Done {
+                    run,
+                    eff,
+                    need_advance,
+                } => {
+                    step_result = Some((*run, eff, need_advance));
+                    break;
+                }
+            }
+        }
+
+        let (mut run_out, mut eff_opt, need_advance) = step_result.ok_or_else(|| {
+            WorkflowError::RunnerUnavailable(
+                "Workflow session resolution retry limit reached".into(),
+            )
+        })?;
+
+        if let Some(missing) = need_advance {
+            self.populate_cache(&mut cache, &missing, false);
+            if let Some((advanced_run, extra_eff)) =
+                self.advance_persisted_run_loop(&run_out.id, now_ms, &mut cache)
+            {
+                run_out = advanced_run;
+                let mut combined = eff_opt.unwrap_or_default();
+                append_effects(&mut combined, extra_eff);
+                eff_opt = Some(combined);
+            }
+        }
 
         self.notify_state_changed();
         if let Some(eff) = eff_opt {
