@@ -2,12 +2,13 @@ use std::collections::HashSet;
 
 use agent_desk_core::models::{AgentType, PromptAttachment, Session, WorkspaceSnapshot};
 use agent_desk_core::workflow::{
-    MAX_WORKFLOW_NAME_CHARS, StartRunInput, TemplateInput, WorkflowRetrySessionMode, WorkflowRun,
-    WorkflowRunStatus, WorkflowSessionMode, WorkflowStepKind, WorkflowStepSpec, WorkflowStepStatus,
-    WorkflowTemplate, truncate_chars, validate_workflow_step_specs,
+    MAX_WORKFLOW_NAME_CHARS, StartRunInput, TemplateInput, WorkflowEngine,
+    WorkflowRetrySessionMode, WorkflowRun, WorkflowRunStatus, WorkflowSessionMode,
+    WorkflowStepKind, WorkflowStepSpec, WorkflowStepStatus, WorkflowTemplate, truncate_chars,
+    validate_workflow_step_specs,
 };
 
-use crate::state::{normalize_project_key, project_name_from_path};
+use crate::state::{ComposerEligibility, normalize_project_key, project_name_from_path};
 
 /// Supported template interpolation tokens offered as quick-insert chips in workflow editors.
 pub const WORKFLOW_TEMPLATE_VARIABLES: [&str; 4] = [
@@ -541,37 +542,21 @@ impl WorkflowAttachDraft {
 
     /// Sets the session mode of the `agent_prompt` step at `index`.
     pub fn set_step_mode(&mut self, index: usize, mode: WorkflowSessionMode) -> bool {
-        let Some(step) = self.steps.get_mut(index) else {
-            return false;
-        };
-        if step.kind != WorkflowStepKind::AgentPrompt {
-            return false;
+        let updated = set_step_mode_in_list(&mut self.steps, index, mode);
+        if updated {
+            self.error = None;
         }
-        step.session_mode = mode;
-        self.error = None;
-        true
+        updated
     }
 
     /// Points the `agent_prompt` step at `index` at an existing session, clearing the mode back to
     /// `Continue` when the target is cleared.
     pub fn set_target_session(&mut self, index: usize, session_id: &str) -> bool {
-        let clean = session_id.trim();
-        let Some(step) = self.steps.get_mut(index) else {
-            return false;
-        };
-        if step.kind != WorkflowStepKind::AgentPrompt {
-            return false;
+        let updated = set_target_session_in_list(&mut self.steps, index, session_id);
+        if updated {
+            self.error = None;
         }
-        step.target_session_id = clean.to_string();
-        if clean.is_empty() {
-            if step.session_mode == WorkflowSessionMode::Existing {
-                step.session_mode = WorkflowSessionMode::Continue;
-            }
-        } else {
-            step.session_mode = WorkflowSessionMode::Existing;
-        }
-        self.error = None;
-        true
+        updated
     }
 
     /// Inserts a variable token chip into `steps[step_index]` when it is an `agent_prompt`.
@@ -695,6 +680,180 @@ impl WorkflowAttachDraft {
             steps,
         })
     }
+}
+
+/// Pure draft state for live-editing the editable tail steps and workspace of an active or
+/// failed [`WorkflowRun`].
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowRunStepsEditorDraft {
+    pub run_id: String,
+    pub locked_steps: Vec<WorkflowStepDraft>,
+    pub steps: Vec<WorkflowStepDraft>,
+    pub active_step_index: usize,
+    pub workspace_path: String,
+    pub project_name: String,
+    pub error: Option<String>,
+    pub submitting: bool,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl WorkflowRunStepsEditorDraft {
+    /// Builds a live tail editor from `run`, returning `None` for terminal (`Completed` /
+    /// `Cancelled`) runs.
+    pub fn from_run(run: &WorkflowRun) -> Option<Self> {
+        if !is_run_editable_status(run.status) {
+            return None;
+        }
+        let start = WorkflowEngine::find_editable_step_start_index(run).min(run.steps.len());
+        let locked_steps = run.steps[..start]
+            .iter()
+            .map(|step| WorkflowStepDraft::from_spec(&step.spec))
+            .collect();
+        let steps = run.steps[start..]
+            .iter()
+            .map(|step| WorkflowStepDraft::from_spec(&step.spec))
+            .collect();
+        Some(Self {
+            run_id: run.id.clone(),
+            locked_steps,
+            steps,
+            active_step_index: 0,
+            workspace_path: run.workspace_path.clone(),
+            project_name: run.project_name.clone(),
+            error: None,
+            submitting: false,
+        })
+    }
+
+    /// Returns `true` when the edited workspace path differs from `run.workspace_path`.
+    pub fn is_workspace_dirty(&self, run: &WorkflowRun) -> bool {
+        normalize_workspace_path_for_compare(&self.workspace_path)
+            != normalize_workspace_path_for_compare(&run.workspace_path)
+    }
+
+    /// Updates the draft workspace path and project name, clearing any validation error.
+    pub fn set_workspace(&mut self, workspace_path: String, project_name: String) {
+        if let Some((resolved_name, resolved_ws)) = named_workspace(&project_name, &workspace_path)
+        {
+            self.project_name = resolved_name;
+            self.workspace_path = resolved_ws;
+        } else {
+            self.project_name = project_name.trim().to_string();
+            self.workspace_path.clear();
+        }
+        self.error = None;
+    }
+
+    /// Appends a new step of `kind` to the editable tail and focuses `active_step_index` on it.
+    pub fn add_step(&mut self, kind: WorkflowStepKind) {
+        add_step_to_list(&mut self.steps, &mut self.active_step_index, kind);
+        self.error = None;
+    }
+
+    /// Removes the step at `index` when more than one editable tail step remains.
+    pub fn remove_step(&mut self, index: usize) -> bool {
+        let removed = remove_step_from_list(&mut self.steps, &mut self.active_step_index, index);
+        if removed {
+            self.error = None;
+        }
+        removed
+    }
+
+    /// Moves the editable step at `index` one position earlier.
+    pub fn move_step_up(&mut self, index: usize) -> bool {
+        if index == 0 {
+            return false;
+        }
+        move_step_in_list(
+            &mut self.steps,
+            &mut self.active_step_index,
+            index,
+            index.saturating_sub(1),
+        )
+    }
+
+    /// Moves the editable step at `index` one position later.
+    pub fn move_step_down(&mut self, index: usize) -> bool {
+        move_step_in_list(
+            &mut self.steps,
+            &mut self.active_step_index,
+            index,
+            index.saturating_add(1),
+        )
+    }
+
+    /// Inserts a variable token chip into `steps[step_index]` when it is an `agent_prompt`.
+    pub fn insert_variable(&mut self, step_index: usize, token: &str) -> bool {
+        insert_variable_in_step_list(&mut self.steps, step_index, token)
+    }
+
+    /// Sets the session mode of the `agent_prompt` step at `index`.
+    pub fn set_step_mode(&mut self, index: usize, mode: WorkflowSessionMode) -> bool {
+        let updated = set_step_mode_in_list(&mut self.steps, index, mode);
+        if updated {
+            self.error = None;
+        }
+        updated
+    }
+
+    /// Points the `agent_prompt` step at `index` at an existing session, clearing the mode back to
+    /// `Continue` when the target is cleared.
+    pub fn set_target_session(&mut self, index: usize, session_id: &str) -> bool {
+        let updated = set_target_session_in_list(&mut self.steps, index, session_id);
+        if updated {
+            self.error = None;
+        }
+        updated
+    }
+
+    /// Validates and builds the editable tail [`WorkflowStepSpec`] list for `update_run_steps`.
+    pub fn build_steps(&self) -> Result<Vec<WorkflowStepSpec>, String> {
+        let specs: Vec<WorkflowStepSpec> =
+            self.steps.iter().map(WorkflowStepDraft::to_spec).collect();
+        validate_workflow_step_specs(&specs, false, false, true).map_err(|err| err.to_string())
+    }
+
+    /// Prunes tail steps whose step IDs are now locked in `run` and keeps `locked_steps` in sync.
+    ///
+    /// Returns `true` when at least one step was pruned from `self.steps`.
+    pub fn prune_locked_prefix(&mut self, run: &WorkflowRun) -> bool {
+        let start = WorkflowEngine::find_editable_step_start_index(run).min(run.steps.len());
+        if start != self.locked_steps.len() {
+            self.locked_steps = run.steps[..start]
+                .iter()
+                .map(|step| WorkflowStepDraft::from_spec(&step.spec))
+                .collect();
+        }
+        if start == 0 {
+            return false;
+        }
+        let locked_ids: HashSet<&str> = run.steps[..start]
+            .iter()
+            .map(|step| step.spec.id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+        if locked_ids.is_empty() {
+            return false;
+        }
+        let before = self.steps.len();
+        self.steps.retain(|step| {
+            let id = step.id.trim();
+            id.is_empty() || !locked_ids.contains(id)
+        });
+        if self.steps.is_empty() {
+            self.active_step_index = 0;
+        } else if self.active_step_index >= self.steps.len() {
+            self.active_step_index = self.steps.len().saturating_sub(1);
+        }
+        self.steps.len() < before
+    }
+}
+
+/// Returns `true` when the Composer can submit a prompt with an attached workflow.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn can_send_with_attach(eligibility: ComposerEligibility) -> bool {
+    eligibility.is_editable()
 }
 
 /// Pure draft state for launching a new [`WorkflowRun`] from a template or custom steps.
@@ -1027,6 +1186,11 @@ pub struct WorkflowUiState {
     pub offline_unavailable: bool,
     pub template_editor: WorkflowTemplateEditorDraft,
     pub run_launcher: WorkflowRunLauncherDraft,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub attach: Option<WorkflowAttachDraft>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub attach_popover_open: bool,
+    pub run_editor: Option<WorkflowRunStepsEditorDraft>,
     pub pending_delete_template_id: Option<String>,
     pub pending_delete_run_id: Option<String>,
     pub checkpoint_retry_target_index: Option<usize>,
@@ -1057,7 +1221,54 @@ impl WorkflowUiState {
         });
         self.templates = templates;
         self.runs = runs;
+        if let Some(editor) = self.run_editor.as_mut() {
+            if let Some(updated_run) = self.runs.iter().find(|run| run.id == editor.run_id) {
+                if !is_run_editable_status(updated_run.status) {
+                    self.run_editor = None;
+                } else {
+                    editor.prune_locked_prefix(updated_run);
+                    if editor.steps.is_empty() {
+                        self.run_editor = None;
+                    }
+                }
+            } else {
+                self.run_editor = None;
+            }
+        }
         self.reconcile_selection();
+    }
+
+    /// Sets or clears the Composer workflow attach draft and closes the attach popover.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_attach(&mut self, draft: Option<WorkflowAttachDraft>) {
+        self.attach = draft;
+        self.attach_popover_open = false;
+    }
+
+    /// Toggles the Composer workflow attach popover and clears any stale attach/action error.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn toggle_attach_popover(&mut self) {
+        self.attach_popover_open = !self.attach_popover_open;
+        if let Some(attach) = &mut self.attach {
+            attach.error = None;
+        }
+        self.action_error = None;
+    }
+
+    /// Opens the live tail editor for `run`, returning `false` when `run` is already terminal.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn open_run_editor(&mut self, run: &WorkflowRun) -> bool {
+        let Some(draft) = WorkflowRunStepsEditorDraft::from_run(run) else {
+            return false;
+        };
+        self.run_editor = Some(draft);
+        true
+    }
+
+    /// Closes any open live run tail editor.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn close_run_editor(&mut self) {
+        self.run_editor = None;
     }
 
     /// Updates whether the embedded server / workflow engine is unavailable.
@@ -1424,6 +1635,66 @@ fn insert_variable_in_step_list(
         return false;
     };
     step.insert_variable(token)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn set_step_mode_in_list(
+    steps: &mut [WorkflowStepDraft],
+    index: usize,
+    mode: WorkflowSessionMode,
+) -> bool {
+    let Some(step) = steps.get_mut(index) else {
+        return false;
+    };
+    if step.kind != WorkflowStepKind::AgentPrompt {
+        return false;
+    }
+    step.session_mode = mode;
+    true
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn set_target_session_in_list(
+    steps: &mut [WorkflowStepDraft],
+    index: usize,
+    session_id: &str,
+) -> bool {
+    let clean = session_id.trim();
+    let Some(step) = steps.get_mut(index) else {
+        return false;
+    };
+    if step.kind != WorkflowStepKind::AgentPrompt {
+        return false;
+    }
+    step.target_session_id = clean.to_string();
+    if clean.is_empty() {
+        if step.session_mode == WorkflowSessionMode::Existing {
+            step.session_mode = WorkflowSessionMode::Continue;
+        }
+    } else {
+        step.session_mode = WorkflowSessionMode::Existing;
+    }
+    true
+}
+
+fn is_run_editable_status(status: WorkflowRunStatus) -> bool {
+    matches!(
+        status,
+        WorkflowRunStatus::Running
+            | WorkflowRunStatus::WaitingCheckpoint
+            | WorkflowRunStatus::Paused
+            | WorkflowRunStatus::Failed
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn normalize_workspace_path_for_compare(path: &str) -> &str {
+    let trimmed = path.trim();
+    if !trimmed.is_empty() && trimmed.chars().all(|c| c == '/') {
+        "/"
+    } else {
+        trimmed.trim_end_matches('/')
+    }
 }
 
 /// Returns the first non-empty trimmed line of `text`, truncated to `max_chars`.
@@ -2536,5 +2807,300 @@ mod tests {
         assert_eq!(input.steps[0].target_session_id, "sess-handoff");
         assert_eq!(input.name, "Handoff: Refactor auth");
         assert_eq!(input.attach_session_id, "sess-attach");
+    }
+
+    fn make_editable_run(
+        id: &str,
+        status: WorkflowRunStatus,
+        current_step_index: isize,
+        step_statuses: &[(&str, &str, WorkflowStepStatus)],
+    ) -> WorkflowRun {
+        WorkflowRun {
+            id: id.into(),
+            name: "Editable Run".into(),
+            workspace_path: "/tmp/a".into(),
+            project_name: "proj-a".into(),
+            status,
+            current_step_index,
+            steps: step_statuses
+                .iter()
+                .map(|(sid, title, st)| {
+                    make_step_run(sid, title, WorkflowStepKind::AgentPrompt, *st)
+                })
+                .collect(),
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn run_steps_editor_from_run_locks_prefix_and_rejects_terminal_runs() {
+        let running = make_editable_run(
+            "wfr-1",
+            WorkflowRunStatus::Running,
+            1,
+            &[
+                ("s0", "Plan", WorkflowStepStatus::Completed),
+                ("s1", "Implement", WorkflowStepStatus::Pending),
+                ("s2", "Review", WorkflowStepStatus::Pending),
+            ],
+        );
+        let mut editor =
+            WorkflowRunStepsEditorDraft::from_run(&running).expect("running run is editable");
+        assert_eq!(editor.run_id, "wfr-1");
+        assert_eq!(editor.locked_steps.len(), 1);
+        assert_eq!(editor.locked_steps[0].id, "s0");
+        assert_eq!(editor.steps.len(), 2);
+        assert_eq!(editor.steps[0].id, "s1");
+        assert_eq!(editor.steps[1].id, "s2");
+        assert_eq!(editor.active_step_index, 0);
+        assert_eq!(editor.workspace_path, "/tmp/a");
+        assert_eq!(editor.project_name, "proj-a");
+        assert_eq!(editor.error, None);
+        assert!(!editor.submitting);
+
+        // Allowed non-terminal / failed statuses open cleanly.
+        for status in [
+            WorkflowRunStatus::WaitingCheckpoint,
+            WorkflowRunStatus::Paused,
+            WorkflowRunStatus::Failed,
+        ] {
+            let candidate = make_editable_run(
+                "wfr-ok",
+                status,
+                0,
+                &[("s0", "Plan", WorkflowStepStatus::Pending)],
+            );
+            assert!(WorkflowRunStepsEditorDraft::from_run(&candidate).is_some());
+        }
+
+        // Terminal runs are rejected.
+        for terminal in [WorkflowRunStatus::Completed, WorkflowRunStatus::Cancelled] {
+            let run = make_editable_run(
+                "wfr-done",
+                terminal,
+                0,
+                &[("s0", "Plan", WorkflowStepStatus::Completed)],
+            );
+            assert_eq!(WorkflowRunStepsEditorDraft::from_run(&run), None);
+        }
+
+        // Tail editing operations & validation.
+        assert!(editor.move_step_down(0));
+        assert_eq!(editor.steps[0].id, "s2");
+        assert_eq!(editor.active_step_index, 1);
+        assert!(editor.move_step_up(1));
+        assert_eq!(editor.steps[0].id, "s1");
+        assert_eq!(editor.active_step_index, 0);
+
+        editor.add_step(WorkflowStepKind::AgentPrompt);
+        assert_eq!(editor.steps.len(), 3);
+        assert_eq!(editor.active_step_index, 2);
+        editor.steps[2].title = "Handoff".into();
+        assert!(editor.insert_variable(2, "{{prev_output}}"));
+        assert_eq!(editor.steps[2].prompt, "{{prev_output}}");
+
+        assert!(editor.set_step_mode(2, WorkflowSessionMode::Existing));
+        let err = editor
+            .build_steps()
+            .expect_err("existing step without target rejected");
+        assert!(err.contains("targetSessionId"), "unexpected error: {err}");
+
+        assert!(editor.set_target_session(2, "sess-target"));
+        let built = editor.build_steps().expect("valid tail steps build");
+        assert_eq!(built.len(), 3);
+        assert_eq!(built[2].session_mode, Some(WorkflowSessionMode::Existing));
+        assert_eq!(built[2].target_session_id, "sess-target");
+
+        assert!(editor.remove_step(2));
+        assert_eq!(editor.steps.len(), 2);
+    }
+
+    #[test]
+    fn run_steps_editor_prune_locked_prefix_drops_only_known_ids() {
+        let mut run = make_editable_run(
+            "wfr-prune",
+            WorkflowRunStatus::Running,
+            1,
+            &[
+                ("s0", "Plan", WorkflowStepStatus::Completed),
+                ("s1", "Implement", WorkflowStepStatus::Pending),
+                ("s2", "Review", WorkflowStepStatus::Pending),
+            ],
+        );
+        let mut editor = WorkflowRunStepsEditorDraft::from_run(&run).expect("open editor");
+        editor.add_step(WorkflowStepKind::AgentPrompt);
+        editor.steps[2].prompt = "New unsaved step".into();
+        assert_eq!(editor.steps.len(), 3);
+        assert_eq!(editor.active_step_index, 2);
+
+        // No progress yet -> unchanged.
+        assert!(!editor.prune_locked_prefix(&run));
+        assert_eq!(editor.steps.len(), 3);
+
+        // Run advances 1 step: s1 is now Running, so editable prefix starts at index 2.
+        run.current_step_index = 2;
+        run.steps[1].status = WorkflowStepStatus::Running;
+        assert!(editor.prune_locked_prefix(&run));
+        assert_eq!(editor.locked_steps.len(), 2);
+        assert_eq!(editor.locked_steps[1].id, "s1");
+        assert_eq!(editor.steps.len(), 2);
+        assert_eq!(editor.steps[0].id, "s2");
+        assert_eq!(editor.steps[1].id, "");
+        assert_eq!(editor.active_step_index, 1);
+
+        // Calling again with no further advance returns false.
+        assert!(!editor.prune_locked_prefix(&run));
+    }
+
+    #[test]
+    fn run_steps_editor_workspace_dirty_ignores_trailing_slash_and_whitespace() {
+        let run = make_editable_run(
+            "wfr-ws",
+            WorkflowRunStatus::Running,
+            0,
+            &[("s0", "Plan", WorkflowStepStatus::Pending)],
+        );
+        let mut editor = WorkflowRunStepsEditorDraft::from_run(&run).expect("open editor");
+        assert!(!editor.is_workspace_dirty(&run));
+
+        editor.set_workspace("  /tmp/a/  ".into(), "proj-a".into());
+        assert!(!editor.is_workspace_dirty(&run));
+
+        editor.set_workspace("/tmp/b".into(), "proj-b".into());
+        assert!(editor.is_workspace_dirty(&run));
+        assert_eq!(editor.project_name, "proj-b");
+    }
+
+    #[test]
+    fn can_send_with_attach_matches_composer_eligibility_matrix() {
+        assert!(can_send_with_attach(ComposerEligibility::Enabled));
+        assert!(can_send_with_attach(ComposerEligibility::QueueWhileBusy));
+        for disabled in [
+            ComposerEligibility::DisabledNonAntigravity,
+            ComposerEligibility::DisabledMultiAgent,
+            ComposerEligibility::DisabledWorkflowLocked,
+            ComposerEligibility::DisabledNoWorkspacePath,
+            ComposerEligibility::DisabledCreatingSession,
+        ] {
+            assert!(!can_send_with_attach(disabled));
+        }
+    }
+
+    #[test]
+    fn workflow_ui_state_attach_and_run_editor_lifecycle() {
+        let mut ui = WorkflowUiState::default();
+        assert!(!ui.attach_popover_open);
+        assert_eq!(ui.attach, None);
+        assert_eq!(ui.run_editor, None);
+
+        ui.toggle_attach_popover();
+        assert!(ui.attach_popover_open);
+
+        let mut draft = WorkflowAttachDraft::from_custom();
+        draft.error = Some("stale error".into());
+        ui.set_attach(Some(draft));
+        assert!(!ui.attach_popover_open);
+        assert!(ui.attach.is_some());
+
+        ui.action_error = Some("stale action error".into());
+        ui.toggle_attach_popover();
+        assert!(ui.attach_popover_open);
+        assert_eq!(ui.action_error, None);
+        assert_eq!(ui.attach.as_ref().and_then(|a| a.error.as_deref()), None);
+
+        ui.set_attach(None);
+        assert_eq!(ui.attach, None);
+        assert!(!ui.attach_popover_open);
+
+        let terminal_run = make_editable_run(
+            "wfr-term",
+            WorkflowRunStatus::Completed,
+            0,
+            &[("s0", "Plan", WorkflowStepStatus::Completed)],
+        );
+        assert!(!ui.open_run_editor(&terminal_run));
+        assert_eq!(ui.run_editor, None);
+
+        let active_run = make_editable_run(
+            "wfr-act",
+            WorkflowRunStatus::Running,
+            0,
+            &[("s0", "Plan", WorkflowStepStatus::Pending)],
+        );
+        assert!(ui.open_run_editor(&active_run));
+        assert_eq!(
+            ui.run_editor.as_ref().map(|e| e.run_id.as_str()),
+            Some("wfr-act")
+        );
+
+        ui.close_run_editor();
+        assert_eq!(ui.run_editor, None);
+    }
+
+    #[test]
+    fn replace_workflows_prunes_run_editor_and_closes_when_tail_is_locked() {
+        let mut ui = WorkflowUiState::default();
+        let initial_run = make_editable_run(
+            "wfr-rep",
+            WorkflowRunStatus::Running,
+            1,
+            &[
+                ("s0", "Plan", WorkflowStepStatus::Completed),
+                ("s1", "Implement", WorkflowStepStatus::Pending),
+                ("s2", "Review", WorkflowStepStatus::Pending),
+            ],
+        );
+        ui.replace_workflows(Vec::new(), vec![initial_run.clone()]);
+        assert!(ui.open_run_editor(&initial_run));
+        assert_eq!(ui.run_editor.as_ref().map(|e| e.steps.len()), Some(2));
+
+        // Advance one step: s1 becomes Completed and s2 is Pending -> 1 editable step remains.
+        let mid_run = make_editable_run(
+            "wfr-rep",
+            WorkflowRunStatus::Running,
+            2,
+            &[
+                ("s0", "Plan", WorkflowStepStatus::Completed),
+                ("s1", "Implement", WorkflowStepStatus::Completed),
+                ("s2", "Review", WorkflowStepStatus::Pending),
+            ],
+        );
+        ui.replace_workflows(Vec::new(), vec![mid_run]);
+        let editor = ui.run_editor.as_ref().expect("editor stays open");
+        assert_eq!(editor.locked_steps.len(), 2);
+        assert_eq!(editor.steps.len(), 1);
+        assert_eq!(editor.steps[0].id, "s2");
+
+        // Advance through the last step (s2 Running -> start == 3 == steps.len()): tail is empty -> closes.
+        let end_run = make_editable_run(
+            "wfr-rep",
+            WorkflowRunStatus::Running,
+            2,
+            &[
+                ("s0", "Plan", WorkflowStepStatus::Completed),
+                ("s1", "Implement", WorkflowStepStatus::Completed),
+                ("s2", "Review", WorkflowStepStatus::Running),
+            ],
+        );
+        ui.replace_workflows(Vec::new(), vec![end_run]);
+        assert_eq!(ui.run_editor, None);
+
+        // If a run transitions directly to terminal (Completed), an open editor closes too.
+        ui.replace_workflows(Vec::new(), vec![initial_run.clone()]);
+        assert!(ui.open_run_editor(&initial_run));
+        let completed_run = make_editable_run(
+            "wfr-rep",
+            WorkflowRunStatus::Completed,
+            1,
+            &[
+                ("s0", "Plan", WorkflowStepStatus::Completed),
+                ("s1", "Completed", WorkflowStepStatus::Completed),
+                ("s2", "Review", WorkflowStepStatus::Completed),
+            ],
+        );
+        ui.replace_workflows(Vec::new(), vec![completed_run]);
+        assert_eq!(ui.run_editor, None);
     }
 }
