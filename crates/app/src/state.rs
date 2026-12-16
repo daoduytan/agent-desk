@@ -250,6 +250,7 @@ pub enum ActiveModal {
         template_id: Option<String>,
         attach_session_id: Option<String>,
     },
+    WorkflowAttachEditor,
 }
 
 /// Currently open session header popover in Column 3.
@@ -1509,18 +1510,22 @@ impl WorkspaceState {
     }
 
     /// Selects a session by ID, exits any active draft or subagent viewer, closes composer pickers,
-    /// and resets pagination when changing selection.
+    /// and resets pagination (and attached workflow draft) when changing selection.
     pub fn select_session(&mut self, session_id: String) {
-        self.new_session_draft = None;
+        let exited_new_session_draft = self.new_session_draft.take().is_some();
         self.close_composer_pickers();
         if matches!(self.chat_view_mode, ChatViewMode::Workflows) {
             self.chat_view_mode = ChatViewMode::Chat;
         }
         if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
+            if exited_new_session_draft {
+                self.workflows.set_attach(None);
+            }
             self.close_subagent();
             return;
         }
         self.selected_session_id = Some(session_id);
+        self.workflows.set_attach(None);
         self.visible_message_limit = DEFAULT_VISIBLE_MESSAGES;
         self.active_header_popover = ActiveHeaderPopover::None;
         self.inline_rename = None;
@@ -2004,6 +2009,7 @@ impl WorkspaceState {
         self.subagent_loading = None;
         self.subagent_error = None;
         self.close_composer_pickers();
+        self.workflows.set_attach(None);
         self.active_header_popover = ActiveHeaderPopover::None;
         self.inline_rename = None;
         Ok(())
@@ -2072,6 +2078,7 @@ impl WorkspaceState {
         self.subagent_error = None;
         self.load_error = None;
         self.close_composer_pickers();
+        self.workflows.set_attach(None);
         self.active_header_popover = ActiveHeaderPopover::None;
         self.inline_rename = None;
         true
@@ -2141,6 +2148,7 @@ impl WorkspaceState {
         self.subagent_error = None;
         self.load_error = None;
         self.close_composer_pickers();
+        self.workflows.set_attach(None);
         self.active_header_popover = ActiveHeaderPopover::None;
         self.inline_rename = None;
         true
@@ -2152,6 +2160,7 @@ impl WorkspaceState {
         self.load_error = None;
         self.metadata_error = None;
         self.close_composer_pickers();
+        self.workflows.set_attach(None);
     }
 
     /// Marks the active new-session draft as currently submitting to `AcpManager` and clears any prior error.
@@ -3424,28 +3433,41 @@ impl WorkspaceState {
         skills_for_workspace(&self.installed_skills, workspace_path)
     }
 
-    /// Toggles the model picker popover, closing the skill picker and header popovers when opening.
+    /// Toggles the model picker popover, closing the skill/attach pickers and header popovers when opening.
     pub fn toggle_model_picker(&mut self) {
         self.model_picker_open = !self.model_picker_open;
         if self.model_picker_open {
+            self.skill_picker_open = false;
+            self.workflows.attach_popover_open = false;
+            self.active_header_popover = ActiveHeaderPopover::None;
+        }
+    }
+
+    /// Toggles the skill picker popover, closing the model/attach pickers and header popovers when opening.
+    pub fn toggle_skill_picker(&mut self) {
+        self.skill_picker_open = !self.skill_picker_open;
+        if self.skill_picker_open {
+            self.model_picker_open = false;
+            self.workflows.attach_popover_open = false;
+            self.active_header_popover = ActiveHeaderPopover::None;
+        }
+    }
+
+    /// Toggles the workflow attach popover, closing the model/skill pickers and header popovers when opening.
+    pub fn toggle_workflow_attach_popover(&mut self) {
+        self.workflows.toggle_attach_popover();
+        if self.workflows.attach_popover_open {
+            self.model_picker_open = false;
             self.skill_picker_open = false;
             self.active_header_popover = ActiveHeaderPopover::None;
         }
     }
 
-    /// Toggles the skill picker popover, closing the model picker and header popovers when opening.
-    pub fn toggle_skill_picker(&mut self) {
-        self.skill_picker_open = !self.skill_picker_open;
-        if self.skill_picker_open {
-            self.model_picker_open = false;
-            self.active_header_popover = ActiveHeaderPopover::None;
-        }
-    }
-
-    /// Closes both composer popovers.
+    /// Closes all composer popovers (model, skill, and workflow attach).
     pub fn close_composer_pickers(&mut self) {
         self.model_picker_open = false;
         self.skill_picker_open = false;
+        self.workflows.attach_popover_open = false;
     }
 
     /// Opens a modal dialog and closes overlapping composer pickers, header popovers, and inline rename.
@@ -3476,6 +3498,7 @@ impl WorkspaceState {
         self.group_form.reset();
         self.metadata_error = None;
         self.metadata_pending = false;
+        self.workflows.close_run_editor();
     }
 
     /// Toggles a header popover (`Lifecycle` or `Labels`), closing overlapping composer pickers and inline rename.
@@ -11029,5 +11052,103 @@ mod tests {
         );
         assert_eq!(state.workflows.run_launcher.attach_session_id, None);
         assert_eq!(state.workflows.run_launcher.parent_session_id, None);
+    }
+
+    #[test]
+    fn select_session_clears_attach_draft_when_switching_sessions() {
+        use crate::workflow_state::WorkflowAttachDraft;
+
+        let mut s1 = make_session("s1");
+        s1.agent_type = AgentType::Antigravity;
+        let mut s2 = make_session("s2");
+        s2.agent_type = AgentType::Antigravity;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s1, s2],
+            ..WorkspaceSnapshot::default()
+        });
+
+        state.select_session("s1".into());
+        state
+            .workflows
+            .set_attach(Some(WorkflowAttachDraft::from_custom()));
+        state.toggle_workflow_attach_popover();
+        assert!(state.workflows.attach.is_some());
+        assert!(state.workflows.attach_popover_open);
+
+        // Selecting the same session keeps the attach draft intact while closing composer pickers.
+        state.select_session("s1".into());
+        assert!(state.workflows.attach.is_some());
+        assert!(!state.workflows.attach_popover_open);
+
+        // Opening and closing WorkflowAttachEditor preserves the attach draft.
+        state.open_modal(ActiveModal::WorkflowAttachEditor);
+        assert_eq!(state.active_modal, ActiveModal::WorkflowAttachEditor);
+        state.close_modal();
+        assert_eq!(state.active_modal, ActiveModal::None);
+        assert!(state.workflows.attach.is_some());
+
+        // Switching to a different session clears the attach draft.
+        state.select_session("s2".into());
+        assert_eq!(state.workflows.attach, None);
+    }
+
+    #[test]
+    fn attach_popover_mutual_exclusion_and_close_modal_closes_run_editor() {
+        use crate::workflow_state::WorkflowAttachDraft;
+        use agent_desk_core::workflow::{
+            WorkflowRun, WorkflowRunStatus, WorkflowStepKind, WorkflowStepRun, WorkflowStepSpec,
+            WorkflowStepStatus,
+        };
+
+        let mut s1 = make_session("s1");
+        s1.agent_type = AgentType::Antigravity;
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s1],
+            ..WorkspaceSnapshot::default()
+        });
+        state.select_session("s1".into());
+        state
+            .workflows
+            .set_attach(Some(WorkflowAttachDraft::from_custom()));
+
+        // Opening attach popover closes model/skill/header popovers and vice versa.
+        state.toggle_model_picker();
+        assert!(state.model_picker_open);
+        state.toggle_workflow_attach_popover();
+        assert!(state.workflows.attach_popover_open);
+        assert!(!state.model_picker_open);
+        state.toggle_skill_picker();
+        assert!(state.skill_picker_open);
+        assert!(!state.workflows.attach_popover_open);
+        state.toggle_workflow_attach_popover();
+        assert!(state.workflows.attach_popover_open);
+        assert!(!state.skill_picker_open);
+        state.close_composer_pickers();
+        assert!(!state.workflows.attach_popover_open);
+
+        // close_modal closes run_editor while preserving attach draft.
+        let run = WorkflowRun {
+            id: "wfr-1".into(),
+            status: WorkflowRunStatus::Running,
+            current_step_index: 0,
+            steps: vec![WorkflowStepRun {
+                spec: WorkflowStepSpec {
+                    id: "step-0".into(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    prompt: "Work".into(),
+                    ..Default::default()
+                },
+                status: WorkflowStepStatus::Pending,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(state.workflows.open_run_editor(&run));
+        assert!(state.workflows.run_editor.is_some());
+        state.open_modal(ActiveModal::WorkflowAttachEditor);
+        state.close_modal();
+        assert_eq!(state.workflows.run_editor, None);
+        assert!(state.workflows.attach.is_some());
     }
 }

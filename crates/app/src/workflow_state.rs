@@ -55,7 +55,6 @@ pub enum WorkflowAttachSource {
 }
 
 /// How the typed Composer prompt combines with the attached workflow steps.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkflowAttachCombineMode {
     /// Runs the prompt as the first step, then the attached steps.
@@ -66,9 +65,9 @@ pub enum WorkflowAttachCombineMode {
 }
 
 /// Pure draft state for chaining workflow steps onto an outgoing Composer prompt.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowAttachDraft {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub source: WorkflowAttachSource,
     pub template_id: Option<String>,
     pub template_name: Option<String>,
@@ -326,6 +325,32 @@ impl WorkflowTemplateEditorDraft {
         }
     }
 
+    /// Prefills a blank template editor draft from existing step drafts, downgrading `Existing`
+    /// steps to `Continue` and clearing run-specific IDs and target sessions.
+    pub fn from_steps(name: &str, steps: &[WorkflowStepDraft]) -> Self {
+        let mut draft = Self::new_blank();
+        draft.name = name.trim().to_string();
+        let sanitized: Vec<WorkflowStepDraft> = steps
+            .iter()
+            .cloned()
+            .map(|mut step| {
+                step.id.clear();
+                if step.kind == WorkflowStepKind::AgentPrompt
+                    && step.session_mode == WorkflowSessionMode::Existing
+                {
+                    step.session_mode = WorkflowSessionMode::Continue;
+                }
+                step.target_session_id.clear();
+                step
+            })
+            .collect();
+        if !sanitized.is_empty() {
+            draft.steps = sanitized;
+        }
+        draft.active_step_index = 0;
+        draft
+    }
+
     /// Appends a new step of `kind` and focuses `active_step_index` on it.
     pub fn add_step(&mut self, kind: WorkflowStepKind) {
         add_step_to_list(&mut self.steps, &mut self.active_step_index, kind);
@@ -403,7 +428,6 @@ impl WorkflowTemplateEditorDraft {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl WorkflowAttachDraft {
     /// Builds an attach draft from a saved template, dropping the step ids and session targets
     /// that belong to runs the template was originally captured from.
@@ -472,6 +496,7 @@ impl WorkflowAttachDraft {
     }
 
     /// Returns `true` when any `agent_prompt` step references `{{title}}`/`{{description}}`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn uses_template_variables(&self) -> bool {
         step_drafts_use_template_variables(&self.steps)
     }
@@ -574,6 +599,7 @@ impl WorkflowAttachDraft {
     }
 
     /// Combines the Composer prompt with the attached steps and builds a [`StartRunInput`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn build_start_run_input(
         &self,
         prompt: &str,
@@ -1186,9 +1212,7 @@ pub struct WorkflowUiState {
     pub offline_unavailable: bool,
     pub template_editor: WorkflowTemplateEditorDraft,
     pub run_launcher: WorkflowRunLauncherDraft,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub attach: Option<WorkflowAttachDraft>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub attach_popover_open: bool,
     pub run_editor: Option<WorkflowRunStepsEditorDraft>,
     pub pending_delete_template_id: Option<String>,
@@ -1239,14 +1263,12 @@ impl WorkflowUiState {
     }
 
     /// Sets or clears the Composer workflow attach draft and closes the attach popover.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_attach(&mut self, draft: Option<WorkflowAttachDraft>) {
         self.attach = draft;
         self.attach_popover_open = false;
     }
 
     /// Toggles the Composer workflow attach popover and clears any stale attach/action error.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn toggle_attach_popover(&mut self) {
         self.attach_popover_open = !self.attach_popover_open;
         if let Some(attach) = &mut self.attach {
@@ -1266,7 +1288,6 @@ impl WorkflowUiState {
     }
 
     /// Closes any open live run tail editor.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn close_run_editor(&mut self) {
         self.run_editor = None;
     }
@@ -1637,7 +1658,6 @@ fn insert_variable_in_step_list(
     step.insert_variable(token)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn set_step_mode_in_list(
     steps: &mut [WorkflowStepDraft],
     index: usize,
@@ -1653,7 +1673,6 @@ fn set_step_mode_in_list(
     true
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn set_target_session_in_list(
     steps: &mut [WorkflowStepDraft],
     index: usize,
@@ -1707,7 +1726,6 @@ fn first_non_empty_line(text: &str, max_chars: usize) -> String {
         .unwrap_or_default()
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn step_drafts_use_template_variables(steps: &[WorkflowStepDraft]) -> bool {
     steps.iter().any(|step| {
         step.kind == WorkflowStepKind::AgentPrompt
@@ -3102,5 +3120,46 @@ mod tests {
         );
         ui.replace_workflows(Vec::new(), vec![completed_run]);
         assert_eq!(ui.run_editor, None);
+    }
+
+    #[test]
+    fn template_editor_from_steps_prefills_name_and_sanitizes_existing_targets() {
+        let mut existing_step = WorkflowStepDraft::agent_prompt(WorkflowSessionMode::Existing);
+        existing_step.id = "wfs-old".into();
+        existing_step.title = "Handoff step".into();
+        existing_step.prompt = "Continue reviewing PR".into();
+        existing_step.target_session_id = "sess-target-1".into();
+        existing_step.model = "gemini-2.5-pro".into();
+
+        let mut checkpoint_step = WorkflowStepDraft::checkpoint();
+        checkpoint_step.id = "wfs-cp".into();
+        checkpoint_step.title = "Approve merge".into();
+
+        let draft = WorkflowTemplateEditorDraft::from_steps(
+            "  Handoff Chain  ",
+            &[existing_step, checkpoint_step],
+        );
+
+        assert_eq!(draft.editing_template_id, None);
+        assert_eq!(draft.name, "Handoff Chain");
+        assert_eq!(draft.active_step_index, 0);
+        assert_eq!(draft.steps.len(), 2);
+
+        assert_eq!(draft.steps[0].kind, WorkflowStepKind::AgentPrompt);
+        assert_eq!(draft.steps[0].session_mode, WorkflowSessionMode::Continue);
+        assert_eq!(draft.steps[0].target_session_id, "");
+        assert_eq!(draft.steps[0].id, "");
+        assert_eq!(draft.steps[0].title, "Handoff step");
+        assert_eq!(draft.steps[0].prompt, "Continue reviewing PR");
+        assert_eq!(draft.steps[0].model, "gemini-2.5-pro");
+
+        assert_eq!(draft.steps[1].kind, WorkflowStepKind::Checkpoint);
+        assert_eq!(draft.steps[1].id, "");
+        assert_eq!(draft.steps[1].title, "Approve merge");
+
+        let empty_draft = WorkflowTemplateEditorDraft::from_steps("Empty", &[]);
+        assert_eq!(empty_draft.name, "Empty");
+        assert_eq!(empty_draft.steps.len(), 1);
+        assert_eq!(empty_draft.steps[0].kind, WorkflowStepKind::AgentPrompt);
     }
 }
