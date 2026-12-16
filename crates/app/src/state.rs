@@ -81,7 +81,6 @@ pub enum ChatViewMode {
         parent_session_id: String,
         subagent_id: String,
     },
-    #[cfg_attr(not(test), allow(dead_code))]
     Workflows,
 }
 
@@ -244,11 +243,9 @@ pub enum ActiveModal {
     DeleteSessionConfirm {
         session_id: String,
     },
-    #[cfg_attr(not(test), allow(dead_code))]
     WorkflowTemplateEditor {
         template_id: Option<String>,
     },
-    #[cfg_attr(not(test), allow(dead_code))]
     WorkflowRunLauncher {
         template_id: Option<String>,
         attach_session_id: Option<String>,
@@ -1031,6 +1028,37 @@ impl WorkspaceState {
                 ..
             } if !valid_session_ids.contains(parent_session_id.as_str())
         );
+
+        if let ActiveModal::WorkflowRunLauncher {
+            attach_session_id, ..
+        } = &mut self.active_modal
+            && attach_session_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|aid| !valid_session_ids.contains(aid))
+        {
+            *attach_session_id = None;
+        }
+        if self
+            .workflows
+            .run_launcher
+            .attach_session_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|aid| !valid_session_ids.contains(aid))
+        {
+            self.workflows.run_launcher.attach_session_id = None;
+        }
+        if self
+            .workflows
+            .run_launcher
+            .parent_session_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|pid| !valid_session_ids.contains(pid))
+        {
+            self.workflows.run_launcher.parent_session_id = None;
+        }
 
         if close_stale_modal {
             self.close_modal();
@@ -2175,19 +2203,16 @@ impl WorkspaceState {
     }
 
     /// Replaces cached workflow templates and runs in `self.workflows`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn replace_workflows(&mut self, templates: Vec<WorkflowTemplate>, runs: Vec<WorkflowRun>) {
         self.workflows.replace_workflows(templates, runs);
     }
 
     /// Returns the number of currently active (`Running | WaitingCheckpoint | Paused`) workflow runs.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn active_workflow_runs_count(&self) -> usize {
         self.workflows.active_runs_count()
     }
 
     /// Returns the active workflow run attached to or referencing `session_id`, if any.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn active_workflow_for_session(&self, session_id: &str) -> Option<&WorkflowRun> {
         self.workflows.active_for_session(session_id)
     }
@@ -2203,19 +2228,16 @@ impl WorkspaceState {
     }
 
     /// Returns workflow runs matching the active filter (`Active` or `All`).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn filtered_workflow_runs(&self) -> Vec<&WorkflowRun> {
         self.workflows.filtered_runs()
     }
 
     /// Lists valid `(step_index, label)` retry targets preceding the current checkpoint of `run`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn checkpoint_retry_targets(run: &WorkflowRun) -> Vec<(usize, String)> {
         crate::workflow_state::checkpoint_retry_targets(run)
     }
 
     /// Switches Column 3 to the Workflows view and focuses `tab` (and optional `run_id`).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_workflows(&mut self, tab: WorkflowTab, run_id: Option<String>) {
         self.new_session_draft = None;
         self.chat_view_mode = ChatViewMode::Workflows;
@@ -3610,12 +3632,29 @@ impl WorkspaceState {
         if let ActiveModal::WorkflowRunLauncher {
             attach_session_id, ..
         } = &mut self.active_modal
-            && attach_session_id.as_deref() == Some(sid)
+            && attach_session_id.as_deref().map(str::trim) == Some(sid)
         {
             *attach_session_id = None;
         }
-        if self.workflows.run_launcher.attach_session_id.as_deref() == Some(sid) {
+        if self
+            .workflows
+            .run_launcher
+            .attach_session_id
+            .as_deref()
+            .map(str::trim)
+            == Some(sid)
+        {
             self.workflows.run_launcher.attach_session_id = None;
+        }
+        if self
+            .workflows
+            .run_launcher
+            .parent_session_id
+            .as_deref()
+            .map(str::trim)
+            == Some(sid)
+        {
+            self.workflows.run_launcher.parent_session_id = None;
         }
         if matches!(
             &self.active_modal,
@@ -10947,5 +10986,48 @@ mod tests {
             }
         );
         assert_eq!(state.workflows.run_launcher.attach_session_id, None);
+    }
+
+    #[test]
+    fn prune_deleted_session_and_replace_snapshot_clear_run_launcher_session_refs() {
+        let mut s1 = make_session("s1");
+        s1.agent_type = AgentType::Antigravity;
+        let mut s2 = make_session("s2");
+        s2.agent_type = AgentType::Antigravity;
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s1, s2.clone()],
+            ..WorkspaceSnapshot::default()
+        });
+
+        state.open_modal(ActiveModal::WorkflowRunLauncher {
+            template_id: None,
+            attach_session_id: Some("s1".into()),
+        });
+        state.workflows.run_launcher.attach_session_id = Some("s1".into());
+        state.workflows.run_launcher.parent_session_id = Some("s1".into());
+
+        state.prune_deleted_session("s1");
+        assert_eq!(state.workflows.run_launcher.attach_session_id, None);
+        assert_eq!(state.workflows.run_launcher.parent_session_id, None);
+
+        // When replace_snapshot removes s2 remotely, both attach_session_id and parent_session_id prune cleanly.
+        state.open_modal(ActiveModal::WorkflowRunLauncher {
+            template_id: None,
+            attach_session_id: Some("s2".into()),
+        });
+        state.workflows.run_launcher.attach_session_id = Some("s2".into());
+        state.workflows.run_launcher.parent_session_id = Some("s2".into());
+
+        state.replace_snapshot(WorkspaceSnapshot::default());
+        assert_eq!(
+            state.active_modal,
+            ActiveModal::WorkflowRunLauncher {
+                template_id: None,
+                attach_session_id: None,
+            }
+        );
+        assert_eq!(state.workflows.run_launcher.attach_session_id, None);
+        assert_eq!(state.workflows.run_launcher.parent_session_id, None);
     }
 }
