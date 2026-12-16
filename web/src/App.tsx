@@ -19,6 +19,9 @@ import { SessionDetail } from "./components/SessionDetail";
 import { SessionInbox } from "./components/SessionInbox";
 import { SettingsSheet } from "./components/SettingsSheet";
 import { SubagentDetail } from "./components/SubagentDetail";
+import { WorkflowRunSheet } from "./components/WorkflowRunSheet";
+import { WorkflowsView } from "./components/WorkflowsView";
+import { WorkflowTemplateSheet } from "./components/WorkflowTemplateSheet";
 import {
   hashForSession,
   hashForSubagent,
@@ -28,6 +31,12 @@ import {
   SUBAGENT_POLL_INTERVAL_MS,
   type ParsedHashRoute,
 } from "./lib/subagents";
+import {
+  hashForWorkflows,
+  parseWorkflowRouteFromHash,
+  type ParsedWorkflowRoute,
+  type WorkflowTab,
+} from "./lib/workflows";
 import {
   effectivePermissionSessionId,
   permissionBelongsToSession,
@@ -43,6 +52,8 @@ import {
   type Session,
   type SessionGroup,
   type SessionLabel,
+  type WorkflowRun,
+  type WorkflowTemplate,
   type WsConnectionStatus,
   type WsServerMessage,
 } from "./types";
@@ -129,6 +140,10 @@ export function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [labels, setLabels] = useState<SessionLabel[]>([]);
   const [groups, setGroups] = useState<SessionGroup[]>([]);
+  const [workflowTemplates, setWorkflowTemplates] = useState<
+    WorkflowTemplate[]
+  >([]);
+  const [workflowRuns, setWorkflowRuns] = useState<WorkflowRun[]>([]);
   const [pendingPermissions, setPendingPermissions] = useState<
     PendingPermissionInfo[]
   >([]);
@@ -157,6 +172,9 @@ export function App() {
   const [route, setRoute] = useState<ParsedHashRoute>(() =>
     parseRouteFromHash(window.location.hash)
   );
+  const [workflowRoute, setWorkflowRoute] = useState<ParsedWorkflowRoute>(() =>
+    parseWorkflowRouteFromHash(window.location.hash)
+  );
   const activeSessionId = route.sessionId;
   const activeSubagentId = route.subagentId;
   const [subagentRefreshSignal, setSubagentRefreshSignal] = useState(0);
@@ -175,6 +193,15 @@ export function App() {
     null
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [workflowTemplateSheet, setWorkflowTemplateSheet] = useState<{
+    open: boolean;
+    template: WorkflowTemplate | null;
+  }>({ open: false, template: null });
+  const [workflowRunSheet, setWorkflowRunSheet] = useState<{
+    open: boolean;
+    templateId: string | null;
+    attachSessionId: string | null;
+  }>({ open: false, templateId: null, attachSessionId: null });
 
   const awaitingCreateKindRef = useRef<"new" | "branch" | null>(null);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
@@ -211,6 +238,8 @@ export function App() {
       setProjects(state.projects);
       setLabels(state.labels ?? []);
       setGroups(state.groups ?? []);
+      setWorkflowTemplates(state.workflowTemplates ?? []);
+      setWorkflowRuns(state.workflowRuns ?? []);
       setPendingPermissions(state.pendingPermissions);
       setStreamingTurns(nextTurns);
       setAvailableModels(state.availableModels);
@@ -311,6 +340,7 @@ export function App() {
     const onHashChange = () => {
       awaitingCreateKindRef.current = null;
       setRoute(parseRouteFromHash(window.location.hash));
+      setWorkflowRoute(parseWorkflowRouteFromHash(window.location.hash));
     };
     window.addEventListener("hashchange", onHashChange);
 
@@ -322,6 +352,7 @@ export function App() {
         if (parsed.hash) {
           navigateToHash(parsed.hash);
           setRoute(parseRouteFromHash(parsed.hash));
+          setWorkflowRoute(parseWorkflowRouteFromHash(parsed.hash));
         }
       } catch {
         // Ignore invalid navigation payload.
@@ -414,6 +445,7 @@ export function App() {
             setPendingCreateError(null);
             navigateToHash(hashForSession(sessionId));
             setRoute({ sessionId, subagentId: null });
+            setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
           }
 
           if (!navigatingFromCreate || alreadyMounted) {
@@ -851,14 +883,15 @@ export function App() {
     );
   }, [pendingPermissions, activeSessionId]);
 
-  const handleSelectSession = (sessionId: string) => {
+  const handleSelectSession = useCallback((sessionId: string) => {
     if (awaitingCreateKindRef.current === "branch") {
       awaitingCreateKindRef.current = null;
       setPendingCreateError(null);
     }
     navigateToHash(hashForSession(sessionId));
     setRoute({ sessionId, subagentId: null });
-  };
+    setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
+  }, []);
 
   const handleSelectSubagent = useCallback(
     (parentSessionId: string, subagentId: string) => {
@@ -868,22 +901,39 @@ export function App() {
       }
       navigateToHash(hashForSubagent(parentSessionId, subagentId));
       setRoute({ sessionId: parentSessionId, subagentId });
+      setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
     },
     []
   );
 
-  const handleBackToInbox = () => {
+  const handleBackToInbox = useCallback(() => {
     if (awaitingCreateKindRef.current === "branch") {
       awaitingCreateKindRef.current = null;
       setPendingCreateError(null);
     }
     navigateToHash("#/");
     setRoute({ sessionId: null, subagentId: null });
-  };
+    setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
+  }, []);
+
+  const handleNavigateWorkflows = useCallback(
+    (opts?: { tab?: WorkflowTab; runId?: string | null }) => {
+      if (awaitingCreateKindRef.current === "branch") {
+        awaitingCreateKindRef.current = null;
+        setPendingCreateError(null);
+      }
+      const nextHash = hashForWorkflows(opts);
+      navigateToHash(nextHash);
+      setRoute({ sessionId: null, subagentId: null });
+      setWorkflowRoute(parseWorkflowRouteFromHash(nextHash));
+    },
+    []
+  );
 
   const handleBackToParentSession = useCallback((parentSessionId: string) => {
     navigateToHash(hashForSession(parentSessionId));
     setRoute({ sessionId: parentSessionId, subagentId: null });
+    setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
   }, []);
 
   const handleMetadataUpdated = useCallback(async () => {
@@ -1116,6 +1166,7 @@ export function App() {
     setAuthenticated(false);
     setAuthRequired(true);
     setRoute({ sessionId: null, subagentId: null });
+    setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
     navigateToHash("#/");
   };
 
@@ -1200,6 +1251,7 @@ export function App() {
           sessionError={sessionErrors[activeSession.id] ?? null}
           refreshSignal={sessionRefreshMap[activeSession.id] ?? 0}
           autoApprove={autoApprove}
+          workflowRuns={workflowRuns}
           pendingCreateError={pendingCreateError}
           onClearPendingCreateError={() => setPendingCreateError(null)}
           onMarkBranchSubmitting={handleMarkBranchSubmitting}
@@ -1213,6 +1265,16 @@ export function App() {
           onSelectSession={handleSelectSession}
           onOpenSubSession={handleOpenSubSession}
           onOpenSubagent={handleSelectSubagent}
+          onOpenWorkflowRun={(runId) =>
+            handleNavigateWorkflows({ tab: "runs", runId })
+          }
+          onOpenRunWorkflow={(attachSessionId) =>
+            setWorkflowRunSheet({
+              open: true,
+              templateId: null,
+              attachSessionId,
+            })
+          }
           onBack={handleBackToInbox}
           onClearSessionError={() => {
             setSessionErrors((prev) => {
@@ -1222,6 +1284,37 @@ export function App() {
               return next;
             });
           }}
+        />
+      ) : workflowRoute.isWorkflows ? (
+        <WorkflowsView
+          tab={workflowRoute.tab}
+          selectedRunId={workflowRoute.runId}
+          templates={workflowTemplates}
+          runs={workflowRuns}
+          sessions={sessions}
+          loading={loadingState}
+          onBackToInbox={handleBackToInbox}
+          onChangeTab={(nextTab) =>
+            handleNavigateWorkflows({ tab: nextTab, runId: null })
+          }
+          onSelectRun={(runId) =>
+            handleNavigateWorkflows({ tab: "runs", runId })
+          }
+          onOpenSession={handleSelectSession}
+          onOpenCreateTemplate={() =>
+            setWorkflowTemplateSheet({ open: true, template: null })
+          }
+          onOpenEditTemplate={(template) =>
+            setWorkflowTemplateSheet({ open: true, template })
+          }
+          onOpenStartRun={(templateId) =>
+            setWorkflowRunSheet({
+              open: true,
+              templateId: templateId ?? null,
+              attachSessionId: null,
+            })
+          }
+          onRefresh={handleMetadataUpdated}
         />
       ) : (
         <SessionInbox
@@ -1233,12 +1326,14 @@ export function App() {
           groups={groups}
           pendingPermissions={pendingPermissions}
           streamingTurns={streamingTurns}
+          workflowRuns={workflowRuns}
           loading={loadingState}
           error={globalError}
           onDismissError={() => setGlobalError(null)}
           onRefresh={() => void loadState()}
           onSelectSession={handleSelectSession}
           onOpenNewSession={handleOpenNewSession}
+          onOpenWorkflows={() => handleNavigateWorkflows({ tab: "runs" })}
           onOpenSettings={() => setSettingsOpen(true)}
         />
       )}
@@ -1294,6 +1389,44 @@ export function App() {
         onSendTestPush={handleSendTestPush}
         onLogout={handleLogout}
         onClose={() => setSettingsOpen(false)}
+      />
+
+      <WorkflowTemplateSheet
+        open={workflowTemplateSheet.open}
+        initialTemplate={workflowTemplateSheet.template}
+        projects={projects}
+        sessions={sessions}
+        availableModels={availableModels}
+        defaultModelId={defaultModelId}
+        onSaved={async () => {
+          await loadState();
+        }}
+        onClose={() =>
+          setWorkflowTemplateSheet({ open: false, template: null })
+        }
+      />
+
+      <WorkflowRunSheet
+        open={workflowRunSheet.open}
+        templates={workflowTemplates}
+        runs={workflowRuns}
+        projects={projects}
+        sessions={sessions}
+        availableModels={availableModels}
+        defaultModelId={defaultModelId}
+        initialTemplateId={workflowRunSheet.templateId}
+        initialAttachSessionId={workflowRunSheet.attachSessionId}
+        onStarted={async (createdRun) => {
+          await loadState();
+          handleNavigateWorkflows({ tab: "runs", runId: createdRun.id });
+        }}
+        onClose={() =>
+          setWorkflowRunSheet({
+            open: false,
+            templateId: null,
+            attachSessionId: null,
+          })
+        }
       />
     </div>
   );
