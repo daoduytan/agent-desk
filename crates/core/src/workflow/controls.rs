@@ -1,0 +1,1171 @@
+use std::collections::HashSet;
+
+use serde::de::{self, Deserializer};
+use serde::{Deserialize, Serialize};
+
+use crate::hub_reader::path_basename;
+use crate::models::{SessionStatus, deserialize_null_default};
+
+use super::WorkflowError;
+use super::engine::{
+    ERR_MSG_SESSION_ERROR, WorkflowEngine, append_unique_string, current_epoch_ms,
+    fail_step_and_run_locked, same_workspace_path, valid_step_index,
+};
+use super::models::{
+    WorkflowRetrySessionMode, WorkflowRun, WorkflowRunStatus, WorkflowStepKind, WorkflowStepSpec,
+    WorkflowStepStatus, deserialize_opt_retry_session_mode, next_step_id, step_specs_to_runs,
+    validate_workflow_step_specs,
+};
+use super::store::{
+    delete_workflow_run, get_workflow_run, list_workflow_runs, upsert_workflow_run,
+};
+
+const ERR_MSG_SERVER_RESTART: &str = "Interrupted by server restart";
+const PAUSE_REASON_SERVER_RESTART: &str =
+    "Server restarted while workflow was running — review and click Resume";
+const PAUSE_REASON_MANUAL_PAUSE: &str = "Paused manually";
+
+/// Action selected when resuming a paused or failed workflow run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeRunAction {
+    #[default]
+    Retry,
+    Skip,
+}
+
+impl<'de> Deserialize<'de> for ResumeRunAction {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let Some(raw) = Option::<String>::deserialize(deserializer)? else {
+            return Ok(Self::Retry);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::Retry);
+        }
+        match trimmed.to_ascii_lowercase().as_str() {
+            "retry" => Ok(Self::Retry),
+            "skip" => Ok(Self::Skip),
+            other => Err(de::Error::unknown_variant(other, &["retry", "skip"])),
+        }
+    }
+}
+
+/// Request payload for `resume_run`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ResumeRunInput {
+    #[serde(default)]
+    pub action: ResumeRunAction,
+    #[serde(default, deserialize_with = "deserialize_opt_retry_session_mode")]
+    pub retry_session_mode: Option<WorkflowRetrySessionMode>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub note: String,
+}
+
+/// Decision submitted when resolving a workflow run waiting at a checkpoint step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointDecisionAction {
+    Continue,
+    Retry,
+    Cancel,
+}
+
+impl<'de> Deserialize<'de> for CheckpointDecisionAction {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "continue" => Ok(Self::Continue),
+            "retry" => Ok(Self::Retry),
+            "cancel" => Ok(Self::Cancel),
+            other => Err(de::Error::unknown_variant(
+                other,
+                &["continue", "retry", "cancel"],
+            )),
+        }
+    }
+}
+
+/// Request payload for `decide_checkpoint` (accepts `"action"` or `"decision"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointDecisionInput {
+    #[serde(alias = "decision")]
+    pub action: CheckpointDecisionAction,
+    #[serde(default)]
+    pub target_step_index: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_opt_retry_session_mode")]
+    pub retry_session_mode: Option<WorkflowRetrySessionMode>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub note: String,
+}
+
+impl Default for CheckpointDecisionInput {
+    fn default() -> Self {
+        Self {
+            action: CheckpointDecisionAction::Continue,
+            target_step_index: None,
+            retry_session_mode: None,
+            note: String::new(),
+        }
+    }
+}
+
+/// Request payload for `cancel_run`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CancelRunInput {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub stop_active_session: bool,
+}
+
+/// Request payload for `update_run_project`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UpdateRunProjectInput {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub workspace_path: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub project_name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub node_id: String,
+}
+
+impl WorkflowEngine {
+    /// Two-pass startup reconciliation checking `is_local_busy` only (ignoring stale snapshot
+    /// statuses) and persisting paused states into `state.db` without writing to `hub.db`.
+    pub fn reconcile_on_startup(&self) {
+        let Some(ref store) = self.inner.settings_store else {
+            return;
+        };
+        let now_ms = current_epoch_ms();
+
+        let changed = {
+            let guard = self.lock_mu();
+            let Ok(runs) = list_workflow_runs(&self.inner.paths, store) else {
+                return;
+            };
+            let mut changed = false;
+
+            for waiters_only in [false, true] {
+                for mut run in runs.clone() {
+                    if run.status != WorkflowRunStatus::Running {
+                        continue;
+                    }
+                    let wait_target = run.waiting_target_session_id.trim().to_string();
+                    let is_waiter = !wait_target.is_empty();
+                    if is_waiter != waiters_only {
+                        continue;
+                    }
+
+                    let session_live = if is_waiter {
+                        self.inner
+                            .runner
+                            .as_ref()
+                            .and_then(|r| r.get_session(&wait_target))
+                            .is_some()
+                            && self.is_session_busy_for_target_locked(
+                                &guard,
+                                store,
+                                &wait_target,
+                                &run.id,
+                            )
+                    } else {
+                        let sid = run.current_session_id.trim();
+                        let is_local_busy = !sid.is_empty()
+                            && self
+                                .inner
+                                .runner
+                                .as_ref()
+                                .and_then(|r| r.get_session(sid))
+                                .is_some_and(|s| s.is_local_busy);
+                        if !is_local_busy {
+                            false
+                        } else if run.waiting_current_turn {
+                            true
+                        } else {
+                            valid_step_index(&run).is_some_and(|idx| {
+                                let active = &run.steps[idx];
+                                active.status == WorkflowStepStatus::Running
+                                    && active.session_id.trim() == sid
+                            })
+                        }
+                    };
+
+                    if session_live {
+                        continue;
+                    }
+
+                    if !run.waiting_current_turn
+                        && !is_waiter
+                        && let Some(idx) = valid_step_index(&run)
+                        && run.steps[idx].status == WorkflowStepStatus::Running
+                    {
+                        run.steps[idx].status = WorkflowStepStatus::Failed;
+                        run.steps[idx].error_message = ERR_MSG_SERVER_RESTART.to_string();
+                        run.steps[idx].finished_at_ms = Some(now_ms);
+                    }
+                    run.status = WorkflowRunStatus::Paused;
+                    run.pause_reason = PAUSE_REASON_SERVER_RESTART.to_string();
+                    run.updated_at_ms = now_ms;
+                    if upsert_workflow_run(store, &run).is_ok() {
+                        changed = true;
+                    }
+                }
+            }
+
+            self.rebuild_auto_approve_sessions_locked(store);
+            changed
+        };
+
+        if changed {
+            self.notify_state_changed();
+        }
+    }
+
+    /// Transitions a `Running` workflow run to `Paused` without interrupting any running turn.
+    pub fn pause_run(&self, id: &str, now_ms: i64) -> Result<WorkflowRun, WorkflowError> {
+        let store = self.require_store()?;
+        let rid = id.trim();
+        if rid.is_empty() {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_run_id",
+                message: "Workflow run id is required".to_string(),
+            });
+        }
+
+        let run = {
+            let _guard = self.lock_mu();
+            let mut run = get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
+                WorkflowError::NotFound {
+                    code: "workflow_run_not_found",
+                    message: format!("Workflow run '{rid}' not found"),
+                }
+            })?;
+            if run.status != WorkflowRunStatus::Running {
+                return Err(WorkflowError::InvalidTransition {
+                    code: "invalid_transition",
+                    message: format!(
+                        "Cannot pause workflow run in status '{}'",
+                        run.status.as_str()
+                    ),
+                });
+            }
+            run.status = WorkflowRunStatus::Paused;
+            run.pause_reason = PAUSE_REASON_MANUAL_PAUSE.to_string();
+            run.updated_at_ms = now_ms;
+            upsert_workflow_run(store, &run)?;
+            self.rebuild_auto_approve_sessions_locked(store);
+            run
+        };
+
+        self.notify_state_changed();
+        Ok(run)
+    }
+
+    /// Resumes, retries, or skips the current step of a `Paused` or `Failed` workflow run.
+    pub fn resume_run(
+        &self,
+        id: &str,
+        input: ResumeRunInput,
+        now_ms: i64,
+    ) -> Result<WorkflowRun, WorkflowError> {
+        let store = self.require_store()?;
+        let rid = id.trim();
+        if rid.is_empty() {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_run_id",
+                message: "Workflow run id is required".to_string(),
+            });
+        }
+        if input.note.contains('\0') {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_note",
+                message: "Note cannot contain NUL bytes".to_string(),
+            });
+        }
+        let action = input.action;
+        let retry_mode = input
+            .retry_session_mode
+            .unwrap_or(WorkflowRetrySessionMode::Reuse);
+        let note = input.note.trim().to_string();
+
+        let (run_out, eff_opt, pushes) = {
+            let mut guard = self.lock_mu();
+            if guard.closed {
+                return Err(WorkflowError::RunnerUnavailable(
+                    "Workflow engine is shutting down".to_string(),
+                ));
+            }
+            let mut run = get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
+                WorkflowError::NotFound {
+                    code: "workflow_run_not_found",
+                    message: format!("Workflow run '{rid}' not found"),
+                }
+            })?;
+            if !matches!(
+                run.status,
+                WorkflowRunStatus::Paused | WorkflowRunStatus::Failed
+            ) {
+                return Err(WorkflowError::InvalidTransition {
+                    code: "invalid_transition",
+                    message: format!(
+                        "Cannot resume workflow run in status '{}'",
+                        run.status.as_str()
+                    ),
+                });
+            }
+
+            if run.waiting_current_turn {
+                let sess_opt = self
+                    .inner
+                    .runner
+                    .as_ref()
+                    .and_then(|r| r.get_session(&run.current_session_id));
+                if let Some(ref sess) = sess_opt
+                    && sess.is_local_busy
+                {
+                    run.status = WorkflowRunStatus::Running;
+                    run.pause_reason.clear();
+                    run.error_message.clear();
+                    run.updated_at_ms = now_ms;
+                    upsert_workflow_run(store, &run)?;
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    (run, None, Vec::new())
+                } else {
+                    let fallback = sess_opt.as_ref().map(|s| s.summary.as_str()).unwrap_or("");
+                    run.initial_output =
+                        self.extract_session_output_with_runner(&run.current_session_id, fallback);
+                    run.waiting_current_turn = false;
+                    run.current_step_index = 0;
+                    run.status = WorkflowRunStatus::Running;
+                    run.pause_reason.clear();
+                    run.error_message.clear();
+                    run.updated_at_ms = now_ms;
+                    upsert_workflow_run(store, &run)?;
+                    let eff = self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    (run, Some(eff), Vec::new())
+                }
+            } else if !run.waiting_target_session_id.trim().is_empty() {
+                let wait_target = run.waiting_target_session_id.trim().to_string();
+                if action == ResumeRunAction::Skip
+                    && let Some(idx) = valid_step_index(&run)
+                {
+                    run.waiting_target_session_id.clear();
+                    let step = &mut run.steps[idx];
+                    step.status = WorkflowStepStatus::Skipped;
+                    step.finished_at_ms = Some(now_ms);
+                    step.note = note;
+                    step.pending_retry_note.clear();
+                    step.pending_retry_mode = None;
+                    run.current_step_index = run.current_step_index.saturating_add(1);
+                    run.status = WorkflowRunStatus::Running;
+                    run.pause_reason.clear();
+                    run.error_message.clear();
+                    run.updated_at_ms = now_ms;
+                    upsert_workflow_run(store, &run)?;
+                    let eff = self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    (run, Some(eff), Vec::new())
+                } else {
+                    let target_exists = self
+                        .inner
+                        .runner
+                        .as_ref()
+                        .and_then(|r| r.get_session(&wait_target))
+                        .is_some();
+                    if target_exists
+                        && self.is_session_busy_for_target_locked(
+                            &guard,
+                            store,
+                            &wait_target,
+                            &run.id,
+                        )
+                    {
+                        run.status = WorkflowRunStatus::Running;
+                        run.pause_reason.clear();
+                        run.error_message.clear();
+                        run.updated_at_ms = now_ms;
+                        upsert_workflow_run(store, &run)?;
+                        self.rebuild_auto_approve_sessions_locked(store);
+                        (run, None, Vec::new())
+                    } else {
+                        run.waiting_target_session_id.clear();
+                        if let Some(idx) = valid_step_index(&run)
+                            && run.steps[idx].status == WorkflowStepStatus::Waiting
+                        {
+                            run.steps[idx].status = WorkflowStepStatus::Pending;
+                            run.steps[idx].note.clear();
+                        }
+                        run.status = WorkflowRunStatus::Running;
+                        run.pause_reason.clear();
+                        run.error_message.clear();
+                        run.updated_at_ms = now_ms;
+                        upsert_workflow_run(store, &run)?;
+                        let eff = self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
+                        self.rebuild_auto_approve_sessions_locked(store);
+                        (run, Some(eff), Vec::new())
+                    }
+                }
+            } else if run.current_step_index >= run.steps.len() as isize {
+                run.status = WorkflowRunStatus::Running;
+                run.pause_reason.clear();
+                run.error_message.clear();
+                run.updated_at_ms = now_ms;
+                upsert_workflow_run(store, &run)?;
+                let eff = self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
+                self.rebuild_auto_approve_sessions_locked(store);
+                (run, Some(eff), Vec::new())
+            } else if run.current_step_index < 0 {
+                return Err(WorkflowError::InvalidTransition {
+                    code: "invalid_transition",
+                    message: format!("Invalid currentStepIndex {}", run.current_step_index),
+                });
+            } else {
+                let idx = run.current_step_index as usize;
+                let step_status = run.steps[idx].status;
+
+                if action == ResumeRunAction::Skip {
+                    if !matches!(
+                        step_status,
+                        WorkflowStepStatus::Failed | WorkflowStepStatus::Pending
+                    ) {
+                        return Err(WorkflowError::InvalidTransition {
+                            code: "invalid_transition",
+                            message: format!(
+                                "Cannot skip step in status '{}'",
+                                step_status.as_str()
+                            ),
+                        });
+                    }
+                    {
+                        let step = &mut run.steps[idx];
+                        step.status = WorkflowStepStatus::Skipped;
+                        if !note.is_empty() {
+                            step.note = note;
+                        }
+                        step.error_message.clear();
+                        step.pending_retry_note.clear();
+                        step.pending_retry_mode = None;
+                        step.finished_at_ms = Some(now_ms);
+                    }
+                    run.current_step_index = run.current_step_index.saturating_add(1);
+                    run.status = WorkflowRunStatus::Running;
+                    run.pause_reason.clear();
+                    run.error_message.clear();
+                    run.updated_at_ms = now_ms;
+                    upsert_workflow_run(store, &run)?;
+                    let eff = self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    (run, Some(eff), Vec::new())
+                } else {
+                    match step_status {
+                        WorkflowStepStatus::Failed | WorkflowStepStatus::Pending => {
+                            {
+                                let step = &mut run.steps[idx];
+                                if step.spec.kind == WorkflowStepKind::AgentPrompt {
+                                    if !note.is_empty() {
+                                        step.pending_retry_note = note;
+                                    }
+                                    step.pending_retry_mode = Some(retry_mode);
+                                }
+                                step.status = WorkflowStepStatus::Pending;
+                                step.error_message.clear();
+                                step.finished_at_ms = None;
+                            }
+                            run.status = WorkflowRunStatus::Running;
+                            run.pause_reason.clear();
+                            run.error_message.clear();
+                            run.updated_at_ms = now_ms;
+                            upsert_workflow_run(store, &run)?;
+                            let eff =
+                                self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
+                            self.rebuild_auto_approve_sessions_locked(store);
+                            (run, Some(eff), Vec::new())
+                        }
+                        WorkflowStepStatus::Running => {
+                            if guard.in_flight_dispatch.contains_key(&run.id) {
+                                run.status = WorkflowRunStatus::Running;
+                                run.pause_reason.clear();
+                                run.error_message.clear();
+                                run.updated_at_ms = now_ms;
+                                upsert_workflow_run(store, &run)?;
+                                self.rebuild_auto_approve_sessions_locked(store);
+                                (run, None, Vec::new())
+                            } else {
+                                let sid = run.steps[idx].session_id.trim().to_string();
+                                let sess_opt = (!sid.is_empty())
+                                    .then(|| {
+                                        self.inner.runner.as_ref().and_then(|r| r.get_session(&sid))
+                                    })
+                                    .flatten();
+
+                                if let Some(ref sess) = sess_opt
+                                    && sess.is_local_busy
+                                {
+                                    run.status = WorkflowRunStatus::Running;
+                                    run.pause_reason.clear();
+                                    run.error_message.clear();
+                                    run.updated_at_ms = now_ms;
+                                    upsert_workflow_run(store, &run)?;
+                                    self.rebuild_auto_approve_sessions_locked(store);
+                                    (run, None, Vec::new())
+                                } else if let Some(ref sess) = sess_opt
+                                    && sess.status == SessionStatus::Idle
+                                {
+                                    let output = self
+                                        .extract_session_output_with_runner(&sid, &sess.summary);
+                                    run.status = WorkflowRunStatus::Running;
+                                    run.pause_reason.clear();
+                                    run.error_message.clear();
+                                    super::engine::complete_step_locked(
+                                        &mut run, idx, output, now_ms,
+                                    );
+                                    upsert_workflow_run(store, &run)?;
+                                    let eff = self
+                                        .advance_run_locked(&mut guard, store, &mut run, now_ms)?;
+                                    self.rebuild_auto_approve_sessions_locked(store);
+                                    (run, Some(eff), Vec::new())
+                                } else if let Some(ref sess) = sess_opt
+                                    && sess.status == SessionStatus::Error
+                                {
+                                    let msg = if sess.summary.trim().is_empty() {
+                                        ERR_MSG_SESSION_ERROR
+                                    } else {
+                                        sess.summary.trim()
+                                    };
+                                    let alert =
+                                        fail_step_and_run_locked(&mut run, idx, msg, now_ms);
+                                    upsert_workflow_run(store, &run)?;
+                                    self.rebuild_auto_approve_sessions_locked(store);
+                                    (run, None, vec![alert])
+                                } else {
+                                    {
+                                        let step = &mut run.steps[idx];
+                                        if step.spec.kind == WorkflowStepKind::AgentPrompt {
+                                            if !note.is_empty() {
+                                                step.pending_retry_note = note;
+                                            }
+                                            step.pending_retry_mode = Some(retry_mode);
+                                        }
+                                        step.session_id.clear();
+                                        step.status = WorkflowStepStatus::Pending;
+                                        step.error_message.clear();
+                                        step.finished_at_ms = None;
+                                    }
+                                    run.status = WorkflowRunStatus::Running;
+                                    run.pause_reason.clear();
+                                    run.error_message.clear();
+                                    run.updated_at_ms = now_ms;
+                                    upsert_workflow_run(store, &run)?;
+                                    let eff = self
+                                        .advance_run_locked(&mut guard, store, &mut run, now_ms)?;
+                                    self.rebuild_auto_approve_sessions_locked(store);
+                                    (run, Some(eff), Vec::new())
+                                }
+                            }
+                        }
+                        WorkflowStepStatus::Completed | WorkflowStepStatus::Skipped => {
+                            run.status = WorkflowRunStatus::Running;
+                            run.pause_reason.clear();
+                            run.error_message.clear();
+                            run.updated_at_ms = now_ms;
+                            upsert_workflow_run(store, &run)?;
+                            let eff =
+                                self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
+                            self.rebuild_auto_approve_sessions_locked(store);
+                            (run, Some(eff), Vec::new())
+                        }
+                        WorkflowStepStatus::Waiting => {
+                            return Err(WorkflowError::InvalidTransition {
+                                code: "invalid_transition",
+                                message: "Cannot resume step in 'waiting' status".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        };
+
+        self.notify_state_changed();
+        for alert in pushes {
+            self.send_push(alert);
+        }
+        if let Some(eff) = eff_opt {
+            self.execute_effects(eff);
+        }
+        Ok(run_out)
+    }
+
+    /// Resolves a run standing at a `Checkpoint` step (`continue`, `retry`, or `cancel`).
+    pub fn decide_checkpoint(
+        &self,
+        id: &str,
+        input: CheckpointDecisionInput,
+        now_ms: i64,
+    ) -> Result<WorkflowRun, WorkflowError> {
+        let store = self.require_store()?;
+        let rid = id.trim();
+        if rid.is_empty() {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_run_id",
+                message: "Workflow run id is required".to_string(),
+            });
+        }
+        if input.note.contains('\0') {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_note",
+                message: "Note cannot contain NUL bytes".to_string(),
+            });
+        }
+        let note = input.note.trim().to_string();
+        let retry_mode = input
+            .retry_session_mode
+            .unwrap_or(WorkflowRetrySessionMode::Reuse);
+
+        let (run_out, eff_opt) = {
+            let mut guard = self.lock_mu();
+            if guard.closed {
+                return Err(WorkflowError::RunnerUnavailable(
+                    "Workflow engine is shutting down".to_string(),
+                ));
+            }
+            let mut run = get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
+                WorkflowError::NotFound {
+                    code: "workflow_run_not_found",
+                    message: format!("Workflow run '{rid}' not found"),
+                }
+            })?;
+            if run.status != WorkflowRunStatus::WaitingCheckpoint {
+                return Err(WorkflowError::InvalidTransition {
+                    code: "invalid_transition",
+                    message: format!(
+                        "Workflow run is not waiting at a checkpoint (status='{}')",
+                        run.status.as_str()
+                    ),
+                });
+            }
+            let Some(cp_idx) = valid_step_index(&run) else {
+                return Err(WorkflowError::InvalidTransition {
+                    code: "invalid_transition",
+                    message: format!("Invalid checkpoint step index {}", run.current_step_index),
+                });
+            };
+            if run.steps[cp_idx].spec.kind != WorkflowStepKind::Checkpoint {
+                return Err(WorkflowError::InvalidTransition {
+                    code: "invalid_transition",
+                    message: format!("Current step {cp_idx} is not a checkpoint"),
+                });
+            }
+
+            match input.action {
+                CheckpointDecisionAction::Cancel => {
+                    if !note.is_empty() {
+                        run.steps[cp_idx].note = note;
+                    }
+                    cancel_run_locked(&mut run, now_ms);
+                    upsert_workflow_run(store, &run)?;
+                    guard.in_flight_dispatch.remove(&run.id);
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    (run, None)
+                }
+                CheckpointDecisionAction::Continue => {
+                    {
+                        let cp_step = &mut run.steps[cp_idx];
+                        cp_step.status = WorkflowStepStatus::Completed;
+                        cp_step.note = note;
+                        cp_step.error_message.clear();
+                        cp_step.finished_at_ms = Some(now_ms);
+                    }
+                    run.current_step_index =
+                        isize::try_from(cp_idx.saturating_add(1)).unwrap_or(isize::MAX);
+                    run.status = WorkflowRunStatus::Running;
+                    run.pause_reason.clear();
+                    run.error_message.clear();
+                    run.updated_at_ms = now_ms;
+                    upsert_workflow_run(store, &run)?;
+                    let eff = self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    (run, Some(eff))
+                }
+                CheckpointDecisionAction::Retry => {
+                    let target_idx = if let Some(explicit_idx) = input.target_step_index {
+                        if explicit_idx >= cp_idx
+                            || run.steps[explicit_idx].spec.kind != WorkflowStepKind::AgentPrompt
+                        {
+                            return Err(WorkflowError::InvalidInput {
+                                code: "invalid_target_step_index",
+                                message: format!(
+                                    "targetStepIndex {explicit_idx} must reference a prior agent_prompt step"
+                                ),
+                            });
+                        }
+                        explicit_idx
+                    } else {
+                        (0..cp_idx)
+                            .rev()
+                            .find(|&i| run.steps[i].spec.kind == WorkflowStepKind::AgentPrompt)
+                            .ok_or_else(|| WorkflowError::InvalidInput {
+                                code: "no_retry_target",
+                                message: "No prior agent_prompt step available to retry"
+                                    .to_string(),
+                            })?
+                    };
+
+                    // Keep target's session_id intact so RetrySessionMode::Reuse continues there.
+                    {
+                        let target = &mut run.steps[target_idx];
+                        target.status = WorkflowStepStatus::Pending;
+                        target.pending_retry_note = note.clone();
+                        target.pending_retry_mode = Some(retry_mode);
+                        target.output_summary.clear();
+                        target.error_message.clear();
+                        target.started_at_ms = None;
+                        target.finished_at_ms = None;
+                    }
+
+                    for mid in &mut run.steps[target_idx.saturating_add(1)..cp_idx] {
+                        mid.status = WorkflowStepStatus::Pending;
+                        mid.session_id.clear();
+                        mid.rendered_prompt.clear();
+                        mid.output_summary.clear();
+                        mid.note.clear();
+                        mid.error_message.clear();
+                        mid.pending_retry_note.clear();
+                        mid.pending_retry_mode = None;
+                        mid.started_at_ms = None;
+                        mid.finished_at_ms = None;
+                    }
+
+                    {
+                        let cp_step = &mut run.steps[cp_idx];
+                        cp_step.status = WorkflowStepStatus::Pending;
+                        if !note.is_empty() {
+                            cp_step.note = note;
+                        }
+                        cp_step.error_message.clear();
+                        cp_step.started_at_ms = None;
+                        cp_step.finished_at_ms = None;
+                    }
+
+                    run.current_step_index = isize::try_from(target_idx).unwrap_or(0);
+                    run.status = WorkflowRunStatus::Running;
+                    run.pause_reason.clear();
+                    run.error_message.clear();
+                    run.updated_at_ms = now_ms;
+                    upsert_workflow_run(store, &run)?;
+                    let eff = self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    (run, Some(eff))
+                }
+            }
+        };
+
+        self.notify_state_changed();
+        if let Some(eff) = eff_opt {
+            self.execute_effects(eff);
+        }
+        Ok(run_out)
+    }
+
+    /// Cancels an active workflow run, skipping pending/waiting/running steps and optionally
+    /// stopping `current_session_id` outside the mutex.
+    pub fn cancel_run(
+        &self,
+        id: &str,
+        input: CancelRunInput,
+        now_ms: i64,
+    ) -> Result<WorkflowRun, WorkflowError> {
+        let store = self.require_store()?;
+        let rid = id.trim();
+        if rid.is_empty() {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_run_id",
+                message: "Workflow run id is required".to_string(),
+            });
+        }
+
+        let (run_out, session_to_stop, wake_eff) = {
+            let mut guard = self.lock_mu();
+            let mut run = get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
+                WorkflowError::NotFound {
+                    code: "workflow_run_not_found",
+                    message: format!("Workflow run '{rid}' not found"),
+                }
+            })?;
+            if !run.status.is_active() {
+                return Err(WorkflowError::InvalidTransition {
+                    code: "invalid_transition",
+                    message: format!(
+                        "Cannot cancel workflow run in status '{}'",
+                        run.status.as_str()
+                    ),
+                });
+            }
+
+            let released_sid = run.current_session_id.trim().to_string();
+            let session_to_stop = if input.stop_active_session && !released_sid.is_empty() {
+                Some(released_sid.clone())
+            } else {
+                None
+            };
+
+            cancel_run_locked(&mut run, now_ms);
+            upsert_workflow_run(store, &run)?;
+            guard.in_flight_dispatch.remove(&run.id);
+
+            let wake_eff = if !input.stop_active_session && !released_sid.is_empty() {
+                self.wake_waiting_target_run_locked(&mut guard, store, &released_sid, now_ms)
+            } else {
+                None
+            };
+            self.rebuild_auto_approve_sessions_locked(store);
+            (run, session_to_stop, wake_eff)
+        };
+
+        if let Some(ref sid) = session_to_stop
+            && let Some(ref runner) = self.inner.runner
+        {
+            let _ = runner.stop_session(sid);
+        }
+        self.notify_state_changed();
+        if let Some(eff) = wake_eff {
+            self.execute_effects(eff);
+        }
+        Ok(run_out)
+    }
+
+    /// Replaces the editable tail of `run.steps` starting at `find_editable_step_start_index`.
+    pub fn update_run_steps(
+        &self,
+        id: &str,
+        steps: Vec<WorkflowStepSpec>,
+        now_ms: i64,
+    ) -> Result<WorkflowRun, WorkflowError> {
+        let store = self.require_store()?;
+        let rid = id.trim();
+        if rid.is_empty() {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_run_id",
+                message: "Workflow run id is required".to_string(),
+            });
+        }
+
+        let (run_out, eff_opt) = {
+            let mut guard = self.lock_mu();
+            let mut run = get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
+                WorkflowError::NotFound {
+                    code: "workflow_run_not_found",
+                    message: format!("Workflow run '{rid}' not found"),
+                }
+            })?;
+            if !is_editable_run_status(run.status) {
+                return Err(WorkflowError::InvalidTransition {
+                    code: "invalid_transition",
+                    message: format!(
+                        "Cannot edit steps for workflow run in status '{}'",
+                        run.status.as_str()
+                    ),
+                });
+            }
+
+            let editable_start = Self::find_editable_step_start_index(&run);
+            let allow_empty = editable_start > 0;
+            let mut norm_specs = validate_workflow_step_specs(&steps, allow_empty, false, true)?;
+            if let Some(ref runner) = self.inner.runner {
+                self.validate_existing_step_guards(runner.as_ref(), &norm_specs)?;
+            }
+
+            let mut locked_ids: HashSet<String> = run.steps[..editable_start]
+                .iter()
+                .map(|s| s.spec.id.clone())
+                .collect();
+            for sp in &mut norm_specs {
+                while locked_ids.contains(&sp.id) {
+                    sp.id = next_step_id(now_ms);
+                }
+                locked_ids.insert(sp.id.clone());
+            }
+
+            let mut updated_steps =
+                Vec::with_capacity(editable_start.saturating_add(norm_specs.len()));
+            updated_steps.extend(run.steps[..editable_start].iter().cloned());
+            updated_steps.extend(step_specs_to_runs(&norm_specs));
+
+            run.steps = updated_steps;
+            run.updated_at_ms = now_ms;
+
+            let mut should_advance = false;
+            if !run.waiting_target_session_id.trim().is_empty()
+                && isize::try_from(editable_start).unwrap_or(isize::MAX) <= run.current_step_index
+            {
+                run.waiting_target_session_id.clear();
+                if run.status == WorkflowRunStatus::Running {
+                    should_advance = true;
+                }
+            }
+
+            upsert_workflow_run(store, &run)?;
+            let eff_opt = if should_advance {
+                Some(self.advance_after_event_locked(&mut guard, store, &mut run, now_ms))
+            } else {
+                None
+            };
+            self.rebuild_auto_approve_sessions_locked(store);
+            (run, eff_opt)
+        };
+
+        self.notify_state_changed();
+        if let Some(eff) = eff_opt {
+            self.execute_effects(eff);
+        }
+        Ok(run_out)
+    }
+
+    /// Updates the workspace/project of a non-terminal workflow run.
+    pub fn update_run_project(
+        &self,
+        id: &str,
+        input: UpdateRunProjectInput,
+        now_ms: i64,
+    ) -> Result<WorkflowRun, WorkflowError> {
+        let store = self.require_store()?;
+        let runner = self.require_runner()?;
+        let rid = id.trim();
+        if rid.is_empty() {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_run_id",
+                message: "Workflow run id is required".to_string(),
+            });
+        }
+        let raw_ws = input.workspace_path.trim();
+        if raw_ws.is_empty() {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_workspace",
+                message: "workspacePath is required".to_string(),
+            });
+        }
+        let (clean_ws, resolved_proj) = runner.validate_workspace_path(raw_ws)?;
+        let project_name = {
+            let p = input.project_name.trim();
+            if !p.is_empty() {
+                p.to_string()
+            } else if !resolved_proj.trim().is_empty() {
+                resolved_proj.trim().to_string()
+            } else {
+                path_basename(&clean_ws)
+            }
+        };
+        let node_id = input.node_id.trim().to_string();
+
+        let (run_out, eff_opt) = {
+            let mut guard = self.lock_mu();
+            let mut run = get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
+                WorkflowError::NotFound {
+                    code: "workflow_run_not_found",
+                    message: format!("Workflow run '{rid}' not found"),
+                }
+            })?;
+            if !is_editable_run_status(run.status) {
+                return Err(WorkflowError::InvalidTransition {
+                    code: "invalid_transition",
+                    message: format!(
+                        "Cannot change project for workflow run in status '{}'",
+                        run.status.as_str()
+                    ),
+                });
+            }
+
+            let workspace_changed = !same_workspace_path(&run.workspace_path, &clean_ws);
+            if workspace_changed && !run.waiting_target_session_id.trim().is_empty() {
+                run.waiting_target_session_id.clear();
+                if let Some(idx) = valid_step_index(&run)
+                    && run.steps[idx].status == WorkflowStepStatus::Waiting
+                {
+                    run.steps[idx].status = WorkflowStepStatus::Pending;
+                    run.steps[idx].note.clear();
+                }
+            }
+
+            run.workspace_path = clean_ws;
+            run.project_name = project_name;
+            if !node_id.is_empty() {
+                run.node_id = node_id;
+            }
+            run.updated_at_ms = now_ms;
+            upsert_workflow_run(store, &run)?;
+
+            let eff_opt = if workspace_changed
+                && run.status == WorkflowRunStatus::Running
+                && !run.waiting_current_turn
+                && run.waiting_target_session_id.trim().is_empty()
+                && valid_step_index(&run)
+                    .is_some_and(|idx| run.steps[idx].status == WorkflowStepStatus::Pending)
+            {
+                Some(self.advance_after_event_locked(&mut guard, store, &mut run, now_ms))
+            } else {
+                None
+            };
+            self.rebuild_auto_approve_sessions_locked(store);
+            (run, eff_opt)
+        };
+
+        self.notify_state_changed();
+        if let Some(eff) = eff_opt {
+            self.execute_effects(eff);
+        }
+        Ok(run_out)
+    }
+
+    /// Toggles `autoApprove` on an active workflow run and triggers an out-of-lock sweep when enabled.
+    pub fn set_run_auto_approve(
+        &self,
+        id: &str,
+        enabled: bool,
+        now_ms: i64,
+    ) -> Result<WorkflowRun, WorkflowError> {
+        let store = self.require_store()?;
+        let rid = id.trim();
+        if rid.is_empty() {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_run_id",
+                message: "Workflow run id is required".to_string(),
+            });
+        }
+
+        let run = {
+            let _guard = self.lock_mu();
+            let mut run = get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
+                WorkflowError::NotFound {
+                    code: "workflow_run_not_found",
+                    message: format!("Workflow run '{rid}' not found"),
+                }
+            })?;
+            if !run.status.is_active() {
+                return Err(WorkflowError::Conflict {
+                    code: "workflow_run_not_active",
+                    message: format!(
+                        "Workflow run '{rid}' is not active (status={})",
+                        run.status.as_str()
+                    ),
+                });
+            }
+            run.auto_approve = enabled;
+            if enabled {
+                let cur = run.current_session_id.trim().to_string();
+                append_unique_string(&mut run.session_ids, &cur);
+            }
+            run.updated_at_ms = now_ms;
+            upsert_workflow_run(store, &run)?;
+            self.rebuild_auto_approve_sessions_locked(store);
+            run
+        };
+
+        self.notify_state_changed();
+        if enabled {
+            self.sweep_auto_approve();
+        }
+        Ok(run)
+    }
+
+    /// Deletes a terminal workflow run (rejecting active runs with `Conflict`).
+    pub fn delete_run(&self, id: &str, now_ms: i64) -> Result<(), WorkflowError> {
+        let store = self.require_store()?;
+        let rid = id.trim();
+        if rid.is_empty() {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_run_id",
+                message: "Workflow run id is required".to_string(),
+            });
+        }
+
+        {
+            let mut guard = self.lock_mu();
+            delete_workflow_run(&self.inner.paths, store, rid, now_ms)?;
+            guard.in_flight_dispatch.remove(rid);
+            self.rebuild_auto_approve_sessions_locked(store);
+        }
+
+        self.notify_state_changed();
+        Ok(())
+    }
+}
+
+fn is_editable_run_status(status: WorkflowRunStatus) -> bool {
+    matches!(
+        status,
+        WorkflowRunStatus::Running
+            | WorkflowRunStatus::WaitingCheckpoint
+            | WorkflowRunStatus::Paused
+            | WorkflowRunStatus::Failed
+    )
+}
+
+fn cancel_run_locked(run: &mut WorkflowRun, now_ms: i64) {
+    for step in &mut run.steps {
+        if matches!(
+            step.status,
+            WorkflowStepStatus::Pending | WorkflowStepStatus::Waiting | WorkflowStepStatus::Running
+        ) {
+            step.status = WorkflowStepStatus::Skipped;
+            step.finished_at_ms = Some(now_ms);
+            step.pending_retry_note.clear();
+            step.pending_retry_mode = None;
+        }
+    }
+    run.waiting_current_turn = false;
+    run.waiting_target_session_id.clear();
+    run.status = WorkflowRunStatus::Cancelled;
+    run.pause_reason.clear();
+    run.updated_at_ms = now_ms;
+    run.finished_at_ms = Some(now_ms);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_payloads_deserialize_defaults_aliases_and_reject_missing_checkpoint_action() {
+        let resume_empty: ResumeRunInput = serde_json::from_str("{}").unwrap();
+        assert_eq!(resume_empty.action, ResumeRunAction::Retry);
+        assert_eq!(resume_empty.retry_session_mode, None);
+        assert!(resume_empty.note.is_empty());
+
+        let resume_skip: ResumeRunInput = serde_json::from_str(
+            r#"{"action":"SKIP","retrySessionMode":"NEW","note":"skip broken"}"#,
+        )
+        .unwrap();
+        assert_eq!(resume_skip.action, ResumeRunAction::Skip);
+        assert_eq!(
+            resume_skip.retry_session_mode,
+            Some(WorkflowRetrySessionMode::New)
+        );
+        assert_eq!(resume_skip.note, "skip broken");
+
+        let cp_alias: CheckpointDecisionInput = serde_json::from_str(
+            r#"{"decision":"Retry","targetStepIndex":1,"retrySessionMode":"reuse","note":"check"}"#,
+        )
+        .unwrap();
+        assert_eq!(cp_alias.action, CheckpointDecisionAction::Retry);
+        assert_eq!(cp_alias.target_step_index, Some(1));
+        assert_eq!(
+            cp_alias.retry_session_mode,
+            Some(WorkflowRetrySessionMode::Reuse)
+        );
+        assert_eq!(cp_alias.note, "check");
+
+        assert!(serde_json::from_str::<CheckpointDecisionInput>("{}").is_err());
+
+        let cancel_empty: CancelRunInput = serde_json::from_str("{}").unwrap();
+        assert!(!cancel_empty.stop_active_session);
+    }
+}

@@ -1,0 +1,4702 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::branch::prepend_hidden_context;
+use crate::hub_reader::{clean_unix_path, path_basename};
+use crate::metadata::resolve_root_session_id;
+use crate::models::{
+    AgentType, ChatMessage, CoreError, Session, SessionStatus, deserialize_null_default,
+    deserialize_opt_agent_type,
+};
+use crate::settings_store::SettingsStore;
+use crate::workspace::WorkspacePaths;
+
+use super::WorkflowError;
+use super::models::{
+    DEFAULT_WORKFLOW_NODE_ID, MAX_PREV_OUTPUT_CHARS, MAX_WORKFLOW_NAME_CHARS,
+    MAX_WORKFLOW_SESSION_TITLE_CHARS, WorkflowRetrySessionMode, WorkflowRun, WorkflowRunStatus,
+    WorkflowSessionMode, WorkflowStepKind, WorkflowStepRun, WorkflowStepSpec, WorkflowStepStatus,
+    WorkflowTemplate, next_run_id, next_template_id, step_specs_to_runs, tail_chars,
+    truncate_chars, validate_workflow_step_specs,
+};
+use super::store::{
+    delete_workflow_template, get_workflow_run, get_workflow_template, list_workflow_runs,
+    list_workflow_runs_for_state, list_workflow_templates, upsert_workflow_run,
+    upsert_workflow_template,
+};
+
+const RECENT_SYNC_COMPLETED_TTL: Duration = Duration::from_secs(5);
+const EARLY_UNMATCHED_EVENT_TTL: Duration = Duration::from_secs(10);
+
+pub(crate) const ERR_MSG_MANUAL_STOP: &str = "Session stopped manually";
+pub(crate) const ERR_MSG_MISSING_TARGET_SESSION: &str = "Target session no longer exists";
+pub(crate) const ERR_MSG_SESSION_ERROR: &str = "Session ended with error";
+pub(crate) const PAUSE_REASON_MANUAL_STOP: &str =
+    "Session stopped manually — you can edit steps, retry, or skip";
+pub(crate) const PAUSE_REASON_TURN_STOPPED: &str =
+    "Active session was stopped manually — click Continue to run step 1";
+pub(crate) const PAUSE_REASON_TURN_ERROR: &str = "Current turn failed — review and click Continue";
+const NOTE_NO_LINKED_TASK: &str = "No linked Task";
+const NOTE_WAITING_CURRENT_TURN: &str = "Waiting for current turn to finish...";
+
+/// Lightweight session view consumed by [`WorkflowEngine`] from the host runtime or test fake.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkflowSessionRef {
+    pub id: String,
+    pub workspace_path: String,
+    pub project_name: String,
+    pub title: String,
+    pub summary: String,
+    pub agent_type: AgentType,
+    pub status: SessionStatus,
+    pub is_local_busy: bool,
+    pub is_external_busy: bool,
+    pub has_queued_prompts: bool,
+    pub parent_session_id: String,
+    pub group_id: String,
+}
+
+/// Push notification payload emitted by [`WorkflowEngine`] for checkpoints, completions, pauses, and errors.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkflowPushAlert {
+    pub kind: String,
+    pub tag: String,
+    pub title: String,
+    pub body: String,
+    pub url: String,
+    pub session_id: String,
+}
+
+/// Runtime adapter bridging [`WorkflowEngine`] to local workspace validation and session execution.
+pub trait WorkflowSessionRunner: Send + Sync {
+    fn validate_workspace_path(&self, raw_path: &str) -> Result<(String, String), WorkflowError>;
+    fn get_session(&self, session_id: &str) -> Option<WorkflowSessionRef>;
+    fn is_session_busy(&self, session_id: &str) -> bool;
+    fn extract_session_output(&self, session_id: &str) -> String;
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_new_session(
+        &self,
+        agent_type: AgentType,
+        workspace_path: &str,
+        prompt: String,
+        model: Option<String>,
+        hidden_context: Option<String>,
+        session_title: Option<String>,
+        parent_session_id: Option<String>,
+        group_id: Option<String>,
+    ) -> Result<String, WorkflowError>;
+
+    fn send_prompt(
+        &self,
+        session_id: &str,
+        workspace_path: &str,
+        prompt: String,
+        model: Option<String>,
+        hidden_context: Option<String>,
+    ) -> Result<(), WorkflowError>;
+
+    fn stop_session(&self, session_id: &str) -> bool;
+}
+
+/// Callback sink notified outside [`WorkflowEngine`]'s internal mutex on state, push, and sweep events.
+pub trait WorkflowNotifier: Send + Sync {
+    fn on_state_changed(&self);
+    fn on_push(&self, alert: WorkflowPushAlert);
+    fn sweep_auto_approve_for_run(&self);
+}
+
+/// Request payload for creating or updating a [`WorkflowTemplate`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TemplateInput {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub description: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub default_project_name: String,
+    #[serde(default, deserialize_with = "deserialize_opt_agent_type")]
+    pub default_agent: Option<AgentType>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub auto_approve: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub steps: Vec<WorkflowStepSpec>,
+}
+
+/// Request payload for starting a new [`WorkflowRun`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StartRunInput {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub template_id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub node_id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub workspace_path: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub project_name: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub task_id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub attach_session_id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub parent_session_id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub group_id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub session_title: String,
+    #[serde(default, deserialize_with = "deserialize_opt_agent_type")]
+    pub default_agent: Option<AgentType>,
+    #[serde(default)]
+    pub auto_approve: Option<bool>,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub input_title: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub input_description: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub steps: Vec<WorkflowStepSpec>,
+}
+
+/// Configuration for constructing a [`WorkflowEngine`].
+#[derive(Clone)]
+pub struct WorkflowEngineConfig {
+    pub paths: WorkspacePaths,
+    pub settings_store: Option<Arc<SettingsStore>>,
+    pub runner: Option<Arc<dyn WorkflowSessionRunner>>,
+    pub notifier: Option<Arc<dyn WorkflowNotifier>>,
+    pub node_id: String,
+}
+
+impl fmt::Debug for WorkflowEngineConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkflowEngineConfig")
+            .field("paths", &self.paths)
+            .field("has_settings_store", &self.settings_store.is_some())
+            .field("has_runner", &self.runner.is_some())
+            .field("has_notifier", &self.notifier.is_some())
+            .field("node_id", &self.node_id)
+            .finish()
+    }
+}
+
+/// Thread-safe multi-step workflow execution engine shared by desktop UI and HTTP/WS server.
+#[derive(Clone)]
+pub struct WorkflowEngine {
+    pub(crate) inner: Arc<WorkflowEngineInner>,
+}
+
+impl fmt::Debug for WorkflowEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkflowEngine")
+            .field("node_id", &self.inner.node_id)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) struct WorkflowEngineInner {
+    pub(crate) paths: WorkspacePaths,
+    pub(crate) settings_store: Option<Arc<SettingsStore>>,
+    pub(crate) runner: Option<Arc<dyn WorkflowSessionRunner>>,
+    pub(crate) notifier: Option<Arc<dyn WorkflowNotifier>>,
+    pub(crate) node_id: String,
+    pub(crate) mu: Mutex<EngineState>,
+    pub(crate) auto_approve_sessions: Arc<RwLock<HashSet<String>>>,
+}
+
+#[derive(Default)]
+pub(crate) struct EngineState {
+    pub(crate) closed: bool,
+    pub(crate) dispatch_seq: u64,
+    pub(crate) in_flight_dispatch: HashMap<String, InFlightDispatch>,
+    pub(crate) recent_sync_completed: HashMap<String, Instant>,
+    pub(crate) early_unmatched_events: HashMap<String, (Instant, EarlySessionEvent)>,
+    pub(crate) workers: Vec<JoinHandle<()>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct InFlightDispatch {
+    pub(crate) step_index: usize,
+    pub(crate) seq: u64,
+    pub(crate) session_id: String,
+    pub(crate) early_completed: bool,
+    pub(crate) early_stopped: bool,
+    pub(crate) early_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum EarlySessionEvent {
+    Completed,
+    Stopped,
+    Error(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DispatchMode {
+    Continue,
+    New,
+    NewSub,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DispatchJob {
+    pub(crate) run_id: String,
+    pub(crate) step_index: usize,
+    pub(crate) seq: u64,
+    pub(crate) mode: DispatchMode,
+    pub(crate) session_id: String,
+    pub(crate) agent_type: AgentType,
+    pub(crate) model: Option<String>,
+    pub(crate) hidden_context: Option<String>,
+    pub(crate) session_title: Option<String>,
+    pub(crate) parent_session_id: Option<String>,
+    pub(crate) group_id: Option<String>,
+    pub(crate) workspace_path: String,
+    pub(crate) prompt: String,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct AdvanceEffects {
+    pub(crate) job: Option<Box<DispatchJob>>,
+    pub(crate) pushes: Vec<WorkflowPushAlert>,
+}
+
+impl WorkflowEngine {
+    /// Creates a new [`WorkflowEngine`] from `cfg` and seeds the in-memory `auto_approve` session set.
+    pub fn new(cfg: WorkflowEngineConfig) -> Self {
+        let node_id = {
+            let trimmed = cfg.node_id.trim();
+            if trimmed.is_empty() {
+                DEFAULT_WORKFLOW_NODE_ID.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let engine = Self {
+            inner: Arc::new(WorkflowEngineInner {
+                paths: cfg.paths,
+                settings_store: cfg.settings_store,
+                runner: cfg.runner,
+                notifier: cfg.notifier,
+                node_id,
+                mu: Mutex::new(EngineState::default()),
+                auto_approve_sessions: Arc::new(RwLock::new(HashSet::new())),
+            }),
+        };
+        if let Some(ref store) = engine.inner.settings_store {
+            engine.rebuild_auto_approve_sessions_locked(store);
+        }
+        engine
+    }
+
+    /// Returns a lock-free snapshot of session IDs currently covered by active `autoApprove` runs.
+    pub fn auto_approve_session_snapshot(&self) -> HashSet<String> {
+        self.inner
+            .auto_approve_sessions
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Lists all effective workflow templates sorted by `updatedAt DESC, id ASC`.
+    pub fn list_templates(&self) -> Result<Vec<WorkflowTemplate>, WorkflowError> {
+        let store = self.require_store()?;
+        list_workflow_templates(&self.inner.paths, store)
+    }
+
+    /// Fetches a single workflow template by ID.
+    pub fn get_template(&self, id: &str) -> Result<WorkflowTemplate, WorkflowError> {
+        let store = self.require_store()?;
+        let tid = id.trim();
+        if tid.is_empty() {
+            return Err(WorkflowError::NotFound {
+                code: "workflow_template_not_found",
+                message: "Workflow template not found".to_string(),
+            });
+        }
+        get_workflow_template(&self.inner.paths, store, tid)?.ok_or_else(|| {
+            WorkflowError::NotFound {
+                code: "workflow_template_not_found",
+                message: format!("Workflow template '{tid}' not found"),
+            }
+        })
+    }
+
+    /// Validates and persists a new reusable [`WorkflowTemplate`].
+    pub fn create_template(
+        &self,
+        input: TemplateInput,
+        now_ms: i64,
+    ) -> Result<WorkflowTemplate, WorkflowError> {
+        let store = self.require_store()?;
+        let validated = validate_template_input(&input)?;
+        let tpl = WorkflowTemplate {
+            id: next_template_id(now_ms),
+            name: validated.name,
+            description: validated.description,
+            default_project_name: validated.default_project_name,
+            default_agent: validated.default_agent,
+            auto_approve: input.auto_approve,
+            steps: validated.steps,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+        {
+            let _guard = self.lock_mu();
+            upsert_workflow_template(store, &tpl)?;
+        }
+        self.notify_state_changed();
+        Ok(tpl)
+    }
+
+    /// Updates an existing [`WorkflowTemplate`] by ID.
+    pub fn update_template(
+        &self,
+        id: &str,
+        input: TemplateInput,
+        now_ms: i64,
+    ) -> Result<WorkflowTemplate, WorkflowError> {
+        let store = self.require_store()?;
+        let tid = id.trim();
+        if tid.is_empty() {
+            return Err(WorkflowError::NotFound {
+                code: "workflow_template_not_found",
+                message: "Workflow template not found".to_string(),
+            });
+        }
+        let validated = validate_template_input(&input)?;
+
+        let updated =
+            {
+                let _guard = self.lock_mu();
+                let mut existing = get_workflow_template(&self.inner.paths, store, tid)?
+                    .ok_or_else(|| WorkflowError::NotFound {
+                        code: "workflow_template_not_found",
+                        message: format!("Workflow template '{tid}' not found"),
+                    })?;
+                existing.name = validated.name;
+                existing.description = validated.description;
+                existing.default_project_name = validated.default_project_name;
+                existing.default_agent = validated.default_agent;
+                existing.auto_approve = input.auto_approve;
+                existing.steps = validated.steps;
+                existing.updated_at_ms = now_ms;
+                upsert_workflow_template(store, &existing)?;
+                existing
+            };
+        self.notify_state_changed();
+        Ok(updated)
+    }
+
+    /// Deletes a [`WorkflowTemplate`] (using a `state.db` tombstone if present in `hub.db`).
+    pub fn delete_template(&self, id: &str, now_ms: i64) -> Result<(), WorkflowError> {
+        let store = self.require_store()?;
+        {
+            let _guard = self.lock_mu();
+            delete_workflow_template(&self.inner.paths, store, id, now_ms)?;
+        }
+        self.notify_state_changed();
+        Ok(())
+    }
+
+    /// Lists workflow runs matching optional `status`, `project`, and `session_id` filters.
+    pub fn list_runs(
+        &self,
+        status: Option<&str>,
+        project: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<Vec<WorkflowRun>, WorkflowError> {
+        let store = self.require_store()?;
+        let runs = list_workflow_runs(&self.inner.paths, store)?;
+        let status_filter = status.map(str::trim).filter(|s| !s.is_empty());
+        let project_filter = project.map(str::trim).filter(|s| !s.is_empty());
+        let session_filter = session_id.map(str::trim).filter(|s| !s.is_empty());
+
+        Ok(runs
+            .into_iter()
+            .filter(|run| {
+                if let Some(st) = status_filter {
+                    if st.eq_ignore_ascii_case("active") {
+                        if !run.status.is_active() {
+                            return false;
+                        }
+                    } else if !run.status.as_str().eq_ignore_ascii_case(st) {
+                        return false;
+                    }
+                }
+                if let Some(proj) = project_filter {
+                    let matches_name = run.project_name.eq_ignore_ascii_case(proj);
+                    let matches_ws = same_workspace_path(&run.workspace_path, proj)
+                        && !run.workspace_path.trim().is_empty()
+                        && proj.contains('/');
+                    if !matches_name && !matches_ws {
+                        return false;
+                    }
+                }
+                if let Some(sid) = session_filter
+                    && !workflow_run_references_session(run, sid)
+                {
+                    return false;
+                }
+                true
+            })
+            .collect())
+    }
+
+    /// Lists all active workflow runs plus at most `max_finished` recent terminal runs.
+    pub fn list_runs_for_state(
+        &self,
+        max_finished: usize,
+    ) -> Result<Vec<WorkflowRun>, WorkflowError> {
+        let store = self.require_store()?;
+        list_workflow_runs_for_state(&self.inner.paths, store, max_finished)
+    }
+
+    /// Fetches a single [`WorkflowRun`] by ID.
+    pub fn get_run(&self, id: &str) -> Result<WorkflowRun, WorkflowError> {
+        let store = self.require_store()?;
+        let rid = id.trim();
+        if rid.is_empty() {
+            return Err(WorkflowError::NotFound {
+                code: "workflow_run_not_found",
+                message: "Workflow run not found".to_string(),
+            });
+        }
+        get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| WorkflowError::NotFound {
+            code: "workflow_run_not_found",
+            message: format!("Workflow run '{rid}' not found"),
+        })
+    }
+
+    /// Validates, persists, and starts executing a new [`WorkflowRun`].
+    pub fn start_run(
+        &self,
+        input: StartRunInput,
+        now_ms: i64,
+    ) -> Result<WorkflowRun, WorkflowError> {
+        let store = self.require_store()?;
+        let runner = self.require_runner()?;
+
+        if input.name.contains('\0')
+            || input.session_title.contains('\0')
+            || input.input_title.contains('\0')
+            || input.input_description.contains('\0')
+        {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_input",
+                message: "Workflow fields cannot contain NUL bytes".to_string(),
+            });
+        }
+
+        let template_id = input.template_id.trim().to_string();
+        let template = if !template_id.is_empty() {
+            Some(
+                get_workflow_template(&self.inner.paths, store, &template_id)?.ok_or_else(
+                    || WorkflowError::NotFound {
+                        code: "workflow_template_not_found",
+                        message: format!("Workflow template '{template_id}' not found"),
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
+
+        if let Some(ref agent) = input.default_agent
+            && *agent != AgentType::Antigravity
+        {
+            return Err(WorkflowError::InvalidInput {
+                code: "unsupported_agent",
+                message: format!(
+                    "Chặng 4C-1 hiện chỉ hỗ trợ agent Antigravity (chọn {})",
+                    agent.display_name()
+                ),
+            });
+        }
+
+        let raw_specs = if input.steps.is_empty()
+            && let Some(ref tpl) = template
+        {
+            tpl.steps.clone()
+        } else {
+            input.steps.clone()
+        };
+        let norm_specs = validate_workflow_step_specs(&raw_specs, false, false, true)?;
+        self.validate_existing_step_guards(runner.as_ref(), &norm_specs)?;
+
+        let attach_sid = input.attach_session_id.trim().to_string();
+        let attached_sess = if !attach_sid.is_empty() {
+            let sess = runner
+                .get_session(&attach_sid)
+                .ok_or_else(|| WorkflowError::NotFound {
+                    code: "session_not_found",
+                    message: format!("Session '{attach_sid}' not found"),
+                })?;
+            ensure_session_attachable(&sess)?;
+            Some(sess)
+        } else {
+            None
+        };
+
+        let parent_session_id = {
+            let raw_parent = input.parent_session_id.trim();
+            if raw_parent.is_empty() {
+                String::new()
+            } else {
+                resolve_root_via_runner(runner.as_ref(), raw_parent).ok_or_else(|| {
+                    WorkflowError::NotFound {
+                        code: "session_not_found",
+                        message: format!("Parent session '{raw_parent}' not found"),
+                    }
+                })?
+            }
+        };
+
+        let raw_ws = {
+            let ws = input.workspace_path.trim();
+            if !ws.is_empty() {
+                ws.to_string()
+            } else if let Some(ref sess) = attached_sess {
+                sess.workspace_path.trim().to_string()
+            } else {
+                String::new()
+            }
+        };
+        if raw_ws.is_empty() {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_workspace",
+                message: "workspacePath is required".to_string(),
+            });
+        }
+        let (clean_ws, runner_project) = runner.validate_workspace_path(&raw_ws)?;
+
+        let project_name = first_non_empty(&[
+            input.project_name.trim(),
+            runner_project.trim(),
+            attached_sess
+                .as_ref()
+                .map(|s| s.project_name.trim())
+                .unwrap_or(""),
+            &path_basename(&clean_ws),
+        ]);
+        let node_id = {
+            let n = input.node_id.trim();
+            if n.is_empty() {
+                self.inner.node_id.clone()
+            } else {
+                n.to_string()
+            }
+        };
+        let default_agent = if let Some(agent) = input.default_agent {
+            agent
+        } else if let Some(ref sess) = attached_sess {
+            sess.agent_type.clone()
+        } else if let Some(ref tpl) = template
+            && let Some(ref agent) = tpl.default_agent
+        {
+            agent.clone()
+        } else {
+            AgentType::Antigravity
+        };
+
+        let input_title = input.input_title.trim().to_string();
+        let input_description = input.input_description.trim().to_string();
+        let name = first_non_empty(&[
+            input.name.trim(),
+            template.as_ref().map(|t| t.name.trim()).unwrap_or(""),
+            &input_title,
+            &format!("Workflow {}", project_label(&project_name)),
+        ]);
+        if name.chars().count() > MAX_WORKFLOW_NAME_CHARS {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_run_name",
+                message: format!(
+                    "Workflow run name must be at most {MAX_WORKFLOW_NAME_CHARS} characters"
+                ),
+            });
+        }
+
+        let auto_approve = input
+            .auto_approve
+            .unwrap_or_else(|| template.as_ref().is_some_and(|t| t.auto_approve));
+        let task_id = input.task_id.trim().to_string();
+        let group_id = input.group_id.trim().to_string();
+        let session_title = input.session_title.trim().to_string();
+
+        let step_runs = step_specs_to_runs(&norm_specs);
+
+        let (run_out, eff_opt, should_sweep) = {
+            let mut guard = self.lock_mu();
+            if guard.closed {
+                return Err(WorkflowError::RunnerUnavailable(
+                    "Workflow engine is shutting down".to_string(),
+                ));
+            }
+
+            let existing_runs = list_workflow_runs(&self.inner.paths, store)?;
+            for existing in &existing_runs {
+                if !existing.status.is_active() {
+                    continue;
+                }
+                if !attach_sid.is_empty() && active_run_owns_session(existing, &attach_sid) {
+                    return Err(WorkflowError::Conflict {
+                        code: "session_in_workflow",
+                        message: format!(
+                            "Session '{attach_sid}' already belongs to an active workflow ({})",
+                            existing.id
+                        ),
+                    });
+                }
+                if !task_id.is_empty() && existing.task_id.trim() == task_id {
+                    return Err(WorkflowError::Conflict {
+                        code: "task_in_workflow",
+                        message: format!(
+                            "Task '{task_id}' already has an active workflow ({})",
+                            existing.id
+                        ),
+                    });
+                }
+            }
+
+            let mut run = WorkflowRun {
+                id: next_run_id(now_ms),
+                template_id: template.as_ref().map(|t| t.id.clone()).unwrap_or_default(),
+                template_name: template
+                    .as_ref()
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default(),
+                name,
+                node_id,
+                project_name,
+                workspace_path: clean_ws,
+                task_id,
+                attached_session_id: attach_sid.clone(),
+                parent_session_id,
+                group_id,
+                session_title,
+                default_agent,
+                auto_approve,
+                input_title,
+                input_description,
+                initial_output: String::new(),
+                status: WorkflowRunStatus::Running,
+                current_step_index: 0,
+                waiting_current_turn: false,
+                waiting_target_session_id: String::new(),
+                current_session_id: String::new(),
+                session_ids: Vec::new(),
+                pause_reason: String::new(),
+                error_message: String::new(),
+                steps: step_runs,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                finished_at_ms: None,
+            };
+
+            if !attach_sid.is_empty() {
+                let fresh_sess =
+                    runner
+                        .get_session(&attach_sid)
+                        .ok_or_else(|| WorkflowError::NotFound {
+                            code: "session_not_found",
+                            message: format!("Session '{attach_sid}' not found"),
+                        })?;
+                ensure_session_attachable(&fresh_sess)?;
+                guard.recent_sync_completed.remove(&attach_sid);
+                run.current_session_id = attach_sid.clone();
+                run.session_ids = vec![attach_sid.clone()];
+
+                if fresh_sess.is_local_busy {
+                    run.waiting_current_turn = true;
+                    run.current_step_index = -1;
+                    upsert_workflow_run(store, &run)?;
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    (run, None, auto_approve)
+                } else {
+                    run.initial_output =
+                        self.extract_session_output_with_runner(&attach_sid, &fresh_sess.summary);
+                    run.waiting_current_turn = false;
+                    run.current_step_index = 0;
+                    upsert_workflow_run(store, &run)?;
+                    let eff = self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    (run, Some(eff), auto_approve)
+                }
+            } else {
+                upsert_workflow_run(store, &run)?;
+                let eff = self.advance_run_locked(&mut guard, store, &mut run, now_ms)?;
+                self.rebuild_auto_approve_sessions_locked(store);
+                (run, Some(eff), false)
+            }
+        };
+
+        self.notify_state_changed();
+        if should_sweep {
+            self.sweep_auto_approve();
+        }
+        if let Some(eff) = eff_opt {
+            self.execute_effects(eff);
+        }
+        Ok(run_out)
+    }
+
+    /// Handles a clean session turn completion and advances or wakes affected workflow runs.
+    ///
+    /// Returns `true` when the event was consumed by an active/paused workflow run or a waiting
+    /// target queue so callers can suppress generic completion push notifications.
+    pub fn handle_session_completed(&self, session_id: &str, now_ms: i64) -> bool {
+        let sid = session_id.trim();
+        let Some(ref store) = self.inner.settings_store else {
+            return false;
+        };
+        if sid.is_empty() {
+            return false;
+        }
+
+        let (consumed, handled_primary, primary_eff, woke, wake_eff) = {
+            let mut guard = self.lock_mu();
+            let mut primary_eff = AdvanceEffects::default();
+            let mut handled_primary = false;
+            let mut consumed_event = false;
+
+            if let Some(mut run) = self.find_running_run_by_session_locked(&guard, store, sid) {
+                consumed_event = true;
+                if let Some(in_flight) = guard.in_flight_dispatch.get_mut(&run.id) {
+                    if in_flight.session_id == sid {
+                        in_flight.early_completed = true;
+                    }
+                    return true;
+                }
+
+                if run.waiting_current_turn {
+                    let fallback = self.session_summary_from_runner(sid);
+                    run.waiting_current_turn = false;
+                    run.initial_output = self.extract_session_output_with_runner(sid, &fallback);
+                    run.current_step_index = 0;
+                    run.updated_at_ms = now_ms;
+                    primary_eff =
+                        self.advance_after_event_locked(&mut guard, store, &mut run, now_ms);
+                    handled_primary = true;
+                } else if let Some(idx) = valid_step_index(&run)
+                    && run.steps[idx].status == WorkflowStepStatus::Running
+                    && run.steps[idx].session_id.trim() == sid
+                {
+                    let fallback = self.session_summary_from_runner(sid);
+                    let output = self.extract_session_output_with_runner(sid, &fallback);
+                    complete_step_locked(&mut run, idx, output, now_ms);
+                    primary_eff =
+                        self.advance_after_event_locked(&mut guard, store, &mut run, now_ms);
+                    handled_primary = true;
+                }
+            } else if has_pending_new_session_dispatch(&guard) {
+                prune_early_unmatched_locked(&mut guard);
+                guard.early_unmatched_events.insert(
+                    sid.to_string(),
+                    (Instant::now(), EarlySessionEvent::Completed),
+                );
+                return true;
+            } else if consume_recent_sync_completed_locked(&mut guard, sid) {
+                consumed_event = true;
+            } else if let Some(mut paused_run) =
+                self.find_paused_run_with_running_step_locked(store, sid)
+            {
+                if paused_run.waiting_current_turn && paused_run.current_session_id.trim() == sid {
+                    let fallback = self.session_summary_from_runner(sid);
+                    paused_run.waiting_current_turn = false;
+                    paused_run.initial_output =
+                        self.extract_session_output_with_runner(sid, &fallback);
+                    paused_run.current_step_index = 0;
+                    paused_run.updated_at_ms = now_ms;
+                    let _ = upsert_workflow_run(store, &paused_run);
+                    handled_primary = true;
+                    consumed_event = true;
+                } else if let Some(idx) = valid_step_index(&paused_run) {
+                    let fallback = self.session_summary_from_runner(sid);
+                    let output = self.extract_session_output_with_runner(sid, &fallback);
+                    complete_step_locked(&mut paused_run, idx, output, now_ms);
+                    let _ = upsert_workflow_run(store, &paused_run);
+                    handled_primary = true;
+                    consumed_event = true;
+                }
+            }
+
+            let wake_res = self.wake_waiting_target_run_locked(&mut guard, store, sid, now_ms);
+            let woke = wake_res.is_some();
+            let wake_eff = wake_res.unwrap_or_default();
+            if woke {
+                consumed_event = true;
+            }
+
+            if handled_primary || woke {
+                self.rebuild_auto_approve_sessions_locked(store);
+            }
+            (consumed_event, handled_primary, primary_eff, woke, wake_eff)
+        };
+
+        if handled_primary || woke {
+            self.notify_state_changed();
+        }
+        if handled_primary {
+            self.execute_effects(primary_eff);
+        }
+        if woke {
+            self.execute_effects(wake_eff);
+        }
+        consumed
+    }
+
+    /// Handles an error reported on `session_id`, pausing `waiting_current_turn` / queued waiters
+    /// and failing any active step on `session_id`.
+    pub fn handle_session_error(&self, session_id: &str, error_msg: &str, now_ms: i64) -> bool {
+        let sid = session_id.trim();
+        let Some(ref store) = self.inner.settings_store else {
+            return false;
+        };
+        if sid.is_empty() {
+            return false;
+        }
+        let err_msg = {
+            let trimmed = error_msg.trim();
+            if trimmed.is_empty() {
+                let fallback = self.session_summary_from_runner(sid);
+                first_non_empty(&[&fallback, ERR_MSG_SESSION_ERROR])
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        let (consumed, changed, pushes) = {
+            let mut guard = self.lock_mu();
+            let mut pushes = Vec::new();
+            let mut changed = false;
+            let mut consumed_event = false;
+
+            if let Some(mut run) = self.find_running_run_by_session_locked(&guard, store, sid) {
+                consumed_event = true;
+                if let Some(in_flight) = guard.in_flight_dispatch.get_mut(&run.id)
+                    && in_flight.session_id == sid
+                {
+                    in_flight.early_error = Some(err_msg);
+                    return true;
+                }
+
+                if run.waiting_current_turn {
+                    let fallback = self.session_summary_from_runner(sid);
+                    run.waiting_current_turn = false;
+                    run.initial_output = self.extract_session_output_with_runner(sid, &fallback);
+                    run.current_step_index = 0;
+                    run.status = WorkflowRunStatus::Paused;
+                    run.pause_reason = PAUSE_REASON_TURN_ERROR.to_string();
+                    run.updated_at_ms = now_ms;
+                    if upsert_workflow_run(store, &run).is_ok() {
+                        pushes.push(build_pause_push_alert(&run));
+                        changed = true;
+                    }
+                } else if let Some(idx) = valid_step_index(&run)
+                    && run.steps[idx].status == WorkflowStepStatus::Running
+                    && run.steps[idx].session_id.trim() == sid
+                {
+                    let alert = fail_step_and_run_locked(&mut run, idx, &err_msg, now_ms);
+                    if upsert_workflow_run(store, &run).is_ok() {
+                        pushes.push(alert);
+                        changed = true;
+                    }
+                }
+            } else if has_pending_new_session_dispatch(&guard) {
+                prune_early_unmatched_locked(&mut guard);
+                guard.early_unmatched_events.insert(
+                    sid.to_string(),
+                    (Instant::now(), EarlySessionEvent::Error(err_msg)),
+                );
+                return true;
+            }
+
+            let mut waiter_pushes =
+                self.pause_waiting_target_runs_locked(store, sid, PAUSE_REASON_TURN_ERROR, now_ms);
+            if !waiter_pushes.is_empty() {
+                pushes.append(&mut waiter_pushes);
+                changed = true;
+                consumed_event = true;
+            }
+
+            if changed {
+                self.rebuild_auto_approve_sessions_locked(store);
+            }
+            (consumed_event, changed, pushes)
+        };
+
+        if changed {
+            self.notify_state_changed();
+        }
+        for alert in pushes {
+            self.send_push(alert);
+        }
+        consumed
+    }
+
+    /// Handles a manual stop on `session_id`, pausing `waiting_current_turn`, active running
+    /// steps (even on paused runs), and any queued target waiters.
+    pub fn handle_session_stopped(&self, session_id: &str, now_ms: i64) -> bool {
+        let sid = session_id.trim();
+        let Some(ref store) = self.inner.settings_store else {
+            return false;
+        };
+        if sid.is_empty() {
+            return false;
+        }
+
+        let (consumed, changed) = {
+            let mut guard = self.lock_mu();
+            guard.recent_sync_completed.remove(sid);
+            let mut changed = false;
+            let mut consumed_event = false;
+
+            if let Some(mut run) = self.find_active_run_for_stop_locked(&guard, store, sid) {
+                consumed_event = true;
+                if let Some(in_flight) = guard.in_flight_dispatch.get_mut(&run.id)
+                    && in_flight.session_id == sid
+                {
+                    in_flight.early_stopped = true;
+                    return true;
+                }
+
+                if run.status == WorkflowRunStatus::Running && run.waiting_current_turn {
+                    run.status = WorkflowRunStatus::Paused;
+                    run.pause_reason = PAUSE_REASON_TURN_STOPPED.to_string();
+                    run.updated_at_ms = now_ms;
+                    if upsert_workflow_run(store, &run).is_ok() {
+                        changed = true;
+                    }
+                } else if !run.waiting_current_turn
+                    && let Some(idx) = valid_step_index(&run)
+                    && run.steps[idx].status == WorkflowStepStatus::Running
+                    && run.steps[idx].session_id.trim() == sid
+                {
+                    run.steps[idx].status = WorkflowStepStatus::Failed;
+                    run.steps[idx].error_message = ERR_MSG_MANUAL_STOP.to_string();
+                    run.steps[idx].finished_at_ms = Some(now_ms);
+                    run.status = WorkflowRunStatus::Paused;
+                    run.pause_reason = PAUSE_REASON_MANUAL_STOP.to_string();
+                    run.error_message.clear();
+                    run.updated_at_ms = now_ms;
+                    if upsert_workflow_run(store, &run).is_ok() {
+                        changed = true;
+                    }
+                }
+            } else if has_pending_new_session_dispatch(&guard) {
+                prune_early_unmatched_locked(&mut guard);
+                guard.early_unmatched_events.insert(
+                    sid.to_string(),
+                    (Instant::now(), EarlySessionEvent::Stopped),
+                );
+                return true;
+            }
+
+            let waiter_pushes = self.pause_waiting_target_runs_locked(
+                store,
+                sid,
+                PAUSE_REASON_TURN_STOPPED,
+                now_ms,
+            );
+            if !waiter_pushes.is_empty() {
+                changed = true;
+                consumed_event = true;
+            }
+
+            if changed {
+                self.rebuild_auto_approve_sessions_locked(store);
+            }
+            (consumed_event, changed)
+        };
+
+        if changed {
+            self.notify_state_changed();
+        }
+        consumed
+    }
+
+    /// Returns `true` when `session_id` is currently executing an active `agent_prompt` step.
+    pub fn is_session_locked_by_running_step(&self, session_id: &str) -> bool {
+        let sid = session_id.trim();
+        let Some(ref store) = self.inner.settings_store else {
+            return false;
+        };
+        if sid.is_empty() {
+            return false;
+        }
+        let _guard = self.lock_mu();
+        let Ok(runs) = list_workflow_runs(&self.inner.paths, store) else {
+            return false;
+        };
+        runs.iter().any(|run| {
+            run.status == WorkflowRunStatus::Running
+                && !run.waiting_current_turn
+                && run.waiting_target_session_id.trim().is_empty()
+                && run.current_session_id.trim() == sid
+                && valid_step_index(run).is_some_and(|idx| {
+                    let st = &run.steps[idx];
+                    st.spec.kind == WorkflowStepKind::AgentPrompt
+                        && st.status == WorkflowStepStatus::Running
+                        && st.session_id.trim() == sid
+                })
+        })
+    }
+
+    /// Returns `true` when any active (`Running | WaitingCheckpoint | Paused`) workflow run
+    /// references `session_id`.
+    pub fn has_active_run_for_session(&self, session_id: &str) -> bool {
+        let sid = session_id.trim();
+        let Some(ref store) = self.inner.settings_store else {
+            return false;
+        };
+        if sid.is_empty() {
+            return false;
+        }
+        let _guard = self.lock_mu();
+        let Ok(runs) = list_workflow_runs(&self.inner.paths, store) else {
+            return false;
+        };
+        runs.iter()
+            .any(|run| run.status.is_active() && workflow_run_references_session(run, sid))
+    }
+
+    /// Returns the lowest step index eligible for live step editing on `run`.
+    pub fn find_editable_step_start_index(run: &WorkflowRun) -> usize {
+        find_editable_step_start_index(run)
+    }
+
+    /// Joins all currently spawned and chained background dispatch worker threads (test helper).
+    pub fn wait_dispatches_for_test(&self) {
+        self.join_all_workers();
+    }
+
+    /// Marks the engine closed and joins all outstanding background dispatch workers.
+    pub fn shutdown(&self) {
+        {
+            let mut guard = self.lock_mu();
+            guard.closed = true;
+        }
+        self.join_all_workers();
+    }
+
+    fn join_all_workers(&self) {
+        loop {
+            let handles = {
+                let mut guard = self.lock_mu();
+                std::mem::take(&mut guard.workers)
+            };
+            if handles.is_empty() {
+                break;
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    pub(crate) fn lock_mu(&self) -> MutexGuard<'_, EngineState> {
+        self.inner
+            .mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn require_store(&self) -> Result<&Arc<SettingsStore>, WorkflowError> {
+        self.inner.settings_store.as_ref().ok_or_else(|| {
+            WorkflowError::Storage(CoreError::Sqlite(
+                "workflow settings store is not configured".to_string(),
+            ))
+        })
+    }
+
+    pub(crate) fn require_runner(&self) -> Result<&Arc<dyn WorkflowSessionRunner>, WorkflowError> {
+        self.inner.runner.as_ref().ok_or_else(|| {
+            WorkflowError::RunnerUnavailable("Workflow session runner unavailable".to_string())
+        })
+    }
+
+    pub(crate) fn notify_state_changed(&self) {
+        if let Some(ref notifier) = self.inner.notifier {
+            notifier.on_state_changed();
+        }
+    }
+
+    pub(crate) fn send_push(&self, alert: WorkflowPushAlert) {
+        if let Some(ref notifier) = self.inner.notifier {
+            notifier.on_push(alert);
+        }
+    }
+
+    pub(crate) fn sweep_auto_approve(&self) {
+        if let Some(ref notifier) = self.inner.notifier {
+            notifier.sweep_auto_approve_for_run();
+        }
+    }
+
+    pub(crate) fn rebuild_auto_approve_sessions_locked(&self, store: &SettingsStore) {
+        let mut sessions = HashSet::new();
+        if let Ok(runs) = list_workflow_runs(&self.inner.paths, store) {
+            for run in runs {
+                if !run.status.is_active() || !run.auto_approve {
+                    continue;
+                }
+                let cur = run.current_session_id.trim();
+                if !cur.is_empty() {
+                    sessions.insert(cur.to_string());
+                }
+                for sid in &run.session_ids {
+                    let trimmed = sid.trim();
+                    if !trimmed.is_empty() {
+                        sessions.insert(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        let mut write_guard = self
+            .inner
+            .auto_approve_sessions
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *write_guard = sessions;
+    }
+
+    pub(crate) fn validate_existing_step_guards(
+        &self,
+        runner: &dyn WorkflowSessionRunner,
+        specs: &[WorkflowStepSpec],
+    ) -> Result<(), WorkflowError> {
+        for sp in specs {
+            if sp.kind != WorkflowStepKind::AgentPrompt
+                || sp.session_mode != Some(WorkflowSessionMode::Existing)
+            {
+                continue;
+            }
+            let target_id = sp.target_session_id.trim();
+            if let Some(sess) = runner.get_session(target_id) {
+                ensure_session_attachable(&sess)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn extract_session_output_with_runner(
+        &self,
+        session_id: &str,
+        fallback_summary: &str,
+    ) -> String {
+        let sid = session_id.trim();
+        if !sid.is_empty()
+            && let Some(ref runner) = self.inner.runner
+        {
+            let extracted = runner.extract_session_output(sid);
+            let trimmed = extracted.trim();
+            if !trimmed.is_empty() && !is_tool_only_message_content(trimmed) {
+                return tail_chars(trimmed, MAX_PREV_OUTPUT_CHARS);
+            }
+        }
+        let trimmed_fallback = fallback_summary.trim();
+        if trimmed_fallback.is_empty() || is_tool_only_message_content(trimmed_fallback) {
+            String::new()
+        } else {
+            tail_chars(trimmed_fallback, MAX_PREV_OUTPUT_CHARS)
+        }
+    }
+
+    pub(crate) fn session_summary_from_runner(&self, session_id: &str) -> String {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return String::new();
+        }
+        self.inner
+            .runner
+            .as_ref()
+            .and_then(|r| r.get_session(sid))
+            .map(|s| s.summary)
+            .unwrap_or_default()
+    }
+
+    /// Advances `run` across synchronous steps until it completes, stops at a checkpoint/waiter,
+    /// or prepares an asynchronous `DispatchJob`. Caller MUST hold `self.inner.mu`.
+    pub(crate) fn advance_run_locked(
+        &self,
+        guard: &mut EngineState,
+        store: &SettingsStore,
+        run: &mut WorkflowRun,
+        now_ms: i64,
+    ) -> Result<AdvanceEffects, WorkflowError> {
+        let mut eff = AdvanceEffects::default();
+
+        loop {
+            if run.status != WorkflowRunStatus::Running
+                || run.waiting_current_turn
+                || !run.waiting_target_session_id.trim().is_empty()
+            {
+                return Ok(eff);
+            }
+            if run.current_step_index < 0 {
+                return Ok(eff);
+            }
+            let idx = run.current_step_index as usize;
+            if idx >= run.steps.len() {
+                run.status = WorkflowRunStatus::Completed;
+                run.pause_reason.clear();
+                run.error_message.clear();
+                run.updated_at_ms = now_ms;
+                run.finished_at_ms = Some(now_ms);
+                upsert_workflow_run(store, run)?;
+                eff.pushes.push(build_completed_push_alert(run));
+                return Ok(eff);
+            }
+
+            let step_status = run.steps[idx].status;
+            if matches!(
+                step_status,
+                WorkflowStepStatus::Completed | WorkflowStepStatus::Skipped
+            ) {
+                run.current_step_index = run.current_step_index.saturating_add(1);
+                continue;
+            }
+
+            let step_kind = run.steps[idx].spec.kind;
+            match step_kind {
+                WorkflowStepKind::UpdateTaskStatus => {
+                    let step = &mut run.steps[idx];
+                    step.started_at_ms = Some(now_ms);
+                    step.finished_at_ms = Some(now_ms);
+                    step.error_message.clear();
+                    step.status = WorkflowStepStatus::Skipped;
+                    step.note = NOTE_NO_LINKED_TASK.to_string();
+                    run.current_step_index = run.current_step_index.saturating_add(1);
+                    run.updated_at_ms = now_ms;
+                    upsert_workflow_run(store, run)?;
+                    continue;
+                }
+                WorkflowStepKind::Checkpoint => {
+                    let step = &mut run.steps[idx];
+                    step.status = WorkflowStepStatus::Waiting;
+                    if step.started_at_ms.is_none() {
+                        step.started_at_ms = Some(now_ms);
+                    }
+                    step.finished_at_ms = None;
+                    step.error_message.clear();
+                    run.status = WorkflowRunStatus::WaitingCheckpoint;
+                    run.pause_reason.clear();
+                    run.updated_at_ms = now_ms;
+                    upsert_workflow_run(store, run)?;
+                    eff.pushes.push(build_checkpoint_push_alert(run, idx));
+                    return Ok(eff);
+                }
+                WorkflowStepKind::AgentPrompt => {
+                    let runner = match self.inner.runner.as_ref() {
+                        Some(r) => r.as_ref(),
+                        None => {
+                            let alert = fail_step_and_run_locked(
+                                run,
+                                idx,
+                                "Workflow session runner unavailable",
+                                now_ms,
+                            );
+                            upsert_workflow_run(store, run)?;
+                            eff.pushes.push(alert);
+                            return Ok(eff);
+                        }
+                    };
+
+                    let retry_note = run.steps[idx].pending_retry_note.clone();
+                    let rendered = render_step_prompt(run, idx, &retry_note);
+                    run.steps[idx].rendered_prompt = rendered.clone();
+
+                    let explicit_agent = run.steps[idx].spec.agent_type.clone();
+                    let effective_agent = explicit_agent
+                        .clone()
+                        .unwrap_or_else(|| run.default_agent.clone());
+                    if effective_agent != AgentType::Antigravity {
+                        let msg = format!(
+                            "Chặng 4C-1 chưa hỗ trợ chạy trực tiếp agent {}",
+                            effective_agent.display_name()
+                        );
+                        let alert = fail_step_and_run_locked(run, idx, &msg, now_ms);
+                        upsert_workflow_run(store, run)?;
+                        eff.pushes.push(alert);
+                        return Ok(eff);
+                    }
+
+                    let mut dispatch_workspace = run.workspace_path.clone();
+                    let step_snapshot = run.steps[idx].clone();
+                    let mode: DispatchMode;
+                    let target_session_id: String;
+
+                    if step_snapshot.spec.session_mode == Some(WorkflowSessionMode::Existing)
+                        && step_snapshot.pending_retry_mode != Some(WorkflowRetrySessionMode::New)
+                    {
+                        let target_id = step_snapshot.spec.target_session_id.trim();
+                        let Some(target_sess) = (!target_id.is_empty())
+                            .then(|| runner.get_session(target_id))
+                            .flatten()
+                        else {
+                            let alert = fail_step_and_run_locked(
+                                run,
+                                idx,
+                                ERR_MSG_MISSING_TARGET_SESSION,
+                                now_ms,
+                            );
+                            upsert_workflow_run(store, run)?;
+                            eff.pushes.push(alert);
+                            return Ok(eff);
+                        };
+                        if target_sess.has_queued_prompts {
+                            let alert = fail_step_and_run_locked(
+                                run,
+                                idx,
+                                "Target session has queued prompts",
+                                now_ms,
+                            );
+                            upsert_workflow_run(store, run)?;
+                            eff.pushes.push(alert);
+                            return Ok(eff);
+                        }
+                        if target_sess.is_external_busy {
+                            let alert = fail_step_and_run_locked(
+                                run,
+                                idx,
+                                "Target session is currently active in Antigravity IDE",
+                                now_ms,
+                            );
+                            upsert_workflow_run(store, run)?;
+                            eff.pushes.push(alert);
+                            return Ok(eff);
+                        }
+                        if self.is_session_busy_for_target_locked(
+                            guard,
+                            store,
+                            &target_sess.id,
+                            &run.id,
+                        ) {
+                            let label = first_non_empty(&[
+                                target_sess.title.trim(),
+                                target_sess.project_name.trim(),
+                                &target_sess.id,
+                            ]);
+                            let wait_note = format!("Waiting for session {label} to finish...");
+                            park_waiting_target_session_locked(
+                                store,
+                                run,
+                                idx,
+                                &target_sess.id,
+                                &wait_note,
+                                now_ms,
+                            )?;
+                            return Ok(eff);
+                        }
+
+                        run.waiting_target_session_id.clear();
+                        run.steps[idx].note.clear();
+                        mode = DispatchMode::Continue;
+                        target_session_id = target_sess.id;
+                        if !target_sess.workspace_path.trim().is_empty() {
+                            dispatch_workspace = target_sess.workspace_path;
+                        }
+                    } else {
+                        let (resolved_mode, resolved_sid) =
+                            resolve_agent_step_target(runner, run, &step_snapshot);
+                        mode = resolved_mode;
+                        target_session_id = resolved_sid;
+
+                        if mode == DispatchMode::Continue {
+                            if let Some(target_sess) = runner.get_session(&target_session_id) {
+                                if target_sess.is_external_busy {
+                                    let alert = fail_step_and_run_locked(
+                                        run,
+                                        idx,
+                                        "Target session is currently active in Antigravity IDE",
+                                        now_ms,
+                                    );
+                                    upsert_workflow_run(store, run)?;
+                                    eff.pushes.push(alert);
+                                    return Ok(eff);
+                                }
+                                if !target_sess.workspace_path.trim().is_empty()
+                                    && prev_step_targeted_session(run, &target_sess.id)
+                                {
+                                    dispatch_workspace = target_sess.workspace_path;
+                                }
+                            }
+                            if self.is_session_busy_for_target_locked(
+                                guard,
+                                store,
+                                &target_session_id,
+                                &run.id,
+                            ) {
+                                park_waiting_target_session_locked(
+                                    store,
+                                    run,
+                                    idx,
+                                    &target_session_id,
+                                    NOTE_WAITING_CURRENT_TURN,
+                                    now_ms,
+                                )?;
+                                return Ok(eff);
+                            }
+                            run.waiting_target_session_id.clear();
+                            if run.steps[idx].note == NOTE_WAITING_CURRENT_TURN {
+                                run.steps[idx].note.clear();
+                            }
+                        }
+                    }
+
+                    let step_title = run.steps[idx].spec.title.clone();
+                    let step_model = {
+                        let m = run.steps[idx].spec.model.trim();
+                        (!m.is_empty()).then(|| m.to_string())
+                    };
+                    let step_hidden_context = {
+                        let hc = run.steps[idx].spec.hidden_context.trim();
+                        (!hc.is_empty()).then(|| hc.to_string())
+                    };
+
+                    let (parent_session_id, group_id, session_title) = match mode {
+                        DispatchMode::Continue => (None, None, None),
+                        DispatchMode::New | DispatchMode::NewSub => {
+                            let parent = resolve_new_session_parent(runner, run, idx, mode);
+                            let group = if parent.is_none() && !run.group_id.trim().is_empty() {
+                                Some(run.group_id.trim().to_string())
+                            } else {
+                                None
+                            };
+                            let title = build_new_session_title(run, &step_title);
+                            (parent, group, title)
+                        }
+                    };
+
+                    {
+                        let step = &mut run.steps[idx];
+                        step.status = WorkflowStepStatus::Running;
+                        step.attempts = step.attempts.saturating_add(1);
+                        step.started_at_ms = Some(now_ms);
+                        step.finished_at_ms = None;
+                        step.error_message.clear();
+                        step.pending_retry_note.clear();
+                        step.pending_retry_mode = None;
+
+                        if mode == DispatchMode::Continue {
+                            guard.recent_sync_completed.remove(&target_session_id);
+                            step.session_id = target_session_id.clone();
+                            run.current_session_id = target_session_id.clone();
+                            append_unique_string(&mut run.session_ids, &target_session_id);
+                        } else {
+                            step.session_id.clear();
+                        }
+                    }
+
+                    run.pause_reason.clear();
+                    run.error_message.clear();
+                    run.updated_at_ms = now_ms;
+
+                    guard.dispatch_seq = guard.dispatch_seq.saturating_add(1);
+                    let seq = guard.dispatch_seq;
+                    guard.in_flight_dispatch.insert(
+                        run.id.clone(),
+                        InFlightDispatch {
+                            step_index: idx,
+                            seq,
+                            session_id: target_session_id.clone(),
+                            early_completed: false,
+                            early_stopped: false,
+                            early_error: None,
+                        },
+                    );
+
+                    if let Err(err) = upsert_workflow_run(store, run) {
+                        guard.in_flight_dispatch.remove(&run.id);
+                        return Err(err);
+                    }
+
+                    eff.job = Some(Box::new(DispatchJob {
+                        run_id: run.id.clone(),
+                        step_index: idx,
+                        seq,
+                        mode,
+                        session_id: target_session_id,
+                        agent_type: effective_agent,
+                        model: step_model,
+                        hidden_context: step_hidden_context,
+                        session_title,
+                        parent_session_id,
+                        group_id,
+                        workspace_path: dispatch_workspace,
+                        prompt: rendered,
+                    }));
+                    return Ok(eff);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn advance_after_event_locked(
+        &self,
+        guard: &mut EngineState,
+        store: &SettingsStore,
+        run: &mut WorkflowRun,
+        now_ms: i64,
+    ) -> AdvanceEffects {
+        match self.advance_run_locked(guard, store, run, now_ms) {
+            Ok(eff) => eff,
+            Err(err) => {
+                let mut eff = AdvanceEffects::default();
+                if run.status == WorkflowRunStatus::Running {
+                    let idx = valid_step_index(run).unwrap_or(0);
+                    let alert = fail_step_and_run_locked(run, idx, &err.to_string(), now_ms);
+                    let _ = upsert_workflow_run(store, run);
+                    eff.pushes.push(alert);
+                }
+                eff
+            }
+        }
+    }
+
+    pub(crate) fn execute_effects(&self, eff: AdvanceEffects) {
+        if let Some(job) = eff.job {
+            self.launch_dispatch(*job);
+        }
+        for alert in eff.pushes {
+            self.send_push(alert);
+        }
+    }
+
+    fn launch_dispatch(&self, job: DispatchJob) {
+        let engine = self.clone();
+        let mut guard = self.lock_mu();
+        if guard.closed {
+            if guard
+                .in_flight_dispatch
+                .get(&job.run_id)
+                .is_some_and(|d| d.seq == job.seq)
+            {
+                guard.in_flight_dispatch.remove(&job.run_id);
+            }
+            return;
+        }
+        guard.workers.retain(|h| !h.is_finished());
+
+        let run_id_for_fallback = job.run_id.clone();
+        let seq_for_fallback = job.seq;
+        match std::thread::Builder::new()
+            .name("workflow-dispatch".to_string())
+            .spawn(move || {
+                engine.dispatch_agent_step(job);
+            }) {
+            Ok(handle) => {
+                guard.workers.push(handle);
+            }
+            Err(err) => {
+                if guard
+                    .in_flight_dispatch
+                    .get(&run_id_for_fallback)
+                    .is_some_and(|d| d.seq == seq_for_fallback)
+                {
+                    guard.in_flight_dispatch.remove(&run_id_for_fallback);
+                }
+                if let Some(ref store) = self.inner.settings_store
+                    && let Ok(Some(mut run)) =
+                        get_workflow_run(&self.inner.paths, store, &run_id_for_fallback)
+                    && let Some(idx) = valid_step_index(&run)
+                {
+                    let alert = fail_step_and_run_locked(
+                        &mut run,
+                        idx,
+                        &format!("Failed to spawn workflow dispatch worker: {err}"),
+                        current_epoch_ms(),
+                    );
+                    let _ = upsert_workflow_run(store, &run);
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    drop(guard);
+                    self.notify_state_changed();
+                    self.send_push(alert);
+                }
+            }
+        }
+    }
+
+    fn dispatch_agent_step(&self, job: DispatchJob) {
+        let Some(ref runner) = self.inner.runner else {
+            let err =
+                WorkflowError::RunnerUnavailable("Workflow session runner unavailable".to_string());
+            if job.mode == DispatchMode::Continue {
+                self.finish_continue_dispatch(job, Err(err));
+            } else {
+                self.finish_new_session_dispatch(job, Err(err));
+            }
+            return;
+        };
+
+        if job.mode == DispatchMode::Continue {
+            let res = runner.send_prompt(
+                &job.session_id,
+                &job.workspace_path,
+                job.prompt.clone(),
+                job.model.clone(),
+                job.hidden_context.clone(),
+            );
+            self.finish_continue_dispatch(job, res);
+            return;
+        }
+
+        let res = runner.start_new_session(
+            job.agent_type.clone(),
+            &job.workspace_path,
+            job.prompt.clone(),
+            job.model.clone(),
+            job.hidden_context.clone(),
+            job.session_title.clone(),
+            job.parent_session_id.clone(),
+            job.group_id.clone(),
+        );
+        self.finish_new_session_dispatch(job, res);
+    }
+
+    fn finish_continue_dispatch(&self, job: DispatchJob, result: Result<(), WorkflowError>) {
+        let Some(ref store) = self.inner.settings_store else {
+            return;
+        };
+        let now_ms = current_epoch_ms();
+
+        enum PostContinueAction {
+            None,
+            NotifyOnly,
+            NotifyAndPush(Vec<WorkflowPushAlert>),
+            Advance {
+                primary_eff: AdvanceEffects,
+                wake_eff: Option<AdvanceEffects>,
+            },
+        }
+
+        let action = {
+            let mut guard = self.lock_mu();
+            if guard.closed {
+                if guard
+                    .in_flight_dispatch
+                    .get(&job.run_id)
+                    .is_some_and(|d| d.seq == job.seq)
+                {
+                    guard.in_flight_dispatch.remove(&job.run_id);
+                }
+                return;
+            }
+            let Some(in_flight) = guard.in_flight_dispatch.get(&job.run_id).cloned() else {
+                return;
+            };
+            if in_flight.seq != job.seq || in_flight.step_index != job.step_index {
+                return;
+            }
+            guard.in_flight_dispatch.remove(&job.run_id);
+
+            let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, &job.run_id) else {
+                return;
+            };
+            if job.step_index >= run.steps.len() {
+                return;
+            }
+
+            if in_flight.early_stopped {
+                if run.status == WorkflowRunStatus::Cancelled {
+                    return;
+                }
+                run.steps[job.step_index].status = WorkflowStepStatus::Failed;
+                run.steps[job.step_index].error_message = ERR_MSG_MANUAL_STOP.to_string();
+                run.steps[job.step_index].finished_at_ms = Some(now_ms);
+                run.status = WorkflowRunStatus::Paused;
+                run.pause_reason = PAUSE_REASON_MANUAL_STOP.to_string();
+                run.error_message.clear();
+                run.updated_at_ms = now_ms;
+                let _ = upsert_workflow_run(store, &run);
+                let _ = self.pause_waiting_target_runs_locked(
+                    store,
+                    &job.session_id,
+                    PAUSE_REASON_TURN_STOPPED,
+                    now_ms,
+                );
+                self.rebuild_auto_approve_sessions_locked(store);
+                PostContinueAction::NotifyOnly
+            } else if result.is_err() || in_flight.early_error.is_some() {
+                if run.status == WorkflowRunStatus::Cancelled {
+                    return;
+                }
+                let err_msg = match result {
+                    Err(err) => err.to_string(),
+                    Ok(()) => in_flight
+                        .early_error
+                        .unwrap_or_else(|| ERR_MSG_SESSION_ERROR.to_string()),
+                };
+                let alert = fail_step_and_run_locked(&mut run, job.step_index, &err_msg, now_ms);
+                let _ = upsert_workflow_run(store, &run);
+                let mut pushes = vec![alert];
+                pushes.extend(self.pause_waiting_target_runs_locked(
+                    store,
+                    &job.session_id,
+                    PAUSE_REASON_TURN_ERROR,
+                    now_ms,
+                ));
+                self.rebuild_auto_approve_sessions_locked(store);
+                PostContinueAction::NotifyAndPush(pushes)
+            } else if run.status != WorkflowRunStatus::Running
+                || run.current_step_index != job.step_index as isize
+            {
+                if in_flight.early_completed
+                    && run.status == WorkflowRunStatus::Paused
+                    && run.current_step_index == job.step_index as isize
+                    && run.steps[job.step_index].status == WorkflowStepStatus::Running
+                {
+                    let fallback = self.session_summary_from_runner(&job.session_id);
+                    let output =
+                        self.extract_session_output_with_runner(&job.session_id, &fallback);
+                    complete_step_locked(&mut run, job.step_index, output, now_ms);
+                    let _ = upsert_workflow_run(store, &run);
+                    PostContinueAction::NotifyOnly
+                } else {
+                    PostContinueAction::None
+                }
+            } else {
+                let sess_opt = self
+                    .inner
+                    .runner
+                    .as_ref()
+                    .and_then(|r| r.get_session(&job.session_id));
+                if let Some(ref sess) = sess_opt
+                    && sess.status == SessionStatus::Error
+                {
+                    let err_msg = first_non_empty(&[&sess.summary, ERR_MSG_SESSION_ERROR]);
+                    let alert =
+                        fail_step_and_run_locked(&mut run, job.step_index, &err_msg, now_ms);
+                    let _ = upsert_workflow_run(store, &run);
+                    let mut pushes = vec![alert];
+                    pushes.extend(self.pause_waiting_target_runs_locked(
+                        store,
+                        &job.session_id,
+                        PAUSE_REASON_TURN_ERROR,
+                        now_ms,
+                    ));
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    PostContinueAction::NotifyAndPush(pushes)
+                } else {
+                    let sync_completed = in_flight.early_completed
+                        || sess_opt
+                            .as_ref()
+                            .is_some_and(|s| s.status == SessionStatus::Idle);
+                    if sync_completed {
+                        if !in_flight.early_completed {
+                            record_recent_sync_completed_locked(&mut guard, &job.session_id);
+                        }
+                        let fallback = sess_opt.as_ref().map(|s| s.summary.as_str()).unwrap_or("");
+                        let output =
+                            self.extract_session_output_with_runner(&job.session_id, fallback);
+                        complete_step_locked(&mut run, job.step_index, output, now_ms);
+                        let primary_eff =
+                            self.advance_after_event_locked(&mut guard, store, &mut run, now_ms);
+                        let wake_eff = self.wake_waiting_target_run_locked(
+                            &mut guard,
+                            store,
+                            &job.session_id,
+                            now_ms,
+                        );
+                        self.rebuild_auto_approve_sessions_locked(store);
+                        PostContinueAction::Advance {
+                            primary_eff,
+                            wake_eff,
+                        }
+                    } else {
+                        PostContinueAction::None
+                    }
+                }
+            }
+        };
+
+        match action {
+            PostContinueAction::None => {}
+            PostContinueAction::NotifyOnly => self.notify_state_changed(),
+            PostContinueAction::NotifyAndPush(pushes) => {
+                self.notify_state_changed();
+                for alert in pushes {
+                    self.send_push(alert);
+                }
+            }
+            PostContinueAction::Advance {
+                primary_eff,
+                wake_eff,
+            } => {
+                self.notify_state_changed();
+                self.execute_effects(primary_eff);
+                if let Some(we) = wake_eff {
+                    self.execute_effects(we);
+                }
+            }
+        }
+    }
+
+    fn finish_new_session_dispatch(&self, job: DispatchJob, result: Result<String, WorkflowError>) {
+        let Some(ref store) = self.inner.settings_store else {
+            return;
+        };
+        let now_ms = current_epoch_ms();
+
+        enum PostNewAction {
+            NotifyOnly,
+            NotifyAndPush(Vec<WorkflowPushAlert>),
+            Advance(AdvanceEffects),
+        }
+
+        let action = {
+            let mut guard = self.lock_mu();
+            if guard.closed {
+                if guard
+                    .in_flight_dispatch
+                    .get(&job.run_id)
+                    .is_some_and(|d| d.seq == job.seq)
+                {
+                    guard.in_flight_dispatch.remove(&job.run_id);
+                }
+                return;
+            }
+            let Some(mut in_flight) = guard.in_flight_dispatch.get(&job.run_id).cloned() else {
+                return;
+            };
+            if in_flight.seq != job.seq || in_flight.step_index != job.step_index {
+                return;
+            }
+            guard.in_flight_dispatch.remove(&job.run_id);
+
+            let Ok(Some(mut run)) = get_workflow_run(&self.inner.paths, store, &job.run_id) else {
+                return;
+            };
+            if job.step_index >= run.steps.len() {
+                return;
+            }
+
+            if let Ok(ref raw_sid) = result {
+                let new_sid = raw_sid.trim().to_string();
+                prune_early_unmatched_locked(&mut guard);
+                if !new_sid.is_empty()
+                    && let Some((_, ev)) = guard.early_unmatched_events.remove(&new_sid)
+                {
+                    match ev {
+                        EarlySessionEvent::Completed => in_flight.early_completed = true,
+                        EarlySessionEvent::Stopped => in_flight.early_stopped = true,
+                        EarlySessionEvent::Error(msg) => {
+                            if in_flight.early_error.is_none() {
+                                in_flight.early_error = Some(msg);
+                            }
+                        }
+                    }
+                }
+                if !new_sid.is_empty() {
+                    guard.recent_sync_completed.remove(&new_sid);
+                    run.steps[job.step_index].session_id = new_sid.clone();
+                    run.current_session_id = new_sid.clone();
+                    append_unique_string(&mut run.session_ids, &new_sid);
+                    run.updated_at_ms = now_ms;
+                    let _ = upsert_workflow_run(store, &run);
+                    self.rebuild_auto_approve_sessions_locked(store);
+                }
+            }
+
+            if in_flight.early_stopped {
+                if run.status == WorkflowRunStatus::Cancelled {
+                    return;
+                }
+                run.steps[job.step_index].status = WorkflowStepStatus::Failed;
+                run.steps[job.step_index].error_message = ERR_MSG_MANUAL_STOP.to_string();
+                run.steps[job.step_index].finished_at_ms = Some(now_ms);
+                run.status = WorkflowRunStatus::Paused;
+                run.pause_reason = PAUSE_REASON_MANUAL_STOP.to_string();
+                run.error_message.clear();
+                run.updated_at_ms = now_ms;
+                let _ = upsert_workflow_run(store, &run);
+                self.rebuild_auto_approve_sessions_locked(store);
+                PostNewAction::NotifyOnly
+            } else if result.is_err() || in_flight.early_error.is_some() {
+                if run.status == WorkflowRunStatus::Cancelled {
+                    return;
+                }
+                let err_msg = match result {
+                    Err(err) => err.to_string(),
+                    Ok(_) => in_flight
+                        .early_error
+                        .unwrap_or_else(|| ERR_MSG_SESSION_ERROR.to_string()),
+                };
+                let alert = fail_step_and_run_locked(&mut run, job.step_index, &err_msg, now_ms);
+                let _ = upsert_workflow_run(store, &run);
+                self.rebuild_auto_approve_sessions_locked(store);
+                PostNewAction::NotifyAndPush(vec![alert])
+            } else {
+                let new_sid = match result {
+                    Ok(raw) => raw.trim().to_string(),
+                    Err(_) => String::new(),
+                };
+                if run.status != WorkflowRunStatus::Running
+                    || run.current_step_index != job.step_index as isize
+                {
+                    if in_flight.early_completed
+                        && run.status == WorkflowRunStatus::Paused
+                        && run.current_step_index == job.step_index as isize
+                        && run.steps[job.step_index].status == WorkflowStepStatus::Running
+                    {
+                        let fallback = self.session_summary_from_runner(&new_sid);
+                        let output = self.extract_session_output_with_runner(&new_sid, &fallback);
+                        complete_step_locked(&mut run, job.step_index, output, now_ms);
+                        let _ = upsert_workflow_run(store, &run);
+                    } else {
+                        run.updated_at_ms = now_ms;
+                        let _ = upsert_workflow_run(store, &run);
+                    }
+                    self.rebuild_auto_approve_sessions_locked(store);
+                    PostNewAction::NotifyOnly
+                } else {
+                    let sess_opt = (!new_sid.is_empty())
+                        .then(|| {
+                            self.inner
+                                .runner
+                                .as_ref()
+                                .and_then(|r| r.get_session(&new_sid))
+                        })
+                        .flatten();
+                    if let Some(ref sess) = sess_opt
+                        && sess.status == SessionStatus::Error
+                    {
+                        let err_msg = first_non_empty(&[&sess.summary, ERR_MSG_SESSION_ERROR]);
+                        let alert =
+                            fail_step_and_run_locked(&mut run, job.step_index, &err_msg, now_ms);
+                        let _ = upsert_workflow_run(store, &run);
+                        self.rebuild_auto_approve_sessions_locked(store);
+                        PostNewAction::NotifyAndPush(vec![alert])
+                    } else {
+                        let sync_completed = in_flight.early_completed
+                            || sess_opt
+                                .as_ref()
+                                .is_some_and(|s| s.status == SessionStatus::Idle);
+                        if sync_completed {
+                            if !in_flight.early_completed && !new_sid.is_empty() {
+                                record_recent_sync_completed_locked(&mut guard, &new_sid);
+                            }
+                            let fallback =
+                                sess_opt.as_ref().map(|s| s.summary.as_str()).unwrap_or("");
+                            let output =
+                                self.extract_session_output_with_runner(&new_sid, fallback);
+                            complete_step_locked(&mut run, job.step_index, output, now_ms);
+                            let eff = self
+                                .advance_after_event_locked(&mut guard, store, &mut run, now_ms);
+                            self.rebuild_auto_approve_sessions_locked(store);
+                            PostNewAction::Advance(eff)
+                        } else {
+                            run.updated_at_ms = now_ms;
+                            let _ = upsert_workflow_run(store, &run);
+                            self.rebuild_auto_approve_sessions_locked(store);
+                            PostNewAction::NotifyOnly
+                        }
+                    }
+                }
+            }
+        };
+
+        match action {
+            PostNewAction::NotifyOnly => self.notify_state_changed(),
+            PostNewAction::NotifyAndPush(pushes) => {
+                self.notify_state_changed();
+                for alert in pushes {
+                    self.send_push(alert);
+                }
+            }
+            PostNewAction::Advance(eff) => {
+                self.notify_state_changed();
+                self.execute_effects(eff);
+            }
+        }
+    }
+
+    pub(crate) fn is_session_busy_for_target_locked(
+        &self,
+        guard: &EngineState,
+        store: &SettingsStore,
+        target_session_id: &str,
+        exclude_run_id: &str,
+    ) -> bool {
+        let sid = target_session_id.trim();
+        if sid.is_empty() {
+            return false;
+        }
+        if let Some(ref runner) = self.inner.runner
+            && let Some(sess) = runner.get_session(sid)
+            && sess.is_local_busy
+        {
+            return true;
+        }
+        for (run_id, ds) in &guard.in_flight_dispatch {
+            if run_id != exclude_run_id && ds.session_id.trim() == sid {
+                return true;
+            }
+        }
+        let Ok(runs) = list_workflow_runs(&self.inner.paths, store) else {
+            return false;
+        };
+        for r in runs {
+            if r.id == exclude_run_id || r.status != WorkflowRunStatus::Running {
+                continue;
+            }
+            if r.waiting_current_turn && r.current_session_id.trim() == sid {
+                return true;
+            }
+            if !r.waiting_current_turn
+                && r.waiting_target_session_id.trim().is_empty()
+                && let Some(idx) = valid_step_index(&r)
+            {
+                let st = &r.steps[idx];
+                if st.spec.kind == WorkflowStepKind::AgentPrompt
+                    && st.status == WorkflowStepStatus::Running
+                    && st.session_id.trim() == sid
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn wake_waiting_target_run_locked(
+        &self,
+        guard: &mut EngineState,
+        store: &SettingsStore,
+        session_id: &str,
+        now_ms: i64,
+    ) -> Option<AdvanceEffects> {
+        let sid = session_id.trim();
+        if sid.is_empty() || self.is_session_busy_for_target_locked(guard, store, sid, "") {
+            return None;
+        }
+        let Ok(runs) = list_workflow_runs(&self.inner.paths, store) else {
+            return None;
+        };
+        let mut waiters: Vec<WorkflowRun> = runs
+            .into_iter()
+            .filter(|r| {
+                r.status == WorkflowRunStatus::Running && r.waiting_target_session_id.trim() == sid
+            })
+            .collect();
+        if waiters.is_empty() {
+            return None;
+        }
+        waiters.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let mut next_run = waiters.remove(0);
+        next_run.waiting_target_session_id.clear();
+        if let Some(idx) = valid_step_index(&next_run)
+            && next_run.steps[idx].status == WorkflowStepStatus::Waiting
+        {
+            next_run.steps[idx].status = WorkflowStepStatus::Pending;
+            next_run.steps[idx].note.clear();
+        }
+        next_run.updated_at_ms = now_ms;
+        Some(self.advance_after_event_locked(guard, store, &mut next_run, now_ms))
+    }
+
+    pub(crate) fn pause_waiting_target_runs_locked(
+        &self,
+        store: &SettingsStore,
+        session_id: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> Vec<WorkflowPushAlert> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Vec::new();
+        }
+        let Ok(runs) = list_workflow_runs(&self.inner.paths, store) else {
+            return Vec::new();
+        };
+        let mut pushes = Vec::new();
+        for mut r in runs {
+            if r.status == WorkflowRunStatus::Running && r.waiting_target_session_id.trim() == sid {
+                r.status = WorkflowRunStatus::Paused;
+                r.pause_reason = reason.to_string();
+                r.updated_at_ms = now_ms;
+                if upsert_workflow_run(store, &r).is_ok() {
+                    pushes.push(build_pause_push_alert(&r));
+                }
+            }
+        }
+        pushes
+    }
+
+    fn find_running_run_by_session_locked(
+        &self,
+        guard: &EngineState,
+        store: &SettingsStore,
+        session_id: &str,
+    ) -> Option<WorkflowRun> {
+        let runs = list_workflow_runs(&self.inner.paths, store).ok()?;
+        runs.into_iter().find(|run| {
+            run.status == WorkflowRunStatus::Running
+                && run_actively_listens_to_session_locked(guard, run, session_id)
+        })
+    }
+
+    fn find_paused_run_with_running_step_locked(
+        &self,
+        store: &SettingsStore,
+        session_id: &str,
+    ) -> Option<WorkflowRun> {
+        let runs = list_workflow_runs(&self.inner.paths, store).ok()?;
+        runs.into_iter().find(|run| {
+            if run.status != WorkflowRunStatus::Paused {
+                return false;
+            }
+            if run.waiting_current_turn && run.current_session_id.trim() == session_id {
+                return true;
+            }
+            !run.waiting_current_turn
+                && run.waiting_target_session_id.trim().is_empty()
+                && valid_step_index(run).is_some_and(|idx| {
+                    let active = &run.steps[idx];
+                    active.status == WorkflowStepStatus::Running
+                        && active.session_id.trim() == session_id
+                })
+        })
+    }
+
+    fn find_active_run_for_stop_locked(
+        &self,
+        guard: &EngineState,
+        store: &SettingsStore,
+        session_id: &str,
+    ) -> Option<WorkflowRun> {
+        let runs = list_workflow_runs(&self.inner.paths, store).ok()?;
+        runs.into_iter().find(|run| {
+            if run.status == WorkflowRunStatus::Running {
+                return run_actively_listens_to_session_locked(guard, run, session_id);
+            }
+            if run.status == WorkflowRunStatus::Paused {
+                if guard
+                    .in_flight_dispatch
+                    .get(&run.id)
+                    .is_some_and(|d| d.session_id.trim() == session_id)
+                {
+                    return true;
+                }
+                return !run.waiting_current_turn
+                    && run.waiting_target_session_id.trim().is_empty()
+                    && valid_step_index(run).is_some_and(|idx| {
+                        let active = &run.steps[idx];
+                        active.status == WorkflowStepStatus::Running
+                            && active.session_id.trim() == session_id
+                    });
+            }
+            false
+        })
+    }
+}
+
+/// Renders a workflow step prompt using single-pass substitution for `{{title}}`,
+/// `{{description}}`, `{{prev_output}}` (capped at the trailing 4000 Unicode chars), and
+/// `{{checkpoint_note}}`, appending reviewer/retry guidance when applicable.
+pub fn render_step_prompt(run: &WorkflowRun, step_index: usize, retry_note: &str) -> String {
+    let raw_prompt = run
+        .steps
+        .get(step_index)
+        .map(|s| s.spec.prompt.as_str())
+        .unwrap_or("");
+    let title = run.input_title.trim();
+    let description = run.input_description.trim();
+    let prev_output = tail_chars(resolve_prev_output(run, step_index), MAX_PREV_OUTPUT_CHARS);
+    let checkpoint_note = resolve_checkpoint_note(run, step_index);
+    let trimmed_cp = checkpoint_note.trim();
+    let has_checkpoint_var = raw_prompt.contains("{{checkpoint_note}}");
+
+    let mut rendered = String::with_capacity(raw_prompt.len());
+    let mut i = 0usize;
+    while i < raw_prompt.len() {
+        let rest = &raw_prompt[i..];
+        if rest.starts_with("{{title}}") {
+            rendered.push_str(title);
+            i = i.saturating_add("{{title}}".len());
+        } else if rest.starts_with("{{description}}") {
+            rendered.push_str(description);
+            i = i.saturating_add("{{description}}".len());
+        } else if rest.starts_with("{{prev_output}}") {
+            rendered.push_str(&prev_output);
+            i = i.saturating_add("{{prev_output}}".len());
+        } else if rest.starts_with("{{checkpoint_note}}") {
+            rendered.push_str(trimmed_cp);
+            i = i.saturating_add("{{checkpoint_note}}".len());
+        } else if let Some(ch) = rest.chars().next() {
+            rendered.push(ch);
+            i = i.saturating_add(ch.len_utf8());
+        } else {
+            break;
+        }
+    }
+
+    if !trimmed_cp.is_empty() && !has_checkpoint_var {
+        rendered.push_str("\n\nAdditional instructions from reviewer:\n");
+        rendered.push_str(trimmed_cp);
+    }
+    let trimmed_retry = retry_note.trim();
+    if !trimmed_retry.is_empty() {
+        rendered.push_str("\n\nAdditional note from reviewer:\n");
+        rendered.push_str(trimmed_retry);
+    }
+    rendered
+}
+
+/// Extracts the latest real assistant response from `live_output`, falling back to `messages`
+/// (scanned backwards skipping synthetic tool-only entries), then `summary`, capped at 4000 chars.
+pub fn extract_latest_assistant_output(
+    live_output: Option<&str>,
+    messages: &[ChatMessage],
+    summary: &str,
+) -> String {
+    if let Some(live) = live_output {
+        let trimmed = live.trim();
+        if !trimmed.is_empty() && !is_tool_only_message_content(trimmed) {
+            return tail_chars(trimmed, MAX_PREV_OUTPUT_CHARS);
+        }
+    }
+    for msg in messages.iter().rev() {
+        if !msg.role.trim().eq_ignore_ascii_case("assistant") {
+            continue;
+        }
+        let trimmed = msg.content.trim();
+        if trimmed.is_empty() || is_tool_only_message_content(trimmed) {
+            continue;
+        }
+        let tool_name = msg.tool_name.trim();
+        if !tool_name.is_empty()
+            && (trimmed == tool_name || trimmed.starts_with(&format!("{tool_name}:")))
+        {
+            continue;
+        }
+        return tail_chars(trimmed, MAX_PREV_OUTPUT_CHARS);
+    }
+    let trimmed_summary = summary.trim();
+    if trimmed_summary.is_empty() || is_tool_only_message_content(trimmed_summary) {
+        String::new()
+    } else {
+        tail_chars(trimmed_summary, MAX_PREV_OUTPUT_CHARS)
+    }
+}
+
+/// Reports whether `content` is a synthetic tool activity status line rather than assistant prose.
+pub fn is_tool_only_message_content(content: &str) -> bool {
+    let trimmed = content.trim();
+    trimmed.starts_with("Running command:")
+        || trimmed.starts_with("Tool:")
+        || trimmed.starts_with("Chạy lệnh:")
+        || trimmed.starts_with("Công cụ:")
+        || trimmed.starts_with("Đang chạy:")
+        || trimmed == "Đang chạy lệnh..."
+        || trimmed.starts_with("Đang tìm web:")
+        || trimmed == "Đang tìm web..."
+        || trimmed.starts_with("Đang gọi subagent:")
+        || trimmed == "Đang gọi subagent..."
+        || trimmed.starts_with("Đang chạy workflow:")
+        || trimmed == "Đang chạy workflow..."
+        || trimmed == "Đang điều phối swarm..."
+        || trimmed == "Đang chờ trả lời"
+}
+
+/// Wraps `prompt` with `hidden_context` using the single handoff block convention when non-empty.
+pub fn build_dispatched_prompt(hidden_context: Option<&str>, prompt: &str) -> Option<String> {
+    let trimmed = hidden_context.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(prepend_hidden_context(trimmed, prompt))
+}
+
+/// Returns the lowest step index eligible for live step editing on `run`.
+pub fn find_editable_step_start_index(run: &WorkflowRun) -> usize {
+    if run.waiting_current_turn || run.current_step_index < 0 {
+        return 0;
+    }
+    let cur = run.current_step_index as usize;
+    if cur >= run.steps.len() {
+        return run.steps.len();
+    }
+    let step = &run.steps[cur];
+    if matches!(
+        step.status,
+        WorkflowStepStatus::Pending | WorkflowStepStatus::Failed
+    ) || (step.status == WorkflowStepStatus::Waiting
+        && !run.waiting_target_session_id.trim().is_empty())
+    {
+        return cur;
+    }
+    cur.saturating_add(1).min(run.steps.len())
+}
+
+struct ValidatedTemplateFields {
+    name: String,
+    description: String,
+    default_project_name: String,
+    default_agent: Option<AgentType>,
+    steps: Vec<WorkflowStepSpec>,
+}
+
+fn validate_template_input(
+    input: &TemplateInput,
+) -> Result<ValidatedTemplateFields, WorkflowError> {
+    if input.name.contains('\0')
+        || input.description.contains('\0')
+        || input.default_project_name.contains('\0')
+    {
+        return Err(WorkflowError::InvalidInput {
+            code: "invalid_template",
+            message: "Template fields cannot contain NUL bytes".to_string(),
+        });
+    }
+    let name = input.name.trim().to_string();
+    if name.is_empty() {
+        return Err(WorkflowError::InvalidInput {
+            code: "invalid_template_name",
+            message: "Template name is required".to_string(),
+        });
+    }
+    if name.chars().count() > MAX_WORKFLOW_NAME_CHARS {
+        return Err(WorkflowError::InvalidInput {
+            code: "invalid_template_name",
+            message: format!("Template name must be at most {MAX_WORKFLOW_NAME_CHARS} characters"),
+        });
+    }
+    if let Some(ref agent) = input.default_agent
+        && *agent != AgentType::Antigravity
+    {
+        return Err(WorkflowError::InvalidInput {
+            code: "unsupported_agent",
+            message: format!(
+                "Chặng 4C-1 hiện chỉ hỗ trợ agent Antigravity (mặc định chọn {})",
+                agent.display_name()
+            ),
+        });
+    }
+    let steps = validate_workflow_step_specs(&input.steps, false, true, true)?;
+    Ok(ValidatedTemplateFields {
+        name,
+        description: input.description.trim().to_string(),
+        default_project_name: input.default_project_name.trim().to_string(),
+        default_agent: input.default_agent.clone(),
+        steps,
+    })
+}
+
+fn resolve_prev_output(run: &WorkflowRun, step_index: usize) -> &str {
+    let limit = step_index.min(run.steps.len());
+    for st in run.steps[..limit].iter().rev() {
+        if st.spec.kind == WorkflowStepKind::AgentPrompt
+            && st.status == WorkflowStepStatus::Completed
+        {
+            return &st.output_summary;
+        }
+    }
+    &run.initial_output
+}
+
+fn resolve_checkpoint_note(run: &WorkflowRun, step_index: usize) -> String {
+    let limit = step_index.min(run.steps.len());
+    let mut collected = Vec::new();
+    for st in run.steps[..limit].iter().rev() {
+        if st.spec.kind == WorkflowStepKind::AgentPrompt {
+            break;
+        }
+        if st.spec.kind == WorkflowStepKind::Checkpoint
+            && st.status == WorkflowStepStatus::Completed
+        {
+            let trimmed = st.note.trim();
+            if !trimmed.is_empty() {
+                collected.push(trimmed);
+            }
+        }
+    }
+    collected.reverse();
+    collected.join("\n\n")
+}
+
+fn ensure_session_attachable(sess: &WorkflowSessionRef) -> Result<(), WorkflowError> {
+    if sess.has_queued_prompts {
+        return Err(WorkflowError::Conflict {
+            code: "session_has_queue",
+            message: format!("Session '{}' has queued prompts", sess.id),
+        });
+    }
+    if sess.is_external_busy {
+        return Err(WorkflowError::Conflict {
+            code: "session_active",
+            message: format!(
+                "Session '{}' is currently active in Antigravity IDE",
+                sess.id
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn active_run_owns_session(run: &WorkflowRun, sid: &str) -> bool {
+    run.current_session_id.trim() == sid
+        || run.attached_session_id.trim() == sid
+        || run.waiting_target_session_id.trim() == sid
+        || run.session_ids.iter().any(|s| s.trim() == sid)
+}
+
+pub(crate) fn workflow_run_references_session(run: &WorkflowRun, sid: &str) -> bool {
+    if run.current_session_id.trim() == sid
+        || run.waiting_target_session_id.trim() == sid
+        || run.attached_session_id.trim() == sid
+        || run.parent_session_id.trim() == sid
+    {
+        return true;
+    }
+    if run.session_ids.iter().any(|id| id.trim() == sid) {
+        return true;
+    }
+    run.steps
+        .iter()
+        .any(|st| st.session_id.trim() == sid || st.spec.target_session_id.trim() == sid)
+}
+
+fn run_actively_listens_to_session_locked(
+    guard: &EngineState,
+    run: &WorkflowRun,
+    session_id: &str,
+) -> bool {
+    if guard
+        .in_flight_dispatch
+        .get(&run.id)
+        .is_some_and(|d| d.session_id.trim() == session_id)
+    {
+        return true;
+    }
+    if run.waiting_current_turn && run.current_session_id.trim() == session_id {
+        return true;
+    }
+    !run.waiting_current_turn
+        && run.waiting_target_session_id.trim().is_empty()
+        && valid_step_index(run).is_some_and(|idx| {
+            let active = &run.steps[idx];
+            active.status == WorkflowStepStatus::Running && active.session_id.trim() == session_id
+        })
+}
+
+fn has_pending_new_session_dispatch(guard: &EngineState) -> bool {
+    guard
+        .in_flight_dispatch
+        .values()
+        .any(|d| d.session_id.trim().is_empty())
+}
+
+fn prune_early_unmatched_locked(guard: &mut EngineState) {
+    let now = Instant::now();
+    guard
+        .early_unmatched_events
+        .retain(|_, (ts, _)| now.saturating_duration_since(*ts) <= EARLY_UNMATCHED_EVENT_TTL);
+}
+
+fn prune_recent_sync_completed_locked(guard: &mut EngineState, now: Instant) {
+    guard
+        .recent_sync_completed
+        .retain(|_, ts| now.saturating_duration_since(*ts) <= RECENT_SYNC_COMPLETED_TTL);
+}
+
+fn record_recent_sync_completed_locked(guard: &mut EngineState, sid: &str) {
+    let trimmed = sid.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    prune_recent_sync_completed_locked(guard, now);
+    guard.recent_sync_completed.insert(trimmed.to_string(), now);
+}
+
+fn consume_recent_sync_completed_locked(guard: &mut EngineState, sid: &str) -> bool {
+    if guard.recent_sync_completed.is_empty() {
+        return false;
+    }
+    let now = Instant::now();
+    prune_recent_sync_completed_locked(guard, now);
+    guard.recent_sync_completed.remove(sid.trim()).is_some()
+}
+
+pub(crate) fn complete_step_locked(
+    run: &mut WorkflowRun,
+    step_index: usize,
+    output_summary: String,
+    now_ms: i64,
+) {
+    if let Some(step) = run.steps.get_mut(step_index) {
+        step.status = WorkflowStepStatus::Completed;
+        step.output_summary = output_summary;
+        step.error_message.clear();
+        step.pending_retry_note.clear();
+        step.pending_retry_mode = None;
+        step.finished_at_ms = Some(now_ms);
+    }
+    run.current_step_index = isize::try_from(step_index.saturating_add(1)).unwrap_or(isize::MAX);
+    run.updated_at_ms = now_ms;
+}
+
+pub(crate) fn fail_step_and_run_locked(
+    run: &mut WorkflowRun,
+    step_index: usize,
+    err_msg: &str,
+    now_ms: i64,
+) -> WorkflowPushAlert {
+    let msg = first_non_empty(&[err_msg, ERR_MSG_SESSION_ERROR]);
+    if let Some(step) = run.steps.get_mut(step_index) {
+        step.status = WorkflowStepStatus::Failed;
+        step.error_message = msg.clone();
+        step.finished_at_ms = Some(now_ms);
+    }
+    run.status = WorkflowRunStatus::Failed;
+    run.pause_reason.clear();
+    run.error_message = msg.clone();
+    run.updated_at_ms = now_ms;
+    build_error_push_alert(run, &msg)
+}
+
+fn park_waiting_target_session_locked(
+    store: &SettingsStore,
+    run: &mut WorkflowRun,
+    step_index: usize,
+    target_session_id: &str,
+    note: &str,
+    now_ms: i64,
+) -> Result<(), WorkflowError> {
+    run.waiting_target_session_id = target_session_id.to_string();
+    if let Some(step) = run.steps.get_mut(step_index) {
+        step.status = WorkflowStepStatus::Waiting;
+        if step.started_at_ms.is_none() {
+            step.started_at_ms = Some(now_ms);
+        }
+        step.finished_at_ms = None;
+        step.error_message.clear();
+        step.note = note.to_string();
+    }
+    run.pause_reason.clear();
+    run.error_message.clear();
+    run.updated_at_ms = now_ms;
+    upsert_workflow_run(store, run)
+}
+
+fn resolve_agent_step_target(
+    runner: &dyn WorkflowSessionRunner,
+    run: &WorkflowRun,
+    step: &WorkflowStepRun,
+) -> (DispatchMode, String) {
+    if step.pending_retry_mode == Some(WorkflowRetrySessionMode::Reuse)
+        && !step.session_id.trim().is_empty()
+    {
+        if let Some(target_sess) = runner.get_session(step.session_id.trim())
+            && (same_workspace_path(&target_sess.workspace_path, &run.workspace_path)
+                || prev_step_targeted_session(run, &target_sess.id)
+                || (step.spec.session_mode == Some(WorkflowSessionMode::Existing)
+                    && step.spec.target_session_id.trim() == target_sess.id))
+        {
+            return (DispatchMode::Continue, target_sess.id);
+        }
+        return if step.spec.session_mode == Some(WorkflowSessionMode::NewSub) {
+            (DispatchMode::NewSub, String::new())
+        } else {
+            (DispatchMode::New, String::new())
+        };
+    }
+
+    if step.pending_retry_mode == Some(WorkflowRetrySessionMode::New) {
+        return if step.spec.session_mode == Some(WorkflowSessionMode::NewSub) {
+            (DispatchMode::NewSub, String::new())
+        } else {
+            (DispatchMode::New, String::new())
+        };
+    }
+
+    let raw_mode = step
+        .spec
+        .session_mode
+        .unwrap_or(WorkflowSessionMode::Continue);
+    match raw_mode {
+        WorkflowSessionMode::Continue => {
+            let cur_sid = run.current_session_id.trim();
+            if cur_sid.is_empty() {
+                return (DispatchMode::New, String::new());
+            }
+            let Some(cur_sess) = runner.get_session(cur_sid) else {
+                return (DispatchMode::New, String::new());
+            };
+            if !same_workspace_path(&cur_sess.workspace_path, &run.workspace_path)
+                && !prev_step_targeted_session(run, &cur_sess.id)
+            {
+                return (DispatchMode::New, String::new());
+            }
+            (DispatchMode::Continue, cur_sess.id)
+        }
+        WorkflowSessionMode::New => (DispatchMode::New, String::new()),
+        WorkflowSessionMode::NewSub => (DispatchMode::NewSub, String::new()),
+        WorkflowSessionMode::Existing => (DispatchMode::New, String::new()),
+    }
+}
+
+fn prev_step_targeted_session(run: &WorkflowRun, session_id: &str) -> bool {
+    let sid = session_id.trim();
+    if sid.is_empty() || run.current_step_index <= 0 {
+        return false;
+    }
+    let limit = (run.current_step_index as usize).min(run.steps.len());
+    for st in run.steps[..limit].iter().rev() {
+        if st.spec.kind != WorkflowStepKind::AgentPrompt
+            || st.status != WorkflowStepStatus::Completed
+        {
+            continue;
+        }
+        if st.session_id.trim() != sid {
+            return false;
+        }
+        if st.spec.session_mode == Some(WorkflowSessionMode::Existing) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_new_session_parent(
+    runner: &dyn WorkflowSessionRunner,
+    run: &WorkflowRun,
+    step_index: usize,
+    mode: DispatchMode,
+) -> Option<String> {
+    let mut candidates = Vec::new();
+    let explicit_parent = run.parent_session_id.trim();
+    if !explicit_parent.is_empty() {
+        candidates.push(explicit_parent.to_string());
+    } else if mode == DispatchMode::NewSub {
+        let limit = step_index.min(run.steps.len());
+        for st in run.steps[..limit].iter().rev() {
+            append_unique_string(&mut candidates, &st.session_id);
+        }
+        append_unique_string(&mut candidates, &run.attached_session_id);
+        if step_index > 0
+            && let Some(first_sid) = run.session_ids.first()
+        {
+            append_unique_string(&mut candidates, first_sid);
+        }
+    }
+
+    for cand in candidates {
+        if let Some(root_id) = resolve_root_via_runner(runner, &cand)
+            && !root_id.is_empty()
+        {
+            return Some(root_id);
+        }
+    }
+    None
+}
+
+fn resolve_root_via_runner(
+    runner: &dyn WorkflowSessionRunner,
+    raw_session_id: &str,
+) -> Option<String> {
+    let start = raw_session_id.trim();
+    if start.is_empty() {
+        return None;
+    }
+    let mut sessions = Vec::new();
+    let mut visited = HashSet::new();
+    let mut cur = start.to_string();
+
+    for _ in 0..32 {
+        if !visited.insert(cur.clone()) {
+            break;
+        }
+        let Some(sess_ref) = runner.get_session(&cur) else {
+            break;
+        };
+        let next_parent = sess_ref.parent_session_id.trim().to_string();
+        sessions.push(Session {
+            id: sess_ref.id,
+            parent_session_id: next_parent.clone(),
+            ..Session::default()
+        });
+        if next_parent.is_empty() {
+            break;
+        }
+        cur = next_parent;
+    }
+
+    resolve_root_session_id(&sessions, start)
+}
+
+fn build_new_session_title(run: &WorkflowRun, step_title: &str) -> Option<String> {
+    let base = {
+        let st = run.session_title.trim();
+        if !st.is_empty() { st } else { run.name.trim() }
+    };
+    if base.is_empty() {
+        return None;
+    }
+    let clean_step = step_title.trim();
+    let combined = if clean_step.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base} — {clean_step}")
+    };
+    let capped = truncate_chars(&combined, MAX_WORKFLOW_SESSION_TITLE_CHARS);
+    let trimmed = capped.trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+pub(crate) fn valid_step_index(run: &WorkflowRun) -> Option<usize> {
+    if run.current_step_index < 0 {
+        return None;
+    }
+    let idx = run.current_step_index as usize;
+    (idx < run.steps.len()).then_some(idx)
+}
+
+pub(crate) fn same_workspace_path(a: &str, b: &str) -> bool {
+    let ca = clean_unix_path(a);
+    let cb = clean_unix_path(b);
+    ca.is_empty() || cb.is_empty() || ca == cb
+}
+
+pub(crate) fn append_unique_string(list: &mut Vec<String>, item: &str) {
+    let trimmed = item.trim();
+    if trimmed.is_empty() || list.iter().any(|s| s == trimmed) {
+        return;
+    }
+    list.push(trimmed.to_string());
+}
+
+fn first_non_empty(values: &[&str]) -> String {
+    for v in values {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    String::new()
+}
+
+fn project_label(project_name: &str) -> String {
+    let trimmed = project_name.trim();
+    if trimmed.is_empty() {
+        "Workspace".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn encode_uri_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn workflow_target_url(session_id: &str, run_id: &str) -> String {
+    let sid = session_id.trim();
+    if !sid.is_empty() {
+        return format!("/#/session/{}", encode_uri_component(sid));
+    }
+    format!(
+        "/#/workflows?tab=runs&run={}",
+        encode_uri_component(run_id.trim())
+    )
+}
+
+fn build_checkpoint_push_alert(run: &WorkflowRun, step_idx: usize) -> WorkflowPushAlert {
+    let step = &run.steps[step_idx];
+    let step_label = {
+        let trimmed = step.spec.title.trim();
+        if trimmed.is_empty() {
+            format!("Step {}", step_idx.saturating_add(1))
+        } else {
+            trimmed.to_string()
+        }
+    };
+    WorkflowPushAlert {
+        kind: "warn".to_string(),
+        tag: format!("wf-cp-{}-{}", run.id, step.spec.id),
+        title: format!(
+            "⏸️ Workflow chờ duyệt • 📁 {}",
+            project_label(&run.project_name)
+        ),
+        body: format!("{} — {}", run.name, step_label),
+        url: workflow_target_url(&run.current_session_id, &run.id),
+        session_id: run.current_session_id.clone(),
+    }
+}
+
+fn build_completed_push_alert(run: &WorkflowRun) -> WorkflowPushAlert {
+    WorkflowPushAlert {
+        kind: "done".to_string(),
+        tag: format!("wf-done-{}", run.id),
+        title: format!(
+            "✅ Workflow hoàn tất • 📁 {}",
+            project_label(&run.project_name)
+        ),
+        body: run.name.clone(),
+        url: workflow_target_url(&run.current_session_id, &run.id),
+        session_id: run.current_session_id.clone(),
+    }
+}
+
+fn build_error_push_alert(run: &WorkflowRun, err_msg: &str) -> WorkflowPushAlert {
+    let body = {
+        let trimmed = err_msg.trim();
+        if trimmed.is_empty() {
+            run.name.clone()
+        } else {
+            format!("{} — {}", run.name, trimmed)
+        }
+    };
+    WorkflowPushAlert {
+        kind: "error".to_string(),
+        tag: format!("wf-err-{}", run.id),
+        title: format!(
+            "❌ Workflow gặp lỗi • 📁 {}",
+            project_label(&run.project_name)
+        ),
+        body,
+        url: workflow_target_url(&run.current_session_id, &run.id),
+        session_id: run.current_session_id.clone(),
+    }
+}
+
+pub(crate) fn build_pause_push_alert(run: &WorkflowRun) -> WorkflowPushAlert {
+    let body = {
+        let trimmed = run.pause_reason.trim();
+        if trimmed.is_empty() {
+            run.name.clone()
+        } else {
+            format!("{} — {}", run.name, trimmed)
+        }
+    };
+    WorkflowPushAlert {
+        kind: "warn".to_string(),
+        tag: format!("wf-pause-{}", run.id),
+        title: format!(
+            "⚠️ Workflow tạm dừng • 📁 {}",
+            project_label(&run.project_name)
+        ),
+        body,
+        url: workflow_target_url(&run.current_session_id, &run.id),
+        session_id: run.current_session_id.clone(),
+    }
+}
+
+pub(crate) fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(1_700_000_000_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, VecDeque};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use rusqlite::{Connection, params};
+
+    use super::*;
+    use crate::models::{AgentType, ChatMessage, SessionStatus};
+    use crate::settings_store::SettingsStore;
+    use crate::workflow::controls::{
+        CancelRunInput, CheckpointDecisionAction, CheckpointDecisionInput, ResumeRunAction,
+        ResumeRunInput, UpdateRunProjectInput,
+    };
+    use crate::workflow::models::{
+        MAX_PREV_OUTPUT_CHARS, MAX_WORKFLOW_SESSION_TITLE_CHARS, WorkflowRetrySessionMode,
+        WorkflowRun, WorkflowRunStatus, WorkflowSessionMode, WorkflowStepKind, WorkflowStepRun,
+        WorkflowStepSpec, WorkflowStepStatus,
+    };
+    use crate::workflow::store::{BUCKET_WORKFLOW_RUN, upsert_workflow_run};
+    use crate::workspace::WorkspacePaths;
+
+    const BASE_TS: i64 = 1_700_000_000_000;
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TestEnv {
+        dir: PathBuf,
+        paths: WorkspacePaths,
+        store: Arc<SettingsStore>,
+    }
+
+    impl TestEnv {
+        fn new(label: &str) -> Self {
+            let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "agent-desk-wf-engine-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let hub_db = dir.join("hub.db");
+            let state_db = dir.join("state.db");
+            let conn = Connection::open(&hub_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE kv_records (
+                    bucket TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (bucket, id)
+                );",
+            )
+            .unwrap();
+            drop(conn);
+            let store = Arc::new(SettingsStore::open(state_db).unwrap());
+            let paths = WorkspacePaths {
+                hub_db,
+                antigravity_summaries_db: dir.join("summaries.db"),
+                antigravity_brain_dir: dir.join("brain"),
+            };
+            Self { dir, paths, store }
+        }
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedStartCall {
+        agent_type: AgentType,
+        workspace_path: String,
+        prompt: String,
+        model: Option<String>,
+        hidden_context: Option<String>,
+        session_title: Option<String>,
+        parent_session_id: Option<String>,
+        group_id: Option<String>,
+        created_session_id: String,
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedSendCall {
+        session_id: String,
+        workspace_path: String,
+        prompt: String,
+        model: Option<String>,
+        hidden_context: Option<String>,
+    }
+
+    type StartHook = Box<dyn Fn(&str, &WorkflowEngine) + Send + Sync>;
+    type SendHook = Box<dyn Fn(&str, &WorkflowEngine) + Send + Sync>;
+    type StopHook = Box<dyn Fn(&str) + Send + Sync>;
+
+    #[derive(Default)]
+    struct FakeRunnerState {
+        sessions: HashMap<String, WorkflowSessionRef>,
+        outputs: HashMap<String, String>,
+        next_seq: u64,
+        start_calls: Vec<RecordedStartCall>,
+        send_calls: Vec<RecordedSendCall>,
+        stop_calls: Vec<String>,
+        start_errors: VecDeque<WorkflowError>,
+        send_errors: VecDeque<WorkflowError>,
+        on_start_hook: Option<StartHook>,
+        on_send_hook: Option<SendHook>,
+        on_stop_hook: Option<StopHook>,
+        engine_slot: Option<WorkflowEngine>,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeRunner {
+        inner: Arc<Mutex<FakeRunnerState>>,
+    }
+
+    impl FakeRunner {
+        fn new() -> Self {
+            Self {
+                inner: Arc::new(Mutex::new(FakeRunnerState {
+                    next_seq: 1,
+                    ..Default::default()
+                })),
+            }
+        }
+
+        fn insert_session(&self, sess: WorkflowSessionRef) {
+            let mut g = self.inner.lock().unwrap();
+            if !sess.summary.is_empty() {
+                g.outputs
+                    .entry(sess.id.clone())
+                    .or_insert_with(|| sess.summary.clone());
+            }
+            g.sessions.insert(sess.id.clone(), sess);
+        }
+
+        fn set_session_idle(&self, session_id: &str, output: &str) {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(s) = g.sessions.get_mut(session_id) {
+                s.status = SessionStatus::Idle;
+                s.is_local_busy = false;
+                s.summary = output.to_string();
+            }
+            g.outputs.insert(session_id.to_string(), output.to_string());
+        }
+
+        fn set_local_busy(&self, session_id: &str, busy: bool) {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(s) = g.sessions.get_mut(session_id) {
+                s.is_local_busy = busy;
+            }
+        }
+
+        fn set_session_error(&self, session_id: &str, err: &str) {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(s) = g.sessions.get_mut(session_id) {
+                s.status = SessionStatus::Error;
+                s.is_local_busy = false;
+                s.summary = err.to_string();
+            }
+        }
+
+        fn set_engine(&self, engine: WorkflowEngine) {
+            self.inner.lock().unwrap().engine_slot = Some(engine);
+        }
+
+        fn set_on_start_hook(&self, hook: StartHook) {
+            self.inner.lock().unwrap().on_start_hook = Some(hook);
+        }
+
+        fn set_on_send_hook(&self, hook: SendHook) {
+            self.inner.lock().unwrap().on_send_hook = Some(hook);
+        }
+
+        fn set_on_stop_hook(&self, hook: StopHook) {
+            self.inner.lock().unwrap().on_stop_hook = Some(hook);
+        }
+
+        fn push_send_error(&self, err: WorkflowError) {
+            self.inner.lock().unwrap().send_errors.push_back(err);
+        }
+
+        fn start_calls(&self) -> Vec<RecordedStartCall> {
+            self.inner.lock().unwrap().start_calls.clone()
+        }
+
+        fn send_calls(&self) -> Vec<RecordedSendCall> {
+            self.inner.lock().unwrap().send_calls.clone()
+        }
+
+        fn stop_calls(&self) -> Vec<String> {
+            self.inner.lock().unwrap().stop_calls.clone()
+        }
+    }
+
+    impl WorkflowSessionRunner for FakeRunner {
+        fn validate_workspace_path(
+            &self,
+            raw_path: &str,
+        ) -> Result<(String, String), WorkflowError> {
+            let trimmed = raw_path.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                return Err(WorkflowError::InvalidInput {
+                    code: "invalid_workspace",
+                    message: "workspacePath is required".to_string(),
+                });
+            }
+            let name = trimmed.rsplit('/').next().unwrap_or(trimmed).to_string();
+            Ok((trimmed.to_string(), name))
+        }
+
+        fn get_session(&self, session_id: &str) -> Option<WorkflowSessionRef> {
+            self.inner
+                .lock()
+                .unwrap()
+                .sessions
+                .get(session_id.trim())
+                .cloned()
+        }
+
+        fn is_session_busy(&self, session_id: &str) -> bool {
+            self.inner
+                .lock()
+                .unwrap()
+                .sessions
+                .get(session_id.trim())
+                .is_some_and(|s| s.is_local_busy)
+        }
+
+        fn extract_session_output(&self, session_id: &str) -> String {
+            let g = self.inner.lock().unwrap();
+            if let Some(out) = g.outputs.get(session_id.trim()) {
+                return out.clone();
+            }
+            g.sessions
+                .get(session_id.trim())
+                .map(|s| s.summary.clone())
+                .unwrap_or_default()
+        }
+
+        fn start_new_session(
+            &self,
+            agent_type: AgentType,
+            workspace_path: &str,
+            prompt: String,
+            model: Option<String>,
+            hidden_context: Option<String>,
+            session_title: Option<String>,
+            parent_session_id: Option<String>,
+            group_id: Option<String>,
+        ) -> Result<String, WorkflowError> {
+            let (sid, hook, engine_opt) = {
+                let mut g = self.inner.lock().unwrap();
+                if let Some(err) = g.start_errors.pop_front() {
+                    return Err(err);
+                }
+                let seq = g.next_seq;
+                g.next_seq += 1;
+                let sid = format!("fake-sess-{seq}");
+                let sess = WorkflowSessionRef {
+                    id: sid.clone(),
+                    workspace_path: workspace_path.to_string(),
+                    project_name: workspace_path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("proj")
+                        .to_string(),
+                    title: session_title.clone().unwrap_or_default(),
+                    summary: String::new(),
+                    agent_type: agent_type.clone(),
+                    status: SessionStatus::Running,
+                    is_local_busy: true,
+                    is_external_busy: false,
+                    has_queued_prompts: false,
+                    parent_session_id: parent_session_id.clone().unwrap_or_default(),
+                    group_id: group_id.clone().unwrap_or_default(),
+                };
+                g.sessions.insert(sid.clone(), sess);
+                g.start_calls.push(RecordedStartCall {
+                    agent_type,
+                    workspace_path: workspace_path.to_string(),
+                    prompt,
+                    model,
+                    hidden_context,
+                    session_title,
+                    parent_session_id,
+                    group_id,
+                    created_session_id: sid.clone(),
+                });
+                let hook = g.on_start_hook.take();
+                let engine_opt = g.engine_slot.clone();
+                (sid, hook, engine_opt)
+            };
+            if let (Some(cb), Some(engine)) = (hook, engine_opt) {
+                cb(&sid, &engine);
+            }
+            Ok(sid)
+        }
+
+        fn send_prompt(
+            &self,
+            session_id: &str,
+            workspace_path: &str,
+            prompt: String,
+            model: Option<String>,
+            hidden_context: Option<String>,
+        ) -> Result<(), WorkflowError> {
+            let (hook, engine_opt) = {
+                let mut g = self.inner.lock().unwrap();
+                if let Some(err) = g.send_errors.pop_front() {
+                    return Err(err);
+                }
+                if let Some(s) = g.sessions.get_mut(session_id) {
+                    s.status = SessionStatus::Running;
+                    s.is_local_busy = true;
+                }
+                g.send_calls.push(RecordedSendCall {
+                    session_id: session_id.to_string(),
+                    workspace_path: workspace_path.to_string(),
+                    prompt,
+                    model,
+                    hidden_context,
+                });
+                let hook = g.on_send_hook.take();
+                let engine_opt = g.engine_slot.clone();
+                (hook, engine_opt)
+            };
+            if let (Some(cb), Some(engine)) = (hook, engine_opt) {
+                cb(session_id, &engine);
+            }
+            Ok(())
+        }
+
+        fn stop_session(&self, session_id: &str) -> bool {
+            let hook = {
+                let mut g = self.inner.lock().unwrap();
+                g.stop_calls.push(session_id.to_string());
+                if let Some(s) = g.sessions.get_mut(session_id) {
+                    s.status = SessionStatus::Idle;
+                    s.is_local_busy = false;
+                }
+                g.on_stop_hook.take()
+            };
+            if let Some(cb) = hook {
+                cb(session_id);
+            }
+            true
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeNotifierState {
+        state_changes: usize,
+        pushes: Vec<WorkflowPushAlert>,
+        sweeps: usize,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeNotifier {
+        inner: Arc<Mutex<FakeNotifierState>>,
+    }
+
+    impl FakeNotifier {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn state_changes(&self) -> usize {
+            self.inner.lock().unwrap().state_changes
+        }
+
+        fn pushes(&self) -> Vec<WorkflowPushAlert> {
+            self.inner.lock().unwrap().pushes.clone()
+        }
+
+        fn sweeps(&self) -> usize {
+            self.inner.lock().unwrap().sweeps
+        }
+    }
+
+    impl WorkflowNotifier for FakeNotifier {
+        fn on_state_changed(&self) {
+            self.inner.lock().unwrap().state_changes += 1;
+        }
+
+        fn on_push(&self, alert: WorkflowPushAlert) {
+            self.inner.lock().unwrap().pushes.push(alert);
+        }
+
+        fn sweep_auto_approve_for_run(&self) {
+            self.inner.lock().unwrap().sweeps += 1;
+        }
+    }
+
+    fn make_engine(
+        env: &TestEnv,
+        runner: Arc<FakeRunner>,
+        notifier: Arc<FakeNotifier>,
+    ) -> WorkflowEngine {
+        let engine = WorkflowEngine::new(WorkflowEngineConfig {
+            paths: env.paths.clone(),
+            settings_store: Some(Arc::clone(&env.store)),
+            runner: Some(runner.clone()),
+            notifier: Some(notifier),
+            node_id: String::new(),
+        });
+        runner.set_engine(engine.clone());
+        engine
+    }
+
+    #[test]
+    fn render_step_prompt_interpolates_single_pass_tail_4000_and_notes() {
+        let viet_prefix = "Đầu_".repeat(300); // > 1200 chars
+        let viet_tail_4000 = "ăâêôơưđX".repeat(500); // 4000 chars exact
+        let prev_out_with_marker = format!("{viet_prefix}MARKER_{{title}}_{viet_tail_4000}");
+        let kept_tail = tail_chars(&prev_out_with_marker, MAX_PREV_OUTPUT_CHARS);
+        assert_eq!(kept_tail.chars().count(), MAX_PREV_OUTPUT_CHARS);
+
+        let run = WorkflowRun {
+            id: "wfr-1".to_string(),
+            input_title: "  Auth Refactor  ".to_string(),
+            input_description: "  Fix {{title}} bug  ".to_string(),
+            initial_output: "initial".to_string(),
+            steps: vec![
+                WorkflowStepRun {
+                    spec: WorkflowStepSpec {
+                        id: "s0".to_string(),
+                        kind: WorkflowStepKind::Checkpoint,
+                        ..Default::default()
+                    },
+                    status: WorkflowStepStatus::Completed,
+                    note: "old note before agent step".to_string(),
+                    ..Default::default()
+                },
+                WorkflowStepRun {
+                    spec: WorkflowStepSpec {
+                        id: "s1".to_string(),
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "Build".to_string(),
+                        ..Default::default()
+                    },
+                    status: WorkflowStepStatus::Completed,
+                    output_summary: prev_out_with_marker,
+                    ..Default::default()
+                },
+                WorkflowStepRun {
+                    spec: WorkflowStepSpec {
+                        id: "s2".to_string(),
+                        kind: WorkflowStepKind::Checkpoint,
+                        ..Default::default()
+                    },
+                    status: WorkflowStepStatus::Completed,
+                    note: "  First check note  ".to_string(),
+                    ..Default::default()
+                },
+                WorkflowStepRun {
+                    spec: WorkflowStepSpec {
+                        id: "s3".to_string(),
+                        kind: WorkflowStepKind::Checkpoint,
+                        ..Default::default()
+                    },
+                    status: WorkflowStepStatus::Completed,
+                    note: "  Second check note  ".to_string(),
+                    ..Default::default()
+                },
+                WorkflowStepRun {
+                    spec: WorkflowStepSpec {
+                        id: "s4".to_string(),
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "Title={{title}}\nDesc={{description}}\nPrev={{prev_output}}\nCP={{checkpoint_note}}".to_string(),
+                        ..Default::default()
+                    },
+                    status: WorkflowStepStatus::Pending,
+                    ..Default::default()
+                },
+                WorkflowStepRun {
+                    spec: WorkflowStepSpec {
+                        id: "s5".to_string(),
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "No cp var: {{title}}".to_string(),
+                        ..Default::default()
+                    },
+                    status: WorkflowStepStatus::Pending,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let rendered_4 = render_step_prompt(&run, 4, "  Please add tests  ");
+        assert!(rendered_4.contains("Title=Auth Refactor"));
+        // Single-pass: {{title}} inside description must NOT be double-interpolated.
+        assert!(rendered_4.contains("Desc=Fix {{title}} bug"));
+        assert!(rendered_4.contains(&format!("Prev={kept_tail}")));
+        assert!(!rendered_4.contains("Đầu_"));
+        assert!(rendered_4.contains("CP=First check note\n\nSecond check note"));
+        assert!(!rendered_4.contains("old note before agent step"));
+        assert!(!rendered_4.contains("Additional instructions from reviewer:"));
+        assert!(rendered_4.ends_with("\n\nAdditional note from reviewer:\nPlease add tests"));
+
+        // Re-check auto-append reviewer instructions when {{checkpoint_note}} is omitted.
+        let run_cp_auto = WorkflowRun {
+            steps: vec![
+                run.steps[1].clone(),
+                run.steps[2].clone(),
+                run.steps[5].clone(),
+            ],
+            ..run.clone()
+        };
+        let rendered_auto = render_step_prompt(&run_cp_auto, 2, "Retry note");
+        assert_eq!(
+            rendered_auto,
+            "No cp var: Auth Refactor\n\nAdditional instructions from reviewer:\nFirst check note\n\nAdditional note from reviewer:\nRetry note"
+        );
+
+        // Helper checks: tool-only filtering & live > messages > summary priority.
+        assert!(is_tool_only_message_content("Running command: cargo test"));
+        assert!(is_tool_only_message_content("Tool: read_file"));
+        assert!(is_tool_only_message_content("Chạy lệnh: ls"));
+        assert!(is_tool_only_message_content("Công cụ: edit_file"));
+        assert!(!is_tool_only_message_content(
+            "Implemented auth middleware."
+        ));
+
+        let msgs = vec![
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: "Real earlier response".to_string(),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: "Running command: cargo test".to_string(),
+                tool_name: "run_command".to_string(),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: "edit_file: main.rs".to_string(),
+                tool_name: "edit_file".to_string(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            extract_latest_assistant_output(Some("Live final answer"), &msgs, "Fallback summary"),
+            "Live final answer"
+        );
+        assert_eq!(
+            extract_latest_assistant_output(None, &msgs, "Fallback summary"),
+            "Real earlier response"
+        );
+        assert_eq!(
+            extract_latest_assistant_output(Some("Tool: ping"), &[], "Fallback summary"),
+            "Fallback summary"
+        );
+
+        assert!(build_dispatched_prompt(None, "Prompt").is_none());
+        let wrapped = build_dispatched_prompt(Some("Role directive"), "Prompt").unwrap();
+        assert!(wrapped.contains("Role directive"));
+        assert!(wrapped.ends_with("Prompt"));
+    }
+
+    #[test]
+    fn engine_runs_multi_step_continue_new_sub_1_level_and_checkpoint() {
+        let env = TestEnv::new("multi-step");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier.clone());
+
+        // Pre-seed a root session and its child session; if run has parent_session_id = child,
+        // NewSub must flatten it to root (1-level hierarchy!).
+        runner.insert_session(WorkflowSessionRef {
+            id: "existing-root".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            project_name: "demo".to_string(),
+            agent_type: AgentType::Antigravity,
+            status: SessionStatus::Idle,
+            ..Default::default()
+        });
+        runner.insert_session(WorkflowSessionRef {
+            id: "existing-child".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            project_name: "demo".to_string(),
+            agent_type: AgentType::Antigravity,
+            status: SessionStatus::Idle,
+            parent_session_id: "existing-root".to_string(),
+            ..Default::default()
+        });
+
+        let long_base = "Base".to_string() + &"x".repeat(205);
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Full Flow".to_string(),
+                    workspace_path: "/ws/demo".to_string(),
+                    session_title: "Base".to_string(),
+                    parent_session_id: "existing-child".to_string(),
+                    input_title: "Feature A".to_string(),
+                    steps: vec![
+                        WorkflowStepSpec {
+                            title: "Build".to_string(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "Build {{title}}".to_string(),
+                            session_mode: Some(WorkflowSessionMode::New),
+                            model: "gemini-2.5-pro".to_string(),
+                            hidden_context: "Be thorough".to_string(),
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            title: "Sub Review".to_string(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "Review {{prev_output}}".to_string(),
+                            session_mode: Some(WorkflowSessionMode::NewSub),
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            title: "Legacy task status".to_string(),
+                            kind: WorkflowStepKind::UpdateTaskStatus,
+                            target_status: "review".to_string(),
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            title: "Human Gate".to_string(),
+                            kind: WorkflowStepKind::Checkpoint,
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            title: "Apply Fix".to_string(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "Fix using {{checkpoint_note}} and {{prev_output}}".to_string(),
+                            session_mode: Some(WorkflowSessionMode::Continue),
+                            hidden_context: "Verify tests".to_string(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        assert_eq!(run.parent_session_id, "existing-root");
+        engine.wait_dispatches_for_test();
+
+        let s0_call = runner.start_calls()[0].clone();
+        assert_eq!(s0_call.agent_type, AgentType::Antigravity);
+        assert_eq!(s0_call.model.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(s0_call.hidden_context.as_deref(), Some("Be thorough"));
+        assert_eq!(s0_call.parent_session_id.as_deref(), Some("existing-root"));
+        assert!(s0_call.group_id.is_none());
+
+        let s0 = s0_call.created_session_id;
+        runner.set_session_idle(&s0, "Built Feature A");
+        assert!(engine.handle_session_completed(&s0, BASE_TS + 2_000));
+        engine.wait_dispatches_for_test();
+
+        // Step 1 (new_sub) must flatten parent to existing-root and build "Base — Sub Review".
+        let s1_call = &runner.start_calls()[1];
+        assert_eq!(s1_call.parent_session_id.as_deref(), Some("existing-root"));
+        assert_eq!(s1_call.session_title.as_deref(), Some("Base — Sub Review"));
+        assert!(s1_call.prompt.contains("Review Built Feature A"));
+
+        let s1 = s1_call.created_session_id.clone();
+        runner.set_session_idle(&s1, "Review notes ready");
+        assert!(engine.handle_session_completed(&s1, BASE_TS + 3_000));
+        engine.wait_dispatches_for_test();
+
+        // Step 2 (update_task_status) should be Skipped("No linked Task"), Step 3 WaitingCheckpoint.
+        let at_cp = engine.get_run(&run.id).unwrap();
+        assert_eq!(at_cp.status, WorkflowRunStatus::WaitingCheckpoint);
+        assert_eq!(at_cp.current_step_index, 3);
+        assert_eq!(at_cp.steps[2].status, WorkflowStepStatus::Skipped);
+        assert_eq!(at_cp.steps[2].note, "No linked Task");
+        assert_eq!(at_cp.steps[3].status, WorkflowStepStatus::Waiting);
+        assert!(
+            notifier
+                .pushes()
+                .iter()
+                .any(|p| p.tag.starts_with("wf-cp-") && p.kind == "warn")
+        );
+
+        // Decide checkpoint -> Continue with note -> Step 4 (continue on s1) -> Completed.
+        let resumed = engine
+            .decide_checkpoint(
+                &run.id,
+                CheckpointDecisionInput {
+                    action: CheckpointDecisionAction::Continue,
+                    note: "Ship with strict checks".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS + 4_000,
+            )
+            .unwrap();
+        assert_eq!(resumed.status, WorkflowRunStatus::Running);
+        engine.wait_dispatches_for_test();
+
+        let send_calls = runner.send_calls();
+        assert_eq!(send_calls.len(), 1);
+        assert_eq!(send_calls[0].session_id, s1);
+        assert_eq!(send_calls[0].workspace_path, "/ws/demo");
+        assert_eq!(send_calls[0].model, None);
+        assert_eq!(
+            send_calls[0].hidden_context.as_deref(),
+            Some("Verify tests")
+        );
+        assert!(
+            send_calls[0]
+                .prompt
+                .contains("Fix using Ship with strict checks and Review notes ready")
+        );
+
+        runner.set_session_idle(&s1, "All fixed");
+        assert!(engine.handle_session_completed(&s1, BASE_TS + 5_000));
+        engine.wait_dispatches_for_test();
+
+        let finished = engine.get_run(&run.id).unwrap();
+        assert_eq!(finished.status, WorkflowRunStatus::Completed);
+        assert!(finished.finished_at_ms.is_some());
+        assert!(notifier.state_changes() >= 4);
+        assert!(
+            notifier
+                .pushes()
+                .iter()
+                .any(|p| p.tag == format!("wf-done-{}", run.id) && p.kind == "done")
+        );
+
+        // Also check <= 200 char title cap on oversized Base + Step AND NewSub step 0 fallback preserving group_id.
+        let long_run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Long Title".to_string(),
+                    workspace_path: "/ws/demo".to_string(),
+                    group_id: "grp-1".to_string(),
+                    session_title: long_base,
+                    steps: vec![WorkflowStepSpec {
+                        title: "Step Title".to_string(),
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "Go".to_string(),
+                        session_mode: Some(WorkflowSessionMode::NewSub),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 6_000,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+        let last_start = runner.start_calls().last().unwrap().clone();
+        assert_eq!(last_start.group_id.as_deref(), Some("grp-1"));
+        assert!(last_start.parent_session_id.is_none());
+        assert!(
+            last_start
+                .session_title
+                .as_ref()
+                .is_some_and(|t| t.chars().count() <= MAX_WORKFLOW_SESSION_TITLE_CHARS)
+        );
+        let _ = engine.cancel_run(
+            &long_run.id,
+            CancelRunInput {
+                stop_active_session: false,
+            },
+            BASE_TS + 6_100,
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn checkpoint_retry_rewinds_steps_with_reuse_or_new_session_and_cancel_stops() {
+        let env = TestEnv::new("cp-retry-cancel");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier);
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Rewind Test".to_string(),
+                    workspace_path: "/ws/demo".to_string(),
+                    steps: vec![
+                        WorkflowStepSpec {
+                            title: "Step 0".to_string(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "Do step 0".to_string(),
+                            session_mode: Some(WorkflowSessionMode::New),
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            title: "Step 1".to_string(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "Do step 1 {{prev_output}}".to_string(),
+                            session_mode: Some(WorkflowSessionMode::Continue),
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            title: "Review".to_string(),
+                            kind: WorkflowStepKind::Checkpoint,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+
+        let s0 = runner.start_calls()[0].created_session_id.clone();
+        runner.set_session_idle(&s0, "Out 0");
+        assert!(engine.handle_session_completed(&s0, BASE_TS + 2_000));
+        engine.wait_dispatches_for_test();
+
+        runner.set_session_idle(&s0, "Out 1");
+        assert!(engine.handle_session_completed(&s0, BASE_TS + 3_000));
+        engine.wait_dispatches_for_test();
+
+        // Rewind to Step 0 with Reuse.
+        let rewound = engine
+            .decide_checkpoint(
+                &run.id,
+                CheckpointDecisionInput {
+                    action: CheckpointDecisionAction::Retry,
+                    target_step_index: Some(0),
+                    retry_session_mode: Some(WorkflowRetrySessionMode::Reuse),
+                    note: "Try again carefully".to_string(),
+                },
+                BASE_TS + 4_000,
+            )
+            .unwrap();
+        assert_eq!(rewound.current_step_index, 0);
+        assert!(rewound.steps[1].output_summary.is_empty());
+        assert!(rewound.steps[1].error_message.is_empty());
+        assert_eq!(rewound.steps[1].status, WorkflowStepStatus::Pending);
+        engine.wait_dispatches_for_test();
+
+        // Reused session s0 via send_prompt with retry note.
+        assert_eq!(runner.send_calls().last().unwrap().session_id, s0);
+        assert!(
+            runner
+                .send_calls()
+                .last()
+                .unwrap()
+                .prompt
+                .contains("Additional note from reviewer:\nTry again carefully")
+        );
+
+        runner.set_session_idle(&s0, "Out 0 retry");
+        assert!(engine.handle_session_completed(&s0, BASE_TS + 5_000));
+        engine.wait_dispatches_for_test();
+
+        // Reach checkpoint again, then test omitted target_step_index + Retry(New).
+        runner.set_session_idle(&s0, "Out 1 retry");
+        assert!(engine.handle_session_completed(&s0, BASE_TS + 5_500));
+        engine.wait_dispatches_for_test();
+
+        engine
+            .decide_checkpoint(
+                &run.id,
+                CheckpointDecisionInput {
+                    action: CheckpointDecisionAction::Retry,
+                    target_step_index: None,
+                    retry_session_mode: Some(WorkflowRetrySessionMode::New),
+                    note: "Fresh session for step 1".to_string(),
+                },
+                BASE_TS + 5_800,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+        let s_new = runner
+            .start_calls()
+            .last()
+            .unwrap()
+            .created_session_id
+            .clone();
+        assert_ne!(s_new, s0);
+
+        // Now Step 1 is running on s_new -> cancel_run(stop_active_session: true) with re-entrant stop.
+        let engine_for_stop = engine.clone();
+        let reentrant_flag = Arc::new(AtomicBool::new(false));
+        let reentrant_clone = Arc::clone(&reentrant_flag);
+        runner.set_on_stop_hook(Box::new(move |sid| {
+            let _ = engine_for_stop.handle_session_stopped(sid, BASE_TS + 6_000);
+            reentrant_clone.store(true, Ordering::SeqCst);
+        }));
+
+        let cancelled = engine
+            .cancel_run(
+                &run.id,
+                CancelRunInput {
+                    stop_active_session: true,
+                },
+                BASE_TS + 6_000,
+            )
+            .unwrap();
+        assert_eq!(cancelled.status, WorkflowRunStatus::Cancelled);
+        assert!(cancelled.finished_at_ms.is_some());
+        assert_eq!(cancelled.steps[1].status, WorkflowStepStatus::Skipped);
+        assert_eq!(cancelled.steps[2].status, WorkflowStepStatus::Skipped);
+        assert!(reentrant_flag.load(Ordering::SeqCst));
+        assert_eq!(runner.stop_calls(), vec![s_new]);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn attach_session_id_and_existing_enforce_local_busy_queue_and_external_ide_guards() {
+        let env = TestEnv::new("guards-fifo");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier);
+
+        runner.insert_session(WorkflowSessionRef {
+            id: "sess-queued".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            has_queued_prompts: true,
+            ..Default::default()
+        });
+        runner.insert_session(WorkflowSessionRef {
+            id: "sess-ext".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            status: SessionStatus::Running,
+            is_external_busy: true,
+            ..Default::default()
+        });
+        runner.insert_session(WorkflowSessionRef {
+            id: "sess-local-busy".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            status: SessionStatus::Running,
+            is_local_busy: true,
+            ..Default::default()
+        });
+        runner.insert_session(WorkflowSessionRef {
+            id: "sess-target".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            status: SessionStatus::Running,
+            is_local_busy: true,
+            ..Default::default()
+        });
+
+        let step_placeholder = vec![WorkflowStepSpec {
+            kind: WorkflowStepKind::AgentPrompt,
+            prompt: "Next {{prev_output}}".to_string(),
+            session_mode: Some(WorkflowSessionMode::Continue),
+            ..Default::default()
+        }];
+
+        // Reject queued & external busy for attach_session_id.
+        let err_q = engine
+            .start_run(
+                StartRunInput {
+                    name: "Queued".to_string(),
+                    attach_session_id: "sess-queued".to_string(),
+                    steps: step_placeholder.clone(),
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap_err();
+        assert_eq!(err_q.code(), Some("session_has_queue"));
+
+        let err_ext = engine
+            .start_run(
+                StartRunInput {
+                    name: "External".to_string(),
+                    attach_session_id: "sess-ext".to_string(),
+                    steps: step_placeholder.clone(),
+                    ..Default::default()
+                },
+                BASE_TS + 1_001,
+            )
+            .unwrap_err();
+        assert_eq!(err_ext.code(), Some("session_active"));
+
+        // Reject queued & external busy for Existing step too.
+        let err_existing_q = engine
+            .start_run(
+                StartRunInput {
+                    name: "Existing Queued".to_string(),
+                    workspace_path: "/ws/demo".to_string(),
+                    steps: vec![WorkflowStepSpec {
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "Use queued".to_string(),
+                        session_mode: Some(WorkflowSessionMode::Existing),
+                        target_session_id: "sess-queued".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 1_002,
+            )
+            .unwrap_err();
+        assert_eq!(err_existing_q.code(), Some("session_has_queue"));
+
+        let err_existing_ext = engine
+            .start_run(
+                StartRunInput {
+                    name: "Existing Ext".to_string(),
+                    workspace_path: "/ws/demo".to_string(),
+                    steps: vec![WorkflowStepSpec {
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "Use ext".to_string(),
+                        session_mode: Some(WorkflowSessionMode::Existing),
+                        target_session_id: "sess-ext".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 1_003,
+            )
+            .unwrap_err();
+        assert_eq!(err_existing_ext.code(), Some("session_active"));
+
+        // Attach to local busy session -> waiting_current_turn = true, current_step_index = -1.
+        let attached_run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Attach Busy".to_string(),
+                    attach_session_id: "sess-local-busy".to_string(),
+                    steps: step_placeholder.clone(),
+                    ..Default::default()
+                },
+                BASE_TS + 2_000,
+            )
+            .unwrap();
+        assert!(attached_run.waiting_current_turn);
+        assert_eq!(attached_run.current_step_index, -1);
+        assert!(runner.send_calls().is_empty());
+
+        // Second attach to same active session must return session_in_workflow.
+        let err_dup_attach = engine
+            .start_run(
+                StartRunInput {
+                    name: "Dup Attach".to_string(),
+                    attach_session_id: "sess-local-busy".to_string(),
+                    steps: step_placeholder,
+                    ..Default::default()
+                },
+                BASE_TS + 2_100,
+            )
+            .unwrap_err();
+        assert_eq!(err_dup_attach.code(), Some("session_in_workflow"));
+
+        runner.set_session_idle("sess-local-busy", "Initial turn answer");
+        assert!(engine.handle_session_completed("sess-local-busy", BASE_TS + 2_500));
+        engine.wait_dispatches_for_test();
+
+        let after_attach = engine.get_run(&attached_run.id).unwrap();
+        assert!(!after_attach.waiting_current_turn);
+        assert_eq!(after_attach.current_step_index, 0);
+        assert_eq!(after_attach.initial_output, "Initial turn answer");
+        assert!(
+            runner
+                .send_calls()
+                .last()
+                .unwrap()
+                .prompt
+                .contains("Next Initial turn answer")
+        );
+
+        // FIFO queue for 2 runs targeting busy sess-target.
+        let r1 = engine
+            .start_run(
+                StartRunInput {
+                    name: "Waiter 1".to_string(),
+                    workspace_path: "/ws/demo".to_string(),
+                    steps: vec![WorkflowStepSpec {
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "First waiter".to_string(),
+                        session_mode: Some(WorkflowSessionMode::Existing),
+                        target_session_id: "sess-target".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 3_000,
+            )
+            .unwrap();
+        let r2 = engine
+            .start_run(
+                StartRunInput {
+                    name: "Waiter 2".to_string(),
+                    workspace_path: "/ws/demo".to_string(),
+                    steps: vec![WorkflowStepSpec {
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "Second waiter".to_string(),
+                        session_mode: Some(WorkflowSessionMode::Existing),
+                        target_session_id: "sess-target".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 3_001,
+            )
+            .unwrap();
+        assert_eq!(r1.waiting_target_session_id, "sess-target");
+        assert_eq!(r2.waiting_target_session_id, "sess-target");
+
+        // Target completes -> wakes Waiter 1 only.
+        runner.set_session_idle("sess-target", "Target ready");
+        assert!(engine.handle_session_completed("sess-target", BASE_TS + 4_000));
+        engine.wait_dispatches_for_test();
+
+        let r1_after = engine.get_run(&r1.id).unwrap();
+        let r2_after = engine.get_run(&r2.id).unwrap();
+        assert!(r1_after.waiting_target_session_id.is_empty());
+        assert_eq!(r1_after.steps[0].status, WorkflowStepStatus::Running);
+        assert_eq!(r2_after.waiting_target_session_id, "sess-target");
+        assert_eq!(r2_after.steps[0].status, WorkflowStepStatus::Waiting);
+
+        // Waiter 1 completes -> wakes Waiter 2.
+        runner.set_session_idle("sess-target", "Waiter 1 done");
+        assert!(engine.handle_session_completed("sess-target", BASE_TS + 5_000));
+        engine.wait_dispatches_for_test();
+
+        assert_eq!(
+            engine.get_run(&r1.id).unwrap().status,
+            WorkflowRunStatus::Completed
+        );
+        let r2_woken = engine.get_run(&r2.id).unwrap();
+        assert!(r2_woken.waiting_target_session_id.is_empty());
+        assert_eq!(r2_woken.steps[0].status, WorkflowStepStatus::Running);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn in_flight_dispatch_early_completion_does_not_hang_run() {
+        let env = TestEnv::new("in-flight-early");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier);
+
+        // Fire handle_session_completed SYNCHRONOUSLY inside start_new_session before it returns!
+        // Keep status == Running (with is_local_busy == false) to prove early_completed drives completion.
+        let runner_for_start = runner.clone();
+        runner.set_on_start_hook(Box::new(move |sid, eng| {
+            runner_for_start.set_local_busy(sid, false);
+            let consumed = eng.handle_session_completed(sid, BASE_TS + 2_000);
+            assert!(consumed);
+        }));
+        let runner_for_send = runner.clone();
+        runner.set_on_send_hook(Box::new(move |sid, eng| {
+            runner_for_send.set_local_busy(sid, false);
+            let consumed = eng.handle_session_completed(sid, BASE_TS + 3_000);
+            assert!(consumed);
+        }));
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Early Complete".to_string(),
+                    workspace_path: "/ws/demo".to_string(),
+                    steps: vec![
+                        WorkflowStepSpec {
+                            title: "Step 0".to_string(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "Fast step 0".to_string(),
+                            session_mode: Some(WorkflowSessionMode::New),
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            title: "Step 1".to_string(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "Fast step 1".to_string(),
+                            session_mode: Some(WorkflowSessionMode::Continue),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+
+        let done = engine.get_run(&run.id).unwrap();
+        assert_eq!(done.status, WorkflowRunStatus::Completed);
+        assert_eq!(done.steps[0].status, WorkflowStepStatus::Completed);
+        assert_eq!(done.steps[1].status, WorkflowStepStatus::Completed);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn reconcile_on_startup_pauses_stale_runs_by_local_busy_only_and_keeps_hub_db_readonly() {
+        let env = TestEnv::new("reconcile-startup");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+
+        // Snapshot shows status == Running, BUT is_local_busy == false (stale IDE/hub status!).
+        runner.insert_session(WorkflowSessionRef {
+            id: "sess-hub-stale".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            status: SessionStatus::Running,
+            is_local_busy: false,
+            ..Default::default()
+        });
+        runner.insert_session(WorkflowSessionRef {
+            id: "sess-state-stale".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            status: SessionStatus::Running,
+            is_local_busy: false,
+            ..Default::default()
+        });
+        runner.insert_session(WorkflowSessionRef {
+            id: "sess-still-live".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            status: SessionStatus::Running,
+            is_local_busy: true,
+            ..Default::default()
+        });
+
+        // Insert stale Running run in hub.db.
+        let hub_run = WorkflowRun {
+            id: "wfr-hub-stale".to_string(),
+            name: "Hub Stale Run".to_string(),
+            node_id: "mac-mini-local".to_string(),
+            project_name: "demo".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            status: WorkflowRunStatus::Running,
+            current_step_index: 0,
+            current_session_id: "sess-hub-stale".to_string(),
+            session_ids: vec!["sess-hub-stale".to_string()],
+            steps: vec![WorkflowStepRun {
+                spec: WorkflowStepSpec {
+                    id: "s0".to_string(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    prompt: "Run".to_string(),
+                    ..Default::default()
+                },
+                status: WorkflowStepStatus::Running,
+                session_id: "sess-hub-stale".to_string(),
+                ..Default::default()
+            }],
+            created_at_ms: BASE_TS + 1_000,
+            updated_at_ms: BASE_TS + 1_000,
+            ..Default::default()
+        };
+        {
+            let conn = Connection::open(&env.paths.hub_db).unwrap();
+            conn.execute(
+                "INSERT INTO kv_records (bucket, id, payload) VALUES (?1, ?2, ?3)",
+                params![
+                    BUCKET_WORKFLOW_RUN,
+                    hub_run.id,
+                    serde_json::to_string(&hub_run).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+        let hub_bytes_before = std::fs::read(&env.paths.hub_db).unwrap();
+
+        // Insert direct stale run + waiter run + still-live run in state.db.
+        let state_run = WorkflowRun {
+            id: "wfr-state-stale".to_string(),
+            name: "State Stale Run".to_string(),
+            node_id: "mac-mini-local".to_string(),
+            project_name: "demo".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            status: WorkflowRunStatus::Running,
+            current_step_index: 0,
+            current_session_id: "sess-state-stale".to_string(),
+            session_ids: vec!["sess-state-stale".to_string()],
+            steps: vec![WorkflowStepRun {
+                spec: WorkflowStepSpec {
+                    id: "s0".to_string(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    prompt: "Run".to_string(),
+                    ..Default::default()
+                },
+                status: WorkflowStepStatus::Running,
+                session_id: "sess-state-stale".to_string(),
+                ..Default::default()
+            }],
+            created_at_ms: BASE_TS + 2_000,
+            updated_at_ms: BASE_TS + 2_000,
+            ..Default::default()
+        };
+        let waiter_run = WorkflowRun {
+            id: "wfr-waiter".to_string(),
+            name: "Waiter Run".to_string(),
+            node_id: "mac-mini-local".to_string(),
+            project_name: "demo".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            status: WorkflowRunStatus::Running,
+            current_step_index: 0,
+            waiting_target_session_id: "sess-state-stale".to_string(),
+            steps: vec![WorkflowStepRun {
+                spec: WorkflowStepSpec {
+                    id: "s0".to_string(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    prompt: "Wait".to_string(),
+                    session_mode: Some(WorkflowSessionMode::Existing),
+                    target_session_id: "sess-state-stale".to_string(),
+                    ..Default::default()
+                },
+                status: WorkflowStepStatus::Waiting,
+                ..Default::default()
+            }],
+            created_at_ms: BASE_TS + 3_000,
+            updated_at_ms: BASE_TS + 3_000,
+            ..Default::default()
+        };
+        let live_run = WorkflowRun {
+            id: "wfr-live".to_string(),
+            name: "Live Run".to_string(),
+            node_id: "mac-mini-local".to_string(),
+            project_name: "demo".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            status: WorkflowRunStatus::Running,
+            current_step_index: 0,
+            current_session_id: "sess-still-live".to_string(),
+            session_ids: vec!["sess-still-live".to_string()],
+            steps: vec![WorkflowStepRun {
+                spec: WorkflowStepSpec {
+                    id: "s0".to_string(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    prompt: "Run live".to_string(),
+                    ..Default::default()
+                },
+                status: WorkflowStepStatus::Running,
+                session_id: "sess-still-live".to_string(),
+                ..Default::default()
+            }],
+            created_at_ms: BASE_TS + 4_000,
+            updated_at_ms: BASE_TS + 4_000,
+            ..Default::default()
+        };
+        upsert_workflow_run(&env.store, &state_run).unwrap();
+        upsert_workflow_run(&env.store, &waiter_run).unwrap();
+        upsert_workflow_run(&env.store, &live_run).unwrap();
+
+        let engine = make_engine(&env, runner, notifier);
+        engine.reconcile_on_startup();
+
+        let got_hub = engine.get_run("wfr-hub-stale").unwrap();
+        assert_eq!(got_hub.status, WorkflowRunStatus::Paused);
+        assert_eq!(got_hub.steps[0].status, WorkflowStepStatus::Failed);
+        assert_eq!(
+            got_hub.steps[0].error_message,
+            "Interrupted by server restart"
+        );
+
+        let got_state = engine.get_run("wfr-state-stale").unwrap();
+        assert_eq!(got_state.status, WorkflowRunStatus::Paused);
+        assert_eq!(
+            got_state.steps[0].error_message,
+            "Interrupted by server restart"
+        );
+
+        let got_waiter = engine.get_run("wfr-waiter").unwrap();
+        assert_eq!(got_waiter.status, WorkflowRunStatus::Paused);
+
+        let got_live = engine.get_run("wfr-live").unwrap();
+        assert_eq!(got_live.status, WorkflowRunStatus::Running);
+
+        // hub.db must be byte-for-byte untouched!
+        assert_eq!(std::fs::read(&env.paths.hub_db).unwrap(), hub_bytes_before);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn auto_approve_sessions_tracks_active_runs_and_clears_on_completion_or_cancel() {
+        let env = TestEnv::new("auto-approve");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier.clone());
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "AA Run".to_string(),
+                    workspace_path: "/ws/demo".to_string(),
+                    auto_approve: Some(false),
+                    steps: vec![WorkflowStepSpec {
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "Do work".to_string(),
+                        session_mode: Some(WorkflowSessionMode::New),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+        let sid = runner.start_calls()[0].created_session_id.clone();
+        assert!(!engine.auto_approve_session_snapshot().contains(&sid));
+
+        let updated = engine
+            .set_run_auto_approve(&run.id, true, BASE_TS + 2_000)
+            .unwrap();
+        assert!(updated.auto_approve);
+        assert!(engine.auto_approve_session_snapshot().contains(&sid));
+        assert_eq!(notifier.sweeps(), 1);
+
+        let disabled = engine
+            .set_run_auto_approve(&run.id, false, BASE_TS + 3_000)
+            .unwrap();
+        assert!(!disabled.auto_approve);
+        assert!(!engine.auto_approve_session_snapshot().contains(&sid));
+
+        engine
+            .set_run_auto_approve(&run.id, true, BASE_TS + 4_000)
+            .unwrap();
+        assert!(engine.auto_approve_session_snapshot().contains(&sid));
+        assert_eq!(notifier.sweeps(), 2);
+
+        runner.set_session_idle(&sid, "Finished");
+        assert!(engine.handle_session_completed(&sid, BASE_TS + 5_000));
+        engine.wait_dispatches_for_test();
+        assert!(!engine.auto_approve_session_snapshot().contains(&sid));
+
+        // Second run: clears on cancel too.
+        let run2 = engine
+            .start_run(
+                StartRunInput {
+                    name: "AA Cancel".to_string(),
+                    workspace_path: "/ws/demo".to_string(),
+                    auto_approve: Some(true),
+                    steps: vec![WorkflowStepSpec {
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "Work".to_string(),
+                        session_mode: Some(WorkflowSessionMode::New),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 6_000,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+        let sid2 = runner.start_calls()[1].created_session_id.clone();
+        assert!(engine.auto_approve_session_snapshot().contains(&sid2));
+
+        engine
+            .cancel_run(
+                &run2.id,
+                CancelRunInput {
+                    stop_active_session: false,
+                },
+                BASE_TS + 7_000,
+            )
+            .unwrap();
+        assert!(!engine.auto_approve_session_snapshot().contains(&sid2));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn pause_resume_retry_skip_update_steps_and_project_controls() {
+        let env = TestEnv::new("controls");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier);
+
+        // Template CRUD + validation + filters.
+        let tpl = engine
+            .create_template(
+                TemplateInput {
+                    name: "Code & Review".to_string(),
+                    description: "Standard".to_string(),
+                    default_project_name: "alpha".to_string(),
+                    auto_approve: true,
+                    steps: vec![WorkflowStepSpec {
+                        title: "Step 0".to_string(),
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "S0".to_string(),
+                        session_mode: Some(WorkflowSessionMode::New),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 500,
+            )
+            .unwrap();
+        assert_eq!(engine.list_templates().unwrap().len(), 1);
+        let tpl_updated = engine
+            .update_template(
+                &tpl.id,
+                TemplateInput {
+                    name: "Code & Review v2".to_string(),
+                    steps: tpl.steps.clone(),
+                    ..Default::default()
+                },
+                BASE_TS + 600,
+            )
+            .unwrap();
+        assert_eq!(
+            engine.get_template(&tpl.id).unwrap().name,
+            "Code & Review v2"
+        );
+        assert_eq!(tpl_updated.created_at_ms, BASE_TS + 500);
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Controls Run".to_string(),
+                    workspace_path: "/ws/alpha".to_string(),
+                    steps: vec![
+                        WorkflowStepSpec {
+                            title: "Step 0".to_string(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "S0".to_string(),
+                            session_mode: Some(WorkflowSessionMode::New),
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            title: "Step 1".to_string(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "S1".to_string(),
+                            session_mode: Some(WorkflowSessionMode::Continue),
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            title: "Step 2".to_string(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "S2".to_string(),
+                            session_mode: Some(WorkflowSessionMode::Continue),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+        let s0 = runner.start_calls()[0].created_session_id.clone();
+
+        assert_eq!(
+            engine
+                .list_runs(Some("active"), Some("alpha"), Some(&s0))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(engine.list_runs_for_state(30).unwrap().len(), 1);
+
+        // While Step 0 is Running: locked = true, editable_start = 1, active delete = Conflict.
+        assert!(engine.is_session_locked_by_running_step(&s0));
+        assert!(engine.has_active_run_for_session(&s0));
+        assert_eq!(
+            WorkflowEngine::find_editable_step_start_index(&engine.get_run(&run.id).unwrap()),
+            1
+        );
+        assert!(matches!(
+            engine.delete_run(&run.id, BASE_TS + 1_100),
+            Err(WorkflowError::Conflict { .. })
+        ));
+
+        // Pause -> locked = false, still has_active_run_for_session = true.
+        let paused = engine.pause_run(&run.id, BASE_TS + 1_200).unwrap();
+        assert_eq!(paused.status, WorkflowRunStatus::Paused);
+        assert!(!engine.is_session_locked_by_running_step(&s0));
+        assert!(engine.has_active_run_for_session(&s0));
+
+        // UpdateRunSteps: editable_start = 1 (> 0), keeps locked Step 0, allows empty tail.
+        let trimmed = engine
+            .update_run_steps(&run.id, Vec::new(), BASE_TS + 1_300)
+            .unwrap();
+        assert_eq!(trimmed.steps.len(), 1);
+        assert_eq!(trimmed.steps[0].spec.title, "Step 0");
+
+        // Re-append 2 steps after Step 0.
+        let expanded = engine
+            .update_run_steps(
+                &run.id,
+                vec![
+                    WorkflowStepSpec {
+                        title: "Tail 1".to_string(),
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "T1".to_string(),
+                        session_mode: Some(WorkflowSessionMode::Continue),
+                        ..Default::default()
+                    },
+                    WorkflowStepSpec {
+                        title: "Tail 2".to_string(),
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "T2".to_string(),
+                        session_mode: Some(WorkflowSessionMode::Continue),
+                        ..Default::default()
+                    },
+                ],
+                BASE_TS + 1_400,
+            )
+            .unwrap();
+        assert_eq!(expanded.steps.len(), 3);
+
+        // Resume while Step 0 completed while paused.
+        runner.set_session_idle(&s0, "Step 0 done");
+        let resumed = engine
+            .resume_run(&run.id, ResumeRunInput::default(), BASE_TS + 1_500)
+            .unwrap();
+        engine.wait_dispatches_for_test();
+        assert_eq!(resumed.status, WorkflowRunStatus::Running);
+        assert_eq!(engine.get_run(&run.id).unwrap().current_step_index, 1);
+
+        // Error on Step 1 -> Retry(Reuse) and Retry(New).
+        runner.set_session_error(&s0, "boom");
+        assert!(engine.handle_session_error(&s0, "boom", BASE_TS + 2_000));
+        assert_eq!(
+            engine.get_run(&run.id).unwrap().status,
+            WorkflowRunStatus::Failed
+        );
+
+        // First test runner error handling on send_prompt -> Retry(New) opens a new session.
+        runner.push_send_error(WorkflowError::RunnerUnavailable("temp fail".to_string()));
+        engine
+            .resume_run(
+                &run.id,
+                ResumeRunInput {
+                    action: ResumeRunAction::Retry,
+                    retry_session_mode: Some(WorkflowRetrySessionMode::Reuse),
+                    note: "Retry reuse".to_string(),
+                },
+                BASE_TS + 2_050,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+        assert_eq!(
+            engine.get_run(&run.id).unwrap().status,
+            WorkflowRunStatus::Failed
+        );
+
+        let retried = engine
+            .resume_run(
+                &run.id,
+                ResumeRunInput {
+                    action: ResumeRunAction::Retry,
+                    retry_session_mode: Some(WorkflowRetrySessionMode::New),
+                    note: "Retry in new session".to_string(),
+                },
+                BASE_TS + 2_100,
+            )
+            .unwrap();
+        assert_eq!(retried.status, WorkflowRunStatus::Running);
+        engine.wait_dispatches_for_test();
+        let s1 = runner.start_calls()[1].created_session_id.clone();
+        assert_ne!(s1, s0);
+
+        // Error on Step 1 again -> Skip -> moves to Step 2.
+        // Change project to /ws/beta so Step 2 (Continue) sees workspace change and opens a new session!
+        runner.set_session_error(&s1, "boom 2");
+        assert!(engine.handle_session_error(&s1, "boom 2", BASE_TS + 3_000));
+        let proj_updated = engine
+            .update_run_project(
+                &run.id,
+                UpdateRunProjectInput {
+                    workspace_path: "/ws/beta".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS + 3_100,
+            )
+            .unwrap();
+        assert_eq!(proj_updated.workspace_path, "/ws/beta");
+        assert_eq!(proj_updated.project_name, "beta");
+
+        engine
+            .resume_run(
+                &run.id,
+                ResumeRunInput {
+                    action: ResumeRunAction::Skip,
+                    note: "Skipping broken step".to_string(),
+                    ..Default::default()
+                },
+                BASE_TS + 3_200,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+
+        let s2_call = runner.start_calls().last().unwrap().clone();
+        assert_eq!(s2_call.workspace_path, "/ws/beta");
+        let s2 = s2_call.created_session_id;
+        runner.set_session_idle(&s2, "Tail 2 done");
+        assert!(engine.handle_session_completed(&s2, BASE_TS + 4_000));
+        engine.wait_dispatches_for_test();
+
+        assert_eq!(
+            engine.get_run(&run.id).unwrap().status,
+            WorkflowRunStatus::Completed
+        );
+        engine.delete_run(&run.id, BASE_TS + 4_100).unwrap();
+        assert!(matches!(
+            engine.get_run(&run.id),
+            Err(WorkflowError::NotFound { .. })
+        ));
+        engine.delete_template(&tpl.id, BASE_TS + 4_200).unwrap();
+        assert!(engine.list_templates().unwrap().is_empty());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn waiting_current_turn_error_and_manual_stop_pause_cleanly_and_unsupported_hub_agent_fails() {
+        let env = TestEnv::new("turn-error-stop");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier.clone());
+
+        runner.insert_session(WorkflowSessionRef {
+            id: "sess-busy".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            status: SessionStatus::Running,
+            is_local_busy: true,
+            ..Default::default()
+        });
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Turn Error Run".to_string(),
+                    attach_session_id: "sess-busy".to_string(),
+                    steps: vec![WorkflowStepSpec {
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "Next".to_string(),
+                        session_mode: Some(WorkflowSessionMode::Continue),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        assert!(run.waiting_current_turn);
+
+        // Current turn errors -> Paused with waiting_current_turn = false and warn push.
+        assert!(engine.handle_session_error("sess-busy", "upstream err", BASE_TS + 1_500));
+        let paused = engine.get_run(&run.id).unwrap();
+        assert_eq!(paused.status, WorkflowRunStatus::Paused);
+        assert!(!paused.waiting_current_turn);
+        assert_eq!(paused.current_step_index, 0);
+        assert_eq!(paused.pause_reason, PAUSE_REASON_TURN_ERROR);
+        assert!(
+            notifier
+                .pushes()
+                .iter()
+                .any(|p| p.tag == format!("wf-pause-{}", run.id) && p.kind == "warn")
+        );
+
+        // Resume runs Step 0; then manual stop pauses Step 0 with Failed("Session stopped manually").
+        runner.set_session_idle("sess-busy", "ok");
+        engine
+            .resume_run(&run.id, ResumeRunInput::default(), BASE_TS + 2_000)
+            .unwrap();
+        engine.wait_dispatches_for_test();
+        assert!(engine.handle_session_stopped("sess-busy", BASE_TS + 2_500));
+        let stopped_run = engine.get_run(&run.id).unwrap();
+        assert_eq!(stopped_run.status, WorkflowRunStatus::Paused);
+        assert_eq!(stopped_run.steps[0].status, WorkflowStepStatus::Failed);
+        assert_eq!(stopped_run.steps[0].error_message, ERR_MSG_MANUAL_STOP);
+
+        // Resuming an active run or deleting while active returns InvalidTransition/Conflict.
+        assert!(matches!(
+            engine.pause_run(&run.id, BASE_TS + 2_600),
+            Err(WorkflowError::InvalidTransition { .. })
+        ));
+        engine
+            .cancel_run(&run.id, CancelRunInput::default(), BASE_TS + 2_700)
+            .unwrap();
+
+        // Legacy hub.db run with non-Antigravity agent fails cleanly when resumed/run.
+        let legacy_run = WorkflowRun {
+            id: "wfr-legacy-codex".to_string(),
+            name: "Legacy Codex".to_string(),
+            node_id: "mac-mini-local".to_string(),
+            project_name: "demo".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            default_agent: AgentType::Codex,
+            status: WorkflowRunStatus::Paused,
+            current_step_index: 0,
+            steps: vec![WorkflowStepRun {
+                spec: WorkflowStepSpec {
+                    id: "s0".to_string(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    prompt: "Run codex".to_string(),
+                    session_mode: Some(WorkflowSessionMode::New),
+                    ..Default::default()
+                },
+                status: WorkflowStepStatus::Pending,
+                ..Default::default()
+            }],
+            created_at_ms: BASE_TS + 3_000,
+            updated_at_ms: BASE_TS + 3_000,
+            ..Default::default()
+        };
+        upsert_workflow_run(&env.store, &legacy_run).unwrap();
+        let failed = engine
+            .resume_run(&legacy_run.id, ResumeRunInput::default(), BASE_TS + 3_100)
+            .unwrap();
+        assert_eq!(failed.status, WorkflowRunStatus::Failed);
+        assert!(failed.error_message.contains("Chặng 4C-1"));
+        engine.shutdown();
+    }
+}
