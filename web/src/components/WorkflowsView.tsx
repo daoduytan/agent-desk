@@ -201,12 +201,12 @@ export function WorkflowsView({
     if (synced.lockedChanged) {
       setEditLockedSteps(synced.lockedSteps);
     }
-    if (synced.pruned) {
+    if (synced.tailChanged) {
       setEditSteps(synced.editingSteps);
       setEditActiveStepIdx((prev) =>
         synced.editingSteps.length === 0
           ? 0
-          : Math.min(prev, synced.editingSteps.length - 1)
+          : Math.min(prev + synced.prependedCount, synced.editingSteps.length - 1)
       );
     }
   }, [
