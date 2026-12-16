@@ -1,0 +1,836 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
+use std::time::{Duration, Instant};
+
+use agent_desk_core::acp::AcpManager;
+use agent_desk_core::acp::manager::{
+    SendPromptOptions, SessionCreateFailedCallback, SessionCreatedCallback, StartSessionOptions,
+};
+use agent_desk_core::auto_approve::AutoApproveManager;
+use agent_desk_core::metadata::{
+    link_new_session_group_raw, link_new_session_parent_raw, set_session_title,
+};
+use agent_desk_core::models::{AgentType, Session, SessionStatus};
+use agent_desk_core::settings_store::SettingsStore;
+use agent_desk_core::workflow::{
+    MAX_PREV_OUTPUT_CHARS, WorkflowError, WorkflowNotifier, WorkflowPushAlert, WorkflowSessionRef,
+    WorkflowSessionRunner, build_dispatched_prompt, extract_latest_assistant_output,
+    is_tool_only_message_content, tail_chars,
+};
+use agent_desk_core::workspace::{
+    WorkspacePaths, load_session_messages_with_store, load_workspace_snapshot_with_store,
+};
+use tokio::sync::{broadcast, mpsc as tokio_mpsc, watch};
+
+use crate::hook_bridge::HookBridge;
+use crate::live::{ServerLiveState, WsServerMessage};
+use crate::push::PushPayload;
+use crate::routes::{
+    ServerUiEvent, canonical_workspace_matches_project, collect_session_projects_for_auto_approve,
+    emit_metadata_resync_parts, extract_project_name_from_path, load_merged_snapshot_blocking,
+    now_epoch_ms, read_unpoisoned, stop_session_coordinated_blocking,
+    sweep_pending_permissions_for_auto_approve, validate_workspace_dir,
+};
+
+const NEW_SESSION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(35);
+const HANDSHAKE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const BRIDGE_SYNC_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Default)]
+struct BridgeSyncInner {
+    closed: bool,
+    session_created_counts: HashMap<String, usize>,
+    turn_started_counts: HashMap<String, usize>,
+}
+
+/// Synchronizes workflow session launches and prompt dispatches with `agent-desk-acp-bridge`
+/// so [`ServerLiveState`] reflects `SessionCreated` / `TurnStarted` before `WorkflowEngine`
+/// queries `get_session`.
+#[derive(Debug, Default)]
+pub(crate) struct AcpBridgeSync {
+    mu: Mutex<BridgeSyncInner>,
+    cv: Condvar,
+}
+
+impl AcpBridgeSync {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn record_session_created(&self, session_id: &str) {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard
+            .session_created_counts
+            .entry(sid.to_string())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        self.cv.notify_all();
+    }
+
+    pub(crate) fn record_turn_started(&self, session_id: &str) {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard
+            .turn_started_counts
+            .entry(sid.to_string())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        self.cv.notify_all();
+    }
+
+    pub(crate) fn mark_closed(&self) {
+        let mut guard = self
+            .mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.closed = true;
+        self.cv.notify_all();
+    }
+
+    pub(crate) fn session_created_seq(&self, session_id: &str) -> usize {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return 0;
+        }
+        let guard = self
+            .mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.session_created_counts.get(sid).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn turn_started_seq(&self, session_id: &str) -> usize {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return 0;
+        }
+        let guard = self
+            .mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.turn_started_counts.get(sid).copied().unwrap_or(0)
+    }
+
+    fn wait_for_session_created(
+        &self,
+        session_id: &str,
+        prev_seq: usize,
+        shutdown_rx: &watch::Receiver<bool>,
+        timeout: Duration,
+    ) {
+        self.wait_until(
+            |inner| {
+                inner
+                    .session_created_counts
+                    .get(session_id)
+                    .copied()
+                    .unwrap_or(0)
+                    > prev_seq
+            },
+            shutdown_rx,
+            timeout,
+        );
+    }
+
+    fn wait_for_turn_started(
+        &self,
+        session_id: &str,
+        prev_seq: usize,
+        shutdown_rx: &watch::Receiver<bool>,
+        timeout: Duration,
+    ) {
+        self.wait_until(
+            |inner| {
+                inner
+                    .turn_started_counts
+                    .get(session_id)
+                    .copied()
+                    .unwrap_or(0)
+                    > prev_seq
+            },
+            shutdown_rx,
+            timeout,
+        );
+    }
+
+    fn wait_until(
+        &self,
+        pred: impl Fn(&BridgeSyncInner) -> bool,
+        shutdown_rx: &watch::Receiver<bool>,
+        timeout: Duration,
+    ) {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .mu
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while !guard.closed && !*shutdown_rx.borrow() && !pred(&guard) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait_for = deadline
+                .saturating_duration_since(now)
+                .min(HANDSHAKE_POLL_INTERVAL);
+            let (next_guard, _) = self
+                .cv
+                .wait_timeout(guard, wait_for)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next_guard;
+        }
+    }
+}
+
+/// [`WorkflowSessionRunner`] implementation backed by the embedded server's ACP, live overlay,
+/// HookBridge, and SQLite/disk stores.
+pub(crate) struct ServerWorkflowRunner {
+    pub(crate) paths: WorkspacePaths,
+    pub(crate) allowed_roots: Option<Vec<PathBuf>>,
+    pub(crate) settings_store: Option<Arc<SettingsStore>>,
+    pub(crate) acp: Arc<AcpManager>,
+    pub(crate) hook_bridge: Arc<HookBridge>,
+    pub(crate) live: Arc<RwLock<ServerLiveState>>,
+    pub(crate) queued_sessions: Arc<RwLock<HashSet<String>>>,
+    pub(crate) ws_tx: broadcast::Sender<WsServerMessage>,
+    pub(crate) ui_event_tx: Arc<Mutex<Vec<mpsc::Sender<ServerUiEvent>>>>,
+    pub(crate) shutdown_rx: watch::Receiver<bool>,
+    pub(crate) bridge_sync: Arc<AcpBridgeSync>,
+}
+
+impl WorkflowSessionRunner for ServerWorkflowRunner {
+    fn validate_workspace_path(&self, raw_path: &str) -> Result<(String, String), WorkflowError> {
+        let canonical =
+            validate_workspace_dir(raw_path, self.allowed_roots.as_deref()).map_err(|err| {
+                WorkflowError::InvalidInput {
+                    code: "invalid_workspace",
+                    message: err.message,
+                }
+            })?;
+        let clean_ws = canonical.to_string_lossy().into_owned();
+
+        let matched_project = load_workspace_snapshot_with_store(
+            &self.paths,
+            self.settings_store.as_deref(),
+            now_epoch_ms(),
+        )
+        .ok()
+        .and_then(|snap| {
+            snap.projects
+                .into_iter()
+                .find(|proj| canonical_workspace_matches_project(&canonical, proj))
+                .map(|proj| proj.name.trim().to_string())
+                .filter(|name| !name.is_empty())
+        });
+
+        let project_name = matched_project
+            .or_else(|| extract_project_name_from_path(&clean_ws))
+            .unwrap_or_else(|| "Workspace".to_string());
+
+        Ok((clean_ws, project_name))
+    }
+
+    fn get_session(&self, session_id: &str) -> Option<WorkflowSessionRef> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return None;
+        }
+
+        let (meta, _overrides) = load_merged_snapshot_blocking(
+            &self.paths,
+            self.settings_store.as_deref(),
+            &self.live,
+            now_epoch_ms(),
+        )
+        .ok()?;
+        let session = meta
+            .snapshot
+            .sessions
+            .into_iter()
+            .find(|sess| sess.id == sid)?;
+
+        let (live_has_turn, live_has_perm) = {
+            let live = read_unpoisoned(&self.live);
+            (
+                live.streaming_turns.contains_key(sid),
+                live.pending_permissions
+                    .values()
+                    .any(|perm| perm.belongs_to_session(sid)),
+            )
+        };
+        let hook_has_perm = self.hook_bridge.has_pending_for_session(sid);
+        let has_queued_prompts = read_unpoisoned(&self.queued_sessions).contains(sid);
+
+        let is_local_busy = live_has_turn || live_has_perm || hook_has_perm;
+        let status = if hook_has_perm || live_has_perm {
+            SessionStatus::WaitingPermission
+        } else if live_has_turn && session.status != SessionStatus::WaitingPermission {
+            SessionStatus::Running
+        } else {
+            session.status
+        };
+        let is_external_busy = !is_local_busy
+            && matches!(
+                status,
+                SessionStatus::Running | SessionStatus::WaitingPermission
+            );
+
+        let trimmed_ws = session.workspace_path.trim();
+        let workspace_path = if trimmed_ws.is_empty() || trimmed_ws.contains('\0') {
+            String::new()
+        } else {
+            std::fs::canonicalize(trimmed_ws)
+                .map(|canon| canon.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| trimmed_ws.to_string())
+        };
+
+        Some(WorkflowSessionRef {
+            id: session.id,
+            workspace_path,
+            project_name: session.project_name,
+            title: session.title,
+            summary: session.summary,
+            agent_type: session.agent_type,
+            status,
+            is_local_busy,
+            is_external_busy,
+            has_queued_prompts,
+            parent_session_id: session.parent_session_id,
+            group_id: session.group_id,
+        })
+    }
+
+    fn is_session_busy(&self, session_id: &str) -> bool {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return false;
+        }
+        let live_busy = {
+            let live = read_unpoisoned(&self.live);
+            live.streaming_turns.contains_key(sid)
+                || live
+                    .pending_permissions
+                    .values()
+                    .any(|perm| perm.belongs_to_session(sid))
+        };
+        live_busy || self.hook_bridge.has_pending_for_session(sid)
+    }
+
+    fn extract_session_output(&self, session_id: &str) -> String {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return String::new();
+        }
+
+        let (live_output, synth_summary) = {
+            let live = read_unpoisoned(&self.live);
+            (
+                live.last_completed_outputs.get(sid).cloned(),
+                live.synthetic_sessions
+                    .get(sid)
+                    .map(|s| s.summary.clone())
+                    .unwrap_or_default(),
+            )
+        };
+        if let Some(ref raw) = live_output {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !is_tool_only_message_content(trimmed) {
+                return tail_chars(trimmed, MAX_PREV_OUTPUT_CHARS);
+            }
+        }
+
+        let session = load_merged_snapshot_blocking(
+            &self.paths,
+            self.settings_store.as_deref(),
+            &self.live,
+            now_epoch_ms(),
+        )
+        .ok()
+        .and_then(|(meta, _)| meta.snapshot.sessions.into_iter().find(|s| s.id == sid))
+        .unwrap_or_else(|| Session {
+            id: sid.to_string(),
+            agent_type: AgentType::Antigravity,
+            summary: synth_summary,
+            ..Session::default()
+        });
+
+        let messages =
+            load_session_messages_with_store(&self.paths, &session, self.settings_store.as_deref())
+                .unwrap_or_default();
+
+        extract_latest_assistant_output(live_output.as_deref(), &messages, &session.summary)
+    }
+
+    fn start_new_session(
+        &self,
+        agent_type: AgentType,
+        workspace_path: &str,
+        prompt: String,
+        model: Option<String>,
+        hidden_context: Option<String>,
+        session_title: Option<String>,
+        parent_session_id: Option<String>,
+        group_id: Option<String>,
+    ) -> Result<String, WorkflowError> {
+        if agent_type != AgentType::Antigravity {
+            return Err(WorkflowError::InvalidInput {
+                code: "unsupported_agent",
+                message: format!(
+                    "Chặng 4C-1 hiện chỉ hỗ trợ agent Antigravity (chọn {})",
+                    agent_type.display_name()
+                ),
+            });
+        }
+        if prompt.trim().is_empty() {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_prompt",
+                message: "prompt must not be empty".to_string(),
+            });
+        }
+        let canonical_ws = validate_workspace_dir(workspace_path, self.allowed_roots.as_deref())
+            .map_err(|err| WorkflowError::InvalidInput {
+                code: "invalid_workspace",
+                message: err.message,
+            })?;
+        let clean_ws = canonical_ws.to_string_lossy().into_owned();
+        let normalized_model = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        let dispatched_prompt = build_dispatched_prompt(hidden_context.as_deref(), &prompt);
+
+        let clean_title = session_title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let clean_parent = parent_session_id
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        let clean_group = if clean_parent.is_some() {
+            None
+        } else {
+            group_id
+                .map(|g| g.trim().to_string())
+                .filter(|g| !g.is_empty())
+        };
+
+        let (tx_ok, rx) = mpsc::sync_channel::<Result<(String, usize), String>>(1);
+        let tx_err = tx_ok.clone();
+        let store_opt = self.settings_store.clone();
+        let ws_tx = self.ws_tx.clone();
+        let ui_event_tx = Arc::clone(&self.ui_event_tx);
+        let bridge_sync = Arc::clone(&self.bridge_sync);
+
+        let on_created: SessionCreatedCallback = Box::new(move |new_sid: &str| {
+            let mut updated_metadata = false;
+            if let Some(ref store) = store_opt {
+                let now_ms = now_epoch_ms();
+                if let Some(ref parent_id) = clean_parent {
+                    if let Err(err) = link_new_session_parent_raw(store, new_sid, parent_id, now_ms)
+                    {
+                        eprintln!(
+                            "[agent-desk-server] warning: failed to link workflow parent for {new_sid}: {err}"
+                        );
+                    } else {
+                        updated_metadata = true;
+                    }
+                } else if let Some(ref grp_id) = clean_group {
+                    if let Err(err) = link_new_session_group_raw(store, new_sid, grp_id, now_ms) {
+                        eprintln!(
+                            "[agent-desk-server] warning: failed to link workflow group for {new_sid}: {err}"
+                        );
+                    } else {
+                        updated_metadata = true;
+                    }
+                }
+                if let Some(ref title) = clean_title {
+                    if let Err(err) = set_session_title(store, new_sid, title) {
+                        eprintln!(
+                            "[agent-desk-server] warning: failed to set workflow session title for {new_sid}: {err}"
+                        );
+                    } else {
+                        updated_metadata = true;
+                    }
+                }
+            }
+            if updated_metadata {
+                emit_metadata_resync_parts(&ws_tx, &ui_event_tx);
+            }
+            let seq_before = bridge_sync.session_created_seq(new_sid);
+            let _ = tx_ok.send(Ok((new_sid.to_string(), seq_before)));
+        });
+
+        let on_create_failed: SessionCreateFailedCallback = Box::new(move |err: String| {
+            let _ = tx_err.send(Err(err));
+        });
+
+        self.acp
+            .start_session_with_options(
+                clean_ws,
+                prompt,
+                StartSessionOptions {
+                    model: normalized_model,
+                    dispatched_prompt,
+                    on_created: Some(on_created),
+                    on_create_failed: Some(on_create_failed),
+                },
+            )
+            .map_err(|err| WorkflowError::RunnerUnavailable(err.to_string()))?;
+
+        let deadline = Instant::now() + NEW_SESSION_HANDSHAKE_TIMEOUT;
+        loop {
+            if *self.shutdown_rx.borrow() {
+                return Err(WorkflowError::RunnerUnavailable(
+                    "Workflow server shutting down".to_string(),
+                ));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(WorkflowError::RunnerUnavailable(
+                    "Timed out waiting for ACP session creation".to_string(),
+                ));
+            }
+            let wait_for = deadline
+                .saturating_duration_since(now)
+                .min(HANDSHAKE_POLL_INTERVAL);
+            match rx.recv_timeout(wait_for) {
+                Ok(Ok((new_sid, seq_before))) => {
+                    self.bridge_sync.wait_for_session_created(
+                        &new_sid,
+                        seq_before,
+                        &self.shutdown_rx,
+                        BRIDGE_SYNC_WAIT_TIMEOUT,
+                    );
+                    return Ok(new_sid);
+                }
+                Ok(Err(msg)) => return Err(WorkflowError::RunnerUnavailable(msg)),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(WorkflowError::RunnerUnavailable(
+                        "ACP session creation worker disconnected".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn send_prompt(
+        &self,
+        session_id: &str,
+        workspace_path: &str,
+        prompt: String,
+        model: Option<String>,
+        hidden_context: Option<String>,
+    ) -> Result<(), WorkflowError> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_session_id",
+                message: "session_id must not be empty".to_string(),
+            });
+        }
+        if prompt.trim().is_empty() {
+            return Err(WorkflowError::InvalidInput {
+                code: "invalid_prompt",
+                message: "prompt must not be empty".to_string(),
+            });
+        }
+        let canonical_ws = validate_workspace_dir(workspace_path, self.allowed_roots.as_deref())
+            .map_err(|err| WorkflowError::InvalidInput {
+                code: "invalid_workspace",
+                message: err.message,
+            })?;
+        let clean_ws = canonical_ws.to_string_lossy().into_owned();
+        let normalized_model = model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
+        let dispatched_prompt = build_dispatched_prompt(hidden_context.as_deref(), &prompt);
+        let seq_before = self.bridge_sync.turn_started_seq(sid);
+
+        self.acp
+            .send_prompt_with_options(
+                sid.to_string(),
+                clean_ws,
+                prompt,
+                SendPromptOptions {
+                    model: normalized_model,
+                    dispatched_prompt,
+                },
+            )
+            .map_err(|err| {
+                let msg = err.to_string();
+                if msg
+                    .to_ascii_lowercase()
+                    .contains("already has an active turn")
+                {
+                    WorkflowError::Conflict {
+                        code: "session_active",
+                        message: msg,
+                    }
+                } else {
+                    WorkflowError::RunnerUnavailable(msg)
+                }
+            })?;
+
+        self.bridge_sync.wait_for_turn_started(
+            sid,
+            seq_before,
+            &self.shutdown_rx,
+            BRIDGE_SYNC_WAIT_TIMEOUT,
+        );
+        Ok(())
+    }
+
+    fn stop_session(&self, session_id: &str) -> bool {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return false;
+        }
+        stop_session_coordinated_blocking(
+            &self.acp,
+            &self.hook_bridge,
+            &self.live,
+            &self.ws_tx,
+            &self.ui_event_tx,
+            &self.paths,
+            self.settings_store.as_deref(),
+            sid,
+        )
+        .is_ok()
+    }
+}
+
+/// [`WorkflowNotifier`] implementation forwarding state changes to WS/UI resync, push alerts to
+/// `PushService`, and per-run auto-approve sweeps across ACP + Hook permissions.
+pub(crate) struct ServerWorkflowNotifier {
+    pub(crate) paths: WorkspacePaths,
+    pub(crate) settings_store: Option<Arc<SettingsStore>>,
+    pub(crate) acp: Arc<AcpManager>,
+    pub(crate) auto_approve: Arc<AutoApproveManager>,
+    pub(crate) hook_bridge: Arc<HookBridge>,
+    pub(crate) live: Arc<RwLock<ServerLiveState>>,
+    pub(crate) ws_tx: broadcast::Sender<WsServerMessage>,
+    pub(crate) ui_event_tx: Arc<Mutex<Vec<mpsc::Sender<ServerUiEvent>>>>,
+    pub(crate) push_tx: Option<tokio_mpsc::UnboundedSender<PushPayload>>,
+}
+
+impl WorkflowNotifier for ServerWorkflowNotifier {
+    fn on_state_changed(&self) {
+        emit_metadata_resync_parts(&self.ws_tx, &self.ui_event_tx);
+    }
+
+    fn on_push(&self, alert: WorkflowPushAlert) {
+        if let Some(ref tx) = self.push_tx {
+            let _ = tx.send(PushPayload {
+                title: alert.title,
+                body: alert.body,
+                tag: alert.tag,
+                url: alert.url,
+                kind: alert.kind,
+                session_id: alert.session_id,
+            });
+        }
+    }
+
+    fn sweep_auto_approve_for_run(&self) {
+        let effective_cfg = self.auto_approve.effective_config();
+        let session_projects = collect_session_projects_for_auto_approve(
+            &self.paths,
+            self.settings_store.as_deref(),
+            &self.live,
+            now_epoch_ms(),
+        );
+        let _ = sweep_pending_permissions_for_auto_approve(
+            &self.acp,
+            &self.hook_bridge,
+            &self.live,
+            &self.ws_tx,
+            &self.ui_event_tx,
+            &effective_cfg,
+            &session_projects,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_desk_core::acp::{AcpConfig, AcpEvent, AcpUpdateKind};
+    use agent_desk_core::models::Session;
+    use agent_desk_core::workspace::subagent_transcript_path;
+
+    fn make_test_runner(temp_dir: &std::path::Path) -> (ServerWorkflowRunner, Arc<SettingsStore>) {
+        let paths = WorkspacePaths::from_home(temp_dir);
+        let store =
+            Arc::new(SettingsStore::open(temp_dir.join(".agent-desk").join("state.db")).unwrap());
+        let (acp, _rx) = AcpManager::new(AcpConfig::default_antigravity(Some(temp_dir)));
+        let (ws_tx, _) = broadcast::channel(16);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let runner = ServerWorkflowRunner {
+            paths,
+            allowed_roots: None,
+            settings_store: Some(Arc::clone(&store)),
+            acp: Arc::new(acp),
+            hook_bridge: Arc::new(HookBridge::new(false)),
+            live: Arc::new(RwLock::new(ServerLiveState::default())),
+            queued_sessions: Arc::new(RwLock::new(HashSet::new())),
+            ws_tx,
+            ui_event_tx: Arc::new(Mutex::new(Vec::new())),
+            shutdown_rx,
+            bridge_sync: Arc::new(AcpBridgeSync::new()),
+        };
+        (runner, store)
+    }
+
+    #[test]
+    fn extract_session_output_prioritizes_live_cache_then_transcript_then_summary() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-wf-bridge-out-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let (runner, _store) = make_test_runner(&temp_dir);
+
+        let sid = "s-bridge-out";
+        let tx_path = subagent_transcript_path(&runner.paths, sid).unwrap();
+        std::fs::create_dir_all(tx_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &tx_path,
+            concat!(
+                r#"{"step_index":0,"source":"USER","type":"USER_INPUT","content":"hi"}"#,
+                "\n",
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"From transcript"}"#,
+                "\n",
+                r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"run_command","args":{"CommandLine":"ls"}}]}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        {
+            let mut live = runner.live.write().unwrap();
+            live.synthetic_sessions.insert(
+                sid.to_string(),
+                Session {
+                    id: sid.to_string(),
+                    agent_type: AgentType::Antigravity,
+                    summary: "From summary".to_string(),
+                    ..Session::default()
+                },
+            );
+            live.apply_acp_event(
+                &AcpEvent::TurnStarted {
+                    session_id: sid.to_string(),
+                    prompt: "hi".to_string(),
+                },
+                1_000,
+            );
+            live.apply_acp_event(
+                &AcpEvent::Update {
+                    session_id: sid.to_string(),
+                    kind: AcpUpdateKind::AgentMessageChunk,
+                    text: "From live cache".to_string(),
+                },
+                1_010,
+            );
+            live.apply_acp_event(
+                &AcpEvent::TurnCompleted {
+                    session_id: sid.to_string(),
+                    cancelled: false,
+                    error: None,
+                },
+                1_020,
+            );
+        }
+
+        // 1. Prioritizes live cache.
+        assert_eq!(runner.extract_session_output(sid), "From live cache");
+
+        // 2. Falls back to transcript when live cache is cleared (skipping tool-only lines).
+        runner.live.write().unwrap().last_completed_outputs.clear();
+        assert_eq!(runner.extract_session_output(sid), "From transcript");
+
+        // 3. Falls back to session.summary when transcript has no assistant answer.
+        let _ = std::fs::remove_file(&tx_path);
+        assert_eq!(runner.extract_session_output(sid), "From summary");
+
+        runner.acp.shutdown();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn get_session_distinguishes_local_busy_vs_external_ide_busy_vs_queued() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "agent-desk-wf-bridge-busy-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let (runner, _store) = make_test_runner(&temp_dir);
+
+        let proj_dir = temp_dir.join("proj");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        // Seed external busy session in read-only hub.db (no local turn/hook).
+        {
+            let hub = SettingsStore::open(runner.paths.hub_db.clone()).unwrap();
+            hub.set_kv(
+                "session",
+                "s-ext",
+                &serde_json::json!({
+                    "id": "s-ext",
+                    "agentType": "antigravity",
+                    "workspacePath": proj_dir.display().to_string(),
+                    "projectName": "proj",
+                    "title": "External",
+                    "status": "running",
+                    "updatedAt": 1_700_000_000_000_i64
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        let ext_ref = runner.get_session("s-ext").unwrap();
+        assert!(!ext_ref.is_local_busy);
+        assert!(ext_ref.is_external_busy);
+        assert!(!runner.is_session_busy("s-ext"));
+
+        // Add local streaming turn + queued prompt -> becomes local_busy, NOT external_busy.
+        runner.live.write().unwrap().apply_acp_event(
+            &AcpEvent::TurnStarted {
+                session_id: "s-ext".to_string(),
+                prompt: "go".to_string(),
+            },
+            1_700_000_000_100,
+        );
+        runner
+            .queued_sessions
+            .write()
+            .unwrap()
+            .insert("s-ext".to_string());
+
+        let local_ref = runner.get_session("s-ext").unwrap();
+        assert!(local_ref.is_local_busy);
+        assert!(!local_ref.is_external_busy);
+        assert!(local_ref.has_queued_prompts);
+        assert!(runner.is_session_busy("s-ext"));
+
+        runner.acp.shutdown();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+}
