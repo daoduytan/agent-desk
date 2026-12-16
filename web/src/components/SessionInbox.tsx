@@ -2,6 +2,12 @@ import { useEffect, useMemo, useState } from "react";
 import { matchesSearchQuery } from "../lib/search";
 import { formatActiveSubagentsSummary } from "../lib/subagents";
 import {
+  countActiveWorkflowRuns,
+  getActiveWorkflowForSession,
+  workflowRunProgressLabel,
+  workflowRunStatusLabel,
+} from "../lib/workflows";
+import {
   effectivePermissionSessionId,
   getLabelColorClass,
   getLifecycleLabel,
@@ -22,6 +28,7 @@ import {
   type SessionLabel,
   type SessionLifecycleState,
   type SessionStatus,
+  type WorkflowRun,
   type WsConnectionStatus,
 } from "../types";
 
@@ -45,6 +52,7 @@ interface SessionInboxProps {
   groups: SessionGroup[];
   pendingPermissions: PendingPermissionInfo[];
   streamingTurns: Record<string, ServerStreamingTurn>;
+  workflowRuns: WorkflowRun[];
   loading: boolean;
   error: string | null;
   onDismissError: () => void;
@@ -54,6 +62,7 @@ interface SessionInboxProps {
     workspacePath?: string;
     groupId?: string;
   }) => void;
+  onOpenWorkflows: () => void;
   onOpenSettings: () => void;
 }
 
@@ -158,12 +167,14 @@ export function SessionInbox({
   groups,
   pendingPermissions,
   streamingTurns,
+  workflowRuns,
   loading,
   error,
   onDismissError,
   onRefresh,
   onSelectSession,
   onOpenNewSession,
+  onOpenWorkflows,
   onOpenSettings,
 }: SessionInboxProps) {
   const [search, setSearch] = useState("");
@@ -201,6 +212,15 @@ export function SessionInbox({
     }
     return map;
   }, [sessions]);
+
+  const activeWorkflowCount = useMemo(
+    () => countActiveWorkflowRuns(workflowRuns),
+    [workflowRuns]
+  );
+  const waitingCheckpointCount = useMemo(
+    () => workflowRuns.filter((r) => r.status === "waiting_checkpoint").length,
+    [workflowRuns]
+  );
 
   const selectedProjectGroups = useMemo(() => {
     if (selectedProject === "all") return [];
@@ -565,6 +585,10 @@ export function SessionInbox({
     const activeSubagentsSummary = formatActiveSubagentsSummary(
       session.subagents
     );
+    const activeWorkflow = getActiveWorkflowForSession(
+      workflowRuns,
+      session.id
+    );
     const firstPermSubagent = perms[0]?.subagentName?.trim() ?? "";
 
     return (
@@ -678,6 +702,18 @@ export function SessionInbox({
           </div>
         )}
 
+        {activeWorkflow && (
+          <div
+            className={`wf-inbox-strip wf-inbox-strip--${activeWorkflow.status}`}
+          >
+            <span className="wf-inbox-dot" aria-hidden="true" />
+            <span className="wf-inbox-text">
+              Workflow · {workflowRunStatusLabel(activeWorkflow.status)} ·{" "}
+              {activeWorkflow.name || workflowRunProgressLabel(activeWorkflow)}
+            </span>
+          </div>
+        )}
+
         {activeSubagentsSummary && (
           <div
             className={`subagent-inbox-strip ${
@@ -755,6 +791,24 @@ export function SessionInbox({
         </div>
 
         <div className="header-actions">
+          <button
+            type="button"
+            className={`wf-header-btn ${
+              waitingCheckpointCount > 0
+                ? "wf-header-btn--warn"
+                : activeWorkflowCount > 0
+                  ? "wf-header-btn--active"
+                  : ""
+            }`}
+            aria-label="Mở Workflows"
+            title="Workflows"
+            onClick={onOpenWorkflows}
+          >
+            <span className="wf-header-label">Workflows</span>
+            {activeWorkflowCount > 0 && (
+              <span className="wf-header-badge">{activeWorkflowCount}</span>
+            )}
+          </button>
           <button
             type="button"
             className="icon-btn icon-btn--primary"
