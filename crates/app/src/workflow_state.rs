@@ -8,7 +8,9 @@ use agent_desk_core::workflow::{
     validate_workflow_step_specs,
 };
 
-use crate::state::{ComposerEligibility, normalize_project_key, project_name_from_path};
+use crate::state::{
+    ComposerEligibility, WorkspaceState, normalize_project_key, project_name_from_path,
+};
 
 /// Supported template interpolation tokens offered as quick-insert chips in workflow editors.
 pub const WORKFLOW_TEMPLATE_VARIABLES: [&str; 4] = [
@@ -43,10 +45,6 @@ pub enum WorkflowRunLauncherMode {
 }
 
 /// Origin of the steps held by a Composer [`WorkflowAttachDraft`].
-///
-/// Wired into the Composer by the follow-up Stage 4C-2 tasks, so the bin target tolerates it
-/// being unused until then.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkflowAttachSource {
     #[default]
@@ -67,7 +65,6 @@ pub enum WorkflowAttachCombineMode {
 /// Pure draft state for chaining workflow steps onto an outgoing Composer prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowAttachDraft {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub source: WorkflowAttachSource,
     pub template_id: Option<String>,
     pub template_name: Option<String>,
@@ -81,7 +78,6 @@ pub struct WorkflowAttachDraft {
 ///
 /// Context stays in parameters so the builder never reads workspace state and stays testable
 /// without GPUI.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub struct AttachRunTarget<'a> {
     pub workspace_path: &'a str,
@@ -442,20 +438,19 @@ impl WorkflowAttachDraft {
                 step
             })
             .collect();
-        let combine_mode = if step_drafts_use_template_variables(&steps) {
-            WorkflowAttachCombineMode::TemplateVars
-        } else {
-            WorkflowAttachCombineMode::Append
-        };
-        Self {
+        let mut draft = Self {
             source: WorkflowAttachSource::Template,
             template_id: Some(template.id.clone()),
             template_name: Some(template.name.clone()),
-            combine_mode,
+            combine_mode: WorkflowAttachCombineMode::Append,
             steps,
             active_step_index: 0,
             error: None,
+        };
+        if draft.uses_template_variables() {
+            draft.combine_mode = WorkflowAttachCombineMode::TemplateVars;
         }
+        draft
     }
 
     /// Builds an empty attach draft with one `agent_prompt(Continue)` step.
@@ -496,7 +491,6 @@ impl WorkflowAttachDraft {
     }
 
     /// Returns `true` when any `agent_prompt` step references `{{title}}`/`{{description}}`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn uses_template_variables(&self) -> bool {
         step_drafts_use_template_variables(&self.steps)
     }
@@ -599,7 +593,6 @@ impl WorkflowAttachDraft {
     }
 
     /// Combines the Composer prompt with the attached steps and builds a [`StartRunInput`].
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn build_start_run_input(
         &self,
         prompt: &str,
@@ -877,9 +870,59 @@ impl WorkflowRunStepsEditorDraft {
 }
 
 /// Returns `true` when the Composer can submit a prompt with an attached workflow.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn can_send_with_attach(eligibility: ComposerEligibility) -> bool {
     eligibility.is_editable()
+}
+
+impl WorkspaceState {
+    /// Extracts the [`AttachRunTarget`] for starting an attached workflow run from either the
+    /// active `new_session_draft` or the currently selected session.
+    pub fn attach_run_target(&self) -> Option<AttachRunTarget<'_>> {
+        if let Some(draft) = self.new_session_draft.as_ref() {
+            let workspace_path = draft.workspace_path.trim();
+            if workspace_path.is_empty() {
+                return None;
+            }
+            return Some(AttachRunTarget {
+                workspace_path,
+                project_name: draft.project_name.trim(),
+                node_id: "",
+                attach_session_id: "",
+                parent_session_id: draft
+                    .parent_session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or(""),
+                group_id: draft.group_id.as_deref().map(str::trim).unwrap_or(""),
+                session_title: "",
+                default_agent: Some(AgentType::Antigravity),
+                first_step_session_mode: Some(WorkflowSessionMode::New),
+            });
+        }
+
+        let session = self.active_session().or_else(|| {
+            self.selected_session_id
+                .as_deref()
+                .and_then(|sid| self.synthetic_sessions.get(sid))
+        })?;
+        let workspace_path = session.workspace_path.trim();
+        let attach_session_id = session.id.trim();
+        if workspace_path.is_empty() || attach_session_id.is_empty() {
+            return None;
+        }
+
+        Some(AttachRunTarget {
+            workspace_path,
+            project_name: session.project_name.trim(),
+            node_id: session.node_id.trim(),
+            attach_session_id,
+            parent_session_id: "",
+            group_id: "",
+            session_title: "",
+            default_agent: Some(session.agent_type.clone()),
+            first_step_session_mode: None,
+        })
+    }
 }
 
 /// Pure draft state for launching a new [`WorkflowRun`] from a template or custom steps.
@@ -1758,7 +1801,6 @@ fn normalize_workspace_path_for_compare(path: &str) -> &str {
 }
 
 /// Returns the first non-empty trimmed line of `text`, truncated to `max_chars`.
-#[cfg_attr(not(test), allow(dead_code))]
 fn first_non_empty_line(text: &str, max_chars: usize) -> String {
     text.lines()
         .map(str::trim)
@@ -1776,7 +1818,6 @@ fn step_drafts_use_template_variables(steps: &[WorkflowStepDraft]) -> bool {
 
 /// Forces the first `agent_prompt` step of a run into `mode`, except when it already targets an
 /// existing session or is a `NewSub` step that a `New` request must not downgrade.
-#[cfg_attr(not(test), allow(dead_code))]
 fn force_first_step_session_mode(
     specs: &mut [WorkflowStepSpec],
     mode: Option<WorkflowSessionMode>,
@@ -1858,6 +1899,7 @@ fn resolve_launcher_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::NewSessionDraft;
     use agent_desk_core::models::{Project, Session};
     use agent_desk_core::workflow::{WorkflowStepRun, WorkflowTemplate};
 
@@ -3258,5 +3300,123 @@ mod tests {
         let saved = ui.attach.as_ref().expect("committed draft remains");
         assert_eq!(saved.steps[0].title, "Committed");
         assert_eq!(saved.steps[0].prompt, "Summarize diff");
+    }
+
+    #[test]
+    fn attach_run_target_prefers_new_session_draft_and_marks_first_step_new() {
+        let existing_sess = Session {
+            id: "s-existing".into(),
+            node_id: "node-sess".into(),
+            agent_type: AgentType::Antigravity,
+            workspace_path: "/tmp/other-proj".into(),
+            project_name: "other-proj".into(),
+            ..Default::default()
+        };
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![existing_sess],
+            ..WorkspaceSnapshot::default()
+        });
+        state.select_session("s-existing".into());
+        state.new_session_draft = Some(NewSessionDraft {
+            project_name: "  proj-new  ".into(),
+            workspace_path: "  /tmp/proj-new  ".into(),
+            submitting: false,
+            parent_session_id: Some("  root-parent  ".into()),
+            parent_session_title: Some("Parent Title".into()),
+            group_id: Some("  grp-1  ".into()),
+            group_name: Some("Group 1".into()),
+            branch_source: None,
+        });
+
+        let target = state
+            .attach_run_target()
+            .expect("draft with workspace should yield attach target");
+        assert_eq!(target.workspace_path, "/tmp/proj-new");
+        assert_eq!(target.project_name, "proj-new");
+        assert_eq!(target.node_id, "");
+        assert_eq!(target.attach_session_id, "");
+        assert_eq!(target.parent_session_id, "root-parent");
+        assert_eq!(target.group_id, "grp-1");
+        assert_eq!(target.session_title, "");
+        assert_eq!(target.default_agent, Some(AgentType::Antigravity));
+        assert_eq!(
+            target.first_step_session_mode,
+            Some(WorkflowSessionMode::New)
+        );
+
+        // Ensure an empty-prompt template attach builds with `first_step_session_mode = New` and empty `attach_session_id`.
+        let tpl = make_attach_template("wft-draft", "Draft Flow", &[("Plan", "Plan work")]);
+        let input = WorkflowAttachDraft::from_template(&tpl)
+            .build_start_run_input("", &target)
+            .expect("draft empty prompt should build StartRunInput");
+        assert!(input.attach_session_id.is_empty());
+        assert_eq!(input.parent_session_id, "root-parent");
+        assert_eq!(input.group_id, "grp-1");
+        assert_eq!(input.steps[0].session_mode, Some(WorkflowSessionMode::New));
+
+        // Draft without workspace must return None rather than falling back to the selected session.
+        if let Some(draft) = &mut state.new_session_draft {
+            draft.workspace_path = "   ".into();
+        }
+        assert!(state.attach_run_target().is_none());
+    }
+
+    #[test]
+    fn attach_run_target_uses_selected_session_when_not_drafting() {
+        let sess = Session {
+            id: "s-sel".into(),
+            node_id: "node-mac".into(),
+            agent_type: AgentType::Antigravity,
+            workspace_path: "/tmp/proj-sel".into(),
+            project_name: "proj-sel".into(),
+            title: "Selected Session".into(),
+            group_id: "grp-ignored".into(),
+            parent_session_id: "root-ignored".into(),
+            ..Default::default()
+        };
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![sess],
+            ..WorkspaceSnapshot::default()
+        });
+        state.select_session("s-sel".into());
+        assert!(state.new_session_draft.is_none());
+
+        let target = state
+            .attach_run_target()
+            .expect("selected session with workspace yields target");
+        assert_eq!(target.workspace_path, "/tmp/proj-sel");
+        assert_eq!(target.project_name, "proj-sel");
+        assert_eq!(target.node_id, "node-mac");
+        assert_eq!(target.attach_session_id, "s-sel");
+        assert_eq!(target.parent_session_id, "");
+        assert_eq!(target.group_id, "");
+        assert_eq!(target.session_title, "");
+        assert_eq!(target.default_agent, Some(AgentType::Antigravity));
+        assert_eq!(target.first_step_session_mode, None);
+
+        // Selected session missing workspace path returns None.
+        let mut state_no_ws = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![Session {
+                id: "s-no-ws".into(),
+                agent_type: AgentType::Antigravity,
+                workspace_path: "  ".into(),
+                ..Default::default()
+            }],
+            ..WorkspaceSnapshot::default()
+        });
+        state_no_ws.select_session("s-no-ws".into());
+        assert!(state_no_ws.attach_run_target().is_none());
+    }
+
+    #[test]
+    fn attach_run_target_returns_none_without_draft_or_selected_session() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        assert!(state.new_session_draft.is_none());
+        assert!(state.selected_session_id.is_none());
+        assert!(state.attach_run_target().is_none());
+
+        // Dangling selected_session_id also returns None.
+        state.selected_session_id = Some("missing-sess".into());
+        assert!(state.attach_run_target().is_none());
     }
 }

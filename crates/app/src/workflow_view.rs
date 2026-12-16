@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use agent_desk_core::models::{AgentType, Session, WorkspaceSnapshot};
 use agent_desk_core::workflow::{
     CancelRunInput, CheckpointDecisionAction, CheckpointDecisionInput,
-    MAX_FINISHED_WORKFLOW_RUNS_IN_STATE, ResumeRunAction, ResumeRunInput, WorkflowEngine,
-    WorkflowError, WorkflowRetrySessionMode, WorkflowRun, WorkflowRunStatus, WorkflowSessionMode,
-    WorkflowStepKind, WorkflowStepStatus, WorkflowTemplate,
+    MAX_FINISHED_WORKFLOW_RUNS_IN_STATE, ResumeRunAction, ResumeRunInput, StartRunInput,
+    WorkflowEngine, WorkflowError, WorkflowRetrySessionMode, WorkflowRun, WorkflowRunStatus,
+    WorkflowSessionMode, WorkflowStepKind, WorkflowStepStatus, WorkflowTemplate,
 };
 use gpui::{
     AnyElement, Context, Div, ElementId, FontWeight, SharedString, Stateful, Window, div,
@@ -551,6 +551,18 @@ where
     Ok((templates, runs))
 }
 
+/// Starts a workflow run on `engine` and reloads the updated template and run lists.
+pub(crate) fn execute_start_run_blocking(
+    engine: &WorkflowEngine,
+    input: StartRunInput,
+    now_ms: i64,
+) -> Result<(String, Vec<WorkflowTemplate>, Vec<WorkflowRun>), WorkflowError> {
+    let started = engine.start_run(input, now_ms)?;
+    let templates = engine.list_templates()?;
+    let runs = engine.list_runs_for_state(MAX_FINISHED_WORKFLOW_RUNS_IN_STATE)?;
+    Ok((started.id, templates, runs))
+}
+
 impl AgentDeskView {
     /// Refreshes workflow templates and runs from the shared [`WorkflowEngine`] on the background executor.
     pub(crate) fn refresh_workflows_from_engine(&mut self, cx: &mut Context<Self>) {
@@ -1089,6 +1101,7 @@ impl AgentDeskView {
         self.capture_previous_focus(window, cx);
         self.state.open_modal(ActiveModal::WorkflowAttachEditor);
         self.sync_workflow_step_inputs_to_active_step(cx);
+        self.sync_composer_state(cx);
         self.wf_modal_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         let focus_handle = if is_agent {
@@ -1573,12 +1586,7 @@ impl AgentDeskView {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let started = engine.start_run(input, now_ms)?;
-                    let templates = engine.list_templates()?;
-                    let runs = engine.list_runs_for_state(MAX_FINISHED_WORKFLOW_RUNS_IN_STATE)?;
-                    Ok::<_, WorkflowError>((started.id, templates, runs))
-                })
+                .spawn(async move { execute_start_run_blocking(&engine, input, now_ms) })
                 .await;
 
             let _ = this.update_in(cx, |view, window, cx| {
