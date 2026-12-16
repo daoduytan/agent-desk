@@ -4,7 +4,7 @@ use agent_desk_core::models::{AgentType, PromptAttachment, Session, WorkspaceSna
 use agent_desk_core::workflow::{
     MAX_WORKFLOW_NAME_CHARS, StartRunInput, TemplateInput, WorkflowRetrySessionMode, WorkflowRun,
     WorkflowRunStatus, WorkflowSessionMode, WorkflowStepKind, WorkflowStepSpec, WorkflowStepStatus,
-    WorkflowTemplate, validate_workflow_step_specs,
+    WorkflowTemplate, truncate_chars, validate_workflow_step_specs,
 };
 
 use crate::state::{normalize_project_key, project_name_from_path};
@@ -39,6 +39,61 @@ pub enum WorkflowRunLauncherMode {
     #[default]
     FromTemplate,
     Custom,
+}
+
+/// Origin of the steps held by a Composer [`WorkflowAttachDraft`].
+///
+/// Wired into the Composer by the follow-up Stage 4C-2 tasks, so the bin target tolerates it
+/// being unused until then.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkflowAttachSource {
+    #[default]
+    Template,
+    Custom,
+}
+
+/// How the typed Composer prompt combines with the attached workflow steps.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkflowAttachCombineMode {
+    /// Runs the prompt as the first step, then the attached steps.
+    #[default]
+    Append,
+    /// Keeps the attached steps untouched and passes the prompt as `{{title}}`/`{{description}}`.
+    TemplateVars,
+}
+
+/// Pure draft state for chaining workflow steps onto an outgoing Composer prompt.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowAttachDraft {
+    pub source: WorkflowAttachSource,
+    pub template_id: Option<String>,
+    pub template_name: Option<String>,
+    pub combine_mode: WorkflowAttachCombineMode,
+    pub steps: Vec<WorkflowStepDraft>,
+    pub active_step_index: usize,
+    pub error: Option<String>,
+}
+
+/// Run context handed to [`WorkflowAttachDraft::build_start_run_input`].
+///
+/// Context stays in parameters so the builder never reads workspace state and stays testable
+/// without GPUI.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub struct AttachRunTarget<'a> {
+    pub workspace_path: &'a str,
+    pub project_name: &'a str,
+    pub node_id: &'a str,
+    pub attach_session_id: &'a str,
+    pub parent_session_id: &'a str,
+    pub group_id: &'a str,
+    pub session_title: &'a str,
+    pub default_agent: Option<AgentType>,
+    /// Set to `Some(New)` when the Composer is drafting a brand-new session.
+    pub first_step_session_mode: Option<WorkflowSessionMode>,
 }
 
 /// Editable draft representation of a single workflow step in Template Editor or custom Run Launcher.
@@ -343,6 +398,301 @@ impl WorkflowTemplateEditorDraft {
             default_agent: self.default_agent.clone(),
             auto_approve: self.auto_approve,
             steps: validated_steps,
+        })
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl WorkflowAttachDraft {
+    /// Builds an attach draft from a saved template, dropping the step ids and session targets
+    /// that belong to runs the template was originally captured from.
+    pub fn from_template(template: &WorkflowTemplate) -> Self {
+        let steps: Vec<WorkflowStepDraft> = template
+            .steps
+            .iter()
+            .map(WorkflowStepDraft::from_spec)
+            .map(|mut step| {
+                step.id.clear();
+                step.target_session_id.clear();
+                step
+            })
+            .collect();
+        let combine_mode = if step_drafts_use_template_variables(&steps) {
+            WorkflowAttachCombineMode::TemplateVars
+        } else {
+            WorkflowAttachCombineMode::Append
+        };
+        Self {
+            source: WorkflowAttachSource::Template,
+            template_id: Some(template.id.clone()),
+            template_name: Some(template.name.clone()),
+            combine_mode,
+            steps,
+            active_step_index: 0,
+            error: None,
+        }
+    }
+
+    /// Builds an empty attach draft with one `agent_prompt(Continue)` step.
+    pub fn from_custom() -> Self {
+        Self {
+            source: WorkflowAttachSource::Custom,
+            template_id: None,
+            template_name: None,
+            combine_mode: WorkflowAttachCombineMode::Append,
+            steps: vec![WorkflowStepDraft::agent_prompt(
+                WorkflowSessionMode::Continue,
+            )],
+            active_step_index: 0,
+            error: None,
+        }
+    }
+
+    /// Builds a single-step `Handoff: <session>` draft that continues an existing session.
+    pub fn from_existing_session(session: &Session) -> Self {
+        let mut step = WorkflowStepDraft::agent_prompt(WorkflowSessionMode::Existing);
+        step.target_session_id = session.id.trim().to_string();
+        let title = session.title.trim();
+        let label = if title.is_empty() {
+            format!("Handoff: {}", session.id.trim())
+        } else {
+            format!("Handoff: {title}")
+        };
+        step.title = truncate_chars(&label, 60);
+        Self {
+            source: WorkflowAttachSource::Custom,
+            template_id: None,
+            template_name: None,
+            combine_mode: WorkflowAttachCombineMode::Append,
+            steps: vec![step],
+            active_step_index: 0,
+            error: None,
+        }
+    }
+
+    /// Returns `true` when any `agent_prompt` step references `{{title}}`/`{{description}}`.
+    pub fn uses_template_variables(&self) -> bool {
+        step_drafts_use_template_variables(&self.steps)
+    }
+
+    /// Returns the chip label: the template name, or a generic custom-chain label.
+    pub fn title_label(&self) -> String {
+        self.template_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Chuỗi tuỳ chỉnh")
+            .to_string()
+    }
+
+    /// Returns the display labels of the steps in execution order, for chip tooltips.
+    pub fn preview_steps(&self, prompt: &str) -> Vec<String> {
+        let mut labels = Vec::with_capacity(self.steps.len().saturating_add(1));
+        if self.combine_mode == WorkflowAttachCombineMode::Append && !prompt.trim().is_empty() {
+            labels.push("Yêu cầu của bạn".to_string());
+        }
+        labels.extend(
+            self.steps
+                .iter()
+                .enumerate()
+                .map(|(index, step)| step_display_title(&step.to_spec(), index)),
+        );
+        labels
+    }
+
+    /// Appends a step of `kind` and focuses `active_step_index` on it.
+    pub fn add_step(&mut self, kind: WorkflowStepKind) -> bool {
+        add_step_to_list(&mut self.steps, &mut self.active_step_index, kind);
+        self.error = None;
+        true
+    }
+
+    /// Removes the step at `index` when more than one step remains.
+    pub fn remove_step(&mut self, index: usize) -> bool {
+        let removed = remove_step_from_list(&mut self.steps, &mut self.active_step_index, index);
+        if removed {
+            self.error = None;
+        }
+        removed
+    }
+
+    /// Moves the step at `index` one position earlier.
+    pub fn move_step_up(&mut self, index: usize) -> bool {
+        if index == 0 {
+            return false;
+        }
+        move_step_in_list(
+            &mut self.steps,
+            &mut self.active_step_index,
+            index,
+            index.saturating_sub(1),
+        )
+    }
+
+    /// Moves the step at `index` one position later.
+    pub fn move_step_down(&mut self, index: usize) -> bool {
+        move_step_in_list(
+            &mut self.steps,
+            &mut self.active_step_index,
+            index,
+            index.saturating_add(1),
+        )
+    }
+
+    /// Sets the session mode of the `agent_prompt` step at `index`.
+    pub fn set_step_mode(&mut self, index: usize, mode: WorkflowSessionMode) -> bool {
+        let Some(step) = self.steps.get_mut(index) else {
+            return false;
+        };
+        if step.kind != WorkflowStepKind::AgentPrompt {
+            return false;
+        }
+        step.session_mode = mode;
+        self.error = None;
+        true
+    }
+
+    /// Points the `agent_prompt` step at `index` at an existing session, clearing the mode back to
+    /// `Continue` when the target is cleared.
+    pub fn set_target_session(&mut self, index: usize, session_id: &str) -> bool {
+        let clean = session_id.trim();
+        let Some(step) = self.steps.get_mut(index) else {
+            return false;
+        };
+        if step.kind != WorkflowStepKind::AgentPrompt {
+            return false;
+        }
+        step.target_session_id = clean.to_string();
+        if clean.is_empty() {
+            if step.session_mode == WorkflowSessionMode::Existing {
+                step.session_mode = WorkflowSessionMode::Continue;
+            }
+        } else {
+            step.session_mode = WorkflowSessionMode::Existing;
+        }
+        self.error = None;
+        true
+    }
+
+    /// Inserts a variable token chip into `steps[step_index]` when it is an `agent_prompt`.
+    pub fn insert_variable(&mut self, index: usize, token: &str) -> bool {
+        insert_variable_in_step_list(&mut self.steps, index, token)
+    }
+
+    /// Validates the draft's own steps with the core workflow rules.
+    pub fn validate(&self) -> Result<(), String> {
+        let specs: Vec<WorkflowStepSpec> =
+            self.steps.iter().map(WorkflowStepDraft::to_spec).collect();
+        validate_workflow_step_specs(&specs, false, false, true)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    /// Combines the Composer prompt with the attached steps and builds a [`StartRunInput`].
+    pub fn build_start_run_input(
+        &self,
+        prompt: &str,
+        target: &AttachRunTarget<'_>,
+    ) -> Result<StartRunInput, String> {
+        let workspace_path = target.workspace_path.trim();
+        if workspace_path.is_empty() {
+            return Err("Vui lòng chọn dự án (workspace) để chạy workflow.".to_string());
+        }
+
+        let prompt_text = prompt.trim();
+        let mut specs: Vec<WorkflowStepSpec> =
+            self.steps.iter().map(WorkflowStepDraft::to_spec).collect();
+        if self.combine_mode == WorkflowAttachCombineMode::Append && !prompt_text.is_empty() {
+            specs.insert(
+                0,
+                WorkflowStepSpec {
+                    title: first_non_empty_line(prompt_text, 60),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    prompt: prompt_text.to_string(),
+                    session_mode: Some(
+                        target
+                            .first_step_session_mode
+                            .unwrap_or(WorkflowSessionMode::Continue),
+                    ),
+                    ..Default::default()
+                },
+            );
+        }
+        force_first_step_session_mode(&mut specs, target.first_step_session_mode);
+
+        let steps = validate_workflow_step_specs(&specs, false, false, true)
+            .map_err(|err| err.to_string())?;
+
+        let input_title = if prompt_text.is_empty() {
+            String::new()
+        } else {
+            first_non_empty_line(prompt_text, 80)
+        };
+        let input_description = prompt_text.to_string();
+
+        let prompt_short_title = first_non_empty_line(prompt_text, 60);
+        let template_name = self
+            .template_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        // Only fall back to the first step title when there is no template name to lead with.
+        let short_title = if template_name.is_none() && prompt_short_title.is_empty() {
+            steps
+                .first()
+                .map(|spec| truncate_chars(spec.title.trim(), 60))
+                .unwrap_or_default()
+        } else {
+            prompt_short_title
+        };
+        let name = match template_name {
+            Some(name) if !short_title.is_empty() => format!("{name} · {short_title}"),
+            Some(name) => name.to_string(),
+            None => short_title,
+        };
+        let name = truncate_chars(&name, 80);
+
+        if name.contains('\0')
+            || input_title.contains('\0')
+            || input_description.contains('\0')
+            || target.session_title.contains('\0')
+        {
+            return Err("Dữ liệu đầu vào workflow không được chứa ký tự rỗng (NUL).".to_string());
+        }
+
+        let project_name = {
+            let trimmed = target.project_name.trim();
+            if trimmed.is_empty() {
+                project_name_from_path(workspace_path)
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        Ok(StartRunInput {
+            name,
+            template_id: match self.source {
+                WorkflowAttachSource::Template => self
+                    .template_id
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string(),
+                WorkflowAttachSource::Custom => String::new(),
+            },
+            node_id: target.node_id.trim().to_string(),
+            workspace_path: workspace_path.to_string(),
+            project_name,
+            task_id: String::new(),
+            attach_session_id: target.attach_session_id.trim().to_string(),
+            parent_session_id: target.parent_session_id.trim().to_string(),
+            group_id: target.group_id.trim().to_string(),
+            session_title: target.session_title.trim().to_string(),
+            default_agent: target.default_agent.clone(),
+            auto_approve: None,
+            input_title,
+            input_description,
+            steps,
         })
     }
 }
@@ -1076,6 +1426,47 @@ fn insert_variable_in_step_list(
     step.insert_variable(token)
 }
 
+/// Returns the first non-empty trimmed line of `text`, truncated to `max_chars`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn first_non_empty_line(text: &str, max_chars: usize) -> String {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| truncate_chars(line, max_chars))
+        .unwrap_or_default()
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn step_drafts_use_template_variables(steps: &[WorkflowStepDraft]) -> bool {
+    steps.iter().any(|step| {
+        step.kind == WorkflowStepKind::AgentPrompt
+            && (step.prompt.contains("{{title}}") || step.prompt.contains("{{description}}"))
+    })
+}
+
+/// Forces the first `agent_prompt` step of a run into `mode`, except when it already targets an
+/// existing session or is a `NewSub` step that a `New` request must not downgrade.
+#[cfg_attr(not(test), allow(dead_code))]
+fn force_first_step_session_mode(
+    specs: &mut [WorkflowStepSpec],
+    mode: Option<WorkflowSessionMode>,
+) {
+    let Some(mode) = mode else {
+        return;
+    };
+    let Some(first) = specs.first_mut() else {
+        return;
+    };
+    if first.kind != WorkflowStepKind::AgentPrompt
+        || first.session_mode == Some(WorkflowSessionMode::Existing)
+        || (first.session_mode == Some(WorkflowSessionMode::NewSub)
+            && mode == WorkflowSessionMode::New)
+    {
+        return;
+    }
+    first.session_mode = Some(mode);
+}
+
 fn toggle_hashset_key(set: &mut HashSet<String>, key: &str) {
     if !set.remove(key) {
         set.insert(key.to_string());
@@ -1163,6 +1554,44 @@ mod tests {
                 ..Default::default()
             },
             status,
+            ..Default::default()
+        }
+    }
+
+    fn attach_target<'a>(
+        first_step_session_mode: Option<WorkflowSessionMode>,
+    ) -> AttachRunTarget<'a> {
+        AttachRunTarget {
+            workspace_path: "/tmp/proj-a",
+            project_name: "proj-a",
+            node_id: "node-1",
+            attach_session_id: "sess-attach",
+            parent_session_id: "",
+            group_id: "",
+            session_title: "Login bug",
+            default_agent: Some(AgentType::Antigravity),
+            first_step_session_mode,
+        }
+    }
+
+    fn make_attach_template(id: &str, name: &str, prompts: &[(&str, &str)]) -> WorkflowTemplate {
+        WorkflowTemplate {
+            id: id.into(),
+            name: name.into(),
+            steps: prompts
+                .iter()
+                .enumerate()
+                .map(|(idx, (title, prompt))| WorkflowStepSpec {
+                    id: format!("wfs-{idx}"),
+                    title: (*title).into(),
+                    kind: WorkflowStepKind::AgentPrompt,
+                    prompt: (*prompt).into(),
+                    session_mode: Some(WorkflowSessionMode::Continue),
+                    ..Default::default()
+                })
+                .collect(),
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS,
             ..Default::default()
         }
     }
@@ -1717,5 +2146,395 @@ mod tests {
         ui.pending_delete_run_id = Some("wfr-active".into());
         ui.open(WorkflowTab::Runs, None);
         assert_eq!(ui.pending_delete_run_id, None);
+    }
+
+    #[test]
+    fn attach_draft_from_template_picks_combine_mode_and_drops_run_specific_fields() {
+        let mut vars_tpl = make_attach_template("wft-vars", "Templated", &[]);
+        vars_tpl.steps = vec![WorkflowStepSpec {
+            id: "wfs-vars".into(),
+            title: "Implement".into(),
+            kind: WorkflowStepKind::AgentPrompt,
+            prompt: "Implement {{title}}:\n{{description}}".into(),
+            session_mode: Some(WorkflowSessionMode::Continue),
+            target_session_id: "sess-from-another-run".into(),
+            subagent_id: "sub-role".into(),
+            ..Default::default()
+        }];
+
+        let draft = WorkflowAttachDraft::from_template(&vars_tpl);
+        assert_eq!(draft.source, WorkflowAttachSource::Template);
+        assert_eq!(draft.template_id.as_deref(), Some("wft-vars"));
+        assert_eq!(draft.template_name.as_deref(), Some("Templated"));
+        assert_eq!(draft.combine_mode, WorkflowAttachCombineMode::TemplateVars);
+        assert!(draft.uses_template_variables());
+        assert_eq!(draft.title_label(), "Templated");
+        assert_eq!(draft.steps.len(), 1);
+        assert!(draft.steps[0].id.is_empty());
+        assert!(draft.steps[0].target_session_id.is_empty());
+        assert_eq!(draft.steps[0].subagent_id, "sub-role");
+
+        let plain_tpl =
+            make_attach_template("wft-plain", "Plain", &[("Review", "Review the diff")]);
+        let plain = WorkflowAttachDraft::from_template(&plain_tpl);
+        assert_eq!(plain.combine_mode, WorkflowAttachCombineMode::Append);
+        assert!(!plain.uses_template_variables());
+
+        let mut custom = WorkflowAttachDraft::from_custom();
+        assert_eq!(custom.source, WorkflowAttachSource::Custom);
+        assert_eq!(custom.template_id, None);
+        assert_eq!(custom.template_name, None);
+        assert_eq!(custom.combine_mode, WorkflowAttachCombineMode::Append);
+        assert_eq!(custom.steps.len(), 1);
+        assert_eq!(custom.steps[0].kind, WorkflowStepKind::AgentPrompt);
+        assert_eq!(custom.steps[0].session_mode, WorkflowSessionMode::Continue);
+        assert_eq!(custom.title_label(), "Chuỗi tuỳ chỉnh");
+        assert!(custom.add_step(WorkflowStepKind::Checkpoint));
+        assert_eq!(custom.steps.len(), 2);
+        assert_eq!(custom.active_step_index, 1);
+        assert!(custom.move_step_up(1));
+        assert_eq!(custom.steps[0].kind, WorkflowStepKind::Checkpoint);
+        assert_eq!(custom.active_step_index, 0);
+        assert!(custom.move_step_down(0));
+        assert_eq!(custom.steps[1].kind, WorkflowStepKind::Checkpoint);
+        assert!(custom.remove_step(1));
+        assert_eq!(custom.steps.len(), 1);
+        assert!(custom.insert_variable(0, "{{title}}"));
+        assert_eq!(custom.steps[0].prompt, "{{title}}");
+        assert!(
+            !custom.remove_step(0),
+            "cannot remove the sole remaining step"
+        );
+    }
+
+    #[test]
+    fn attach_draft_append_prepends_prompt_step_and_truncates_run_name() {
+        let tpl = make_attach_template(
+            "wft-review",
+            "Review",
+            &[
+                ("Review", "Review the change"),
+                ("Report", "Report findings"),
+            ],
+        );
+        let draft = WorkflowAttachDraft::from_template(&tpl);
+        let prompt = "Fix login bug\nmore";
+        let target = attach_target(None);
+
+        assert_eq!(
+            draft.preview_steps(prompt),
+            vec![
+                "Yêu cầu của bạn".to_string(),
+                "Bước 1: Review".to_string(),
+                "Bước 2: Report".to_string(),
+            ]
+        );
+
+        let input = draft
+            .build_start_run_input(prompt, &target)
+            .expect("append attach input valid");
+        assert_eq!(input.steps.len(), 3);
+        assert_eq!(input.steps[0].prompt, prompt);
+        assert_eq!(input.steps[0].title, "Fix login bug");
+        assert_eq!(input.input_title, "Fix login bug");
+        assert_eq!(input.input_description, prompt);
+        assert_eq!(input.name, "Review · Fix login bug");
+        assert_eq!(input.template_id, "wft-review");
+        assert_eq!(input.workspace_path, "/tmp/proj-a");
+        assert_eq!(input.project_name, "proj-a");
+        assert_eq!(input.node_id, "node-1");
+        assert_eq!(input.attach_session_id, "sess-attach");
+        assert_eq!(input.session_title, "Login bug");
+        assert_eq!(input.default_agent, Some(AgentType::Antigravity));
+        assert_eq!(input.auto_approve, None);
+        assert!(input.task_id.is_empty());
+        assert_eq!(
+            input.steps[0].session_mode,
+            Some(WorkflowSessionMode::Continue)
+        );
+        assert_eq!(input.steps[1].title, "Review");
+        assert_eq!(input.steps[2].title, "Report");
+
+        // The run name is capped at 80 chars, and `input_title` at 80 chars of the first line.
+        let long_name = "T".repeat(40);
+        let long_tpl =
+            make_attach_template("wft-long", &long_name, &[("Review", "Review the change")]);
+        let long_prompt = format!("{}\nsecond line", "L".repeat(100));
+        let long_input = WorkflowAttachDraft::from_template(&long_tpl)
+            .build_start_run_input(&long_prompt, &target)
+            .expect("long attach input valid");
+        assert_eq!(long_input.name.chars().count(), 80);
+        assert!(long_input.name.starts_with(&long_name));
+        assert_eq!(long_input.input_title.chars().count(), 80);
+        assert!(long_input.input_title.chars().all(|c| c == 'L'));
+    }
+
+    #[test]
+    fn attach_draft_template_vars_keeps_steps_and_uses_prompt_as_input_vars() {
+        let tpl = make_attach_template(
+            "wft-vars",
+            "Templated",
+            &[
+                ("Implement", "Implement {{title}}:\n{{description}}"),
+                ("Review", "Review the diff"),
+            ],
+        );
+        let draft = WorkflowAttachDraft::from_template(&tpl);
+        assert_eq!(draft.combine_mode, WorkflowAttachCombineMode::TemplateVars);
+
+        let prompt = "Auth fix\nHandle expired tokens";
+        let input = draft
+            .build_start_run_input(prompt, &attach_target(None))
+            .expect("template-vars attach input valid");
+        assert_eq!(input.steps.len(), tpl.steps.len());
+        assert_eq!(
+            input.steps[0].prompt,
+            "Implement {{title}}:\n{{description}}"
+        );
+        assert_eq!(input.steps[0].title, "Implement");
+        assert_eq!(input.input_title, "Auth fix");
+        assert_eq!(input.input_description, prompt);
+        assert_eq!(input.name, "Templated · Auth fix");
+        assert_eq!(input.template_id, "wft-vars");
+        // No prompt step is prepended in `TemplateVars` mode.
+        assert_eq!(
+            draft.preview_steps(prompt),
+            vec![
+                "Bước 1: Implement".to_string(),
+                "Bước 2: Review".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn attach_draft_allows_empty_prompt_and_falls_back_to_template_name() {
+        let tpl = make_attach_template(
+            "wft-review",
+            "Review",
+            &[
+                ("Review", "Review the change"),
+                ("Report", "Report findings"),
+            ],
+        );
+        let draft = WorkflowAttachDraft::from_template(&tpl);
+        let target = attach_target(None);
+
+        let input = draft
+            .build_start_run_input("", &target)
+            .expect("empty prompt is valid");
+        assert_eq!(input.name, "Review");
+        assert_eq!(input.steps.len(), 2);
+        assert!(input.input_title.is_empty());
+        assert!(input.input_description.is_empty());
+        assert_eq!(input.steps[0].title, "Review");
+        assert_eq!(
+            draft.preview_steps(""),
+            vec!["Bước 1: Review".to_string(), "Bước 2: Report".to_string()]
+        );
+
+        // Zero steps with an empty prompt leaves nothing to run.
+        let mut empty = WorkflowAttachDraft::from_custom();
+        empty.steps.clear();
+        assert!(empty.build_start_run_input("", &target).is_err());
+
+        // Zero steps with a prompt is still valid: the prompt becomes step 1.
+        let input = empty
+            .build_start_run_input("Do it", &target)
+            .expect("prompt-only attach valid");
+        assert_eq!(input.steps.len(), 1);
+        assert_eq!(input.steps[0].title, "Do it");
+        assert_eq!(input.name, "Do it");
+    }
+
+    #[test]
+    fn attach_draft_rejects_invalid_steps_and_sets_template_id_only_for_template_source() {
+        let target = attach_target(None);
+
+        // A blank agent_prompt step is rejected by core step validation.
+        let mut custom = WorkflowAttachDraft::from_custom();
+        let err = custom
+            .build_start_run_input("", &target)
+            .expect_err("blank step rejected");
+        assert!(err.contains("prompt"), "unexpected error: {err}");
+        assert!(custom.validate().is_err());
+
+        // `existing` steps must carry a target session.
+        custom.steps[0].prompt = "Continue the refactor".into();
+        assert!(custom.set_step_mode(0, WorkflowSessionMode::Existing));
+        assert!(custom.steps[0].target_session_id.is_empty());
+        let err = custom
+            .build_start_run_input("", &target)
+            .expect_err("existing step without target rejected");
+        assert!(err.contains("targetSessionId"), "unexpected error: {err}");
+
+        // NUL bytes in the run name are rejected before reaching the engine.
+        let nul_tpl = make_attach_template("wft-nul", "Bad\0Name", &[("Plan", "Plan it")]);
+        let err = WorkflowAttachDraft::from_template(&nul_tpl)
+            .build_start_run_input("", &target)
+            .expect_err("NUL name rejected");
+        assert!(err.contains("NUL"), "unexpected error: {err}");
+
+        // The workspace is mandatory.
+        let no_ws = AttachRunTarget {
+            workspace_path: "   ",
+            ..attach_target(None)
+        };
+        let err = WorkflowAttachDraft::from_custom()
+            .build_start_run_input("Do it", &no_ws)
+            .expect_err("missing workspace rejected");
+        assert!(err.contains("workspace"), "unexpected error: {err}");
+
+        // Custom sources never carry a template id.
+        let mut ready = WorkflowAttachDraft::from_custom();
+        ready.steps[0].title = "Run tests".into();
+        ready.steps[0].prompt = "Run cargo test".into();
+        assert_eq!(ready.template_id, None);
+        let input = ready
+            .build_start_run_input("", &target)
+            .expect("custom attach valid");
+        assert!(input.template_id.is_empty());
+        assert_eq!(input.name, "Run tests");
+
+        // Template sources set the id, and an empty project name falls back to the workspace
+        // basename.
+        let tpl = make_attach_template("wft-review", "Review", &[("Review", "Review it")]);
+        let no_project = AttachRunTarget {
+            project_name: " ",
+            ..attach_target(None)
+        };
+        let input = WorkflowAttachDraft::from_template(&tpl)
+            .build_start_run_input("", &no_project)
+            .expect("template attach valid");
+        assert_eq!(input.template_id, "wft-review");
+        assert_eq!(input.project_name, "proj-a");
+    }
+
+    #[test]
+    fn attach_draft_first_step_session_mode_forces_new_for_new_session_draft() {
+        let mut draft = WorkflowAttachDraft::from_custom();
+        draft.steps[0].title = "Plan".into();
+        draft.steps[0].prompt = "Plan the work".into();
+        assert!(draft.add_step(WorkflowStepKind::AgentPrompt));
+        assert_eq!(draft.active_step_index, 1);
+        draft.steps[1].title = "Continue".into();
+        draft.steps[1].prompt = "Continue in the target session".into();
+        assert!(draft.set_target_session(1, "sess-target"));
+        assert_eq!(draft.steps[1].session_mode, WorkflowSessionMode::Existing);
+        draft.steps[1].agent_type = Some(AgentType::Antigravity);
+        draft.steps[1].model = "opus".into();
+
+        let input = draft
+            .build_start_run_input("", &attach_target(Some(WorkflowSessionMode::New)))
+            .expect("new-session attach valid");
+        assert_eq!(input.steps.len(), 2);
+        assert_eq!(input.steps[0].session_mode, Some(WorkflowSessionMode::New));
+        // `existing` steps keep their target and still drop agent/model overrides.
+        assert_eq!(
+            input.steps[1].session_mode,
+            Some(WorkflowSessionMode::Existing)
+        );
+        assert_eq!(input.steps[1].target_session_id, "sess-target");
+        assert_eq!(input.steps[1].agent_type, None);
+        assert!(input.steps[1].model.is_empty());
+
+        // `NewSub` is preserved when the request only asks for `New`.
+        assert!(draft.set_step_mode(0, WorkflowSessionMode::NewSub));
+        let input = draft
+            .build_start_run_input("", &attach_target(Some(WorkflowSessionMode::New)))
+            .expect("new-sub attach valid");
+        assert_eq!(
+            input.steps[0].session_mode,
+            Some(WorkflowSessionMode::NewSub)
+        );
+
+        // The forced mode applies to the first step only; later steps keep their own mode.
+        let tpl = make_attach_template(
+            "wft-two",
+            "Two steps",
+            &[("Plan", "Plan it"), ("Ship", "Ship it")],
+        );
+        let mut append_draft = WorkflowAttachDraft::from_template(&tpl);
+        append_draft.steps[1].session_mode = WorkflowSessionMode::NewSub;
+        let input = append_draft
+            .build_start_run_input("Fix it", &attach_target(Some(WorkflowSessionMode::New)))
+            .expect("append attach valid");
+        assert_eq!(input.steps[0].session_mode, Some(WorkflowSessionMode::New));
+        assert_eq!(
+            input.steps[1].session_mode,
+            Some(WorkflowSessionMode::Continue)
+        );
+        assert_eq!(
+            input.steps[2].session_mode,
+            Some(WorkflowSessionMode::NewSub)
+        );
+
+        // Clearing a target session leaves `existing` behind, so it falls back to `Continue`.
+        assert!(draft.set_target_session(1, ""));
+        assert!(draft.steps[1].target_session_id.is_empty());
+        assert_eq!(draft.steps[1].session_mode, WorkflowSessionMode::Continue);
+        assert!(!draft.set_target_session(9, "sess-out-of-range"));
+        assert!(draft.add_step(WorkflowStepKind::Checkpoint));
+        assert!(!draft.set_step_mode(2, WorkflowSessionMode::New));
+        assert!(!draft.set_target_session(2, "sess-checkpoint"));
+    }
+
+    #[test]
+    fn attach_draft_from_existing_session_targets_session_and_labels_handoff() {
+        let session = Session {
+            id: "sess-handoff".into(),
+            title: "Refactor auth".into(),
+            ..Default::default()
+        };
+        let mut draft = WorkflowAttachDraft::from_existing_session(&session);
+        assert_eq!(draft.source, WorkflowAttachSource::Custom);
+        assert_eq!(draft.template_id, None);
+        assert_eq!(draft.template_name, None);
+        assert_eq!(draft.combine_mode, WorkflowAttachCombineMode::Append);
+        assert_eq!(draft.steps.len(), 1);
+        assert_eq!(draft.steps[0].kind, WorkflowStepKind::AgentPrompt);
+        assert_eq!(draft.steps[0].session_mode, WorkflowSessionMode::Existing);
+        assert_eq!(draft.steps[0].target_session_id, "sess-handoff");
+        assert_eq!(draft.steps[0].title, "Handoff: Refactor auth");
+
+        // An unedited handoff step has no prompt of its own, so it cannot run yet.
+        let err = draft
+            .build_start_run_input("", &attach_target(None))
+            .expect_err("handoff step needs its own prompt");
+        assert!(err.contains("prompt"), "unexpected error: {err}");
+
+        // Untitled sessions label themselves with the session id.
+        let untitled = Session {
+            id: "sess-untitled".into(),
+            title: "   ".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            WorkflowAttachDraft::from_existing_session(&untitled).steps[0].title,
+            "Handoff: sess-untitled"
+        );
+
+        // Long labels are truncated to 60 chars.
+        let long = Session {
+            id: "sess-long".into(),
+            title: "T".repeat(80),
+            ..Default::default()
+        };
+        let long_step = WorkflowAttachDraft::from_existing_session(&long).steps[0].clone();
+        assert_eq!(long_step.title.chars().count(), 60);
+        assert!(long_step.title.starts_with("Handoff: "));
+
+        // With the step prompt filled in, an empty Composer prompt still builds a valid run.
+        draft.steps[0].prompt = "Continue the refactor".into();
+        let input = draft
+            .build_start_run_input("", &attach_target(None))
+            .expect("handoff attach valid");
+        assert_eq!(input.steps.len(), 1);
+        assert_eq!(
+            input.steps[0].session_mode,
+            Some(WorkflowSessionMode::Existing)
+        );
+        assert_eq!(input.steps[0].target_session_id, "sess-handoff");
+        assert_eq!(input.name, "Handoff: Refactor auth");
+        assert_eq!(input.attach_session_id, "sess-attach");
     }
 }
