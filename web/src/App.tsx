@@ -1246,6 +1246,7 @@ export function App() {
           projects={projects}
           pendingPermissions={activeSessionPermissions}
           streamingTurn={streamingTurns[activeSession.id] ?? null}
+          streamingTurns={streamingTurns}
           availableModels={availableModels}
           defaultModelId={defaultModelId}
           sessionError={sessionErrors[activeSession.id] ?? null}

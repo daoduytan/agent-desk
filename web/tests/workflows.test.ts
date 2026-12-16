@@ -28,7 +28,10 @@ import {
   normalizeWorkspaceForCompare,
   parseWorkflowRouteFromHash,
   pickHandoffTargetSession,
+  reconcileEditingRunTransition,
+  resolveComposerSubmitMode,
   saveWorkflowRunEdit,
+  shouldShowComposerSendButton,
   syncEditingRunState,
   toWorkflowStepSpec,
   validateAttachedWorkflowDraft,
@@ -1109,9 +1112,16 @@ test("collectWorkflowTargetSessions marks disabled reasons and sorts idle first"
 
   assert.equal(byId.get("sess-ext-run")?.inWorkflow, false);
   assert.equal(byId.get("sess-ext-run")?.externalRunning, true);
-  assert.equal(byId.get("sess-ext-run")?.localRunning, true);
+  assert.equal(byId.get("sess-ext-run")?.localRunning, false);
   assert.equal(byId.get("sess-ext-run")?.disabledReason, "Đang chạy ở IDE ngoài");
   assert.equal(byId.get("sess-ext-run")?.statusHint, "Đang chạy IDE ngoài");
+  for (const item of targets) {
+    assert.equal(
+      item.localRunning && item.externalRunning,
+      false,
+      `Contradictory running flags for ${item.session.id}`
+    );
+  }
 
   // When streamingTurns distinguishes a local active turn, it stays selectable.
   const targetsWithLocal = collectWorkflowTargetSessions(sessions, [activeRun], {
@@ -1603,4 +1613,152 @@ test("syncEditingRunState prepends unlocked step when running step fails and shr
     syncedEmptyTail.editingSteps.map((s) => s.id),
     ["s1"]
   );
+});
+
+test("shouldShowComposerSendButton shows Send for running session when attachDraft is active", () => {
+  // Running without attach -> only Stop button.
+  assert.equal(
+    shouldShowComposerSendButton({
+      isRunning: true,
+      hasAttachDraft: false,
+      hasActiveWorkflow: false,
+      canSendPrompt: true,
+      workflowLocked: false,
+    }),
+    false
+  );
+
+  // Running with attachDraft and no active workflow -> Send button shown alongside Stop.
+  assert.equal(
+    shouldShowComposerSendButton({
+      isRunning: true,
+      hasAttachDraft: true,
+      hasActiveWorkflow: false,
+      canSendPrompt: true,
+      workflowLocked: false,
+    }),
+    true
+  );
+
+  // Running with attachDraft is blocked if session already has an active workflow or is locked.
+  assert.equal(
+    shouldShowComposerSendButton({
+      isRunning: true,
+      hasAttachDraft: true,
+      hasActiveWorkflow: true,
+      canSendPrompt: true,
+      workflowLocked: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldShowComposerSendButton({
+      isRunning: true,
+      hasAttachDraft: true,
+      hasActiveWorkflow: false,
+      canSendPrompt: true,
+      workflowLocked: true,
+    }),
+    false
+  );
+  assert.equal(
+    shouldShowComposerSendButton({
+      isRunning: true,
+      hasAttachDraft: true,
+      hasActiveWorkflow: false,
+      canSendPrompt: false,
+      workflowLocked: false,
+    }),
+    false
+  );
+
+  // Idle session allows normal prompt send.
+  assert.equal(
+    shouldShowComposerSendButton({
+      isRunning: false,
+      hasAttachDraft: false,
+      hasActiveWorkflow: false,
+      canSendPrompt: true,
+      workflowLocked: false,
+    }),
+    true
+  );
+});
+
+test("resolveComposerSubmitMode guards attachDraft against concurrent activeWorkflow before falling back to prompt", () => {
+  const customDraft = createCustomAttachedDraft();
+  assert.equal(
+    resolveComposerSubmitMode({ attachDraft: customDraft, hasActiveWorkflow: true }),
+    "attach_conflict"
+  );
+  assert.equal(
+    resolveComposerSubmitMode({ attachDraft: customDraft, hasActiveWorkflow: false }),
+    "attach"
+  );
+  assert.equal(
+    resolveComposerSubmitMode({ attachDraft: null, hasActiveWorkflow: true }),
+    "prompt"
+  );
+  assert.equal(
+    resolveComposerSubmitMode({ attachDraft: null, hasActiveWorkflow: false }),
+    "prompt"
+  );
+});
+
+test("reconcileEditingRunTransition promotes step-2 editError to actionError when editor auto-closes", () => {
+  const step0 = makeStepRun({ id: "s0", title: "Analyze", status: "completed" });
+  const step1 = makeStepRun({ id: "s1", title: "Review", status: "pending" });
+  const locked0 = toWorkflowStepSpec(step0);
+  const tail1 = toWorkflowStepSpec(step1);
+
+  // Run becomes terminal while Step 2 project error is pending -> promotes error before close.
+  const completedRes = reconcileEditingRunTransition({
+    updatedRun: makeRun({
+      status: "completed",
+      currentStepIndex: 2,
+      steps: [
+        { ...step0, status: "completed" },
+        { ...step1, status: "completed" },
+      ],
+    }),
+    prevLockedSteps: [locked0],
+    prevEditingSteps: [tail1],
+    editError: "Đã lưu các bước nhưng không thể cập nhật dự án thực thi.",
+  });
+  assert.equal(completedRes.closeEditor, true);
+  assert.equal(
+    completedRes.promotedActionError,
+    "Đã lưu các bước nhưng không thể cập nhật dự án thực thi."
+  );
+
+  // Remaining tail gets locked -> closes editor and promotes error.
+  const allLockedRes = reconcileEditingRunTransition({
+    updatedRun: makeRun({
+      status: "running",
+      currentStepIndex: 1,
+      steps: [
+        { ...step0, status: "completed" },
+        { ...step1, status: "running" },
+      ],
+    }),
+    prevLockedSteps: [locked0],
+    prevEditingSteps: [tail1],
+    editError: "Không thể cập nhật dự án.",
+  });
+  assert.equal(allLockedRes.closeEditor, true);
+  assert.equal(allLockedRes.promotedActionError, "Không thể cập nhật dự án.");
+
+  // Editor stays open -> error remains inline in editor, not promoted.
+  const openRes = reconcileEditingRunTransition({
+    updatedRun: makeRun({
+      status: "running",
+      currentStepIndex: 1,
+      steps: [step0, step1],
+    }),
+    prevLockedSteps: [locked0],
+    prevEditingSteps: [tail1],
+    editError: "Validation error",
+  });
+  assert.equal(openRes.closeEditor, false);
+  assert.equal(openRes.promotedActionError, null);
 });

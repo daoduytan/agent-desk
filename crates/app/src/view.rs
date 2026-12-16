@@ -64,10 +64,10 @@ use crate::workflow_state::{
 use crate::workflow_view::{
     BackgroundWorkflowReloadResolution, WorkflowStepEditorTarget, active_attach_workspace_filter,
     apply_workflow_engine_availability, collect_workflow_attachable_sessions,
-    execute_start_run_blocking, format_workflow_error, is_workflow_attach_disabled,
-    resolve_background_workflow_reload, session_mutation_workflow_error_code,
-    should_refresh_workflows_on_error, should_retain_queued_prompt_on_workflow_guard,
-    workflow_offline_banner_text,
+    composer_attach_exclude_session_id, execute_start_run_blocking, format_workflow_error,
+    is_workflow_attach_disabled, resolve_background_workflow_reload,
+    session_mutation_workflow_error_code, should_refresh_workflows_on_error,
+    should_retain_queued_prompt_on_workflow_guard, workflow_offline_banner_text,
 };
 
 gpui::actions!(
@@ -572,10 +572,11 @@ fn composer_placeholder(draft_mode: bool, eligibility: &ComposerEligibility) -> 
 /// Returns `true` when the Composer Send button can dispatch an attached workflow run.
 pub(crate) fn composer_attach_send_enabled(
     eligibility: ComposerEligibility,
+    attach_enabled: bool,
     offline_unavailable: bool,
     submit_in_flight: bool,
 ) -> bool {
-    can_send_with_attach(eligibility) && !offline_unavailable && !submit_in_flight
+    can_send_with_attach(eligibility) && attach_enabled && !offline_unavailable && !submit_in_flight
 }
 
 /// Validates attach submit eligibility, resolves target context, and builds a [`StartRunInput`].
@@ -588,6 +589,14 @@ pub(crate) fn prepare_attach_start_run(
         return Err(composer_disabled_hint(&eligibility)
             .unwrap_or("Không thể gửi workflow trong trạng thái hiện tại.")
             .to_string());
+    }
+    if state.new_session_draft.is_none()
+        && state
+            .selected_session_id
+            .as_deref()
+            .is_some_and(|sid| state.has_active_workflow_for_session(sid))
+    {
+        return Err("Phiên đang gắn với một workflow khác.".to_string());
     }
     let Some(attach) = state.workflows.attach.as_ref() else {
         return Err("Chưa gắn chuỗi bước workflow.".to_string());
@@ -2695,7 +2704,7 @@ impl AgentDeskView {
         .detach();
     }
 
-    fn close_active_modal_without_focus(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_active_modal_without_focus(&mut self, cx: &mut Context<Self>) {
         if self.state.active_modal == ActiveModal::None {
             return;
         }
@@ -4369,7 +4378,9 @@ impl AgentDeskView {
             return;
         }
         if self.state.workflows.attach.is_some()
-            && (self.wf_attach_submit_in_flight || self.state.workflows.action_pending)
+            && (self.wf_attach_submit_in_flight
+                || self.state.workflows.action_pending
+                || is_workflow_attach_disabled(&self.state))
         {
             return;
         }
@@ -11446,6 +11457,7 @@ impl AgentDeskView {
         let attachable = collect_workflow_attachable_sessions(
             &self.state,
             active_attach_workspace_filter(&self.state),
+            composer_attach_exclude_session_id(&self.state),
         );
         let handoff_opt = attachable
             .iter()
@@ -11613,6 +11625,49 @@ impl AgentDeskView {
                             .text_xs()
                             .text_color(rgb(0x93c5fd))
                             .child("Mở editor →"),
+                    ),
+            );
+        } else {
+            quick_actions = quick_actions.child(
+                div()
+                    .id("wf-attach-handoff")
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x141417))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0x71717a))
+                                    .child("Hand off to existing session"),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(0x52525b))
+                                    .child("Không có phiên Antigravity khác khả dụng"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgb(0x52525b))
+                            .child("Không khả dụng"),
                     ),
             );
         }
@@ -11792,7 +11847,7 @@ impl AgentDeskView {
         )
     }
 
-    fn render_composer_attach_chip(&self, cx: &mut Context<Self>) -> Div {
+    fn render_composer_attach_chip(&self, attach_disabled: bool, cx: &mut Context<Self>) -> Div {
         let Some(attach) = self.state.workflows.attach.as_ref() else {
             return div();
         };
@@ -11805,108 +11860,134 @@ impl AgentDeskView {
         };
         let header_title = format!("{} · {} bước", attach.title_label(), attach.steps.len());
         let is_append = attach.combine_mode == WorkflowAttachCombineMode::Append;
+        let chip_btn = |id: &'static str, label: &'static str, active: bool| -> Stateful<Div> {
+            if attach_disabled {
+                div()
+                    .id(id)
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x18181b))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0x52525b))
+                    .flex_shrink_0()
+                    .child(label)
+            } else {
+                header_button(id, label, active)
+            }
+        };
 
-        let top_row = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .min_w(px(0.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(rgb_alpha(0x3b82f6, 0x55))
-                            .bg(rgb_alpha(0x2563eb, 0x26))
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x93c5fd))
-                            .child("⛓ Workflow"),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf4f4f5))
-                            .child(header_title),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        header_button("composer-wf-mode-append", "Nối sau prompt", is_append)
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                if let Some(draft) = &mut this.state.workflows.attach {
-                                    draft.combine_mode = WorkflowAttachCombineMode::Append;
-                                    draft.error = None;
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        header_button("composer-wf-mode-vars", "Dùng prompt làm biến", !is_append)
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                if let Some(draft) = &mut this.state.workflows.attach {
-                                    draft.combine_mode = WorkflowAttachCombineMode::TemplateVars;
-                                    draft.error = None;
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        header_button("composer-wf-chip-edit", "Sửa bước", false).on_click(
-                            cx.listener(|this, _event, window, cx| {
-                                this.open_workflow_attach_modal(window, cx);
-                            }),
-                        ),
-                    )
-                    .child(
-                        header_button(
-                            "composer-wf-chip-save-template",
-                            "Lưu thành template",
-                            false,
+        let top_row =
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(rgb_alpha(0x3b82f6, 0x55))
+                                .bg(rgb_alpha(0x2563eb, 0x26))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0x93c5fd))
+                                .child("⛓ Workflow"),
                         )
-                        .on_click(cx.listener(
-                            |this, _event, window, cx| {
-                                this.open_workflow_template_modal_from_attach(window, cx);
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xf4f4f5))
+                                .child(header_title),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            chip_btn("composer-wf-mode-append", "Nối sau prompt", is_append).when(
+                                !attach_disabled,
+                                |btn| {
+                                    btn.on_click(cx.listener(|this, _event, _window, cx| {
+                                        if let Some(draft) = &mut this.state.workflows.attach {
+                                            draft.combine_mode = WorkflowAttachCombineMode::Append;
+                                            draft.error = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                                },
+                            ),
+                        )
+                        .child(
+                            chip_btn("composer-wf-mode-vars", "Dùng prompt làm biến", !is_append)
+                                .when(!attach_disabled, |btn| {
+                                    btn.on_click(cx.listener(|this, _event, _window, cx| {
+                                        if let Some(draft) = &mut this.state.workflows.attach {
+                                            draft.combine_mode =
+                                                WorkflowAttachCombineMode::TemplateVars;
+                                            draft.error = None;
+                                            cx.notify();
+                                        }
+                                    }))
+                                }),
+                        )
+                        .child(chip_btn("composer-wf-chip-edit", "Sửa bước", false).when(
+                            !attach_disabled,
+                            |btn| {
+                                btn.on_click(cx.listener(|this, _event, window, cx| {
+                                    this.open_workflow_attach_modal(window, cx);
+                                }))
                             },
-                        )),
-                    )
-                    .child(
-                        div()
-                            .id("composer-wf-chip-remove")
-                            .px(px(6.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(0x27272a))
-                            .hover(|style| style.bg(rgb(0x7f1d1d)))
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xd4d4d8))
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.state.workflows.set_attach(None);
-                                this.sync_composer_state(cx);
-                                cx.notify();
-                            }))
-                            .child("×"),
-                    ),
-            );
+                        ))
+                        .child(
+                            chip_btn(
+                                "composer-wf-chip-save-template",
+                                "Lưu thành template",
+                                false,
+                            )
+                            .when(!attach_disabled, |btn| {
+                                btn.on_click(cx.listener(|this, _event, window, cx| {
+                                    this.open_workflow_template_modal_from_attach(window, cx);
+                                }))
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("composer-wf-chip-remove")
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(0x27272a))
+                                .hover(|style| style.bg(rgb(0x7f1d1d)))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xd4d4d8))
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.state.workflows.set_attach(None);
+                                    this.sync_composer_state(cx);
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
+                );
 
         let mut card = div()
             .w_full()
@@ -12586,6 +12667,7 @@ impl AgentDeskView {
 
         let attach_send_enabled = composer_attach_send_enabled(
             eligibility,
+            !attach_disabled,
             self.state.workflows.offline_unavailable,
             self.wf_attach_submit_in_flight || self.state.workflows.action_pending,
         );
@@ -12820,7 +12902,7 @@ impl AgentDeskView {
 
         bar = bar.child(toolbar_row);
         if self.state.workflows.attach.is_some() {
-            bar = bar.child(self.render_composer_attach_chip(cx));
+            bar = bar.child(self.render_composer_attach_chip(attach_disabled, cx));
         }
         bar = bar.child(
             div()
@@ -17226,21 +17308,31 @@ mod tests {
     fn composer_attach_send_enabled_gates_on_eligibility_offline_and_in_flight() {
         assert!(composer_attach_send_enabled(
             ComposerEligibility::Enabled,
+            true,
             false,
             false
         ));
         assert!(composer_attach_send_enabled(
             ComposerEligibility::QueueWhileBusy,
+            true,
+            false,
+            false
+        ));
+        assert!(!composer_attach_send_enabled(
+            ComposerEligibility::Enabled,
+            false,
             false,
             false
         ));
         assert!(!composer_attach_send_enabled(
             ComposerEligibility::Enabled,
             true,
+            true,
             false
         ));
         assert!(!composer_attach_send_enabled(
             ComposerEligibility::Enabled,
+            true,
             false,
             true
         ));
@@ -17251,7 +17343,7 @@ mod tests {
             ComposerEligibility::DisabledNoWorkspacePath,
             ComposerEligibility::DisabledCreatingSession,
         ] {
-            assert!(!composer_attach_send_enabled(disabled, false, false));
+            assert!(!composer_attach_send_enabled(disabled, true, false, false));
         }
     }
 
@@ -17364,6 +17456,20 @@ mod tests {
             state.composer_eligibility(),
             ComposerEligibility::DisabledWorkflowLocked
         );
+        assert!(prepare_attach_start_run(&state, "Follow up").is_err());
+
+        // 4b. Paused / WaitingCheckpoint workflow on selected session also disables attach and rejects submit.
+        state.replace_workflows(
+            vec![tpl.clone()],
+            vec![WorkflowRun {
+                id: "wfr-paused".into(),
+                status: WorkflowRunStatus::Paused,
+                attached_session_id: "s1".into(),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+        assert!(is_workflow_attach_disabled(&state));
         assert!(prepare_attach_start_run(&state, "Follow up").is_err());
 
         // 5. Missing target / no workspace path returns error when eligibility check is bypassed

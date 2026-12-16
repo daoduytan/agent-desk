@@ -152,20 +152,24 @@ pub(crate) struct WorkflowAttachSessionOption {
     pub disabled_reason: Option<&'static str>,
 }
 
-/// Collects Antigravity sessions eligible or listed for workflow attachment, prioritizing `workspace_filter`.
+/// Collects Antigravity sessions eligible or listed for workflow attachment, prioritizing `workspace_filter`
+/// and optionally excluding `exclude_session_id` (e.g. the currently selected session in Composer Attach).
 pub(crate) fn collect_workflow_attachable_sessions(
     state: &WorkspaceState,
     workspace_filter: Option<&str>,
+    exclude_session_id: Option<&str>,
 ) -> Vec<WorkflowAttachSessionOption> {
     let target_norm = workspace_filter
         .map(normalize_project_path_for_compare)
         .filter(|s| !s.is_empty());
+    let excluded = exclude_session_id.map(str::trim).filter(|s| !s.is_empty());
 
     let mut items: Vec<(bool, i64, WorkflowAttachSessionOption)> = state
         .snapshot
         .sessions
         .iter()
         .chain(state.synthetic_sessions.values())
+        .filter(|sess| excluded.is_none_or(|ex| sess.id.trim() != ex))
         .filter(|sess| sess.agent_type == AgentType::Antigravity && !sess.is_multi_agent)
         .filter(|sess| !sess.workspace_path.trim().is_empty())
         .map(|sess| {
@@ -474,6 +478,37 @@ pub(crate) fn allowed_session_modes_for_step_editor(
     }
 }
 
+/// Returns the active session ID to exclude from Composer Attach handoff/existing targets when
+/// not drafting a new session.
+pub(crate) fn composer_attach_exclude_session_id(state: &WorkspaceState) -> Option<&str> {
+    if state.new_session_draft.is_none() {
+        state.selected_session_id.as_deref()
+    } else {
+        None
+    }
+}
+
+/// Clears any Composer attach draft/popover when the active non-draft session gains an active
+/// workflow, returning `(cleared_attach_or_popover, should_close_attach_modal)`.
+pub(crate) fn reconcile_composer_attach_on_workflow_refresh(
+    state: &mut WorkspaceState,
+) -> (bool, bool) {
+    let has_active_wf = state.new_session_draft.is_none()
+        && state
+            .selected_session_id
+            .as_deref()
+            .is_some_and(|sid| state.has_active_workflow_for_session(sid));
+    if !has_active_wf {
+        return (false, false);
+    }
+    let had_attach_or_popover =
+        state.workflows.attach.is_some() || state.workflows.attach_popover_open;
+    let should_close_attach_modal = matches!(state.active_modal, ActiveModal::WorkflowAttachEditor);
+    state.workflows.set_attach(None);
+    state.workflows.attach_popover_open = false;
+    (had_attach_or_popover, should_close_attach_modal)
+}
+
 /// Returns `true` when the Composer `+ Chain steps` trigger must be disabled.
 pub(crate) fn is_workflow_attach_disabled(state: &WorkspaceState) -> bool {
     if !state.composer_eligibility().is_editable() || state.workflows.offline_unavailable {
@@ -695,6 +730,13 @@ impl AgentDeskView {
                     self.sync_workflow_step_inputs_to_active_step(cx);
                 }
             }
+        }
+        let (had_attach_or_popover, should_close_attach_modal) =
+            reconcile_composer_attach_on_workflow_refresh(&mut self.state);
+        if should_close_attach_modal {
+            self.close_active_modal_without_focus(cx);
+        } else if had_attach_or_popover {
+            self.sync_composer_state(cx);
         }
     }
 
@@ -4426,6 +4468,7 @@ impl AgentDeskView {
         let attachable = collect_workflow_attachable_sessions(
             &self.state,
             (!draft.workspace_path.trim().is_empty()).then_some(draft.workspace_path.as_str()),
+            None,
         );
         let uses_vars = draft.uses_template_variables(templates);
 
@@ -5512,8 +5555,16 @@ impl AgentDeskView {
                             .filter(|ws| !ws.is_empty()),
                         _ => None,
                     };
-                    let attachable =
-                        collect_workflow_attachable_sessions(&self.state, workspace_filter);
+                    let exclude_session_id = if target == WorkflowStepEditorTarget::Attach {
+                        composer_attach_exclude_session_id(&self.state)
+                    } else {
+                        None
+                    };
+                    let attachable = collect_workflow_attachable_sessions(
+                        &self.state,
+                        workspace_filter,
+                        exclude_session_id,
+                    );
                     let list_id = if target == WorkflowStepEditorTarget::RunEditor {
                         "wf-run-editor-target-session"
                     } else {
@@ -5971,7 +6022,7 @@ mod tests {
 
         let ws_state = WorkspaceState::new(snap);
         let attachable =
-            super::collect_workflow_attachable_sessions(&ws_state, Some("/tmp/proj-b"));
+            super::collect_workflow_attachable_sessions(&ws_state, Some("/tmp/proj-b"), None);
         assert_eq!(attachable[0].id, "s2");
     }
 
@@ -6612,5 +6663,156 @@ mod tests {
         state.cancel_new_session_draft();
         state.select_session("s2".into());
         assert!(super::is_workflow_attach_disabled(&state));
+    }
+
+    #[test]
+    fn collect_workflow_attachable_sessions_excludes_current_session_for_composer_attach() {
+        use crate::workflow_state::WorkflowAttachDraft;
+        use agent_desk_core::models::WorkspaceSnapshot;
+        use agent_desk_core::workflow::{WorkflowRun, WorkflowRunStatus};
+
+        let s_current = Session {
+            id: "s-current".into(),
+            title: "Current Idle".into(),
+            agent_type: AgentType::Antigravity,
+            workspace_path: "/tmp/proj-a".into(),
+            project_name: "proj-a".into(),
+            status: SessionStatus::Idle,
+            updated_at_ms: 9_999,
+            ..Default::default()
+        };
+        let s_other = Session {
+            id: "s-other".into(),
+            title: "Other Idle".into(),
+            agent_type: AgentType::Antigravity,
+            workspace_path: "/tmp/proj-a".into(),
+            project_name: "proj-a".into(),
+            status: SessionStatus::Idle,
+            updated_at_ms: 500,
+            ..Default::default()
+        };
+        let s_busy = Session {
+            id: "s-busy".into(),
+            title: "Busy External".into(),
+            agent_type: AgentType::Antigravity,
+            workspace_path: "/tmp/proj-a".into(),
+            project_name: "proj-a".into(),
+            status: SessionStatus::Running,
+            updated_at_ms: 8_000,
+            ..Default::default()
+        };
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![Project {
+                id: "pa".into(),
+                name: "proj-a".into(),
+                path: "/tmp/proj-a".into(),
+                ..Default::default()
+            }],
+            sessions: vec![s_current.clone(), s_other, s_busy.clone()],
+            ..WorkspaceSnapshot::default()
+        });
+        state.select_session("s-current".into());
+        assert_eq!(
+            super::composer_attach_exclude_session_id(&state),
+            Some("s-current")
+        );
+
+        let composer_opts = super::collect_workflow_attachable_sessions(
+            &state,
+            Some("/tmp/proj-a"),
+            super::composer_attach_exclude_session_id(&state),
+        );
+        assert_eq!(
+            composer_opts
+                .iter()
+                .map(|opt| opt.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-other", "s-busy"]
+        );
+        let handoff = composer_opts
+            .iter()
+            .find(|opt| opt.disabled_reason.is_none());
+        assert_eq!(handoff.map(|opt| opt.id.as_str()), Some("s-other"));
+
+        // RunEditor (exclude = None) retains all Antigravity sessions.
+        let run_editor_opts =
+            super::collect_workflow_attachable_sessions(&state, Some("/tmp/proj-a"), None);
+        assert_eq!(run_editor_opts[0].id, "s-current");
+
+        // When only current session and an external running session exist, handoff_opt is None.
+        let mut only_current_state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s_current, s_busy],
+            ..WorkspaceSnapshot::default()
+        });
+        only_current_state.select_session("s-current".into());
+        let no_handoff_opts = super::collect_workflow_attachable_sessions(
+            &only_current_state,
+            Some("/tmp/proj-a"),
+            super::composer_attach_exclude_session_id(&only_current_state),
+        );
+        assert_eq!(no_handoff_opts.len(), 1);
+        assert_eq!(no_handoff_opts[0].id, "s-busy");
+        assert!(
+            no_handoff_opts
+                .iter()
+                .all(|opt| opt.disabled_reason.is_some())
+        );
+
+        // In new_session_draft mode, no existing session is excluded.
+        only_current_state.select_project(Some("proj-a".into()));
+        let _ = only_current_state.begin_new_session_draft();
+        assert_eq!(
+            super::composer_attach_exclude_session_id(&only_current_state),
+            None
+        );
+
+        // Stale attach clearing when selected non-draft session gains an active workflow.
+        state
+            .workflows
+            .set_attach(Some(WorkflowAttachDraft::from_custom()));
+        state.workflows.attach_popover_open = true;
+        state.replace_workflows(
+            Vec::new(),
+            vec![WorkflowRun {
+                id: "wfr-paused".into(),
+                status: WorkflowRunStatus::Paused,
+                attached_session_id: "s-current".into(),
+                ..Default::default()
+            }],
+        );
+        let (cleared, close_modal) =
+            super::reconcile_composer_attach_on_workflow_refresh(&mut state);
+        assert!(cleared);
+        assert!(!close_modal);
+        assert_eq!(state.workflows.attach, None);
+        assert!(!state.workflows.attach_popover_open);
+        assert!(super::is_workflow_attach_disabled(&state));
+
+        // If WorkflowAttachEditor was open, reconciliation clears backup and requests modal close.
+        state.replace_workflows(Vec::new(), Vec::new());
+        assert!(
+            state
+                .workflows
+                .begin_attach_editor(Some(WorkflowAttachDraft::from_custom()))
+        );
+        state.open_modal(ActiveModal::WorkflowAttachEditor);
+        state.replace_workflows(
+            Vec::new(),
+            vec![WorkflowRun {
+                id: "wfr-cp".into(),
+                status: WorkflowRunStatus::WaitingCheckpoint,
+                attached_session_id: "s-current".into(),
+                ..Default::default()
+            }],
+        );
+        let (cleared_modal, should_close) =
+            super::reconcile_composer_attach_on_workflow_refresh(&mut state);
+        assert!(cleared_modal);
+        assert!(should_close);
+        assert_eq!(state.workflows.attach, None);
+        assert_eq!(state.workflows.attach_editor_backup, None);
+        state.close_modal();
+        assert_eq!(state.workflows.attach, None);
     }
 }

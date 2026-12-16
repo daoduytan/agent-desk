@@ -1356,8 +1356,13 @@ button:disabled {
   gap: 8px;
 }
 
+.composer-row .btn {
+  flex-shrink: 0;
+}
+
 .composer-textarea {
   flex: 1;
+  min-width: 0;
   min-height: 44px;
   max-height: 140px;
   background: var(--bg-card);

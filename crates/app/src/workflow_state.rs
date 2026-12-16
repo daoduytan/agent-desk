@@ -872,39 +872,81 @@ impl WorkflowRunStepsEditorDraft {
         }
     }
 
-    /// Prunes tail steps whose step IDs are now locked in `run` and keeps `locked_steps` in sync.
+    /// Prunes tail steps whose step IDs are now locked in `run`, prepends any previously-locked
+    /// steps that became editable again (e.g. `Running -> Failed`), and keeps `locked_steps` in sync.
     ///
-    /// Returns `true` when at least one step was pruned from `self.steps`.
+    /// Returns `true` when `self.steps` was modified (pruned or prepended).
     pub fn prune_locked_prefix(&mut self, run: &WorkflowRun) -> bool {
         let start = WorkflowEngine::find_editable_step_start_index(run).min(run.steps.len());
-        if start != self.locked_steps.len() {
+        let prev_locked_ids: HashSet<String> = self
+            .locked_steps
+            .iter()
+            .map(|step| step.id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let locked_differs = start != self.locked_steps.len()
+            || run.steps[..start]
+                .iter()
+                .zip(self.locked_steps.iter())
+                .any(|(run_step, draft_step)| run_step.spec.id.trim() != draft_step.id.trim());
+        if locked_differs {
             self.locked_steps = run.steps[..start]
                 .iter()
                 .map(|step| WorkflowStepDraft::from_spec(&step.spec))
                 .collect();
-        }
-        if start == 0 {
-            return false;
         }
         let locked_ids: HashSet<&str> = run.steps[..start]
             .iter()
             .map(|step| step.spec.id.trim())
             .filter(|id| !id.is_empty())
             .collect();
-        if locked_ids.is_empty() {
-            return false;
-        }
         let before = self.steps.len();
-        self.steps.retain(|step| {
-            let id = step.id.trim();
-            id.is_empty() || !locked_ids.contains(id)
-        });
+        if !locked_ids.is_empty() {
+            self.steps.retain(|step| {
+                let id = step.id.trim();
+                id.is_empty() || !locked_ids.contains(id)
+            });
+        }
+        let pruned = self.steps.len() < before;
+
+        let unlocked: Vec<WorkflowStepDraft> = if prev_locked_ids.is_empty() {
+            Vec::new()
+        } else {
+            let existing_tail_ids: HashSet<&str> = self
+                .steps
+                .iter()
+                .map(|step| step.id.trim())
+                .filter(|id| !id.is_empty())
+                .collect();
+            run.steps[start..]
+                .iter()
+                .filter(|step| {
+                    let id = step.spec.id.trim();
+                    !id.is_empty()
+                        && prev_locked_ids.contains(id)
+                        && !locked_ids.contains(id)
+                        && !existing_tail_ids.contains(id)
+                })
+                .map(|step| WorkflowStepDraft::from_spec(&step.spec))
+                .collect()
+        };
+        let prepended_count = unlocked.len();
+        if prepended_count > 0 {
+            let mut next_steps = unlocked;
+            next_steps.append(&mut self.steps);
+            self.steps = next_steps;
+        }
+
         if self.steps.is_empty() {
             self.active_step_index = 0;
-        } else if self.active_step_index >= self.steps.len() {
-            self.active_step_index = self.steps.len().saturating_sub(1);
+        } else {
+            self.active_step_index = self
+                .active_step_index
+                .saturating_add(prepended_count)
+                .min(self.steps.len().saturating_sub(1));
         }
-        self.steps.len() < before
+
+        pruned || prepended_count > 0
     }
 }
 
@@ -3109,6 +3151,96 @@ mod tests {
 
         // Calling again with no further advance returns false.
         assert!(!editor.prune_locked_prefix(&run));
+    }
+
+    #[test]
+    fn run_steps_editor_prune_locked_prefix_prepends_unlocked_failed_step_without_duplication() {
+        // 1. Running run with s0 Completed, s1 Running, s2 Pending -> locked=[s0, s1], tail=[s2].
+        let mut run = make_editable_run(
+            "wfr-unlock",
+            WorkflowRunStatus::Running,
+            1,
+            &[
+                ("s0", "Plan", WorkflowStepStatus::Completed),
+                ("s1", "Implement", WorkflowStepStatus::Running),
+                ("s2", "Review", WorkflowStepStatus::Pending),
+            ],
+        );
+        let mut editor = WorkflowRunStepsEditorDraft::from_run(&run).expect("open editor");
+        assert_eq!(editor.locked_steps.len(), 2);
+        assert_eq!(editor.steps.len(), 1);
+        editor.steps[0].title = "Review (edited)".into();
+        editor.add_step(WorkflowStepKind::Checkpoint);
+        editor.steps[1].title = "New draft".into();
+        assert_eq!(editor.active_step_index, 1);
+
+        // s1 transitions Running -> Failed, shrinking editable start index from 2 to 1.
+        run.status = WorkflowRunStatus::Failed;
+        run.current_step_index = 1;
+        run.steps[1].status = WorkflowStepStatus::Failed;
+
+        assert!(editor.prune_locked_prefix(&run));
+        assert_eq!(editor.locked_steps.len(), 1);
+        assert_eq!(editor.locked_steps[0].id, "s0");
+        assert_eq!(editor.steps.len(), 3);
+        assert_eq!(editor.steps[0].id, "s1");
+        assert_eq!(editor.steps[1].id, "s2");
+        assert_eq!(editor.steps[1].title, "Review (edited)");
+        assert_eq!(editor.steps[2].id, "");
+        assert_eq!(editor.steps[2].title, "New draft");
+        assert_eq!(editor.active_step_index, 2);
+
+        // Calling again with same Failed state is a no-op.
+        assert!(!editor.prune_locked_prefix(&run));
+
+        // 2. Shrinking all the way down to start == 0 when step 0 was Running -> Failed.
+        let mut run_zero = make_editable_run(
+            "wfr-zero",
+            WorkflowRunStatus::Running,
+            0,
+            &[
+                ("s0", "Plan", WorkflowStepStatus::Running),
+                ("s1", "Review", WorkflowStepStatus::Pending),
+            ],
+        );
+        let mut editor_zero =
+            WorkflowRunStepsEditorDraft::from_run(&run_zero).expect("open zero editor");
+        assert_eq!(editor_zero.locked_steps.len(), 1);
+        assert_eq!(editor_zero.steps.len(), 1);
+
+        run_zero.status = WorkflowRunStatus::Failed;
+        run_zero.steps[0].status = WorkflowStepStatus::Failed;
+        assert!(editor_zero.prune_locked_prefix(&run_zero));
+        assert!(editor_zero.locked_steps.is_empty());
+        assert_eq!(editor_zero.steps.len(), 2);
+        assert_eq!(editor_zero.steps[0].id, "s0");
+        assert_eq!(editor_zero.steps[1].id, "s1");
+
+        // 3. Empty tail while s1 is locked recovers cleanly when s1 becomes Failed via replace_workflows.
+        let mut empty_tail_run = make_editable_run(
+            "wfr-empty-tail",
+            WorkflowRunStatus::Running,
+            1,
+            &[
+                ("s0", "Plan", WorkflowStepStatus::Completed),
+                ("s1", "Implement", WorkflowStepStatus::Running),
+            ],
+        );
+        let mut ui = WorkflowUiState::default();
+        ui.replace_workflows(Vec::new(), vec![empty_tail_run.clone()]);
+        assert!(ui.open_run_editor(&empty_tail_run));
+        assert!(ui.run_editor.as_ref().is_some_and(|e| e.steps.is_empty()));
+
+        empty_tail_run.status = WorkflowRunStatus::Failed;
+        empty_tail_run.steps[1].status = WorkflowStepStatus::Failed;
+        ui.replace_workflows(Vec::new(), vec![empty_tail_run]);
+        let recovered = ui
+            .run_editor
+            .as_ref()
+            .expect("editor stays open when locked step unlocks");
+        assert_eq!(recovered.locked_steps.len(), 1);
+        assert_eq!(recovered.steps.len(), 1);
+        assert_eq!(recovered.steps[0].id, "s1");
     }
 
     #[test]
