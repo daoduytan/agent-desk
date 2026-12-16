@@ -703,7 +703,6 @@ impl WorkflowAttachDraft {
 
 /// Pure draft state for live-editing the editable tail steps and workspace of an active or
 /// failed [`WorkflowRun`].
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowRunStepsEditorDraft {
     pub run_id: String,
@@ -716,7 +715,23 @@ pub struct WorkflowRunStepsEditorDraft {
     pub submitting: bool,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+/// Ordered operations executed when saving the Run Detail tail/project editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunEditorSaveOp {
+    Steps,
+    Project,
+}
+
+/// Returns the execution plan for saving `run_editor`, placing `Steps` before `Project` so
+/// project-change auto-dispatch cannot advance `editable_start_index` underneath tail edits.
+pub fn run_editor_save_plan(workspace_changed: bool) -> Vec<RunEditorSaveOp> {
+    if workspace_changed {
+        vec![RunEditorSaveOp::Steps, RunEditorSaveOp::Project]
+    } else {
+        vec![RunEditorSaveOp::Steps]
+    }
+}
+
 impl WorkflowRunStepsEditorDraft {
     /// Builds a live tail editor from `run`, returning `None` for terminal (`Completed` /
     /// `Cancelled`) runs.
@@ -770,9 +785,16 @@ impl WorkflowRunStepsEditorDraft {
         self.error = None;
     }
 
-    /// Removes the step at `index` when more than one editable tail step remains.
+    /// Removes the step at `index` when at least one step remains overall (so a non-empty
+    /// `locked_steps` prefix permits clearing the editable tail down to empty).
     pub fn remove_step(&mut self, index: usize) -> bool {
-        let removed = remove_step_from_list(&mut self.steps, &mut self.active_step_index, index);
+        let min_len = usize::from(self.locked_steps.is_empty());
+        let removed = remove_step_from_list_with_min(
+            &mut self.steps,
+            &mut self.active_step_index,
+            index,
+            min_len,
+        );
         if removed {
             self.error = None;
         }
@@ -830,7 +852,24 @@ impl WorkflowRunStepsEditorDraft {
     pub fn build_steps(&self) -> Result<Vec<WorkflowStepSpec>, String> {
         let specs: Vec<WorkflowStepSpec> =
             self.steps.iter().map(WorkflowStepDraft::to_spec).collect();
-        validate_workflow_step_specs(&specs, false, false, true).map_err(|err| err.to_string())
+        let allow_empty = !self.locked_steps.is_empty();
+        validate_workflow_step_specs(&specs, allow_empty, false, true)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Refreshes `locked_steps` and `steps` from a persisted `WorkflowRun` while preserving the
+    /// user's edited workspace/project selection for retrying a failed project update.
+    pub fn sync_steps_from_saved_run(&mut self, run: &WorkflowRun) {
+        let Some(fresh) = Self::from_run(run) else {
+            return;
+        };
+        self.locked_steps = fresh.locked_steps;
+        self.steps = fresh.steps;
+        if self.steps.is_empty() {
+            self.active_step_index = 0;
+        } else if self.active_step_index >= self.steps.len() {
+            self.active_step_index = self.steps.len().saturating_sub(1);
+        }
     }
 
     /// Prunes tail steps whose step IDs are now locked in `run` and keeps `locked_steps` in sync.
@@ -1294,8 +1333,9 @@ impl WorkflowUiState {
                 if !is_run_editable_status(updated_run.status) {
                     self.run_editor = None;
                 } else {
-                    editor.prune_locked_prefix(updated_run);
-                    if editor.steps.is_empty() {
+                    let had_steps = !editor.steps.is_empty();
+                    let pruned = editor.prune_locked_prefix(updated_run);
+                    if had_steps && pruned && editor.steps.is_empty() {
                         self.run_editor = None;
                     }
                 }
@@ -1362,7 +1402,6 @@ impl WorkflowUiState {
     }
 
     /// Opens the live tail editor for `run`, returning `false` when `run` is already terminal.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open_run_editor(&mut self, run: &WorkflowRun) -> bool {
         let Some(draft) = WorkflowRunStepsEditorDraft::from_run(run) else {
             return false;
@@ -1408,6 +1447,13 @@ impl WorkflowUiState {
         self.checkpoint_retry_target_index = None;
         self.pending_delete_run_id = None;
         self.reconcile_selection();
+        if self
+            .run_editor
+            .as_ref()
+            .is_some_and(|ed| self.selected_run_id.as_deref() != Some(ed.run_id.as_str()))
+        {
+            self.run_editor = None;
+        }
     }
 
     /// Selects a workflow template ID on the Templates tab.
@@ -1701,11 +1747,22 @@ fn remove_step_from_list(
     active_index: &mut usize,
     index: usize,
 ) -> bool {
-    if steps.len() <= 1 || index >= steps.len() {
+    remove_step_from_list_with_min(steps, active_index, index, 1)
+}
+
+fn remove_step_from_list_with_min(
+    steps: &mut Vec<WorkflowStepDraft>,
+    active_index: &mut usize,
+    index: usize,
+    min_len: usize,
+) -> bool {
+    if steps.len() <= min_len || index >= steps.len() {
         return false;
     }
     steps.remove(index);
-    if *active_index >= steps.len() {
+    if steps.is_empty() {
+        *active_index = 0;
+    } else if *active_index >= steps.len() {
         *active_index = steps.len().saturating_sub(1);
     } else if *active_index > index {
         *active_index = active_index.saturating_sub(1);
@@ -1790,7 +1847,6 @@ fn is_run_editable_status(status: WorkflowRunStatus) -> bool {
     )
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn normalize_workspace_path_for_compare(path: &str) -> &str {
     let trimmed = path.trim();
     if !trimmed.is_empty() && trimmed.chars().all(|c| c == '/') {
@@ -3418,5 +3474,49 @@ mod tests {
         // Dangling selected_session_id also returns None.
         state.selected_session_id = Some("missing-sess".into());
         assert!(state.attach_run_target().is_none());
+    }
+
+    #[test]
+    fn run_editor_save_plan_writes_steps_before_project() {
+        assert_eq!(
+            run_editor_save_plan(true),
+            vec![RunEditorSaveOp::Steps, RunEditorSaveOp::Project]
+        );
+        assert_eq!(run_editor_save_plan(false), vec![RunEditorSaveOp::Steps]);
+    }
+
+    #[test]
+    fn run_steps_editor_empty_tail_at_end_allows_add_remove_and_project_only_build() {
+        let running_last = make_editable_run(
+            "wfr-end",
+            WorkflowRunStatus::Running,
+            1,
+            &[
+                ("s0", "Plan", WorkflowStepStatus::Completed),
+                ("s1", "Implement", WorkflowStepStatus::Running),
+            ],
+        );
+        let mut ui = WorkflowUiState::default();
+        ui.replace_workflows(Vec::new(), vec![running_last.clone()]);
+        assert!(ui.open_run_editor(&running_last));
+
+        // Opening at start == run.steps.len() yields an empty tail with 2 locked steps, and an
+        // unrelated refresh without new pruning keeps the editor open.
+        ui.replace_workflows(Vec::new(), vec![running_last.clone()]);
+        let editor = ui.run_editor.as_mut().expect("editor stays open");
+        assert_eq!(editor.locked_steps.len(), 2);
+        assert!(editor.steps.is_empty());
+        assert_eq!(
+            editor
+                .build_steps()
+                .expect("empty tail allowed when locked prefix exists"),
+            Vec::new()
+        );
+
+        // User can add a step via + and also remove back to empty when locked_steps is non-empty.
+        editor.add_step(WorkflowStepKind::AgentPrompt);
+        assert_eq!(editor.steps.len(), 1);
+        assert!(editor.remove_step(0));
+        assert!(editor.steps.is_empty());
     }
 }

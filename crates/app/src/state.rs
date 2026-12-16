@@ -3488,6 +3488,7 @@ impl WorkspaceState {
         self.inline_rename = None;
         self.metadata_error = None;
         self.metadata_pending = false;
+        self.workflows.close_run_editor();
         if matches!(self.active_modal, ActiveModal::LabelManager) {
             self.label_form.reset();
         }
