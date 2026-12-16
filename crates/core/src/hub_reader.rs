@@ -11,6 +11,7 @@ use crate::models::{
     SessionLabel, SessionLifecycleState,
 };
 use crate::time_parse::{epoch_float_to_millis, epoch_int_to_millis, parse_flexible_timestamp_ms};
+use crate::workflow::models::{WorkflowRun, WorkflowTemplate};
 
 const LEGACY_CLIPBOARD_MARKER: &str = "Đã copy tin nhắn vào Clipboard trên Mac";
 
@@ -29,7 +30,15 @@ const HUB_BUCKETS_SQL: &str = "SELECT bucket, id, payload FROM kv_records WHERE 
     'session_parent',
     'session_completed_at',
     'deleted_session',
-    'session_agent_meta'
+    'session_agent_meta',
+    'workflow_template',
+    'workflow_run'
+)";
+
+const HUB_WORKFLOW_BUCKETS_SQL: &str =
+    "SELECT bucket, id, payload FROM kv_records WHERE bucket IN (
+    'workflow_template',
+    'workflow_run'
 )";
 
 const HUB_BRANCH_ORIGINS_SQL: &str = "SELECT
@@ -80,6 +89,8 @@ pub struct HubData {
     pub peer_owner: HashMap<String, String>,
     pub session_agent_meta: HashMap<String, SessionAgentMetaOverlay>,
     pub session_branch_origins: HashMap<String, SessionBranchOrigin>,
+    pub workflow_templates: HashMap<String, WorkflowTemplate>,
+    pub workflow_runs: HashMap<String, WorkflowRun>,
     pub warnings: Vec<String>,
 }
 
@@ -124,6 +135,39 @@ pub fn read_hub_data(db_path: &Path) -> Result<HubData, CoreError> {
     load_hub_branch_origins(&conn, &mut data)?;
 
     Ok(data)
+}
+
+/// Workflow templates and runs loaded read-only from `hub.db`.
+pub(crate) type HubWorkflowData = (
+    HashMap<String, WorkflowTemplate>,
+    HashMap<String, WorkflowRun>,
+);
+
+/// Fast read-only query of only `'workflow_template'` and `'workflow_run'` buckets from `hub.db`.
+pub(crate) fn read_hub_workflow_data(db_path: &Path) -> Result<HubWorkflowData, CoreError> {
+    if !db_path.exists() {
+        return Ok((HashMap::new(), HashMap::new()));
+    }
+
+    let conn = open_sqlite_readonly(db_path)?;
+    let mut stmt = match conn.prepare(HUB_WORKFLOW_BUCKETS_SQL) {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_kv_records_table(&err) => {
+            return Ok((HashMap::new(), HashMap::new()));
+        }
+        Err(err) => return Err(sqlite_err(err)),
+    };
+
+    let mut templates = HashMap::new();
+    let mut runs = HashMap::new();
+    let mut rows = stmt.query([]).map_err(sqlite_err)?;
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        let bucket: String = row.get(0).map_err(sqlite_err)?;
+        let id: String = row.get(1).map_err(sqlite_err)?;
+        let payload: String = row.get(2).map_err(sqlite_err)?;
+        apply_hub_workflow_record(&mut templates, &mut runs, None, &bucket, &id, &payload);
+    }
+    Ok((templates, runs))
 }
 
 fn load_hub_branch_origins(conn: &Connection, data: &mut HubData) -> Result<(), CoreError> {
@@ -467,6 +511,70 @@ fn apply_hub_record(data: &mut HubData, bucket: &str, id: &str, payload: &str) {
             data.session_agent_meta
                 .insert(trimmed_id.to_string(), overlay);
         }
+        "workflow_template" | "workflow_run" => {
+            apply_hub_workflow_record(
+                &mut data.workflow_templates,
+                &mut data.workflow_runs,
+                Some(&mut data.warnings),
+                bucket,
+                id,
+                payload,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn apply_hub_workflow_record(
+    templates: &mut HashMap<String, WorkflowTemplate>,
+    runs: &mut HashMap<String, WorkflowRun>,
+    warnings: Option<&mut Vec<String>>,
+    bucket: &str,
+    id: &str,
+    payload: &str,
+) {
+    let trimmed_id = id.trim();
+    match bucket {
+        "workflow_template" => match serde_json::from_str::<WorkflowTemplate>(payload) {
+            Ok(mut tpl) => {
+                let tpl_id = if tpl.id.trim().is_empty() {
+                    trimmed_id.to_string()
+                } else {
+                    tpl.id.trim().to_string()
+                };
+                if !tpl_id.is_empty() {
+                    tpl.id = tpl_id.clone();
+                    templates.insert(tpl_id, tpl);
+                }
+            }
+            Err(err) => {
+                if let Some(w) = warnings {
+                    w.push(format!(
+                        "corrupt JSON in hub.db bucket '{bucket}' id '{id}': {err}"
+                    ));
+                }
+            }
+        },
+        "workflow_run" => match serde_json::from_str::<WorkflowRun>(payload) {
+            Ok(mut run) => {
+                let run_id = if run.id.trim().is_empty() {
+                    trimmed_id.to_string()
+                } else {
+                    run.id.trim().to_string()
+                };
+                if !run_id.is_empty() {
+                    run.id = run_id.clone();
+                    runs.insert(run_id, run);
+                }
+            }
+            Err(err) => {
+                if let Some(w) = warnings {
+                    w.push(format!(
+                        "corrupt JSON in hub.db bucket '{bucket}' id '{id}': {err}"
+                    ));
+                }
+            }
+        },
         _ => {}
     }
 }
@@ -1395,5 +1503,58 @@ mod tests {
         assert!(!data.session_branch_origins.contains_key("s_corrupt"));
         assert!(!data.session_branch_origins.contains_key("s_no_origin"));
         assert_eq!(data.warnings.len(), 1);
+    }
+
+    #[test]
+    fn read_hub_data_loads_workflow_buckets_and_warns_on_corrupt_json() {
+        let db = TempDb::new("workflow-buckets");
+        let conn = db.create_kv_db();
+
+        insert_kv(
+            &conn,
+            "workflow_template",
+            "wft-1",
+            r#"{
+                "id":"wft-1",
+                "name":"Review Flow",
+                "defaultAgent":"",
+                "steps":[{"id":"s1","kind":"agent_prompt","prompt":"Review","agentType":"","sessionMode":""}],
+                "createdAt":"2026-12-10T08:00:00Z",
+                "updatedAt":"2026-12-10T09:00:00Z"
+            }"#,
+        );
+        insert_kv(&conn, "workflow_template", "wft-bad", "{not json");
+        insert_kv(
+            &conn,
+            "workflow_run",
+            "wfr-1",
+            r#"{
+                "id":"wfr-1",
+                "name":"Run 1",
+                "nodeId":"mac-mini-local",
+                "projectName":"agent-desk",
+                "workspacePath":"/ws/agent-desk",
+                "defaultAgent":"",
+                "status":"paused",
+                "currentStepIndex":0,
+                "steps":[{"id":"s1","kind":"agent_prompt","prompt":"Review","status":"pending"}],
+                "createdAt":"2026-12-10T08:00:00Z",
+                "updatedAt":"2026-12-10T09:30:00Z"
+            }"#,
+        );
+        insert_kv(&conn, "workflow_run", "wfr-bad", "{bad run json");
+        drop(conn);
+
+        let data = read_hub_data(db.path()).unwrap();
+        assert_eq!(data.workflow_templates.len(), 1);
+        assert_eq!(data.workflow_templates["wft-1"].name, "Review Flow");
+        assert_eq!(data.workflow_templates["wft-1"].default_agent, None);
+        assert_eq!(data.workflow_runs.len(), 1);
+        assert_eq!(data.workflow_runs["wfr-1"].name, "Run 1");
+        assert_eq!(data.warnings.len(), 2);
+
+        let (fast_tpls, fast_runs) = read_hub_workflow_data(db.path()).unwrap();
+        assert_eq!(fast_tpls.len(), 1);
+        assert_eq!(fast_runs.len(), 1);
     }
 }

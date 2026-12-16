@@ -189,12 +189,17 @@ pub type SubagentParentResolver = Arc<dyn Fn(&str) -> Option<ResolvedSubagentPar
 /// outside the internal state lock and before [`AcpEvent::SessionCreated`] is emitted.
 pub type SessionCreatedCallback = Box<dyn FnOnce(&str) + Send>;
 
+/// Callback invoked on the session startup worker when session creation/registration fails,
+/// outside the internal state lock.
+pub type SessionCreateFailedCallback = Box<dyn FnOnce(String) + Send>;
+
 /// Optional overrides and lifecycle callback for [`AcpManager::start_session_with_options`].
 #[derive(Default)]
 pub struct StartSessionOptions {
     pub model: Option<String>,
     pub dispatched_prompt: Option<String>,
     pub on_created: Option<SessionCreatedCallback>,
+    pub on_create_failed: Option<SessionCreateFailedCallback>,
 }
 
 impl fmt::Debug for StartSessionOptions {
@@ -203,8 +208,16 @@ impl fmt::Debug for StartSessionOptions {
             .field("model", &self.model)
             .field("has_dispatched_prompt", &self.dispatched_prompt.is_some())
             .field("has_on_created", &self.on_created.is_some())
+            .field("has_on_create_failed", &self.on_create_failed.is_some())
             .finish()
     }
+}
+
+/// Optional overrides for [`AcpManager::send_prompt_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct SendPromptOptions {
+    pub model: Option<String>,
+    pub dispatched_prompt: Option<String>,
 }
 
 /// Lifecycle, session dispatch, and permission coordinator for a lazy `agy acp` subprocess.
@@ -373,6 +386,29 @@ impl AcpManager {
         prompt: String,
         model: Option<String>,
     ) -> Result<(), CoreError> {
+        self.send_prompt_with_options(
+            session_id,
+            workspace_path,
+            prompt,
+            SendPromptOptions {
+                model,
+                dispatched_prompt: None,
+            },
+        )
+    }
+
+    /// Validates `session_id` and `prompt`, rejects concurrent active turns for the same
+    /// session, emits [`AcpEvent::TurnStarted`] with the clean display `prompt`, and dispatches
+    /// `session/load` (when needed), `session/set_model` (when `options.model` differs from
+    /// the tracked session model), and `session/prompt` using `options.dispatched_prompt`
+    /// (falling back to `prompt`).
+    pub fn send_prompt_with_options(
+        &self,
+        session_id: String,
+        workspace_path: String,
+        prompt: String,
+        options: SendPromptOptions,
+    ) -> Result<(), CoreError> {
         let sid = session_id.trim().to_string();
         if sid.is_empty() {
             return Err(CoreError::Acp("session_id must not be empty".to_string()));
@@ -425,7 +461,7 @@ impl AcpManager {
                 sid_for_worker,
                 trimmed_ws,
                 prompt,
-                model,
+                options,
                 turn_id,
                 cancel_for_worker,
             );
@@ -794,11 +830,15 @@ fn run_start_session_worker(
                 let mut state = lock_unpoisoned(&inner.state);
                 state.startup_cancels.remove(&startup_id);
             }
+            let err_msg = err.to_string();
+            if let Some(on_create_failed) = options.on_create_failed {
+                on_create_failed(err_msg.clone());
+            }
             if !inner.shutting_down.load(Ordering::Acquire) {
                 inner.emit_event(AcpEvent::SessionCreateFailed {
                     workspace_path,
                     prompt,
-                    error: err.to_string(),
+                    error: err_msg,
                 });
             }
             return;
@@ -925,7 +965,7 @@ fn run_send_prompt_worker(
     session_id: String,
     workspace_path: String,
     prompt: String,
-    model: Option<String>,
+    options: SendPromptOptions,
     turn_id: u64,
     cancel_flag: Arc<AtomicBool>,
 ) {
@@ -947,7 +987,7 @@ fn run_send_prompt_worker(
         &inner,
         &managed,
         &session_id,
-        model.as_deref(),
+        options.model.as_deref(),
         &cancel_flag,
     ) {
         let (cancelled, error) = if cancel_flag.load(Ordering::Acquire) {
@@ -959,11 +999,15 @@ fn run_send_prompt_worker(
         return;
     }
 
+    let prompt_to_dispatch = options
+        .dispatched_prompt
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(prompt);
     execute_prompt_turn(
         &inner,
         &managed.proc,
         session_id,
-        prompt,
+        prompt_to_dispatch,
         turn_id,
         cancel_flag,
     );
@@ -1367,8 +1411,11 @@ fn handle_server_request(
                 }
             })
     };
-    // Strict lock ordering: snapshot AutoApproveManager BEFORE locking `inner.state`.
-    let auto_approve_cfg = inner.auto_approve.as_ref().map(|mgr| mgr.snapshot());
+    // Strict lock ordering: evaluate effective AutoApproveManager config BEFORE locking `inner.state`.
+    let auto_approve_cfg = inner
+        .auto_approve
+        .as_ref()
+        .map(|mgr| mgr.effective_config());
 
     enum PermissionRequestAction {
         AutoCancel,
@@ -5431,6 +5478,7 @@ mod tests {
                         event_cb.store(true, Ordering::Release);
                         called_cb.store(true, Ordering::Release);
                     })),
+                    ..Default::default()
                 },
             )
             .expect("start_session_with_options succeeds");
@@ -5953,5 +6001,261 @@ mod tests {
         manager.shutdown();
         starter.join_servers();
         assert!(saw_sub_perm_cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn start_session_failure_invokes_on_create_failed_callback() {
+        let starter = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize req");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+
+                let new_req = read_json_line(&mut reader).expect("session/new req");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "error": { "code": -32000, "message": "boom during session/new" }
+                    }),
+                );
+
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+        let manager = Arc::new(manager);
+
+        let (tx_cb, rx_cb) = mpsc::sync_channel::<String>(1);
+        let mgr_cb = Arc::clone(&manager);
+        manager
+            .start_session_with_options(
+                "/ws/fail-proj".to_string(),
+                "hello".to_string(),
+                StartSessionOptions {
+                    on_create_failed: Some(Box::new(move |err| {
+                        // Must run outside `inner.state` lock so calling manager methods does not deadlock.
+                        let _ = mgr_cb.invalidate_idle_session("nonexistent");
+                        let _ = tx_cb.send(err);
+                    })),
+                    ..Default::default()
+                },
+            )
+            .expect("start_session_with_options spawns worker");
+
+        let cb_err = rx_cb
+            .recv_timeout(Duration::from_secs(3))
+            .expect("on_create_failed callback fired");
+        assert!(cb_err.contains("boom during session/new"));
+
+        let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::SessionCreateFailed { .. })
+        });
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AcpEvent::SessionCreateFailed { error, .. } if error.contains("boom during session/new")
+        )));
+
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn send_prompt_with_options_dispatches_hidden_context_while_emitting_clean_turn_started() {
+        let clean_prompt = "Clean step prompt".to_string();
+        let dispatched_prompt = format!(
+            "[AGENT_MANAGER_HANDOFF_START]\nHidden workflow context\n[AGENT_MANAGER_HANDOFF_END]\n\n{clean_prompt}"
+        );
+        let expected_dispatched = dispatched_prompt.clone();
+
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let expected_dispatched = expected_dispatched.clone();
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize req");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+
+                let load_req = read_json_line(&mut reader).expect("session/load req");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": load_req["id"],
+                        "result": {}
+                    }),
+                );
+
+                let prompt_req = read_json_line(&mut reader).expect("session/prompt req");
+                assert_eq!(
+                    prompt_req["params"]["prompt"],
+                    json!([{ "type": "text", "text": expected_dispatched }])
+                );
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt_req["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        manager
+            .send_prompt_with_options(
+                "sess-wf-1".to_string(),
+                "/ws/wf".to_string(),
+                clean_prompt.clone(),
+                SendPromptOptions {
+                    model: None,
+                    dispatched_prompt: Some(dispatched_prompt),
+                },
+            )
+            .expect("send_prompt_with_options succeeds");
+
+        let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AcpEvent::TurnStarted { session_id, prompt }
+                if session_id == "sess-wf-1" && prompt == &clean_prompt
+        )));
+
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn dynamic_auto_approve_provider_approves_acp_permission_without_mutating_snapshot() {
+        use crate::auto_approve::{AutoApproveConfig, AutoApproveManager};
+        use std::collections::HashSet;
+
+        let auto_approve = Arc::new(AutoApproveManager::new(AutoApproveConfig::default()));
+        auto_approve
+            .set_dynamic_session_provider(Arc::new(|| HashSet::from(["sess-wf-auto".to_string()])));
+
+        let saw_allow = Arc::new(AtomicBool::new(false));
+        let saw_allow_srv = Arc::clone(&saw_allow);
+
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let saw_allow_srv = Arc::clone(&saw_allow_srv);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+
+                let load_req = read_json_line(&mut reader).expect("session/load");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": load_req["id"],
+                        "result": {}
+                    }),
+                );
+
+                let prompt_req = read_json_line(&mut reader).expect("session/prompt");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 99,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "sess-wf-auto",
+                            "toolCall": { "title": "run_command", "rawInput": { "CommandLine": "ls" } },
+                            "options": [
+                                { "optionId": "allow-once", "kind": "allow_once", "name": "Allow" },
+                                { "optionId": "reject-once", "kind": "reject_once", "name": "Deny" }
+                            ]
+                        }
+                    }),
+                );
+
+                let perm_resp = read_json_line(&mut reader).expect("permission response");
+                assert_eq!(perm_resp["id"], 99);
+                if perm_resp["result"]["outcome"]["optionId"] == "allow-once" {
+                    saw_allow_srv.store(true, Ordering::Release);
+                }
+
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt_req["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+
+        let (manager, rx) = AcpManager::with_auto_approve(
+            AcpConfig {
+                binary_path: Some(PathBuf::from("/fake/agy")),
+                app_data_dir: "antigravity".to_string(),
+                disable_sandbox: false,
+                starter: starter.clone(),
+            },
+            Some(Arc::clone(&auto_approve)),
+        );
+
+        manager
+            .send_prompt(
+                "sess-wf-auto".to_string(),
+                "/ws/wf".to_string(),
+                "run".to_string(),
+            )
+            .expect("send_prompt succeeds");
+
+        let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, AcpEvent::PermissionRequested(_)))
+        );
+        assert!(saw_allow.load(Ordering::Acquire));
+        assert!(auto_approve.snapshot().sessions.is_empty());
+
+        manager.shutdown();
+        starter.join_servers();
     }
 }
