@@ -34,8 +34,9 @@ use agent_desk_core::questions::{AskQuestionAnswer, split_recommended_option};
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::discover_installed_skills;
 use agent_desk_core::workspace::{
-    WorkspacePaths, WorkspaceSnapshotWithMeta, load_session_messages_with_store,
-    load_subagent_messages_for_parent, load_workspace_snapshot_with_meta, read_state_overrides,
+    SUBAGENT_STOP_GUARD_MS, WorkspacePaths, WorkspaceSnapshotWithMeta,
+    load_session_messages_with_store, load_subagent_messages_for_parent,
+    load_workspace_snapshot_with_meta, read_state_overrides,
 };
 use agent_desk_server::{
     EmbeddedServerHandle, HOOK_PERM_ID_PREFIX, ServerRuntimeStatus, ServerUiEvent,
@@ -1223,6 +1224,124 @@ fn apply_optimistic_subagent_stop_to_state(
     matching_perm_ids
 }
 
+fn reconcile_subagent_info_with_live_state(
+    state: &WorkspaceState,
+    mut sub_info: SubagentInfo,
+    now_ms: i64,
+) -> SubagentInfo {
+    let is_stopped = state
+        .stopped_subagents
+        .get(&sub_info.id)
+        .is_some_and(|stopped_at| now_ms.saturating_sub(*stopped_at) < SUBAGENT_STOP_GUARD_MS);
+    if is_stopped {
+        sub_info.status = SessionStatus::Idle;
+        sub_info.has_pending_permission = false;
+        sub_info.activity.clear();
+        sub_info.summary = SUBAGENT_STOPPED_SUMMARY.to_string();
+        return sub_info;
+    }
+    if let Some(perm) = state
+        .pending_permissions
+        .values()
+        .filter(|perm| perm.session_id == sub_info.id)
+        .max_by_key(|perm| perm.created_at_ms)
+    {
+        sub_info.status = SessionStatus::WaitingPermission;
+        sub_info.has_pending_permission = true;
+        sub_info.activity.clear();
+        let summary = perm.summary.trim();
+        if !summary.is_empty() {
+            sub_info.summary = format!("Chờ duyệt: {summary}");
+        }
+        if perm.created_at_ms > sub_info.updated_at_ms {
+            sub_info.updated_at_ms = perm.created_at_ms;
+        }
+    }
+    sub_info
+}
+
+fn begin_stop_subagent_attempt(
+    state: &mut WorkspaceState,
+    subagent_info_cache: &mut HashMap<String, SubagentInfo>,
+    subagent_error_is_stop_warning: &mut bool,
+    subagent_error_from_stop: &mut bool,
+    subagent_id: &str,
+    now_ms: i64,
+) -> (Option<SubagentInfo>, Vec<String>) {
+    state.subagent_error = None;
+    *subagent_error_is_stop_warning = false;
+    *subagent_error_from_stop = false;
+
+    let pre_stop_subagent = state
+        .snapshot
+        .sessions
+        .iter()
+        .flat_map(|sess| sess.subagents.iter())
+        .find(|sub| sub.id == subagent_id)
+        .cloned()
+        .or_else(|| subagent_info_cache.get(subagent_id).cloned());
+
+    state.subagent_stopping_ids.insert(subagent_id.to_string());
+    let removed_perms = apply_optimistic_subagent_stop_to_state(state, subagent_id, now_ms);
+    if let Some(cached) = subagent_info_cache.get_mut(subagent_id) {
+        cached.status = SessionStatus::Idle;
+        cached.has_pending_permission = false;
+        cached.activity.clear();
+        cached.summary = SUBAGENT_STOPPED_SUMMARY.to_string();
+    }
+    (pre_stop_subagent, removed_perms)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_stop_subagent_result(
+    state: &mut WorkspaceState,
+    subagent_info_cache: &mut HashMap<String, SubagentInfo>,
+    subagent_error_is_stop_warning: &mut bool,
+    subagent_error_from_stop: &mut bool,
+    subagent_id: &str,
+    pre_stop_subagent: Option<SubagentInfo>,
+    result: Result<StopSubagentOutcome, String>,
+    done_now: i64,
+) {
+    state.subagent_stopping_ids.remove(subagent_id);
+    match result {
+        Ok(outcome) => {
+            state
+                .stopped_subagents
+                .insert(subagent_id.to_string(), done_now);
+            if let Some(warning) = outcome
+                .warning
+                .as_deref()
+                .map(str::trim)
+                .filter(|w| !w.is_empty())
+            {
+                state.subagent_error = Some(format!("Đã dừng subagent (cảnh báo LS: {warning})"));
+                *subagent_error_is_stop_warning = true;
+                *subagent_error_from_stop = true;
+            }
+        }
+        Err(err) => {
+            state.stopped_subagents.remove(subagent_id);
+            if let Some(prev) = pre_stop_subagent {
+                for sess in &mut state.snapshot.sessions {
+                    if let Some(sub) = sess.subagents.iter_mut().find(|s| s.id == subagent_id) {
+                        *sub = prev.clone();
+                    }
+                }
+                if subagent_info_cache.contains_key(subagent_id) {
+                    subagent_info_cache.insert(subagent_id.to_string(), prev);
+                }
+            } else {
+                subagent_info_cache.remove(subagent_id);
+            }
+            state.subagent_error = Some(err);
+            *subagent_error_is_stop_warning = false;
+            *subagent_error_from_stop = true;
+        }
+    }
+    state.apply_subagent_overlays_to_snapshot(done_now);
+}
+
 fn load_snapshot_and_overrides(
     paths: &WorkspacePaths,
     store: Option<&SettingsStore>,
@@ -1340,6 +1459,7 @@ pub struct AgentDeskView {
     subagent_load_in_flight: bool,
     subagent_info_cache: HashMap<String, SubagentInfo>,
     subagent_error_is_stop_warning: bool,
+    subagent_error_from_stop: bool,
     expanded_idle_subagents_sessions: HashSet<String>,
     expanded_finished_subagents_sessions: HashSet<String>,
     reload_in_flight: bool,
@@ -1622,6 +1742,7 @@ impl AgentDeskView {
             subagent_load_in_flight: false,
             subagent_info_cache: HashMap::new(),
             subagent_error_is_stop_warning: false,
+            subagent_error_from_stop: false,
             expanded_idle_subagents_sessions: HashSet::new(),
             expanded_finished_subagents_sessions: HashSet::new(),
             reload_in_flight: false,
@@ -1654,6 +1775,7 @@ impl AgentDeskView {
             self.state.metadata_error = None;
             self.state.subagent_error = None;
             self.subagent_error_is_stop_warning = false;
+            self.subagent_error_from_stop = false;
             self.state.invalidate_all_diffs();
             self.reload_clear_errors_pending = true;
         }
@@ -4409,6 +4531,7 @@ impl AgentDeskView {
         self.state.active_header_popover = ActiveHeaderPopover::None;
         self.state.inline_rename = None;
         self.subagent_error_is_stop_warning = false;
+        self.subagent_error_from_stop = false;
         if prev_session_id.as_deref() != Some(parent_session_id.as_str()) {
             self.ensure_active_session_messages();
         }
@@ -4426,6 +4549,7 @@ impl AgentDeskView {
         self.subagent_load_generation = self.subagent_load_generation.saturating_add(1);
         self.subagent_load_in_flight = false;
         self.subagent_error_is_stop_warning = false;
+        self.subagent_error_from_stop = false;
         self.state.close_subagent();
         self.ensure_active_session_messages();
         self.sync_chat_list_reset();
@@ -4454,6 +4578,7 @@ impl AgentDeskView {
             self.state.subagent_loading = None;
             self.state.subagent_error = Some("Không tìm thấy phiên cha.".to_string());
             self.subagent_error_is_stop_warning = false;
+            self.subagent_error_from_stop = false;
             cx.notify();
             return;
         };
@@ -4467,6 +4592,7 @@ impl AgentDeskView {
         if show_loading {
             self.state.subagent_error = None;
             self.subagent_error_is_stop_warning = false;
+            self.subagent_error_from_stop = false;
         }
 
         let paths = self.paths.clone();
@@ -4500,12 +4626,19 @@ impl AgentDeskView {
                     Ok(Some((sub_info, messages))) => {
                         let prev_chat_rows = view.chat_rows.clone();
                         let prev_msgs = view.state.subagent_messages.get(&subagent_id).cloned();
+                        let reconciled_sub = reconcile_subagent_info_with_live_state(
+                            &view.state,
+                            sub_info,
+                            now_epoch_ms(),
+                        );
                         view.subagent_info_cache
-                            .insert(sub_info.id.clone(), sub_info);
+                            .insert(reconciled_sub.id.clone(), reconciled_sub);
                         view.state
                             .set_subagent_messages(subagent_id.clone(), messages);
-                        if !view.subagent_error_is_stop_warning {
+                        if show_loading || !view.subagent_error_from_stop {
                             view.state.subagent_error = None;
+                            view.subagent_error_is_stop_warning = false;
+                            view.subagent_error_from_stop = false;
                         }
                         let next_chat_rows = view.state.build_chat_rows();
                         if show_loading
@@ -4530,6 +4663,7 @@ impl AgentDeskView {
                                 .to_string(),
                         );
                         view.subagent_error_is_stop_warning = false;
+                        view.subagent_error_from_stop = false;
                     }
                     Err(err) => {
                         if view.state.subagent_loading.as_deref() == Some(subagent_id.as_str()) {
@@ -4538,6 +4672,7 @@ impl AgentDeskView {
                         view.state.subagent_error =
                             Some(format!("Không thể tải tiến độ subagent: {err}"));
                         view.subagent_error_is_stop_warning = false;
+                        view.subagent_error_from_stop = false;
                     }
                 }
                 cx.notify();
@@ -4556,17 +4691,16 @@ impl AgentDeskView {
             return;
         }
         let now_ms = now_epoch_ms();
-        self.state.subagent_stopping_ids.insert(subagent_id.clone());
-        let removed_perms =
-            apply_optimistic_subagent_stop_to_state(&mut self.state, &subagent_id, now_ms);
+        let (pre_stop_subagent, removed_perms) = begin_stop_subagent_attempt(
+            &mut self.state,
+            &mut self.subagent_info_cache,
+            &mut self.subagent_error_is_stop_warning,
+            &mut self.subagent_error_from_stop,
+            &subagent_id,
+            now_ms,
+        );
         for pid in removed_perms {
             self.expanded_perm_args.remove(&pid);
-        }
-        if let Some(cached) = self.subagent_info_cache.get_mut(&subagent_id) {
-            cached.status = SessionStatus::Idle;
-            cached.has_pending_permission = false;
-            cached.activity.clear();
-            cached.summary = SUBAGENT_STOPPED_SUMMARY.to_string();
         }
         self.sync_inbox_list(false);
         self.sync_wizard_input_to_active_step(cx);
@@ -4616,29 +4750,16 @@ impl AgentDeskView {
 
             let _ = this.update(cx, |view, cx| {
                 let done_now = now_epoch_ms();
-                view.state.subagent_stopping_ids.remove(&subagent_id);
-                view.state
-                    .stopped_subagents
-                    .insert(subagent_id.clone(), done_now);
-                match result {
-                    Ok(outcome) => {
-                        if let Some(warning) = outcome
-                            .warning
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|w| !w.is_empty())
-                        {
-                            view.state.subagent_error =
-                                Some(format!("Đã dừng subagent (cảnh báo LS: {warning})"));
-                            view.subagent_error_is_stop_warning = true;
-                        }
-                    }
-                    Err(err) => {
-                        view.state.subagent_error = Some(err);
-                        view.subagent_error_is_stop_warning = true;
-                    }
-                }
-                view.state.apply_subagent_overlays_to_snapshot(done_now);
+                apply_stop_subagent_result(
+                    &mut view.state,
+                    &mut view.subagent_info_cache,
+                    &mut view.subagent_error_is_stop_warning,
+                    &mut view.subagent_error_from_stop,
+                    &subagent_id,
+                    pre_stop_subagent,
+                    result,
+                    done_now,
+                );
                 view.sync_inbox_list(false);
                 view.sync_subagent_polling(cx);
                 view.trigger_background_reload(false, cx);
@@ -4991,6 +5112,7 @@ impl AgentDeskView {
         update(&mut self.state);
         if was_subagent && !matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. }) {
             self.subagent_error_is_stop_warning = false;
+            self.subagent_error_from_stop = false;
         }
         self.ensure_active_session_messages();
         self.sync_inbox_list(false);
@@ -9523,6 +9645,7 @@ impl AgentDeskView {
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.state.subagent_error = None;
                                 this.subagent_error_is_stop_warning = false;
+                                this.subagent_error_from_stop = false;
                                 cx.notify();
                             }))
                             .child("×"),
@@ -15569,5 +15692,125 @@ mod tests {
             .0,
             "Rảnh"
         );
+    }
+
+    #[test]
+    fn reconcile_subagent_cache_and_stop_error_rollback_preserve_live_state() {
+        use agent_desk_core::models::SubagentInfo;
+        use agent_desk_core::workspace::{SUBAGENT_STOP_GUARD_MS, WorkspaceSnapshotWithMeta};
+
+        let running_sub = SubagentInfo {
+            id: "sub-1".into(),
+            parent_id: "parent-1".into(),
+            name: "Worker".into(),
+            status: SessionStatus::Running,
+            summary: "Đang phân tích".into(),
+            activity: "Đang đọc file".into(),
+            updated_at_ms: 1_000,
+            ..Default::default()
+        };
+        let parent = Session {
+            id: "parent-1".into(),
+            agent_type: AgentType::Antigravity,
+            title: "Parent".into(),
+            status: SessionStatus::Running,
+            subagents: vec![running_sub.clone()],
+            waiting_subagents: true,
+            ..Default::default()
+        };
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.replace_snapshot_with_meta(
+            WorkspaceSnapshotWithMeta {
+                snapshot: WorkspaceSnapshot {
+                    sessions: vec![parent],
+                    ..Default::default()
+                },
+                base_statuses: HashMap::from([("parent-1".to_string(), SessionStatus::Idle)]),
+                waiting_subagents_hints: HashSet::new(),
+            },
+            None,
+            2_000,
+        );
+
+        // 1. Live pending permission reconciles disk-loaded Idle SubagentInfo into WaitingPermission.
+        state.apply_hook_permission_requested(PendingPermissionInfo {
+            id: "hook-perm-sub-1".into(),
+            session_id: "sub-1".into(),
+            parent_session_id: Some("parent-1".into()),
+            subagent_name: Some("Worker".into()),
+            tool_name: "run_command".into(),
+            summary: "cargo test".into(),
+            args_json: "{}".into(),
+            questions: Vec::new(),
+            created_at_ms: 2_100,
+        });
+        let disk_idle = SubagentInfo {
+            status: SessionStatus::Idle,
+            activity: "stale".into(),
+            ..running_sub.clone()
+        };
+        let reconciled_perm = reconcile_subagent_info_with_live_state(&state, disk_idle, 2_200);
+        assert_eq!(reconciled_perm.status, SessionStatus::WaitingPermission);
+        assert!(reconciled_perm.has_pending_permission);
+        assert!(reconciled_perm.activity.is_empty());
+        assert_eq!(reconciled_perm.summary, "Chờ duyệt: cargo test");
+
+        // 2. Active stop guard reconciles disk-loaded Running SubagentInfo into Idle + stopped summary.
+        state.apply_hook_permission_resolved("hook-perm-sub-1");
+        state.stopped_subagents.insert("sub-1".into(), 2_300);
+        let reconciled_stopped = reconcile_subagent_info_with_live_state(
+            &state,
+            running_sub.clone(),
+            2_300 + SUBAGENT_STOP_GUARD_MS - 1,
+        );
+        assert_eq!(reconciled_stopped.status, SessionStatus::Idle);
+        assert!(!reconciled_stopped.has_pending_permission);
+        assert!(reconciled_stopped.activity.is_empty());
+        assert_eq!(reconciled_stopped.summary, SUBAGENT_STOPPED_SUMMARY);
+
+        // 3. Starting stop clears prior error/warning; failed stop rolls back stop guard & restores live state.
+        state.stopped_subagents.clear();
+        state.apply_subagent_overlays_to_snapshot(2_500);
+        state.subagent_error = Some("stale warning".into());
+        let mut cache = HashMap::from([("sub-1".to_string(), running_sub.clone())]);
+        let mut is_warning = true;
+        let mut from_stop = true;
+
+        let (pre_stop_sub, _removed) = begin_stop_subagent_attempt(
+            &mut state,
+            &mut cache,
+            &mut is_warning,
+            &mut from_stop,
+            "sub-1",
+            3_000,
+        );
+        assert_eq!(state.subagent_error, None);
+        assert!(!is_warning);
+        assert!(!from_stop);
+        assert_eq!(cache["sub-1"].status, SessionStatus::Idle);
+        assert_eq!(cache["sub-1"].summary, SUBAGENT_STOPPED_SUMMARY);
+
+        apply_stop_subagent_result(
+            &mut state,
+            &mut cache,
+            &mut is_warning,
+            &mut from_stop,
+            "sub-1",
+            pre_stop_sub,
+            Err("session not found".to_string()),
+            3_100,
+        );
+        assert!(!state.stopped_subagents.contains_key("sub-1"));
+        assert!(!state.subagent_stopping_ids.contains("sub-1"));
+        assert_eq!(state.subagent_error.as_deref(), Some("session not found"));
+        assert!(!is_warning);
+        assert!(from_stop);
+        assert_eq!(cache["sub-1"].status, SessionStatus::Running);
+        assert_eq!(cache["sub-1"].summary, "Đang phân tích");
+        let parent_after_err = &state.snapshot.sessions[0];
+        assert_eq!(parent_after_err.status, SessionStatus::Running);
+        assert!(parent_after_err.waiting_subagents);
+        assert_eq!(parent_after_err.subagents[0].status, SessionStatus::Running);
     }
 }

@@ -17,9 +17,12 @@ import {
   type QuestionWizardDraft,
 } from "../lib/questions";
 import {
+  computeLastMessageSignature,
   effectiveSubagentStatus,
+  shouldAutoScrollSubagentDetail,
   subagentDisplayName,
   subagentStatusLabel,
+  type SubagentScrollSnapshot,
 } from "../lib/subagents";
 import {
   isSubagentActive,
@@ -73,7 +76,11 @@ export function SubagentDetail({
 
   const loadGenRef = useRef(0);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
-  const skipNextAutoScrollRef = useRef(false);
+  const prevRefreshSignalRef = useRef(refreshSignal);
+  const prevScrollSnapshotRef = useRef<SubagentScrollSnapshot>({
+    sig: "empty",
+    permCount: 0,
+  });
   const messagesStateRef = useRef<{
     messages: ChatMessage[];
     hasMore: boolean;
@@ -159,6 +166,8 @@ export function SubagentDetail({
   );
 
   useEffect(() => {
+    prevRefreshSignalRef.current = refreshSignal;
+    prevScrollSnapshotRef.current = { sig: "empty", permCount: 0 };
     setFetchedParent(null);
     setFetchedSubagent(null);
     setMessages([]);
@@ -168,7 +177,6 @@ export function SubagentDetail({
     setError(null);
     setStopWarning(null);
     setStopping(false);
-    skipNextAutoScrollRef.current = false;
     void loadLatest(false);
     return () => {
       loadGenRef.current += 1;
@@ -176,9 +184,11 @@ export function SubagentDetail({
   }, [parentSession.id, subagentId, loadLatest]);
 
   useEffect(() => {
-    if (refreshSignal > 0) {
-      void loadLatest(true);
+    if (prevRefreshSignalRef.current === refreshSignal) {
+      return;
     }
+    prevRefreshSignalRef.current = refreshSignal;
+    void loadLatest(true);
   }, [refreshSignal, loadLatest]);
 
   useEffect(() => {
@@ -198,18 +208,21 @@ export function SubagentDetail({
     });
   }, [subagentPermissions]);
 
-  const lastMessageSignature = useMemo(() => {
-    const last = messages[messages.length - 1];
-    if (!last) return "empty";
-    return `${last.id}:${last.stepIndex}:${last.content.length}:${last.thinking.length}:${last.toolArgs.length}`;
-  }, [messages]);
+  const lastMessageSignature = useMemo(
+    () => computeLastMessageSignature(messages),
+    [messages]
+  );
 
   useEffect(() => {
-    if (skipNextAutoScrollRef.current) {
-      skipNextAutoScrollRef.current = false;
-      return;
+    const prev = prevScrollSnapshotRef.current;
+    const next: SubagentScrollSnapshot = {
+      sig: lastMessageSignature,
+      permCount: subagentPermissions.length,
+    };
+    prevScrollSnapshotRef.current = next;
+    if (shouldAutoScrollSubagentDetail(prev, next)) {
+      chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
     }
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [lastMessageSignature, subagentPermissions.length]);
 
   const handleLoadOlder = async () => {
@@ -223,7 +236,15 @@ export function SubagentDetail({
         beforeStep: nextBeforeStep,
       });
       if (gen !== loadGenRef.current) return;
-      skipNextAutoScrollRef.current = true;
+      if (
+        messagesStateRef.current.messages.length === 0 &&
+        res.messages.length > 0
+      ) {
+        prevScrollSnapshotRef.current = {
+          ...prevScrollSnapshotRef.current,
+          sig: computeLastMessageSignature(res.messages),
+        };
+      }
       setMessages((prev) => mergeMessages(res.messages, prev));
       setHasMore(res.hasMore);
       setNextBeforeStep(res.nextBeforeStep);

@@ -23,6 +23,7 @@ import {
   hashForSession,
   hashForSubagent,
   parseRouteFromHash,
+  reconcileSessionsOnPermissionResolved,
   shouldPollForSubagents,
   SUBAGENT_POLL_INTERVAL_MS,
   type ParsedHashRoute,
@@ -180,11 +181,15 @@ export function App() {
   const activeSubagentIdRef = useRef<string | null>(activeSubagentId);
   const pushEndpointRef = useRef<string | null>(null);
   const sessionsRef = useRef<Session[]>([]);
+  const pendingPermissionsRef = useRef<PendingPermissionInfo[]>([]);
+  const streamingTurnsRef = useRef<Record<string, ServerStreamingTurn>>({});
   const loadGenRef = useRef(0);
   activeSessionIdRef.current = activeSessionId;
   activeSubagentIdRef.current = activeSubagentId;
   pushEndpointRef.current = pushEndpoint;
   sessionsRef.current = sessions;
+  pendingPermissionsRef.current = pendingPermissions;
+  streamingTurnsRef.current = streamingTurns;
 
   const loadState = useCallback(async () => {
     const gen = ++loadGenRef.current;
@@ -197,13 +202,17 @@ export function App() {
       if (gen !== loadGenRef.current) {
         return false;
       }
+      const nextTurns = turnsArrayToMap(state.streamingTurns);
+      sessionsRef.current = state.sessions;
+      pendingPermissionsRef.current = state.pendingPermissions;
+      streamingTurnsRef.current = nextTurns;
       setAppInfo(state.app);
       setSessions(state.sessions);
       setProjects(state.projects);
       setLabels(state.labels ?? []);
       setGroups(state.groups ?? []);
       setPendingPermissions(state.pendingPermissions);
-      setStreamingTurns(turnsArrayToMap(state.streamingTurns));
+      setStreamingTurns(nextTurns);
       setAvailableModels(state.availableModels);
       setDefaultModelId(state.defaultModelId);
       setSessionErrors(state.sessionErrors);
@@ -365,18 +374,19 @@ export function App() {
 
           setSessions((prev) => {
             const exists = prev.some((s) => s.id === sessionId);
-            if (exists) {
-              return prev.map((s) =>
-                s.id === sessionId
-                  ? { ...s, status: "running", updatedAt: now }
-                  : s
-              );
-            }
-            return [synthetic, ...prev];
+            const next = exists
+              ? prev.map((s) =>
+                  s.id === sessionId
+                    ? { ...s, status: "running" as const, updatedAt: now }
+                    : s
+                )
+              : [synthetic, ...prev];
+            sessionsRef.current = next;
+            return next;
           });
 
-          setStreamingTurns((prev) => ({
-            ...prev,
+          const nextTurns = {
+            ...streamingTurnsRef.current,
             [sessionId]: {
               sessionId,
               userPrompt: prompt,
@@ -384,7 +394,9 @@ export function App() {
               thoughtText: "",
               startedAt: now,
             },
-          }));
+          };
+          streamingTurnsRef.current = nextTurns;
+          setStreamingTurns(nextTurns);
 
           setSessionErrors((prev) => {
             if (!(sessionId in prev)) return prev;
@@ -422,8 +434,8 @@ export function App() {
 
         case "turnStarted": {
           const { sessionId, prompt } = event.data;
-          setStreamingTurns((prev) => ({
-            ...prev,
+          const nextTurns = {
+            ...streamingTurnsRef.current,
             [sessionId]: {
               sessionId,
               userPrompt: prompt,
@@ -431,7 +443,9 @@ export function App() {
               thoughtText: "",
               startedAt: now,
             },
-          }));
+          };
+          streamingTurnsRef.current = nextTurns;
+          setStreamingTurns(nextTurns);
           setSessionErrors((prev) => {
             if (!(sessionId in prev)) return prev;
             const next = { ...prev };
@@ -469,7 +483,9 @@ export function App() {
                       ...existing,
                       thoughtText: existing.thoughtText + text,
                     };
-              return { ...prev, [sessionId]: updated };
+              const next = { ...prev, [sessionId]: updated };
+              streamingTurnsRef.current = next;
+              return next;
             });
           }
           break;
@@ -487,12 +503,14 @@ export function App() {
             Boolean(
               matchedParent?.subagents?.some((sub) => sub.id === perm.sessionId)
             );
-          setPendingPermissions((prev) => {
-            const filtered = prev.filter((p) => p.id !== perm.id);
-            return [...filtered, perm];
-          });
-          setSessions((prev) =>
-            prev.map((s) => {
+          const nextPerms = [
+            ...pendingPermissionsRef.current.filter((p) => p.id !== perm.id),
+            perm,
+          ];
+          pendingPermissionsRef.current = nextPerms;
+          setPendingPermissions(nextPerms);
+          setSessions((prev) => {
+            const next = prev.map((s) => {
               if (s.id !== targetSessionId) return s;
               const nextSubagents =
                 hasParentAttribution && s.subagents
@@ -509,15 +527,17 @@ export function App() {
                   : s.subagents;
               return {
                 ...s,
-                status: "waiting_permission",
+                status: "waiting_permission" as const,
                 waitingSubagents: hasParentAttribution
                   ? true
                   : s.waitingSubagents,
                 subagents: nextSubagents,
                 updatedAt: now,
               };
-            })
-          );
+            });
+            sessionsRef.current = next;
+            return next;
+          });
           if (activeSubagentIdRef.current === perm.sessionId) {
             setSubagentRefreshSignal((prev) => prev + 1);
           }
@@ -529,28 +549,71 @@ export function App() {
 
         case "permissionResolved": {
           const { permId, sessionId } = event.data;
-          setPendingPermissions((prev) => prev.filter((p) => p.id !== permId));
+          const currentPerms = pendingPermissionsRef.current;
+          const resolvedPerm = currentPerms.find((p) => p.id === permId);
+          const remainingPerms = currentPerms.filter((p) => p.id !== permId);
+          pendingPermissionsRef.current = remainingPerms;
+          setPendingPermissions(remainingPerms);
+
+          const { isSubagentPermission } =
+            reconcileSessionsOnPermissionResolved(
+              sessionsRef.current,
+              remainingPerms,
+              streamingTurnsRef.current,
+              permId,
+              sessionId,
+              resolvedPerm,
+              now
+            );
+          setSessions((prev) => {
+            const next = reconcileSessionsOnPermissionResolved(
+              prev,
+              remainingPerms,
+              streamingTurnsRef.current,
+              permId,
+              sessionId,
+              resolvedPerm,
+              now
+            ).sessions;
+            sessionsRef.current = next;
+            return next;
+          });
+
           if (activeSubagentIdRef.current === sessionId) {
             setSubagentRefreshSignal((prev) => prev + 1);
+          }
+          if (
+            isSubagentPermission ||
+            activeSubagentIdRef.current === sessionId
+          ) {
+            void loadState();
           }
           break;
         }
 
         case "turnCompleted": {
           const { sessionId, error } = event.data;
-          setStreamingTurns((prev) => {
-            if (!(sessionId in prev)) return prev;
-            const next = { ...prev };
-            delete next[sessionId];
-            return next;
-          });
-          setPendingPermissions((prev) =>
-            prev.filter(
-              (p) =>
-                p.id.startsWith("hook-perm-") ||
-                !permissionBelongsToSession(p, sessionId)
-            )
+          if (sessionId in streamingTurnsRef.current) {
+            const nextTurns = { ...streamingTurnsRef.current };
+            delete nextTurns[sessionId];
+            streamingTurnsRef.current = nextTurns;
+            setStreamingTurns(nextTurns);
+          } else {
+            setStreamingTurns((prev) => {
+              if (!(sessionId in prev)) return prev;
+              const next = { ...prev };
+              delete next[sessionId];
+              streamingTurnsRef.current = next;
+              return next;
+            });
+          }
+          const nextPerms = pendingPermissionsRef.current.filter(
+            (p) =>
+              p.id.startsWith("hook-perm-") ||
+              !permissionBelongsToSession(p, sessionId)
           );
+          pendingPermissionsRef.current = nextPerms;
+          setPendingPermissions(nextPerms);
           if (error) {
             setSessionErrors((prev) => ({ ...prev, [sessionId]: error }));
           }
@@ -581,10 +644,13 @@ export function App() {
         }
 
         case "processExited": {
+          streamingTurnsRef.current = {};
           setStreamingTurns({});
-          setPendingPermissions((prev) =>
-            prev.filter((p) => p.id.startsWith("hook-perm-"))
+          const nextPerms = pendingPermissionsRef.current.filter((p) =>
+            p.id.startsWith("hook-perm-")
           );
+          pendingPermissionsRef.current = nextPerms;
+          setPendingPermissions(nextPerms);
           if (event.data.reason) {
             setGlobalError(`Tiến trình ACP đã thoát: ${event.data.reason}`);
           }
@@ -607,10 +673,13 @@ export function App() {
       onStatusChange: setWsStatus,
       onMessage: (msg: WsServerMessage) => {
         switch (msg.type) {
-          case "hello":
+          case "hello": {
+            const nextTurns = turnsArrayToMap(msg.streamingTurns);
+            pendingPermissionsRef.current = msg.pendingPermissions;
+            streamingTurnsRef.current = nextTurns;
             setAppInfo(msg.app);
             setPendingPermissions(msg.pendingPermissions);
-            setStreamingTurns(turnsArrayToMap(msg.streamingTurns));
+            setStreamingTurns(nextTurns);
             setAvailableModels(msg.availableModels);
             setDefaultModelId(msg.defaultModelId);
             setSessionErrors(msg.sessionErrors);
@@ -624,6 +693,7 @@ export function App() {
               setAutoApprove(normalizeAutoApprove(msg.autoApprove));
             }
             break;
+          }
           case "acpEvent":
             applyAcpEvent(msg.event);
             break;

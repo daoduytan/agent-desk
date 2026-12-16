@@ -152,7 +152,7 @@ impl ServerLiveState {
             AcpEvent::PermissionRequested(info) => {
                 self.pending_permissions
                     .insert(info.id.clone(), info.clone());
-                if let Some(synth) = self.synthetic_sessions.get_mut(&info.session_id) {
+                if let Some(synth) = self.synthetic_sessions.get_mut(info.effective_session_id()) {
                     synth.updated_at_ms = now_ms;
                 }
             }
@@ -167,7 +167,7 @@ impl ServerLiveState {
                 self.streaming_turns.remove(session_id);
                 self.pending_permissions.retain(|id, perm| {
                     id.starts_with(crate::hook_bridge::HOOK_PERM_ID_PREFIX)
-                        || perm.session_id != *session_id
+                        || !perm.belongs_to_session(session_id)
                 });
 
                 if let Some(err) = error {
@@ -997,5 +997,60 @@ mod tests {
             live.effective_status(&parent),
             SessionStatus::WaitingPermission
         );
+    }
+
+    #[test]
+    fn apply_acp_event_subagent_permission_updates_synthetic_parent_and_clears_on_parent_turn_completed()
+     {
+        let mut live = ServerLiveState::default();
+        live.apply_acp_event(
+            &AcpEvent::SessionCreated {
+                session_id: "s-parent".to_string(),
+                workspace_path: "/tmp/repo".to_string(),
+                project_name: "repo".to_string(),
+                prompt: "Parent prompt".to_string(),
+            },
+            1_000,
+        );
+        assert_eq!(live.synthetic_sessions["s-parent"].updated_at_ms, 1_000);
+
+        let mut child_acp_perm = make_perm("acp-perm-sub", "sub-1", 1_500);
+        child_acp_perm.parent_session_id = Some("s-parent".to_string());
+        child_acp_perm.subagent_name = Some("Worker".to_string());
+        live.apply_acp_event(&AcpEvent::PermissionRequested(child_acp_perm), 1_500);
+
+        assert_eq!(live.synthetic_sessions["s-parent"].updated_at_ms, 1_500);
+
+        let mut child_hook_perm = make_perm("hook-perm-sub", "sub-1", 1_510);
+        child_hook_perm.parent_session_id = Some("s-parent".to_string());
+        live.apply_acp_event(&AcpEvent::PermissionRequested(child_hook_perm), 1_510);
+
+        live.apply_acp_event(
+            &AcpEvent::PermissionRequested(make_perm("acp-perm-parent", "s-parent", 1_520)),
+            1_520,
+        );
+
+        let mut other_child_perm = make_perm("acp-perm-other", "sub-other", 1_530);
+        other_child_perm.parent_session_id = Some("s-other".to_string());
+        live.apply_acp_event(&AcpEvent::PermissionRequested(other_child_perm), 1_530);
+
+        live.apply_acp_event(
+            &AcpEvent::TurnCompleted {
+                session_id: "s-parent".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            1_600,
+        );
+
+        assert!(!live.pending_permissions.contains_key("acp-perm-sub"));
+        assert!(!live.pending_permissions.contains_key("acp-perm-parent"));
+        assert!(live.pending_permissions.contains_key("hook-perm-sub"));
+        assert!(live.pending_permissions.contains_key("acp-perm-other"));
+        assert_eq!(
+            live.synthetic_sessions["s-parent"].status,
+            SessionStatus::Idle
+        );
+        assert_eq!(live.synthetic_sessions["s-parent"].updated_at_ms, 1_600);
     }
 }

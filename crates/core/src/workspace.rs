@@ -1,13 +1,14 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::AppInfo;
 use crate::acp::PendingPermissionInfo;
 use crate::antigravity::{
     AntigravitySummariesBundle, ConversationSummary, DEFAULT_SUBAGENT_SUMMARY_LIMIT,
-    RawSubagentSummary, extract_parent_subagent_hints, load_conversation_summaries_and_subagents,
-    load_subagent_summary_by_id, parse_subagent_transcript_details, parse_transcript,
-    resolve_root_parent_id, resolve_subagent_display_name, resolve_subagent_lineage,
+    MAX_SUBAGENT_LINEAGE_DEPTH, RawSubagentSummary, extract_parent_subagent_hints,
+    load_conversation_summaries_and_subagents, load_subagent_summary_by_id,
+    parse_subagent_transcript_details, parse_transcript, resolve_root_parent_id,
+    resolve_subagent_display_name, resolve_subagent_lineage,
 };
 use crate::hub_reader::{HubData, load_hub_branch_snapshots, load_hub_messages, read_hub_data};
 pub use crate::metadata::{
@@ -667,32 +668,33 @@ fn attach_discovered_subagents(
         }
     }
 
-    let mut running_sub_ids: HashSet<String> = raw_subagents
+    let eligible_not_fully_idle: HashSet<&str> = raw_subagents
+        .iter()
+        .filter(|raw| {
+            raw.derived_status == SessionStatus::Idle
+                && raw.status == "CASCADE_RUN_STATUS_IDLE"
+                && raw.not_fully_idle
+        })
+        .map(|raw| raw.conversation_id.as_str())
+        .collect();
+
+    let mut running_queue: VecDeque<(&str, usize)> = raw_subagents
         .iter()
         .filter(|raw| raw.derived_status == SessionStatus::Running)
-        .map(|raw| raw.conversation_id.clone())
+        .map(|raw| (raw.conversation_id.as_str(), 0usize))
         .collect();
+    let mut visited_running: HashSet<&str> = running_queue.iter().map(|(id, _)| *id).collect();
     let mut active_subagent_parents: HashSet<String> = HashSet::new();
-    for _ in 0..10 {
-        let mut changed = false;
-        for raw in raw_subagents {
-            let parent = raw.parent_conversation_id.trim();
-            if !parent.is_empty()
-                && running_sub_ids.contains(&raw.conversation_id)
-                && active_subagent_parents.insert(parent.to_string())
-            {
-                changed = true;
-            }
-            if raw.status == "CASCADE_RUN_STATUS_IDLE"
-                && raw.not_fully_idle
-                && active_subagent_parents.contains(&raw.conversation_id)
-                && running_sub_ids.insert(raw.conversation_id.clone())
-            {
-                changed = true;
-            }
+    while let Some((cur_id, depth)) = running_queue.pop_front() {
+        if depth >= MAX_SUBAGENT_LINEAGE_DEPTH {
+            continue;
         }
-        if !changed {
-            break;
+        let Some(parent_id) = parent_links.get(cur_id).map(String::as_str) else {
+            continue;
+        };
+        active_subagent_parents.insert(parent_id.to_string());
+        if eligible_not_fully_idle.contains(parent_id) && visited_running.insert(parent_id) {
+            running_queue.push_back((parent_id, depth.saturating_add(1)));
         }
     }
 
@@ -2670,6 +2672,76 @@ mod tests {
         assert_eq!(subs_by_id["leaf-3"].status, SessionStatus::Running);
         assert_eq!(subs_by_id["mid-2"].status, SessionStatus::Running);
         assert_eq!(subs_by_id["mid-1"].status, SessionStatus::Running);
+    }
+
+    #[test]
+    fn snapshot_with_meta_propagates_running_across_depth_10_reverse_order_chain() {
+        let home = TempHome::new("subagent-depth10-reverse-propagation");
+        let paths = WorkspacePaths::from_home(home.path());
+        let now_ms: i64 = 1_796_816_200_000;
+        let stale_window = crate::antigravity::STALE_NOT_FULLY_IDLE_WINDOW_MS;
+
+        {
+            let conn = create_summaries_db(&paths.antigravity_summaries_db);
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, 'CASCADE_RUN_STATUS_IDLE', 'p1', '', 0, 0, 0, ?4)",
+                (
+                    "root-deep10",
+                    "Root Depth 10",
+                    r#"["file:///ws/repo"]"#,
+                    now_ms - 100,
+                ),
+            )
+            .unwrap();
+            // 9 intermediate hops (mid-1 .. mid-9) ordered newest-first before older Running leaf-10 at depth 10.
+            for hop in 1..=9_i64 {
+                let id = format!("mid-{hop}");
+                let parent = if hop == 1 {
+                    "root-deep10".to_string()
+                } else {
+                    format!("mid-{}", hop - 1)
+                };
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, '[]', 'CASCADE_RUN_STATUS_IDLE', 'p1', ?3, ?4, 1, 0, ?5)",
+                    (
+                        id,
+                        format!("Mid {hop}"),
+                        parent,
+                        hop,
+                        now_ms - stale_window - (hop * 1_000),
+                    ),
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES ('leaf-10', 'Leaf 10', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', 'mid-9', 10, 0, 0, ?1)",
+                [now_ms - stale_window - 10_000],
+            )
+            .unwrap();
+        }
+
+        let meta = load_workspace_snapshot_with_meta(&paths, None, now_ms).unwrap();
+        let root = meta
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == "root-deep10")
+            .expect("root-deep10 session present");
+        assert_eq!(root.status, SessionStatus::Running);
+        assert!(root.waiting_subagents);
+        assert_eq!(root.subagents.len(), 10);
+
+        let subs_by_id: HashMap<&str, &crate::models::SubagentInfo> =
+            root.subagents.iter().map(|s| (s.id.as_str(), s)).collect();
+        assert_eq!(subs_by_id["leaf-10"].status, SessionStatus::Running);
+        for hop in 1..=9 {
+            let id = format!("mid-{hop}");
+            assert_eq!(
+                subs_by_id[id.as_str()].status,
+                SessionStatus::Running,
+                "expected {id} to be promoted to Running"
+            );
+        }
     }
 
     #[test]

@@ -2286,8 +2286,9 @@ impl WorkspaceState {
             .any(|sess| sess.id == target_id)
             || self.synthetic_sessions.contains_key(&target_id);
         self.snapshot_pre_perm_subagent(&info);
+        let overlay_now_ms = self.last_overlay_now_ms.max(info.created_at_ms);
         self.pending_permissions.insert(info.id.clone(), info);
-        self.apply_subagent_overlays_to_snapshot(self.last_overlay_now_ms);
+        self.apply_subagent_overlays_to_snapshot(overlay_now_ms);
         !session_known
     }
 
@@ -10434,5 +10435,73 @@ mod tests {
         state.apply_subagent_overlays_to_snapshot(6_200);
         assert!(!state.is_session_active_for_mutation("p1"));
         assert!(!state.has_any_active_subagent_for_poll());
+    }
+
+    #[test]
+    fn apply_hook_permission_requested_prunes_expired_stop_guard_between_reloads() {
+        use agent_desk_core::models::SubagentInfo;
+        use agent_desk_core::workspace::{SUBAGENT_STOP_GUARD_MS, WorkspaceSnapshotWithMeta};
+
+        let mut p1 = make_session("p1");
+        p1.title = "Parent".into();
+        p1.status = SessionStatus::Running;
+        p1.waiting_subagents = true;
+        p1.subagents = vec![SubagentInfo {
+            id: "sub-1".into(),
+            parent_id: "p1".into(),
+            name: "Worker".into(),
+            status: SessionStatus::Running,
+            updated_at_ms: 9_500,
+            ..SubagentInfo::default()
+        }];
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.replace_snapshot_with_meta(
+            WorkspaceSnapshotWithMeta {
+                snapshot: WorkspaceSnapshot {
+                    sessions: vec![p1],
+                    ..WorkspaceSnapshot::default()
+                },
+                base_statuses: HashMap::from([("p1".to_string(), SessionStatus::Idle)]),
+                waiting_subagents_hints: HashSet::new(),
+            },
+            None,
+            10_000,
+        );
+
+        state.stopped_subagents.insert("sub-1".into(), 10_000);
+        state.apply_subagent_overlays_to_snapshot(10_000);
+        assert_eq!(state.last_overlay_now_ms, 10_000);
+        assert_eq!(
+            state.snapshot.sessions[0].subagents[0].status,
+            SessionStatus::Idle
+        );
+
+        // Between disk reloads, a new hook permission arrives after >= 8s has elapsed.
+        let later_ms = 10_000 + SUBAGENT_STOP_GUARD_MS;
+        let unknown = state.apply_hook_permission_requested(PendingPermissionInfo {
+            id: "hook-perm-later".into(),
+            session_id: "sub-1".into(),
+            tool_name: "run_command".into(),
+            summary: "cargo test".into(),
+            args_json: "{}".into(),
+            created_at_ms: later_ms,
+            questions: Vec::new(),
+            parent_session_id: Some("p1".into()),
+            subagent_name: Some("Worker".into()),
+        });
+        assert!(!unknown);
+        assert!(!state.stopped_subagents.contains_key("sub-1"));
+        assert_eq!(state.last_overlay_now_ms, later_ms);
+        assert_eq!(
+            state.snapshot.sessions[0].status,
+            SessionStatus::WaitingPermission
+        );
+        assert!(state.snapshot.sessions[0].waiting_subagents);
+        assert_eq!(
+            state.snapshot.sessions[0].subagents[0].status,
+            SessionStatus::WaitingPermission
+        );
+        assert!(state.snapshot.sessions[0].subagents[0].has_pending_permission);
     }
 }
