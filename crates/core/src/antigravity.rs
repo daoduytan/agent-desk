@@ -18,7 +18,7 @@ pub const STALE_NOT_FULLY_IDLE_WINDOW_MS: i64 = 10 * 60 * 1000;
 /// Maximum number of subagent rows loaded per refresh from `conversation_summaries.db`.
 pub const DEFAULT_SUBAGENT_SUMMARY_LIMIT: usize = 1000;
 
-const MAX_SUBAGENT_LINEAGE_DEPTH: usize = 10;
+pub(crate) const MAX_SUBAGENT_LINEAGE_DEPTH: usize = 10;
 const MAX_SYSTEM_TASK_CHARS: usize = 800;
 const MAX_ACTIVITY_CHARS: usize = 90;
 const MAX_SUMMARY_CHARS: usize = 120;

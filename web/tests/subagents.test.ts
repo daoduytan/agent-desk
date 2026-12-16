@@ -12,6 +12,7 @@ import {
 } from "../src/types.ts";
 import { mergeMessages, mergeTailMessages } from "../src/lib/format.ts";
 import {
+  computeLastMessageSignature,
   effectiveSubagentStatus,
   formatActiveSubagentsSummary,
   hashForSession,
@@ -19,6 +20,8 @@ import {
   parseRouteFromHash,
   permissionSubagentBadgeLabel,
   permissionViewSubagentTarget,
+  reconcileSessionsOnPermissionResolved,
+  shouldAutoScrollSubagentDetail,
   shouldPollForSubagents,
   subagentDisplayName,
   subagentStatusLabel,
@@ -280,5 +283,127 @@ test("mergeTailMessages preserves loaded older pages while updating latest tail"
   assert.deepEqual(
     olderMerged.map((m) => m.stepIndex),
     [0, 1, 2]
+  );
+});
+
+test("reconcileSessionsOnPermissionResolved clears stale waiting_permission on subagent and parent", () => {
+  const subPerm = makePerm({
+    id: "acp-perm-sub-1",
+    sessionId: "sub-1",
+    parentSessionId: "root-1",
+    subagentName: "Researcher",
+  });
+  const parent = makeSession({
+    id: "root-1",
+    status: "waiting_permission",
+    waitingSubagents: true,
+    subagents: [
+      makeSubagent({
+        id: "sub-1",
+        parentId: "root-1",
+        status: "waiting_permission",
+        hasPendingPermission: true,
+      }),
+    ],
+  });
+
+  const out = reconcileSessionsOnPermissionResolved(
+    [parent],
+    [],
+    {},
+    "acp-perm-sub-1",
+    "sub-1",
+    subPerm,
+    2000
+  );
+  assert.equal(out.isSubagentPermission, true);
+  assert.equal(out.sessions[0].status, "idle");
+  assert.equal(out.sessions[0].waitingSubagents, false);
+  assert.equal(out.sessions[0].subagents?.[0].status, "idle");
+  assert.equal(out.sessions[0].subagents?.[0].hasPendingPermission, false);
+
+  // Also detects subagent permission via matching subagent entry even if resolvedPerm wasn't in cache.
+  const parentStillRunningOther = makeSession({
+    id: "root-2",
+    status: "waiting_permission",
+    waitingSubagents: true,
+    subagents: [
+      makeSubagent({
+        id: "sub-2",
+        parentId: "root-2",
+        status: "waiting_permission",
+        hasPendingPermission: true,
+      }),
+      makeSubagent({
+        id: "sub-3",
+        parentId: "root-2",
+        status: "running",
+      }),
+    ],
+  });
+  const outFallback = reconcileSessionsOnPermissionResolved(
+    [parentStillRunningOther],
+    [],
+    {},
+    "acp-perm-sub-2",
+    "sub-2",
+    undefined,
+    2500
+  );
+  assert.equal(outFallback.isSubagentPermission, true);
+  assert.equal(outFallback.sessions[0].status, "running");
+  assert.equal(outFallback.sessions[0].waitingSubagents, true);
+  assert.equal(outFallback.sessions[0].subagents?.[0].status, "idle");
+  assert.equal(outFallback.sessions[0].subagents?.[0].hasPendingPermission, false);
+});
+
+test("shouldAutoScrollSubagentDetail avoids sticky skip after prepending older messages", () => {
+  const initial = [makeMsg(31), makeMsg(60)];
+  const sigInitial = computeLastMessageSignature(initial);
+  assert.equal(
+    shouldAutoScrollSubagentDetail(
+      { sig: "empty", permCount: 0 },
+      { sig: sigInitial, permCount: 0 }
+    ),
+    true
+  );
+
+  // Prepending older messages keeps tail signature identical -> no scroll jump.
+  const withOlder = mergeMessages([makeMsg(1), makeMsg(30)], initial);
+  const sigWithOlder = computeLastMessageSignature(withOlder);
+  assert.equal(sigWithOlder, sigInitial);
+  assert.equal(
+    shouldAutoScrollSubagentDetail(
+      { sig: sigInitial, permCount: 0 },
+      { sig: sigWithOlder, permCount: 0 }
+    ),
+    false
+  );
+
+  // Subsequent live tail message MUST still auto-scroll (never skipped by sticky flag).
+  const withLiveTail = [...withOlder, makeMsg(61)];
+  const sigLiveTail = computeLastMessageSignature(withLiveTail);
+  assert.equal(
+    shouldAutoScrollSubagentDetail(
+      { sig: sigWithOlder, permCount: 0 },
+      { sig: sigLiveTail, permCount: 0 }
+    ),
+    true
+  );
+
+  // New permission scrolls, resolving permission does not force-scroll.
+  assert.equal(
+    shouldAutoScrollSubagentDetail(
+      { sig: sigLiveTail, permCount: 0 },
+      { sig: sigLiveTail, permCount: 1 }
+    ),
+    true
+  );
+  assert.equal(
+    shouldAutoScrollSubagentDetail(
+      { sig: sigLiveTail, permCount: 1 },
+      { sig: sigLiveTail, permCount: 0 }
+    ),
+    false
   );
 });

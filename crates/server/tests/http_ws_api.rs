@@ -7082,6 +7082,124 @@ async fn acp_subagent_permission_wired_by_start_inner_resyncs_on_decide() {
 }
 
 #[tokio::test]
+async fn desktop_acp_decide_subagent_permission_emits_resync_and_workspace_metadata_changed() {
+    let temp = TempDir::new("desktop-acp-subagent-resync");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj_dir = temp.path().join("repos").join("ProjDesktopAcpSub");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let ws_uri = serde_json::to_string(&vec![format!("file://{}", proj_dir.display())]).unwrap();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let sql = format!(
+        "INSERT INTO conversation_summaries VALUES ('acp-parent-live', 'ACP Parent', '{ws_uri}', 'CASCADE_RUN_STATUS_IDLE', 'p1', '', 0, 1, 0, {now_ms});\n\
+         INSERT INTO conversation_summaries VALUES ('acp-sub-live', 'ACP Worker', '[]', 'CASCADE_RUN_STATUS_RUNNING', 'p1', 'acp-parent-live', 1, 0, 0, {now_ms});\n",
+    );
+    seed_antigravity_summaries_db(&paths.antigravity_summaries_db, &sql);
+
+    let acp_cfg = AcpConfig {
+        binary_path: Some(PathBuf::from("fake-agy")),
+        app_data_dir: "antigravity".to_string(),
+        disable_sandbox: true,
+        starter: Arc::new(SubagentAcpPermissionStarter),
+    };
+    let (acp, _rx) = AcpManager::new(acp_cfg);
+    let acp = Arc::new(acp);
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("desktop-sub-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        None,
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer desktop-sub-pin");
+    let json_ct = ("Content-Type", "application/json");
+    let ui_rx = handle.subscribe_ui_events();
+
+    let mut ws = RawWsClient::connect(addr, "/ws?token=desktop-sub-pin")
+        .await
+        .expect("ws connect");
+    let _hello = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+        .await
+        .unwrap();
+
+    let start_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": proj_dir.display().to_string(),
+                "prompt": "Trigger desktop ACP subagent permission"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(start_resp.status, 202);
+
+    let perm_ws = read_ws_until(&mut ws, |v| {
+        v["type"] == "acpEvent" && v["event"]["kind"] == "permissionRequested"
+    })
+    .await;
+    let perm_id = perm_ws["event"]["data"]["id"].as_str().unwrap().to_string();
+
+    // Simulate Desktop GPUI calling `acp.decide_permission` directly (bypassing HTTP decide).
+    acp.decide_permission(&perm_id, true)
+        .expect("desktop acp decide_permission should succeed");
+
+    let mut saw_perm_resolved = false;
+    let mut saw_resync_after_perm = false;
+    let mut saw_turn_completed = false;
+    let _ = read_ws_until(&mut ws, |v| {
+        if v["type"] == "acpEvent"
+            && v["event"]["kind"] == "permissionResolved"
+            && v["event"]["data"]["permId"] == perm_id
+        {
+            saw_perm_resolved = true;
+        } else if v["type"] == "resync" {
+            assert!(
+                saw_perm_resolved,
+                "permissionResolved must arrive before resync"
+            );
+            saw_resync_after_perm = true;
+        } else if v["type"] == "acpEvent"
+            && v["event"]["kind"] == "turnCompleted"
+            && v["event"]["data"]["sessionId"] == "acp-parent-live"
+        {
+            saw_turn_completed = true;
+        }
+        saw_perm_resolved && saw_resync_after_perm && saw_turn_completed
+    })
+    .await;
+
+    assert_eq!(
+        ui_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        ServerUiEvent::WorkspaceMetadataChanged
+    );
+
+    drop(ws);
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
 async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() {
     let _env_lock = LS_ENV_LOCK.lock().await;
     let closed_port = {

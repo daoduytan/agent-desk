@@ -1,7 +1,10 @@
 import {
   hasActiveSubagent,
   isSubagentActive,
+  permissionBelongsToSession,
+  type ChatMessage,
   type PendingPermissionInfo,
+  type ServerStreamingTurn,
   type Session,
   type SessionStatus,
   type SubagentInfo,
@@ -168,4 +171,105 @@ export function permissionViewSubagentTarget(
     return null;
   }
   return { parentSessionId, subagentId };
+}
+
+export function reconcileSessionsOnPermissionResolved(
+  sessions: readonly Session[],
+  remainingPermissions: readonly PendingPermissionInfo[],
+  streamingTurns: Readonly<Record<string, ServerStreamingTurn>>,
+  permId: string,
+  sessionId: string,
+  resolvedPerm: PendingPermissionInfo | undefined,
+  nowMs: number
+): { sessions: Session[]; isSubagentPermission: boolean } {
+  const isSubagentPermission =
+    Boolean(resolvedPerm?.parentSessionId?.trim()) ||
+    sessions.some(
+      (s) =>
+        s.id !== sessionId &&
+        Boolean(s.subagents?.some((sub) => sub.id === sessionId))
+    );
+
+  const nextSessions = sessions.map((s) => {
+    const matchesSession = resolvedPerm
+      ? permissionBelongsToSession(resolvedPerm, s.id)
+      : s.id === sessionId ||
+        Boolean(s.subagents?.some((sub) => sub.id === sessionId));
+    if (!matchesSession) return s;
+
+    const hasOtherPermForSession = remainingPermissions.some(
+      (p) => p.id !== permId && permissionBelongsToSession(p, s.id)
+    );
+    const nextSubagents = s.subagents?.map((sub) => {
+      if (sub.id !== sessionId) return sub;
+      const subStillHasPerm = remainingPermissions.some(
+        (p) => p.id !== permId && p.sessionId === sub.id
+      );
+      if (subStillHasPerm) return sub;
+      return {
+        ...sub,
+        hasPendingPermission: false,
+        status:
+          sub.status === "waiting_permission"
+            ? ("idle" as const)
+            : sub.status,
+        updatedAt: nowMs,
+      };
+    });
+    const stillHasWaitingSub = Boolean(
+      nextSubagents?.some(
+        (sub) =>
+          Boolean(sub.hasPendingPermission) ||
+          sub.status === "waiting_permission"
+      )
+    );
+    const stillHasActiveSub = Boolean(
+      nextSubagents?.some((sub) => isSubagentActive(sub))
+    );
+    const nextStatus =
+      s.status === "waiting_permission" &&
+      !hasOtherPermForSession &&
+      !stillHasWaitingSub
+        ? streamingTurns[s.id] || stillHasActiveSub
+          ? ("running" as const)
+          : ("idle" as const)
+        : s.status;
+    const nextWaitingSubagents =
+      s.waitingSubagents && !stillHasActiveSub && !hasOtherPermForSession
+        ? false
+        : s.waitingSubagents;
+
+    return {
+      ...s,
+      status: nextStatus,
+      waitingSubagents: nextWaitingSubagents,
+      subagents: nextSubagents,
+      updatedAt: nowMs,
+    };
+  });
+
+  return { sessions: nextSessions, isSubagentPermission };
+}
+
+export interface SubagentScrollSnapshot {
+  sig: string;
+  permCount: number;
+}
+
+export function computeLastMessageSignature(
+  messages: readonly ChatMessage[]
+): string {
+  const last = messages[messages.length - 1];
+  if (!last) return "empty";
+  return `${last.id}:${last.stepIndex}:${last.content.length}:${last.thinking.length}:${last.toolArgs.length}`;
+}
+
+export function shouldAutoScrollSubagentDetail(
+  prev: SubagentScrollSnapshot,
+  next: SubagentScrollSnapshot
+): boolean {
+  return (
+    (next.sig !== prev.sig && next.sig !== "empty") ||
+    next.permCount > prev.permCount
+  );
 }

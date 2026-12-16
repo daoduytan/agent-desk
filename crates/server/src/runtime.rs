@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use agent_desk_core::AppInfo;
-use agent_desk_core::acp::{AcpEvent, AcpManager, ResolvedSubagentParent};
+use agent_desk_core::acp::{AcpEvent, AcpManager, PendingPermissionInfo, ResolvedSubagentParent};
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::metadata::ensure_default_labels_seeded;
@@ -17,18 +17,19 @@ use agent_desk_core::workspace::{
 };
 use tokio::sync::{broadcast, mpsc as tokio_mpsc, watch};
 
-use crate::hook_bridge::{HookBridge, HookDecision};
+use crate::hook_bridge::{HOOK_PERM_ID_PREFIX, HookBridge, HookDecision};
 use crate::live::{ServerLiveState, WsServerMessage};
 use crate::push::{DEFAULT_VAPID_SUBJECT, PushPayload, PushService};
 use crate::routes::{
     AppServerState, ServerUiEvent, StopSubagentOutcome, build_permission_push_payload,
     build_router, cancel_subagent_ls_if_eligible, cancel_subagents_ls_best_effort,
     collect_active_subagents_for_parent_stop, deny_session_hooks_and_collect_children,
-    emit_ui_event_to, finalize_subagent_stop_and_resync, load_merged_snapshot_blocking,
-    now_epoch_ms, read_unpoisoned, record_stop_and_deny_subagent_hooks,
-    record_subagents_stopped_batch, resolve_hook_permission_in_live,
-    snapshot_live_child_subagent_ids, sweep_pending_permissions_for_auto_approve,
-    verify_subagent_ownership_blocking, wait_for_shutdown, write_unpoisoned,
+    emit_metadata_resync_parts, emit_ui_event_to, finalize_subagent_stop_and_resync,
+    load_merged_snapshot_blocking, now_epoch_ms, read_unpoisoned,
+    record_stop_and_deny_subagent_hooks, record_subagents_stopped_batch,
+    resolve_hook_permission_in_live, snapshot_live_child_subagent_ids,
+    sweep_pending_permissions_for_auto_approve, verify_subagent_ownership_blocking,
+    wait_for_shutdown, write_unpoisoned,
 };
 use crate::{ServerConfig, ServerRuntimeStatus};
 
@@ -500,6 +501,7 @@ fn start_inner(
 
     let bridge_live = Arc::clone(&live);
     let bridge_ws_tx = ws_tx.clone();
+    let bridge_ui_event_tx = Arc::clone(&ui_event_tx);
     let bridge_shutdown_rx = shutdown_rx.clone();
     let bridge_push_tx = push_tx;
     thread::Builder::new()
@@ -509,15 +511,14 @@ fn start_inner(
                 if *bridge_shutdown_rx.borrow() {
                     break;
                 }
-                let maybe_push = push_payload_for_acp_event(&event);
-                {
-                    let mut guard = write_unpoisoned(&bridge_live);
-                    guard.apply_acp_event(&event, now_epoch_ms());
-                    let _ = bridge_ws_tx.send(WsServerMessage::AcpEvent { event });
-                }
-                if let (Some(tx), Some(payload)) = (&bridge_push_tx, maybe_push) {
-                    let _ = tx.send(payload);
-                }
+                handle_acp_bridge_event(
+                    &bridge_live,
+                    &bridge_ws_tx,
+                    &bridge_ui_event_tx,
+                    bridge_push_tx.as_ref(),
+                    event,
+                    now_epoch_ms(),
+                );
             }
         })
         .map_err(|err| format!("failed to spawn agent-desk-acp-bridge thread: {err}"))?;
@@ -650,6 +651,54 @@ fn start_inner(
             let _ = http_thread.join();
             Err("embedded HTTP server thread exited before becoming ready".to_string())
         }
+    }
+}
+
+fn is_subagent_permission(perm: &PendingPermissionInfo) -> bool {
+    perm.parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|pid| !pid.is_empty())
+}
+
+fn acp_event_clears_subagent_permission(live: &ServerLiveState, event: &AcpEvent) -> bool {
+    match event {
+        AcpEvent::PermissionResolved { perm_id, .. } => live
+            .pending_permissions
+            .get(perm_id)
+            .is_some_and(is_subagent_permission),
+        AcpEvent::TurnCompleted { session_id, .. } => {
+            live.pending_permissions.iter().any(|(id, perm)| {
+                !id.starts_with(HOOK_PERM_ID_PREFIX)
+                    && perm.belongs_to_session(session_id)
+                    && is_subagent_permission(perm)
+            })
+        }
+        _ => false,
+    }
+}
+
+fn handle_acp_bridge_event(
+    live: &RwLock<ServerLiveState>,
+    ws_tx: &broadcast::Sender<WsServerMessage>,
+    ui_event_tx: &Mutex<Vec<mpsc::Sender<ServerUiEvent>>>,
+    push_tx: Option<&tokio_mpsc::UnboundedSender<PushPayload>>,
+    event: AcpEvent,
+    now_ms: i64,
+) {
+    let maybe_push = push_payload_for_acp_event(&event);
+    let subagent_perm_cleared = {
+        let mut guard = write_unpoisoned(live);
+        let cleared = acp_event_clears_subagent_permission(&guard, &event);
+        guard.apply_acp_event(&event, now_ms);
+        let _ = ws_tx.send(WsServerMessage::AcpEvent { event });
+        cleared
+    };
+    if subagent_perm_cleared {
+        emit_metadata_resync_parts(ws_tx, ui_event_tx);
+    }
+    if let (Some(tx), Some(payload)) = (push_tx, maybe_push) {
+        let _ = tx.send(payload);
     }
 }
 
@@ -875,5 +924,197 @@ mod tests {
         handle.shutdown();
         acp.shutdown();
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn acp_bridge_emits_resync_after_acp_event_when_subagent_permission_clears() {
+        let live = RwLock::new(ServerLiveState::default());
+        let (ws_tx, mut ws_rx) = broadcast::channel::<WsServerMessage>(16);
+        let (ui_tx, ui_rx) = mpsc::channel::<ServerUiEvent>();
+        let ui_event_tx = Mutex::new(vec![ui_tx]);
+
+        // 1. PermissionResolved on normal (non-subagent) permission does NOT emit Resync.
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            None,
+            AcpEvent::PermissionRequested(PendingPermissionInfo {
+                id: "acp-direct-1".to_string(),
+                session_id: "parent-1".to_string(),
+                tool_name: "run_command".to_string(),
+                summary: "ls".to_string(),
+                args_json: "{}".to_string(),
+                created_at_ms: 1_000,
+                questions: Vec::new(),
+                parent_session_id: None,
+                subagent_name: None,
+            }),
+            1_000,
+        );
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::AcpEvent {
+                event: AcpEvent::PermissionRequested(_)
+            })
+        ));
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            None,
+            AcpEvent::PermissionResolved {
+                perm_id: "acp-direct-1".to_string(),
+                session_id: "parent-1".to_string(),
+            },
+            1_050,
+        );
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::AcpEvent {
+                event: AcpEvent::PermissionResolved { .. }
+            })
+        ));
+        assert!(ws_rx.try_recv().is_err());
+        assert!(ui_rx.try_recv().is_err());
+
+        // 2. PermissionResolved on subagent ACP permission emits AcpEvent first, then Resync + WorkspaceMetadataChanged.
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            None,
+            AcpEvent::PermissionRequested(PendingPermissionInfo {
+                id: "acp-sub-1".to_string(),
+                session_id: "sub-1".to_string(),
+                tool_name: "run_command".to_string(),
+                summary: "cargo check".to_string(),
+                args_json: "{}".to_string(),
+                created_at_ms: 1_100,
+                questions: Vec::new(),
+                parent_session_id: Some("parent-1".to_string()),
+                subagent_name: Some("Worker".to_string()),
+            }),
+            1_100,
+        );
+        let _ = ws_rx.try_recv();
+
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            None,
+            AcpEvent::PermissionResolved {
+                perm_id: "acp-sub-1".to_string(),
+                session_id: "sub-1".to_string(),
+            },
+            1_150,
+        );
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::AcpEvent {
+                event: AcpEvent::PermissionResolved { ref perm_id, .. }
+            }) if perm_id == "acp-sub-1"
+        ));
+        assert!(matches!(ws_rx.try_recv(), Ok(WsServerMessage::Resync)));
+        assert_eq!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::WorkspaceMetadataChanged)
+        );
+
+        // 3. TurnCompleted on parent with only hook-perm-* does NOT emit Resync,
+        //    whereas TurnCompleted with an orphaned subagent ACP perm DOES emit AcpEvent then Resync + WorkspaceMetadataChanged.
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            None,
+            AcpEvent::PermissionRequested(PendingPermissionInfo {
+                id: format!("{HOOK_PERM_ID_PREFIX}sub-only"),
+                session_id: "sub-2".to_string(),
+                tool_name: "run_command".to_string(),
+                summary: "pwd".to_string(),
+                args_json: "{}".to_string(),
+                created_at_ms: 1_200,
+                questions: Vec::new(),
+                parent_session_id: Some("parent-hook-only".to_string()),
+                subagent_name: Some("HookSub".to_string()),
+            }),
+            1_200,
+        );
+        let _ = ws_rx.try_recv();
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            None,
+            AcpEvent::TurnCompleted {
+                session_id: "parent-hook-only".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            1_250,
+        );
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::AcpEvent {
+                event: AcpEvent::TurnCompleted { .. }
+            })
+        ));
+        assert!(ws_rx.try_recv().is_err());
+        assert!(ui_rx.try_recv().is_err());
+
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            None,
+            AcpEvent::PermissionRequested(PendingPermissionInfo {
+                id: "acp-sub-orphan".to_string(),
+                session_id: "sub-orphan".to_string(),
+                tool_name: "run_command".to_string(),
+                summary: "cargo test".to_string(),
+                args_json: "{}".to_string(),
+                created_at_ms: 1_300,
+                questions: Vec::new(),
+                parent_session_id: Some("parent-2".to_string()),
+                subagent_name: Some("Orphan".to_string()),
+            }),
+            1_300,
+        );
+        let _ = ws_rx.try_recv();
+        handle_acp_bridge_event(
+            &live,
+            &ws_tx,
+            &ui_event_tx,
+            None,
+            AcpEvent::TurnCompleted {
+                session_id: "parent-2".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            1_350,
+        );
+        assert!(matches!(
+            ws_rx.try_recv(),
+            Ok(WsServerMessage::AcpEvent {
+                event: AcpEvent::TurnCompleted { .. }
+            })
+        ));
+        assert!(matches!(ws_rx.try_recv(), Ok(WsServerMessage::Resync)));
+        assert_eq!(
+            ui_rx.try_recv(),
+            Ok(ServerUiEvent::WorkspaceMetadataChanged)
+        );
+        assert!(
+            read_unpoisoned(&live)
+                .pending_permissions
+                .contains_key(&format!("{HOOK_PERM_ID_PREFIX}sub-only"))
+        );
+        assert!(
+            !read_unpoisoned(&live)
+                .pending_permissions
+                .contains_key("acp-sub-orphan")
+        );
     }
 }

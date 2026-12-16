@@ -847,16 +847,25 @@ where
                 "LS RPC {method} status {http_status}: {}",
                 resp_body.trim()
             )));
-            break;
+            if scheme == "https" {
+                break;
+            }
+            continue;
         }
         let err_detail = run.stderr.trim();
-        last_err = Some(CoreError::Ls(if run.timed_out {
+        let transport_msg = if run.timed_out {
             format!("LS RPC {method} timed out")
         } else if err_detail.is_empty() {
             format!("LS RPC {method} failed (curl exit {:?})", run.exit_code)
         } else {
             format!("LS RPC {method} failed: {err_detail}")
-        }));
+        };
+        last_err = Some(match last_err {
+            Some(CoreError::Ls(prev)) if had_http_response => {
+                CoreError::Ls(format!("{prev}; fallback {scheme} failed: {transport_msg}"))
+            }
+            _ => CoreError::Ls(transport_msg),
+        });
     }
 
     if !had_http_response {
@@ -1616,5 +1625,87 @@ mod tests {
         assert_eq!(probe_calls, 2);
         assert_eq!(refreshed[0].address, "127.0.0.1:42001");
         invalidate_ls_discovery_cache();
+    }
+
+    #[test]
+    fn http_non_2xx_falls_back_to_https_and_preserves_prior_http_error_on_transport_fail() {
+        let env_cfg = LsClientConfig {
+            address: "127.0.0.1:42000".to_string(),
+            csrf_token: "tok-env".to_string(),
+            use_https: false,
+        };
+
+        // 1. Plain HTTP receiving HTTP 400 (e.g. TLS-only server rejecting plain HTTP) falls back to HTTPS and succeeds.
+        let mut attempts = Vec::new();
+        let ok_val = call_ls_rpc_with_runner(
+            &env_cfg,
+            "CancelCascadeInvocation",
+            &json!({ "cascadeId": "conv-https-fallback" }),
+            |args, stdin| {
+                let is_https = args.iter().any(|a| a == "-k");
+                attempts.push((is_https, stdin.to_string()));
+                if !is_https {
+                    Ok(CurlRunOutput {
+                        stdout: "Client sent an HTTP request to an HTTPS server.\n400\n"
+                            .to_string(),
+                        stderr: String::new(),
+                        exit_code: Some(0),
+                        timed_out: false,
+                    })
+                } else {
+                    Ok(CurlRunOutput {
+                        stdout: "{\"ok\":true}\n200\n".to_string(),
+                        stderr: String::new(),
+                        exit_code: Some(0),
+                        timed_out: false,
+                    })
+                }
+            },
+        )
+        .expect("http 400 should fall back to https 200");
+        assert_eq!(attempts.len(), 2);
+        assert!(!attempts[0].0, "first attempt must be plain http");
+        assert!(attempts[1].0, "second attempt must be https (-k)");
+        assert!(attempts[0].1.contains("http://127.0.0.1:42000/"));
+        assert!(attempts[1].1.contains("https://127.0.0.1:42000/"));
+        assert_eq!(ok_val, json!({ "ok": true }));
+
+        // 2. If plain HTTP returned an HTTP status (e.g. 404) and HTTPS fallback fails at transport level,
+        //    the prior informative HTTP error is preserved alongside the fallback failure detail.
+        let mut fallback_attempts = 0usize;
+        let combined_err = call_ls_rpc_with_runner(
+            &env_cfg,
+            "CancelCascadeInvocation",
+            &json!({ "cascadeId": "conv-404-http" }),
+            |args, _| {
+                fallback_attempts += 1;
+                if !args.iter().any(|a| a == "-k") {
+                    Ok(CurlRunOutput {
+                        stdout: "cascade missing\n404\n".to_string(),
+                        stderr: String::new(),
+                        exit_code: Some(0),
+                        timed_out: false,
+                    })
+                } else {
+                    Ok(CurlRunOutput {
+                        stdout: String::new(),
+                        stderr: "curl: (35) TLS handshake failed".to_string(),
+                        exit_code: Some(35),
+                        timed_out: false,
+                    })
+                }
+            },
+        )
+        .expect_err("both schemes failing should error");
+        assert_eq!(fallback_attempts, 2);
+        let msg = combined_err.to_string();
+        assert!(
+            msg.contains("LS RPC CancelCascadeInvocation status 404: cascade missing"),
+            "unexpected error message: {msg}"
+        );
+        assert!(
+            msg.contains("fallback https failed"),
+            "expected fallback detail in message: {msg}"
+        );
     }
 }
