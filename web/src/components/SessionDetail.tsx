@@ -45,6 +45,8 @@ import {
   canSubmitComposer,
   getActiveWorkflowForSession,
   isSessionLockedByWorkflow,
+  resolveComposerSubmitMode,
+  shouldShowComposerSendButton,
   workflowRunProgressLabel,
   workflowRunStatusLabel,
   type WorkflowAttachDraft,
@@ -115,6 +117,7 @@ interface SessionDetailProps {
   projects: Project[];
   pendingPermissions: PendingPermissionInfo[];
   streamingTurn: ServerStreamingTurn | null;
+  streamingTurns?: Readonly<Record<string, ServerStreamingTurn>>;
   availableModels: AgentModelInfo[];
   defaultModelId: string | null;
   sessionError: string | null;
@@ -327,6 +330,7 @@ export function SessionDetail({
   projects,
   pendingPermissions,
   streamingTurn,
+  streamingTurns,
   availableModels,
   defaultModelId,
   sessionError,
@@ -1072,7 +1076,18 @@ export function SessionDetail({
       return;
     }
 
-    if (attachDraft && !activeWorkflow) {
+    const submitMode = resolveComposerSubmitMode({
+      attachDraft,
+      hasActiveWorkflow,
+    });
+    if (submitMode === "attach_conflict") {
+      setAttachDraft(null);
+      setAttachMenuOpen(false);
+      setLocalError("Phiên đang gắn với một workflow khác.");
+      return;
+    }
+
+    if (submitMode === "attach" && attachDraft) {
       const built = buildAttachedWorkflowRunInput({
         draft: attachDraft,
         prompt: draft,
@@ -1877,6 +1892,7 @@ export function SessionDetail({
                   sessions={sessions}
                   runs={workflowRuns}
                   currentSession={session}
+                  streamingTurns={streamingTurns}
                   disabled={
                     sending ||
                     workflowLocked ||
@@ -1906,17 +1922,13 @@ export function SessionDetail({
                     disabled={sending}
                   />
 
-                  {isRunning ? (
-                    <button
-                      type="button"
-                      className="btn btn--danger"
-                      disabled={stopping}
-                      onClick={() => void handleStop()}
-                      aria-label="Dừng phiên"
-                    >
-                      {stopping ? "..." : "■ Dừng"}
-                    </button>
-                  ) : (
+                  {shouldShowComposerSendButton({
+                    isRunning,
+                    hasAttachDraft: attachDraft !== null,
+                    hasActiveWorkflow,
+                    canSendPrompt,
+                    workflowLocked,
+                  }) && (
                     <button
                       type="button"
                       className="btn btn--primary"
@@ -1931,6 +1943,18 @@ export function SessionDetail({
                       aria-label="Gửi prompt"
                     >
                       {sending ? "..." : "Gửi"}
+                    </button>
+                  )}
+
+                  {isRunning && (
+                    <button
+                      type="button"
+                      className="btn btn--danger"
+                      disabled={stopping}
+                      onClick={() => void handleStop()}
+                      aria-label="Dừng phiên"
+                    >
+                      {stopping ? "..." : "■ Dừng"}
                     </button>
                   )}
                 </div>

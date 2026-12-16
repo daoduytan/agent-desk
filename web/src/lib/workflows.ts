@@ -899,6 +899,39 @@ export function canSubmitComposer({
   return prompt.trim().length > 0 || attachDraft !== null;
 }
 
+export function shouldShowComposerSendButton({
+  isRunning,
+  hasAttachDraft,
+  hasActiveWorkflow,
+  canSendPrompt,
+  workflowLocked,
+}: {
+  isRunning: boolean;
+  hasAttachDraft: boolean;
+  hasActiveWorkflow: boolean;
+  canSendPrompt: boolean;
+  workflowLocked: boolean;
+}): boolean {
+  if (!canSendPrompt || workflowLocked) return false;
+  if (!isRunning) return true;
+  return hasAttachDraft && !hasActiveWorkflow;
+}
+
+export type ComposerSubmitMode = "prompt" | "attach" | "attach_conflict";
+
+export function resolveComposerSubmitMode({
+  attachDraft,
+  hasActiveWorkflow,
+}: {
+  attachDraft: WorkflowAttachDraft | null;
+  hasActiveWorkflow: boolean;
+}): ComposerSubmitMode {
+  if (attachDraft) {
+    return hasActiveWorkflow ? "attach_conflict" : "attach";
+  }
+  return "prompt";
+}
+
 export function formatAttachedWorkflowPreviewSteps(
   draft: WorkflowAttachDraft,
   prompt: string
@@ -1082,10 +1115,8 @@ export function collectWorkflowTargetSessions(
     const hasLocalTurn = hasStreamingMap
       ? Boolean(ctx.streamingTurns?.[session.id])
       : false;
-    const localRunning = hasStreamingMap ? hasLocalTurn : isRunning;
-    const externalRunning = hasStreamingMap
-      ? !inWorkflow && !hasLocalTurn && isRunning
-      : !inWorkflow && isRunning;
+    const localRunning = hasLocalTurn;
+    const externalRunning = !inWorkflow && !hasLocalTurn && isRunning;
 
     let statusHint = "Sẵn sàng";
     let disabledReason: string | null = null;
@@ -1305,5 +1336,22 @@ export function syncEditingRunState(params: {
     pruned,
     tailChanged,
     prependedCount: unlockedSteps.length,
+  };
+}
+
+export function reconcileEditingRunTransition(params: {
+  updatedRun: WorkflowRun | null | undefined;
+  prevLockedSteps: readonly WorkflowStepSpec[];
+  prevEditingSteps: readonly WorkflowStepSpec[];
+  editError: string | null;
+}): SyncEditingRunStateResult & { promotedActionError: string | null } {
+  const synced = syncEditingRunState({
+    updatedRun: params.updatedRun,
+    prevLockedSteps: params.prevLockedSteps,
+    prevEditingSteps: params.prevEditingSteps,
+  });
+  return {
+    ...synced,
+    promotedActionError: synced.closeEditor ? params.editError : null,
   };
 }

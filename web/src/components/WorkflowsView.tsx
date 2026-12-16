@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   cancelWorkflowRun,
   deleteWorkflowRun,
@@ -21,8 +21,8 @@ import {
   getWorkflowRunDetailActions,
   isActiveWorkflowRun,
   normalizeWorkspaceForCompare,
+  reconcileEditingRunTransition,
   saveWorkflowRunEdit,
-  syncEditingRunState,
   toWorkflowStepSpec,
   validateWorkflowSteps,
   workflowRunProgressLabel,
@@ -112,6 +112,13 @@ export function WorkflowsView({
   const [editProjectName, setEditProjectName] = useState("");
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+  const editErrorRef = useRef<string | null>(null);
+  editErrorRef.current = editError;
+
+  const setSyncedEditError = (nextError: string | null) => {
+    editErrorRef.current = nextError;
+    setEditError(nextError);
+  };
 
   const sessionIdsSet = useMemo(() => {
     const set = new Set<string>();
@@ -166,11 +173,11 @@ export function WorkflowsView({
     setEditWorkspacePath("");
     setEditProjectName("");
     setEditSaving(false);
-    setEditError(null);
+    setSyncedEditError(null);
   };
 
   const openRunEditor = (run: WorkflowRun) => {
-    if (!canEditWorkflowRunSteps(run) || editSaving) return;
+    if (!canEditWorkflowRunSteps(run) || editSaving || actionBusy) return;
     const start = getEditableStepStartIndex(run);
     setEditingRunId(run.id);
     setEditLockedSteps(run.steps.slice(0, start).map(toWorkflowStepSpec));
@@ -179,7 +186,7 @@ export function WorkflowsView({
     setEditWorkspacePath(run.workspacePath ?? "");
     setEditProjectName(run.projectName ?? "");
     setEditSaving(false);
-    setEditError(null);
+    setSyncedEditError(null);
   };
 
   useEffect(() => {
@@ -189,12 +196,16 @@ export function WorkflowsView({
       return;
     }
     const updatedRun = runs.find((r) => r.id === editingRunId);
-    const synced = syncEditingRunState({
+    const synced = reconcileEditingRunTransition({
       updatedRun,
       prevLockedSteps: editLockedSteps,
       prevEditingSteps: editSteps,
+      editError: editErrorRef.current,
     });
     if (synced.closeEditor) {
+      if (synced.promotedActionError) {
+        setActionError(synced.promotedActionError);
+      }
       closeRunEditor();
       return;
     }
@@ -220,11 +231,11 @@ export function WorkflowsView({
   ]);
 
   const handleSaveRunEdit = async (run: WorkflowRun) => {
-    if (editSaving) return;
+    if (editSaving || actionBusy) return;
 
     const cleanWs = editWorkspacePath.trim();
     if (!cleanWs) {
-      setEditError("Vui lòng chọn hoặc nhập đường dẫn workspace.");
+      setSyncedEditError("Vui lòng chọn hoặc nhập đường dẫn workspace.");
       return;
     }
 
@@ -234,7 +245,7 @@ export function WorkflowsView({
       editLockedSteps.length > 0
     );
     if (stepError) {
-      setEditError(stepError);
+      setSyncedEditError(stepError);
       return;
     }
 
@@ -248,7 +259,7 @@ export function WorkflowsView({
     const resolvedProjectName = editProjectName.trim() || fallbackProj;
 
     setEditSaving(true);
-    setEditError(null);
+    setSyncedEditError(null);
     let savedStepsRun: WorkflowRun | null = null;
     try {
       await saveWorkflowRunEdit({
@@ -284,7 +295,7 @@ export function WorkflowsView({
           // Keep the step-2 error visible below so the user can retry project update.
         }
       }
-      setEditError(
+      setSyncedEditError(
         formatApiError(
           err,
           savedStepsRun
@@ -298,7 +309,7 @@ export function WorkflowsView({
   };
 
   const runAction = async (fn: () => Promise<unknown>, fallbackErr: string) => {
-    if (actionBusy) return;
+    if (actionBusy || editSaving) return;
     setActionBusy(true);
     setActionError(null);
     try {
@@ -312,7 +323,7 @@ export function WorkflowsView({
   };
 
   const handleConfirmModalSubmit = async () => {
-    if (!confirmModal || actionBusy) return;
+    if (!confirmModal || actionBusy || editSaving) return;
     setActionBusy(true);
     setActionError(null);
     try {
@@ -359,6 +370,7 @@ export function WorkflowsView({
     const active = isActiveWorkflowRun(run);
     const canEdit = canEditWorkflowRunSteps(run);
     const isEditingRun = editingRunId === run.id;
+    const controlsBusy = actionBusy || editSaving;
     const detailActions = getWorkflowRunDetailActions(run);
     const targetSessionId = [
       run.currentSessionId?.trim() ?? "",
@@ -379,7 +391,7 @@ export function WorkflowsView({
           <button
             type="button"
             className="btn btn--sm"
-            disabled={loading || actionBusy}
+            disabled={loading || controlsBusy}
             onClick={() => void onRefresh()}
           >
             ↻ Làm mới
@@ -449,7 +461,7 @@ export function WorkflowsView({
                 className={`btn btn--sm ${
                   run.autoApprove ? "btn--allow" : ""
                 }`}
-                disabled={actionBusy}
+                disabled={controlsBusy}
                 onClick={() =>
                   void runAction(
                     () => setWorkflowRunAutoApprove(run.id, !run.autoApprove),
@@ -465,7 +477,7 @@ export function WorkflowsView({
               <button
                 type="button"
                 className="btn btn--sm wf-btn-warn"
-                disabled={actionBusy}
+                disabled={controlsBusy}
                 onClick={() =>
                   void runAction(
                     () => pauseWorkflowRun(run.id),
@@ -481,7 +493,7 @@ export function WorkflowsView({
               <button
                 type="button"
                 className="btn btn--primary btn--sm"
-                disabled={actionBusy}
+                disabled={controlsBusy}
                 onClick={() =>
                   void runAction(
                     () =>
@@ -502,7 +514,7 @@ export function WorkflowsView({
                 <button
                   type="button"
                   className="btn btn--primary btn--sm"
-                  disabled={actionBusy}
+                  disabled={controlsBusy}
                   onClick={() =>
                     void runAction(
                       () =>
@@ -519,7 +531,7 @@ export function WorkflowsView({
                 <button
                   type="button"
                   className="btn btn--sm"
-                  disabled={actionBusy}
+                  disabled={controlsBusy}
                   onClick={() =>
                     void runAction(
                       () =>
@@ -540,7 +552,7 @@ export function WorkflowsView({
               <button
                 type="button"
                 className="btn btn--sm"
-                disabled={actionBusy}
+                disabled={controlsBusy}
                 onClick={() =>
                   void runAction(
                     () => resumeWorkflowRun(run.id, { action: "skip" }),
@@ -556,7 +568,7 @@ export function WorkflowsView({
               <button
                 type="button"
                 className={`btn btn--sm ${isEditingRun ? "btn--primary" : ""}`}
-                disabled={actionBusy || editSaving}
+                disabled={controlsBusy}
                 aria-expanded={isEditingRun}
                 onClick={() =>
                   isEditingRun ? closeRunEditor() : openRunEditor(run)
@@ -570,7 +582,7 @@ export function WorkflowsView({
               <button
                 type="button"
                 className="btn btn--danger btn--sm"
-                disabled={actionBusy}
+                disabled={controlsBusy}
                 onClick={() =>
                   setConfirmModal({
                     kind: "cancel_run",
@@ -585,7 +597,7 @@ export function WorkflowsView({
               <button
                 type="button"
                 className="btn btn--danger btn--sm"
-                disabled={actionBusy}
+                disabled={controlsBusy}
                 onClick={() => setConfirmModal({ kind: "delete_run", run })}
               >
                 Xóa Run
@@ -615,7 +627,7 @@ export function WorkflowsView({
                 type="button"
                 className="icon-btn"
                 aria-label="Đóng trình sửa"
-                disabled={editSaving}
+                disabled={controlsBusy}
                 onClick={closeRunEditor}
               >
                 ×
@@ -645,11 +657,11 @@ export function WorkflowsView({
                         key={opt.workspacePath}
                         type="button"
                         className={`chip ${picked ? "chip--active" : ""}`}
-                        disabled={editSaving}
+                        disabled={controlsBusy}
                         onClick={() => {
                           setEditWorkspacePath(opt.workspacePath);
                           setEditProjectName(opt.projectName);
-                          setEditError(null);
+                          setSyncedEditError(null);
                         }}
                       >
                         {opt.projectName}
@@ -664,11 +676,11 @@ export function WorkflowsView({
                 placeholder="/Users/.../my-project"
                 aria-label="Đường dẫn Execution project"
                 value={editWorkspacePath}
-                disabled={editSaving}
+                disabled={controlsBusy}
                 onChange={(e) => {
                   setEditWorkspacePath(e.target.value);
                   setEditProjectName("");
-                  setEditError(null);
+                  setSyncedEditError(null);
                 }}
               />
             </div>
@@ -681,11 +693,11 @@ export function WorkflowsView({
               onChangeSteps={(next, nextIdx) => {
                 setEditSteps(next);
                 if (nextIdx !== undefined) setEditActiveStepIdx(nextIdx);
-                setEditError(null);
+                setSyncedEditError(null);
               }}
               availableModels={availableModels}
               defaultModelId={defaultModelId}
-              disabled={editSaving}
+              disabled={controlsBusy}
               idPrefix={`wf-run-edit-${run.id}`}
               allowExistingSession={true}
               targetSessions={editTargetSessions}
@@ -695,7 +707,7 @@ export function WorkflowsView({
               <button
                 type="button"
                 className="btn"
-                disabled={editSaving}
+                disabled={controlsBusy}
                 onClick={closeRunEditor}
               >
                 Huỷ
@@ -703,7 +715,7 @@ export function WorkflowsView({
               <button
                 type="button"
                 className="btn btn--primary"
-                disabled={editSaving}
+                disabled={controlsBusy}
                 onClick={() => void handleSaveRunEdit(run)}
               >
                 {editSaving ? "Đang lưu..." : "Lưu thay đổi"}
