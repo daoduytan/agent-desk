@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use agent_desk_core::models::{Session, WorkspaceSnapshot};
+use agent_desk_core::models::{AgentType, PromptAttachment, Session, WorkspaceSnapshot};
 use agent_desk_core::workflow::{
     MAX_WORKFLOW_NAME_CHARS, StartRunInput, TemplateInput, WorkflowRetrySessionMode, WorkflowRun,
     WorkflowRunStatus, WorkflowSessionMode, WorkflowStepKind, WorkflowStepSpec, WorkflowStepStatus,
@@ -10,7 +10,6 @@ use agent_desk_core::workflow::{
 use crate::state::{normalize_project_key, project_name_from_path};
 
 /// Supported template interpolation tokens offered as quick-insert chips in workflow editors.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const WORKFLOW_TEMPLATE_VARIABLES: [&str; 4] = [
     "{{title}}",
     "{{description}}",
@@ -23,7 +22,6 @@ pub const WORKFLOW_TEMPLATE_VARIABLES: [&str; 4] = [
 pub enum WorkflowTab {
     #[default]
     Runs,
-    #[cfg_attr(not(test), allow(dead_code))]
     Templates,
 }
 
@@ -32,7 +30,6 @@ pub enum WorkflowTab {
 pub enum WorkflowRunFilter {
     #[default]
     Active,
-    #[cfg_attr(not(test), allow(dead_code))]
     All,
 }
 
@@ -41,7 +38,6 @@ pub enum WorkflowRunFilter {
 pub enum WorkflowRunLauncherMode {
     #[default]
     FromTemplate,
-    #[cfg_attr(not(test), allow(dead_code))]
     Custom,
 }
 
@@ -52,8 +48,11 @@ pub struct WorkflowStepDraft {
     pub title: String,
     pub kind: WorkflowStepKind,
     pub prompt: String,
+    pub attachments: Vec<PromptAttachment>,
     pub session_mode: WorkflowSessionMode,
     pub target_session_id: String,
+    pub subagent_id: String,
+    pub agent_type: Option<AgentType>,
     pub model: String,
     pub hidden_context: String,
     pub target_status: String,
@@ -65,7 +64,6 @@ impl Default for WorkflowStepDraft {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl WorkflowStepDraft {
     /// Creates an empty `agent_prompt` step draft with the given session targeting mode.
     pub fn agent_prompt(session_mode: WorkflowSessionMode) -> Self {
@@ -74,8 +72,11 @@ impl WorkflowStepDraft {
             title: String::new(),
             kind: WorkflowStepKind::AgentPrompt,
             prompt: String::new(),
+            attachments: Vec::new(),
             session_mode,
             target_session_id: String::new(),
+            subagent_id: String::new(),
+            agent_type: None,
             model: String::new(),
             hidden_context: String::new(),
             target_status: String::new(),
@@ -89,8 +90,11 @@ impl WorkflowStepDraft {
             title: "Chờ duyệt".to_string(),
             kind: WorkflowStepKind::Checkpoint,
             prompt: String::new(),
+            attachments: Vec::new(),
             session_mode: WorkflowSessionMode::Continue,
             target_session_id: String::new(),
+            subagent_id: String::new(),
+            agent_type: None,
             model: String::new(),
             hidden_context: String::new(),
             target_status: String::new(),
@@ -104,8 +108,11 @@ impl WorkflowStepDraft {
             title: spec.title.clone(),
             kind: spec.kind,
             prompt: spec.prompt.clone(),
+            attachments: spec.attachments.clone(),
             session_mode: spec.session_mode.unwrap_or(WorkflowSessionMode::Continue),
             target_session_id: spec.target_session_id.clone(),
+            subagent_id: spec.subagent_id.clone(),
+            agent_type: spec.agent_type.clone(),
             model: spec.model.clone(),
             hidden_context: spec.hidden_context.clone(),
             target_status: spec.target_status.clone(),
@@ -122,15 +129,19 @@ impl WorkflowStepDraft {
                     title: self.title.trim().to_string(),
                     kind: WorkflowStepKind::AgentPrompt,
                     prompt: self.prompt.clone(),
-                    attachments: Vec::new(),
+                    attachments: self.attachments.clone(),
                     session_mode: Some(self.session_mode),
                     target_session_id: if is_existing {
                         self.target_session_id.trim().to_string()
                     } else {
                         String::new()
                     },
-                    subagent_id: String::new(),
-                    agent_type: None,
+                    subagent_id: self.subagent_id.trim().to_string(),
+                    agent_type: if is_existing {
+                        None
+                    } else {
+                        self.agent_type.clone()
+                    },
                     model: if is_existing {
                         String::new()
                     } else {
@@ -172,7 +183,6 @@ impl WorkflowStepDraft {
 
 /// Appends `token` onto `existing`, inserting a single space separator when `existing`
 /// is non-empty and does not already end with whitespace.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn append_variable_token(existing: &str, token: &str) -> String {
     let clean = token.trim();
     if clean.is_empty() {
@@ -196,6 +206,7 @@ pub struct WorkflowTemplateEditorDraft {
     pub name: String,
     pub description: String,
     pub default_project_name: String,
+    pub default_agent: Option<AgentType>,
     pub auto_approve: bool,
     pub steps: Vec<WorkflowStepDraft>,
     pub active_step_index: usize,
@@ -209,7 +220,6 @@ impl Default for WorkflowTemplateEditorDraft {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl WorkflowTemplateEditorDraft {
     /// Creates a blank template editor draft with one default `agent_prompt` step.
     pub fn new_blank() -> Self {
@@ -218,6 +228,7 @@ impl WorkflowTemplateEditorDraft {
             name: String::new(),
             description: String::new(),
             default_project_name: String::new(),
+            default_agent: None,
             auto_approve: false,
             steps: vec![WorkflowStepDraft::default()],
             active_step_index: 0,
@@ -250,6 +261,7 @@ impl WorkflowTemplateEditorDraft {
             name: template.name.clone(),
             description: template.description.clone(),
             default_project_name: template.default_project_name.clone(),
+            default_agent: template.default_agent.clone(),
             auto_approve: template.auto_approve,
             steps,
             active_step_index: 0,
@@ -328,7 +340,7 @@ impl WorkflowTemplateEditorDraft {
             name: clean_name.to_string(),
             description: self.description.trim().to_string(),
             default_project_name: self.default_project_name.trim().to_string(),
-            default_agent: None,
+            default_agent: self.default_agent.clone(),
             auto_approve: self.auto_approve,
             steps: validated_steps,
         })
@@ -379,7 +391,6 @@ impl Default for WorkflowRunLauncherDraft {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl WorkflowRunLauncherDraft {
     /// Initializes a Run Launcher draft pre-populated from an optional template, session to attach,
     /// and currently selected sidebar project in `snapshot`.
@@ -417,7 +428,13 @@ impl WorkflowRunLauncherDraft {
             let preferred_project = explicit_tpl
                 .map(|tpl| tpl.default_project_name.as_str())
                 .filter(|name| !name.trim().is_empty())
-                .or(selected_project);
+                .or_else(|| selected_project.filter(|name| !name.trim().is_empty()))
+                .or_else(|| {
+                    templates
+                        .first()
+                        .map(|tpl| tpl.default_project_name.as_str())
+                        .filter(|name| !name.trim().is_empty())
+                });
             if let Some((proj, ws)) = resolve_launcher_workspace(snapshot, preferred_project) {
                 draft.project_name = proj;
                 draft.workspace_path = ws;
@@ -649,42 +666,28 @@ impl WorkflowRunLauncherDraft {
 /// Pure, GPU-free Desktop UI state for Workflows (Templates, Runs, Filters, and Form Drafts).
 #[derive(Debug, Clone, Default)]
 pub struct WorkflowUiState {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub templates: Vec<WorkflowTemplate>,
     pub runs: Vec<WorkflowRun>,
     pub tab: WorkflowTab,
     pub filter: WorkflowRunFilter,
     pub selected_run_id: Option<String>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub selected_template_id: Option<String>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub expanded_rendered_steps: HashSet<String>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub expanded_output_steps: HashSet<String>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub offline_unavailable: bool,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub template_editor: WorkflowTemplateEditorDraft,
     pub run_launcher: WorkflowRunLauncherDraft,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub pending_delete_template_id: Option<String>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub pending_delete_run_id: Option<String>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub checkpoint_retry_target_index: Option<usize>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub checkpoint_retry_mode: WorkflowRetrySessionMode,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub cancel_stop_active_session: bool,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub action_pending: bool,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub action_error: Option<String>,
 }
 
 impl WorkflowUiState {
     /// Replaces cached templates and runs, normalizes ordering, and reconciles active selections.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn replace_workflows(
         &mut self,
         mut templates: Vec<WorkflowTemplate>,
@@ -708,17 +711,17 @@ impl WorkflowUiState {
     }
 
     /// Updates whether the embedded server / workflow engine is unavailable.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_offline_unavailable(&mut self, offline: bool) {
         self.offline_unavailable = offline;
     }
 
     /// Switches the Workflows sub-tab and optionally selects a specific run (expanding filter to
     /// `All` if that run is already terminal).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(&mut self, tab: WorkflowTab, run_id: Option<String>) {
         self.tab = tab;
         self.action_error = None;
+        self.pending_delete_run_id = None;
+        self.pending_delete_template_id = None;
         if let Some(raw_id) = run_id {
             let trimmed = raw_id.trim();
             if !trimmed.is_empty() {
@@ -734,7 +737,6 @@ impl WorkflowUiState {
     }
 
     /// Selects a workflow run ID for the Runs detail pane.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn select_run(&mut self, run_id: Option<String>) {
         self.selected_run_id = run_id;
         self.checkpoint_retry_target_index = None;
@@ -743,7 +745,6 @@ impl WorkflowUiState {
     }
 
     /// Selects a workflow template ID on the Templates tab.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn select_template(&mut self, template_id: Option<String>) {
         self.selected_template_id = template_id;
         self.pending_delete_template_id = None;
@@ -751,32 +752,28 @@ impl WorkflowUiState {
     }
 
     /// Switches between Runs and Templates tabs.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_tab(&mut self, tab: WorkflowTab) {
         self.tab = tab;
     }
 
     /// Updates the run list filter (`Active` vs `All`) and reconciles selection.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_filter(&mut self, filter: WorkflowRunFilter) {
         self.filter = filter;
+        self.pending_delete_run_id = None;
         self.reconcile_selection();
     }
 
     /// Toggles visibility of a step's `rendered_prompt` block.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn toggle_rendered_step(&mut self, step_key: &str) {
         toggle_hashset_key(&mut self.expanded_rendered_steps, step_key);
     }
 
     /// Toggles visibility of a step's `output_summary` block.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn toggle_output_step(&mut self, step_key: &str) {
         toggle_hashset_key(&mut self.expanded_output_steps, step_key);
     }
 
     /// Returns the count of currently active (`Running | WaitingCheckpoint | Paused`) runs.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn active_runs_count(&self) -> usize {
         self.runs
             .iter()
@@ -785,7 +782,6 @@ impl WorkflowUiState {
     }
 
     /// Returns workflow runs matching `self.filter`, preserving sorted order.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn filtered_runs(&self) -> Vec<&WorkflowRun> {
         match self.filter {
             WorkflowRunFilter::Active => self
@@ -798,14 +794,12 @@ impl WorkflowUiState {
     }
 
     /// Returns the currently selected run, if present in `self.runs`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn selected_run(&self) -> Option<&WorkflowRun> {
         let id = self.selected_run_id.as_deref()?;
         self.runs.iter().find(|run| run.id == id)
     }
 
     /// Returns the currently selected template, if present in `self.templates`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn selected_template(&self) -> Option<&WorkflowTemplate> {
         let id = self.selected_template_id.as_deref()?;
         self.templates.iter().find(|tpl| tpl.id == id)
@@ -847,7 +841,6 @@ impl WorkflowUiState {
         self.runs.iter().any(|run| is_run_locking_session(run, sid))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     fn reconcile_selection(&mut self) {
         if let Some(ref sel_tpl) = self.selected_template_id
             && !self.templates.iter().any(|tpl| tpl.id == *sel_tpl)
@@ -864,17 +857,21 @@ impl WorkflowUiState {
             self.pending_delete_template_id = None;
         }
 
+        let prev_selected_run = self.selected_run_id.clone();
         if let Some(ref sel_run) = self.selected_run_id
-            && !self.runs.iter().any(|run| run.id == *sel_run)
+            && !self.filtered_runs().iter().any(|run| run.id == *sel_run)
         {
             self.selected_run_id = None;
         }
         if self.selected_run_id.is_none() {
             self.selected_run_id = self.filtered_runs().first().map(|run| run.id.clone());
         }
+        if self.selected_run_id != prev_selected_run {
+            self.checkpoint_retry_target_index = None;
+        }
 
         if let Some(ref del_run) = self.pending_delete_run_id
-            && !self.runs.iter().any(|run| run.id == *del_run)
+            && !self.filtered_runs().iter().any(|run| run.id == *del_run)
         {
             self.pending_delete_run_id = None;
         }
@@ -939,7 +936,6 @@ pub fn is_run_locking_session(run: &WorkflowRun, session_id: &str) -> bool {
 
 /// Lists valid `(step_index, label)` retry targets strictly preceding the current checkpoint
 /// when `run` is in `WaitingCheckpoint`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn checkpoint_retry_targets(run: &WorkflowRun) -> Vec<(usize, String)> {
     if run.status != WorkflowRunStatus::WaitingCheckpoint {
         return Vec::new();
@@ -962,7 +958,6 @@ pub fn checkpoint_retry_targets(run: &WorkflowRun) -> Vec<(usize, String)> {
 }
 
 /// Formats a concise Vietnamese display label for a workflow step.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn step_display_title(spec: &WorkflowStepSpec, index: usize) -> String {
     let step_num = index.saturating_add(1);
     let raw_title = spec.title.trim();
@@ -982,7 +977,6 @@ pub fn step_display_title(spec: &WorkflowStepSpec, index: usize) -> String {
 }
 
 /// Returns the localized Vietnamese label for a [`WorkflowRunStatus`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn workflow_run_status_label(status: WorkflowRunStatus) -> &'static str {
     match status {
         WorkflowRunStatus::Running => "Đang chạy",
@@ -995,7 +989,6 @@ pub fn workflow_run_status_label(status: WorkflowRunStatus) -> &'static str {
 }
 
 /// Returns the localized Vietnamese label for a [`WorkflowStepStatus`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn workflow_step_status_label(status: WorkflowStepStatus) -> &'static str {
     match status {
         WorkflowStepStatus::Pending => "Chờ chạy",
@@ -1008,7 +1001,6 @@ pub fn workflow_step_status_label(status: WorkflowStepStatus) -> &'static str {
 }
 
 /// Returns the localized Vietnamese label for a [`WorkflowSessionMode`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn workflow_session_mode_label(mode: WorkflowSessionMode) -> &'static str {
     match mode {
         WorkflowSessionMode::Continue => "Tiếp tục phiên",
@@ -1018,7 +1010,6 @@ pub fn workflow_session_mode_label(mode: WorkflowSessionMode) -> &'static str {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn add_step_to_list(
     steps: &mut Vec<WorkflowStepDraft>,
     active_index: &mut usize,
@@ -1039,7 +1030,6 @@ fn add_step_to_list(
     *active_index = steps.len().saturating_sub(1);
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn remove_step_from_list(
     steps: &mut Vec<WorkflowStepDraft>,
     active_index: &mut usize,
@@ -1057,7 +1047,6 @@ fn remove_step_from_list(
     true
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn move_step_in_list(
     steps: &mut [WorkflowStepDraft],
     active_index: &mut usize,
@@ -1076,7 +1065,6 @@ fn move_step_in_list(
     true
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn insert_variable_in_step_list(
     steps: &mut [WorkflowStepDraft],
     step_index: usize,
@@ -1088,14 +1076,12 @@ fn insert_variable_in_step_list(
     step.insert_variable(token)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn toggle_hashset_key(set: &mut HashSet<String>, key: &str) {
     if !set.remove(key) {
         set.insert(key.to_string());
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn named_workspace(project_name: &str, workspace_path: &str) -> Option<(String, String)> {
     let ws = workspace_path.trim();
     if ws.is_empty() {
@@ -1110,7 +1096,6 @@ fn named_workspace(project_name: &str, workspace_path: &str) -> Option<(String, 
     Some((display, ws.to_string()))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_launcher_workspace(
     snapshot: &WorkspaceSnapshot,
     preferred_project: Option<&str>,
@@ -1556,5 +1541,181 @@ mod tests {
             .expect("custom run input valid");
         assert!(custom_run.template_id.is_empty());
         assert_eq!(custom_run.steps.len(), 1);
+    }
+
+    #[test]
+    fn workflow_template_editor_draft_validates_and_builds_template_input_with_variable_insertion()
+    {
+        use agent_desk_core::models::{AgentType, PromptAttachment};
+
+        let mut draft = WorkflowTemplateEditorDraft::new_blank();
+        assert!(draft.build_template_input().is_err());
+
+        draft.name = "Review Flow".into();
+        draft.steps[0].title = "Analyze".into();
+        draft.steps[0].prompt = "Check".into();
+        assert!(draft.insert_variable(0, "{{title}}"));
+        assert!(draft.insert_variable(0, "{{description}}"));
+        assert_eq!(draft.steps[0].prompt, "Check {{title}} {{description}}");
+
+        draft.add_step(WorkflowStepKind::Checkpoint);
+        draft.add_step(WorkflowStepKind::AgentPrompt);
+        draft.steps[2].prompt = "Apply".into();
+        assert!(draft.insert_variable(2, "{{checkpoint_note}}"));
+
+        let built = draft.build_template_input().expect("valid template input");
+        assert_eq!(built.steps.len(), 3);
+        assert!(built.steps[0].prompt.contains("{{title}}"));
+        assert!(built.steps[2].prompt.contains("{{checkpoint_note}}"));
+
+        // Preserves attachments, subagent_id, agent_type, and default_agent across round-trip.
+        let legacy_tpl = WorkflowTemplate {
+            id: "wft-legacy".into(),
+            name: "Legacy With Attachments".into(),
+            default_agent: Some(AgentType::Antigravity),
+            steps: vec![WorkflowStepSpec {
+                id: "wfs-att".into(),
+                title: "Inspect".into(),
+                kind: WorkflowStepKind::AgentPrompt,
+                prompt: "Inspect files".into(),
+                attachments: vec![PromptAttachment {
+                    id: "att-1".into(),
+                    kind: "file".into(),
+                    name: "spec.md".into(),
+                    rel_path: "docs/spec.md".into(),
+                    mime_type: "text/markdown".into(),
+                    size_bytes: 120,
+                    is_image: false,
+                }],
+                session_mode: Some(WorkflowSessionMode::NewSub),
+                subagent_id: "sub-role-1".into(),
+                agent_type: Some(AgentType::Antigravity),
+                ..Default::default()
+            }],
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS,
+            ..Default::default()
+        };
+
+        let round_trip_draft = WorkflowTemplateEditorDraft::from_template(&legacy_tpl);
+        let round_trip_input = round_trip_draft
+            .build_template_input()
+            .expect("round-trip input valid");
+        assert_eq!(round_trip_input.default_agent, Some(AgentType::Antigravity));
+        assert_eq!(round_trip_input.steps[0].attachments.len(), 1);
+        assert_eq!(round_trip_input.steps[0].attachments[0].id, "att-1");
+        assert_eq!(round_trip_input.steps[0].subagent_id, "sub-role-1");
+        assert_eq!(
+            round_trip_input.steps[0].agent_type,
+            Some(AgentType::Antigravity)
+        );
+    }
+
+    #[test]
+    fn workflow_run_launcher_draft_selects_workspace_and_attach_session_cleanly() {
+        let tpl = WorkflowTemplate {
+            id: "wft-first".into(),
+            name: "First Template".into(),
+            default_project_name: "proj-b".into(),
+            auto_approve: false,
+            steps: vec![WorkflowStepSpec {
+                id: "s-0".into(),
+                kind: WorkflowStepKind::AgentPrompt,
+                prompt: "Do {{title}}".into(),
+                session_mode: Some(WorkflowSessionMode::Continue),
+                ..Default::default()
+            }],
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS,
+            ..Default::default()
+        };
+        let snapshot = WorkspaceSnapshot {
+            projects: vec![
+                Project {
+                    id: "p-a".into(),
+                    name: "proj-a".into(),
+                    path: "/tmp/proj-a".into(),
+                    ..Default::default()
+                },
+                Project {
+                    id: "p-b".into(),
+                    name: "proj-b".into(),
+                    path: "/tmp/proj-b".into(),
+                    ..Default::default()
+                },
+            ],
+            sessions: vec![Session {
+                id: "sess-1".into(),
+                project_name: "proj-a".into(),
+                workspace_path: "/tmp/proj-a".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // When template_id is omitted and selected_project is None, falls back to auto-selected
+        // templates.first().default_project_name ("proj-b").
+        let auto_draft = WorkflowRunLauncherDraft::from_context(
+            std::slice::from_ref(&tpl),
+            &snapshot,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(auto_draft.template_id.as_deref(), Some("wft-first"));
+        assert_eq!(auto_draft.project_name, "proj-b");
+        assert_eq!(auto_draft.workspace_path, "/tmp/proj-b");
+
+        // When template_id is omitted and selected_project is Some, selected_project takes priority.
+        let proj_draft =
+            WorkflowRunLauncherDraft::from_context(&[tpl], &snapshot, None, None, Some("proj-a"));
+        assert_eq!(proj_draft.project_name, "proj-a");
+        assert_eq!(proj_draft.workspace_path, "/tmp/proj-a");
+
+        // Attaching session aligns workspace and detaching preserves chosen workspace cleanly.
+        let mut attach_draft = proj_draft;
+        attach_draft.set_attach_session(Some(&snapshot.sessions[0]));
+        assert_eq!(attach_draft.attach_session_id.as_deref(), Some("sess-1"));
+        assert_eq!(attach_draft.workspace_path, "/tmp/proj-a");
+        attach_draft.set_attach_session(None);
+        assert_eq!(attach_draft.attach_session_id, None);
+    }
+
+    #[test]
+    fn workflow_ui_state_set_filter_and_open_reconcile_selection_and_clear_pending_delete() {
+        let mut ui = WorkflowUiState::default();
+        let active_run = WorkflowRun {
+            id: "wfr-active".into(),
+            name: "Active".into(),
+            status: WorkflowRunStatus::Running,
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS + 100,
+            ..Default::default()
+        };
+        let done_run = WorkflowRun {
+            id: "wfr-done".into(),
+            name: "Done".into(),
+            status: WorkflowRunStatus::Completed,
+            created_at_ms: BASE_TS,
+            updated_at_ms: BASE_TS + 200,
+            finished_at_ms: Some(BASE_TS + 200),
+            ..Default::default()
+        };
+        ui.replace_workflows(Vec::new(), vec![done_run, active_run]);
+
+        ui.set_filter(WorkflowRunFilter::All);
+        ui.select_run(Some("wfr-done".into()));
+        ui.pending_delete_run_id = Some("wfr-done".into());
+        assert_eq!(ui.selected_run_id.as_deref(), Some("wfr-done"));
+
+        // Switching back to Active hides terminal run so selection must reconcile to active run.
+        ui.set_filter(WorkflowRunFilter::Active);
+        assert_eq!(ui.selected_run_id.as_deref(), Some("wfr-active"));
+        assert_eq!(ui.pending_delete_run_id, None);
+
+        // open() also clears stale pending delete confirmation.
+        ui.pending_delete_run_id = Some("wfr-active".into());
+        ui.open(WorkflowTab::Runs, None);
+        assert_eq!(ui.pending_delete_run_id, None);
     }
 }

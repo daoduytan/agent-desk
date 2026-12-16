@@ -1,0 +1,4292 @@
+use std::collections::HashMap;
+
+use agent_desk_core::models::{AgentType, Session, WorkspaceSnapshot};
+use agent_desk_core::workflow::{
+    CancelRunInput, CheckpointDecisionAction, CheckpointDecisionInput,
+    MAX_FINISHED_WORKFLOW_RUNS_IN_STATE, ResumeRunAction, ResumeRunInput, WorkflowEngine,
+    WorkflowError, WorkflowRetrySessionMode, WorkflowRun, WorkflowRunStatus, WorkflowSessionMode,
+    WorkflowStepKind, WorkflowStepStatus, WorkflowTemplate,
+};
+use gpui::{
+    AnyElement, Context, Div, ElementId, FontWeight, SharedString, Stateful, Window, div,
+    prelude::*, px, rgb,
+};
+
+use crate::state::{
+    ActiveModal, ChatViewMode, WorkspaceState, normalize_project_key, project_name_from_path,
+};
+use crate::view::{
+    AgentDeskView, empty_state_card, header_button, metadata_error_banner,
+    normalize_project_path_for_compare, now_epoch_ms, rgb_alpha, truncate_chars,
+};
+use crate::workflow_state::{
+    WORKFLOW_TEMPLATE_VARIABLES, WorkflowRunFilter, WorkflowRunLauncherDraft,
+    WorkflowRunLauncherMode, WorkflowStepDraft, WorkflowTab, WorkflowTemplateEditorDraft,
+    WorkflowUiState, step_display_title, workflow_run_status_label, workflow_session_mode_label,
+    workflow_step_status_label,
+};
+
+/// Offline notice shown when the embedded local server / `WorkflowEngine` failed to start.
+pub(crate) fn workflow_offline_banner_text() -> &'static str {
+    "Máy chủ nội bộ chưa khởi động — Workflows tạm thời không khả dụng"
+}
+
+/// Synchronizes [`WorkflowUiState::offline_unavailable`] with embedded server availability.
+pub(crate) fn apply_workflow_engine_availability(ui: &mut WorkflowUiState, has_engine: bool) {
+    ui.set_offline_unavailable(!has_engine);
+}
+
+/// Formats a [`WorkflowError`] into a concise Vietnamese user-facing message.
+pub(crate) fn format_workflow_error(err: &WorkflowError) -> String {
+    match err.code() {
+        Some("session_locked_by_workflow") => {
+            "Workflow đang chạy bước trên phiên này — hãy Tạm dừng workflow trước khi gửi tin nhắn tay."
+                .to_string()
+        }
+        Some("session_in_workflow") => {
+            "Phiên đang gắn với workflow chưa kết thúc — hãy hoàn tất hoặc hủy workflow trước."
+                .to_string()
+        }
+        Some("session_has_queue") => {
+            "Phiên vẫn còn tin nhắn trong hàng chờ — hãy gửi hết hoặc xóa hàng chờ trước."
+                .to_string()
+        }
+        Some("session_active") => {
+            "Phiên đang chạy ở Antigravity IDE ngoài — vui lòng đợi hoàn tất trước khi gắn workflow."
+                .to_string()
+        }
+        Some("workflow_template_not_found") => {
+            "Không tìm thấy template workflow (có thể đã bị xóa).".to_string()
+        }
+        Some("workflow_run_not_found") => {
+            "Không tìm thấy workflow run (có thể đã bị xóa).".to_string()
+        }
+        Some("invalid_transition") => {
+            "Trạng thái workflow hiện tại không cho phép thực hiện thao tác này.".to_string()
+        }
+        Some("invalid_workspace") => "Thư mục dự án (workspace) không hợp lệ hoặc không tồn tại.".to_string(),
+        Some("invalid_step") => format!("Cấu hình bước workflow không hợp lệ: {err}"),
+        Some(_) => err.to_string(),
+        None => match err {
+            WorkflowError::RunnerUnavailable(msg) => format!("Workflow engine tạm thời chưa sẵn sàng: {msg}"),
+            WorkflowError::Storage(core_err) => format!("Lỗi lưu trữ workflow: {core_err}"),
+            _ => err.to_string(),
+        },
+    }
+}
+
+/// Selectable project / workspace entry for Workflow modals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkflowProjectOption {
+    pub project_name: String,
+    pub workspace_path: String,
+}
+
+/// Collects deduplicated, sorted project options from snapshot projects and sessions.
+pub(crate) fn collect_workflow_project_options(
+    snapshot: &WorkspaceSnapshot,
+    synthetic_sessions: &HashMap<String, Session>,
+) -> Vec<WorkflowProjectOption> {
+    let mut by_norm_path: HashMap<String, WorkflowProjectOption> = HashMap::new();
+
+    for proj in &snapshot.projects {
+        let ws = proj.path.trim();
+        let norm = normalize_project_path_for_compare(ws);
+        if norm.is_empty() {
+            continue;
+        }
+        let name = {
+            let trimmed = proj.name.trim();
+            if trimmed.is_empty() {
+                project_name_from_path(ws)
+            } else {
+                trimmed.to_string()
+            }
+        };
+        by_norm_path.entry(norm).or_insert(WorkflowProjectOption {
+            project_name: name,
+            workspace_path: ws.to_string(),
+        });
+    }
+
+    for sess in snapshot.sessions.iter().chain(synthetic_sessions.values()) {
+        let ws = sess.workspace_path.trim();
+        let norm = normalize_project_path_for_compare(ws);
+        if norm.is_empty() {
+            continue;
+        }
+        let name = {
+            let trimmed = sess.project_name.trim();
+            if trimmed.is_empty() {
+                project_name_from_path(ws)
+            } else {
+                trimmed.to_string()
+            }
+        };
+        by_norm_path.entry(norm).or_insert(WorkflowProjectOption {
+            project_name: name,
+            workspace_path: ws.to_string(),
+        });
+    }
+
+    let mut options: Vec<WorkflowProjectOption> = by_norm_path.into_values().collect();
+    options.sort_by(|a, b| {
+        a.project_name
+            .to_lowercase()
+            .cmp(&b.project_name.to_lowercase())
+            .then_with(|| a.workspace_path.cmp(&b.workspace_path))
+    });
+    options
+}
+
+/// Selectable Antigravity session candidate for attaching a workflow run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkflowAttachSessionOption {
+    pub id: String,
+    pub title: String,
+    pub project_name: String,
+    pub workspace_path: String,
+    pub status_hint: &'static str,
+    pub disabled_reason: Option<&'static str>,
+}
+
+/// Collects Antigravity sessions eligible or listed for workflow attachment, prioritizing `workspace_filter`.
+pub(crate) fn collect_workflow_attachable_sessions(
+    state: &WorkspaceState,
+    workspace_filter: Option<&str>,
+) -> Vec<WorkflowAttachSessionOption> {
+    let target_norm = workspace_filter
+        .map(normalize_project_path_for_compare)
+        .filter(|s| !s.is_empty());
+
+    let mut items: Vec<(bool, i64, WorkflowAttachSessionOption)> = state
+        .snapshot
+        .sessions
+        .iter()
+        .chain(state.synthetic_sessions.values())
+        .filter(|sess| sess.agent_type == AgentType::Antigravity && !sess.is_multi_agent)
+        .filter(|sess| !sess.workspace_path.trim().is_empty())
+        .map(|sess| {
+            let title = if sess.title.trim().is_empty() {
+                sess.id.clone()
+            } else {
+                sess.title.clone()
+            };
+            let in_wf = state.has_active_workflow_for_session(&sess.id);
+            let has_queue = state
+                .queued_prompts
+                .get(&sess.id)
+                .is_some_and(|q| !q.is_empty());
+            let is_local = state.is_local_turn_active(&sess.id);
+            let is_external = state.has_external_running_status(sess);
+
+            let (status_hint, disabled_reason) = if in_wf {
+                ("Đang trong workflow", Some("Đang gắn workflow khác"))
+            } else if has_queue {
+                ("Có hàng chờ", Some("Phiên đang có tin nhắn chờ"))
+            } else if is_external {
+                ("Đang chạy IDE ngoài", Some("Đang chạy ở IDE ngoài"))
+            } else if is_local {
+                ("Đang chạy (sẽ đợi xong)", None)
+            } else {
+                ("Sẵn sàng", None)
+            };
+
+            let ws_matches = target_norm.as_deref().is_some_and(|target| {
+                normalize_project_path_for_compare(&sess.workspace_path) == target
+            });
+
+            (
+                ws_matches,
+                sess.updated_at_ms,
+                WorkflowAttachSessionOption {
+                    id: sess.id.clone(),
+                    title,
+                    project_name: sess.project_name.clone(),
+                    workspace_path: sess.workspace_path.clone(),
+                    status_hint,
+                    disabled_reason,
+                },
+            )
+        })
+        .collect();
+
+    items.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| {
+                a.2.disabled_reason
+                    .is_some()
+                    .cmp(&b.2.disabled_reason.is_some())
+            })
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.id.cmp(&b.2.id))
+    });
+
+    items.into_iter().map(|(_, _, opt)| opt).collect()
+}
+
+/// Returns the 24-bit RGB accent color for a [`WorkflowRunStatus`].
+pub(crate) fn workflow_run_status_color(status: WorkflowRunStatus) -> u32 {
+    match status {
+        WorkflowRunStatus::Running => 0x22c55e,
+        WorkflowRunStatus::WaitingCheckpoint => 0xf59e0b,
+        WorkflowRunStatus::Paused => 0x06b6d4,
+        WorkflowRunStatus::Completed => 0x10b981,
+        WorkflowRunStatus::Failed => 0xef4444,
+        WorkflowRunStatus::Cancelled => 0x71717a,
+    }
+}
+
+/// Returns the 24-bit RGB accent color for a [`WorkflowStepStatus`].
+pub(crate) fn workflow_step_status_color(status: WorkflowStepStatus) -> u32 {
+    match status {
+        WorkflowStepStatus::Pending => 0x71717a,
+        WorkflowStepStatus::Running => 0x22c55e,
+        WorkflowStepStatus::Waiting => 0xf59e0b,
+        WorkflowStepStatus::Completed => 0x10b981,
+        WorkflowStepStatus::Failed => 0xef4444,
+        WorkflowStepStatus::Skipped => 0x64748b,
+    }
+}
+
+/// Formats concise step progress text (`"Chờ lượt hiện tại"`, `"Bước X/Y"`, or `"Hoàn tất X/Y"`).
+pub(crate) fn workflow_run_step_progress_label(run: &WorkflowRun) -> String {
+    let total = run.steps.len();
+    if run.waiting_current_turn {
+        return format!("Chờ lượt hiện tại ({total} bước)");
+    }
+    if total == 0 {
+        return "0 bước".to_string();
+    }
+    if run.status == WorkflowRunStatus::Completed {
+        return format!("Hoàn tất {total}/{total}");
+    }
+    let idx = usize::try_from(run.current_step_index)
+        .unwrap_or(0)
+        .saturating_add(1)
+        .min(total);
+    format!("Bước {idx}/{total}")
+}
+
+/// Builds a stable toggle key for `expanded_rendered_steps` / `expanded_output_steps`.
+pub(crate) fn workflow_step_toggle_key(run_id: &str, step_id: &str, step_index: usize) -> String {
+    let clean_step = step_id.trim();
+    if clean_step.is_empty() {
+        format!("{run_id}:idx-{step_index}")
+    } else {
+        format!("{run_id}:{clean_step}")
+    }
+}
+
+/// Resolves the selected retry target index when `selected` is valid, otherwise falls back to
+/// the most recent earlier `agent_prompt` step.
+pub(crate) fn effective_checkpoint_retry_target(
+    selected: Option<usize>,
+    targets: &[(usize, String)],
+) -> Option<usize> {
+    selected
+        .filter(|idx| targets.iter().any(|(candidate, _)| candidate == idx))
+        .or_else(|| targets.last().map(|(idx, _)| *idx))
+}
+
+/// Returns `true` when Desktop must retain a queued prompt instead of dispatching it to ACP.
+pub(crate) fn should_retain_queued_prompt_on_workflow_guard(
+    state_has_active_workflow: bool,
+    engine_has_active_run: Option<bool>,
+) -> bool {
+    state_has_active_workflow || engine_has_active_run == Some(true)
+}
+
+/// Returns the conflict code blocking session deletion / project move, prioritizing `"session_in_workflow"`.
+pub(crate) fn session_mutation_workflow_error_code(
+    state_has_workflow: bool,
+    engine_has_workflow: Option<bool>,
+    other_active: bool,
+) -> Option<&'static str> {
+    if state_has_workflow || engine_has_workflow == Some(true) {
+        Some("session_in_workflow")
+    } else if other_active {
+        Some("session_active")
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkflowStepEditorTarget {
+    Template,
+    CustomRun,
+}
+
+fn workflow_badge(label: impl Into<SharedString>, color_rgb: u32) -> Div {
+    div()
+        .flex_shrink_0()
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(999.0))
+        .border_1()
+        .border_color(rgb_alpha(color_rgb, 0x55))
+        .bg(rgb_alpha(color_rgb, 0x20))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(color_rgb))
+        .child(label.into())
+}
+
+fn workflow_action_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    bg_hex: u32,
+    hover_hex: u32,
+    text_hex: u32,
+    disabled: bool,
+) -> Stateful<Div> {
+    let mut btn = div()
+        .id(id)
+        .flex_shrink_0()
+        .px(px(9.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM);
+    if disabled {
+        btn = btn.bg(rgb(0x27272a)).text_color(rgb(0x71717a));
+    } else {
+        btn = btn
+            .bg(rgb(bg_hex))
+            .hover(move |style| style.bg(rgb(hover_hex)))
+            .cursor_pointer()
+            .text_color(rgb(text_hex));
+    }
+    btn.child(label.into())
+}
+
+fn execute_workflow_action_blocking<F>(
+    engine: &WorkflowEngine,
+    now_ms: i64,
+    action: F,
+) -> Result<(Vec<WorkflowTemplate>, Vec<WorkflowRun>), WorkflowError>
+where
+    F: FnOnce(&WorkflowEngine, i64) -> Result<(), WorkflowError>,
+{
+    action(engine, now_ms)?;
+    let templates = engine.list_templates()?;
+    let runs = engine.list_runs_for_state(MAX_FINISHED_WORKFLOW_RUNS_IN_STATE)?;
+    Ok((templates, runs))
+}
+
+impl AgentDeskView {
+    /// Refreshes workflow templates and runs from the shared [`WorkflowEngine`] on the background executor.
+    pub(crate) fn refresh_workflows_from_engine(&mut self, cx: &mut Context<Self>) {
+        let Some(engine) = self.server_handle.as_ref().map(|h| h.workflow_engine()) else {
+            apply_workflow_engine_availability(&mut self.state.workflows, false);
+            cx.notify();
+            return;
+        };
+
+        apply_workflow_engine_availability(&mut self.state.workflows, true);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let templates = engine.list_templates()?;
+                    let runs = engine.list_runs_for_state(MAX_FINISHED_WORKFLOW_RUNS_IN_STATE)?;
+                    Ok::<_, WorkflowError>((templates, runs))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok((templates, runs)) => {
+                        view.state.replace_workflows(templates, runs);
+                        view.sync_workflow_checkpoint_note_input(cx);
+                        view.sync_composer_state(cx);
+                    }
+                    Err(err) => {
+                        view.state.workflows.action_error = Some(format_workflow_error(&err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_open_workflows(
+        &mut self,
+        tab: WorkflowTab,
+        run_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.open_workflows(tab, run_id);
+        self.sync_workflow_checkpoint_note_input(cx);
+        self.sync_composer_state(cx);
+        self.refresh_workflows_from_engine(cx);
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_open_workflow_session(
+        &mut self,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sid = session_id.trim().to_string();
+        if sid.is_empty() {
+            return;
+        }
+        self.update_selection_and_notify(cx, move |state| {
+            state.select_session_from_spotlight(&sid);
+        });
+        if self.state.composer_eligibility().is_editable() {
+            let focus = self.composer.read(cx).focus_handle().clone();
+            window.focus(&focus);
+        } else {
+            window.focus(&self.focus_handle);
+        }
+    }
+
+    pub(crate) fn sync_workflow_checkpoint_note_input(&mut self, cx: &mut Context<Self>) {
+        let active_cp_run = match self.state.chat_view_mode {
+            ChatViewMode::Workflows => self
+                .state
+                .workflows
+                .selected_run()
+                .filter(|run| run.status == WorkflowRunStatus::WaitingCheckpoint),
+            ChatViewMode::Chat if self.state.new_session_draft.is_none() => self
+                .state
+                .selected_session_id
+                .as_deref()
+                .and_then(|sid| self.state.active_workflow_for_session(sid))
+                .filter(|run| run.status == WorkflowRunStatus::WaitingCheckpoint),
+            _ => None,
+        };
+        let next_key = active_cp_run.map(|run| (run.id.clone(), run.current_step_index));
+        if self.synced_wf_checkpoint_key != next_key {
+            self.synced_wf_checkpoint_key = next_key;
+            self.wf_checkpoint_note_input.update(cx, |input, cx| {
+                input.restore_text(String::new(), cx);
+            });
+            self.state.workflows.checkpoint_retry_target_index = None;
+        }
+    }
+
+    pub(crate) fn clear_workflow_modal_inputs(&mut self, cx: &mut Context<Self>) {
+        self.state.workflows.template_editor.error = None;
+        self.state.workflows.run_launcher.error = None;
+        for input in [
+            &self.wf_tpl_name_input,
+            &self.wf_tpl_desc_input,
+            &self.wf_run_name_input,
+            &self.wf_run_session_title_input,
+            &self.wf_run_input_title_input,
+            &self.wf_run_input_desc_input,
+            &self.wf_step_title_input,
+            &self.wf_step_prompt_input,
+        ] {
+            input.update(cx, |view, cx| view.restore_text(String::new(), cx));
+        }
+    }
+
+    fn sync_workflow_template_inputs_from_draft(&mut self, cx: &mut Context<Self>) {
+        let name = self.state.workflows.template_editor.name.clone();
+        let desc = self.state.workflows.template_editor.description.clone();
+        self.wf_tpl_name_input
+            .update(cx, |input, cx| input.restore_text(name, cx));
+        self.wf_tpl_desc_input
+            .update(cx, |input, cx| input.restore_text(desc, cx));
+    }
+
+    fn sync_workflow_run_inputs_from_draft(&mut self, cx: &mut Context<Self>) {
+        let draft = &self.state.workflows.run_launcher;
+        let name = draft.name.clone();
+        let session_title = draft.session_title.clone();
+        let input_title = draft.input_title.clone();
+        let input_desc = draft.input_description.clone();
+        self.wf_run_name_input
+            .update(cx, |input, cx| input.restore_text(name, cx));
+        self.wf_run_session_title_input
+            .update(cx, |input, cx| input.restore_text(session_title, cx));
+        self.wf_run_input_title_input
+            .update(cx, |input, cx| input.restore_text(input_title, cx));
+        self.wf_run_input_desc_input
+            .update(cx, |input, cx| input.restore_text(input_desc, cx));
+    }
+
+    fn active_step_editor_target(&self) -> Option<WorkflowStepEditorTarget> {
+        match &self.state.active_modal {
+            ActiveModal::WorkflowTemplateEditor { .. } => Some(WorkflowStepEditorTarget::Template),
+            ActiveModal::WorkflowRunLauncher { .. }
+                if self.state.workflows.run_launcher.mode == WorkflowRunLauncherMode::Custom =>
+            {
+                Some(WorkflowStepEditorTarget::CustomRun)
+            }
+            _ => None,
+        }
+    }
+
+    fn sync_workflow_step_inputs_to_active_step(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.active_step_editor_target() else {
+            return;
+        };
+        let (title, prompt, is_agent) = match target {
+            WorkflowStepEditorTarget::Template => {
+                let d = &self.state.workflows.template_editor;
+                let step = d.steps.get(d.active_step_index);
+                (
+                    step.map(|s| s.title.clone()).unwrap_or_default(),
+                    step.map(|s| s.prompt.clone()).unwrap_or_default(),
+                    step.is_some_and(|s| s.kind == WorkflowStepKind::AgentPrompt),
+                )
+            }
+            WorkflowStepEditorTarget::CustomRun => {
+                let d = &self.state.workflows.run_launcher;
+                let step = d.custom_steps.get(d.active_custom_step_index);
+                (
+                    step.map(|s| s.title.clone()).unwrap_or_default(),
+                    step.map(|s| s.prompt.clone()).unwrap_or_default(),
+                    step.is_some_and(|s| s.kind == WorkflowStepKind::AgentPrompt),
+                )
+            }
+        };
+
+        if self.wf_step_title_input.read(cx).content() != title {
+            self.wf_step_title_input
+                .update(cx, |input, cx| input.restore_text(title, cx));
+        }
+        if is_agent && self.wf_step_prompt_input.read(cx).content() != prompt {
+            self.wf_step_prompt_input
+                .update(cx, |input, cx| input.restore_text(prompt, cx));
+        } else if !is_agent && !self.wf_step_prompt_input.read(cx).content().is_empty() {
+            self.wf_step_prompt_input
+                .update(cx, |input, cx| input.restore_text(String::new(), cx));
+        }
+    }
+
+    fn flush_workflow_modal_inputs_to_draft(&mut self, cx: &Context<Self>) {
+        match &self.state.active_modal {
+            ActiveModal::WorkflowTemplateEditor { .. } => {
+                let name = self.wf_tpl_name_input.read(cx).content().to_string();
+                let desc = self.wf_tpl_desc_input.read(cx).content().to_string();
+                let step_title = self.wf_step_title_input.read(cx).content().to_string();
+                let step_prompt = self.wf_step_prompt_input.read(cx).content().to_string();
+
+                let draft = &mut self.state.workflows.template_editor;
+                draft.name = name;
+                draft.description = desc;
+                if let Some(step) = draft.steps.get_mut(draft.active_step_index) {
+                    step.title = step_title;
+                    if step.kind == WorkflowStepKind::AgentPrompt {
+                        step.prompt = step_prompt;
+                    }
+                }
+            }
+            ActiveModal::WorkflowRunLauncher { .. } => {
+                let run_name = self.wf_run_name_input.read(cx).content().to_string();
+                let session_title = self
+                    .wf_run_session_title_input
+                    .read(cx)
+                    .content()
+                    .to_string();
+                let input_title = self.wf_run_input_title_input.read(cx).content().to_string();
+                let input_desc = self.wf_run_input_desc_input.read(cx).content().to_string();
+                let step_title = self.wf_step_title_input.read(cx).content().to_string();
+                let step_prompt = self.wf_step_prompt_input.read(cx).content().to_string();
+
+                let draft = &mut self.state.workflows.run_launcher;
+                draft.name = run_name;
+                draft.session_title = session_title;
+                draft.input_title = input_title;
+                draft.input_description = input_desc;
+                if draft.mode == WorkflowRunLauncherMode::Custom
+                    && let Some(step) = draft.custom_steps.get_mut(draft.active_custom_step_index)
+                {
+                    step.title = step_title;
+                    if step.kind == WorkflowStepKind::AgentPrompt {
+                        step.prompt = step_prompt;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn handle_wf_tpl_name_changed(&mut self, text: String, cx: &mut Context<Self>) {
+        if !matches!(
+            self.state.active_modal,
+            ActiveModal::WorkflowTemplateEditor { .. }
+        ) {
+            return;
+        }
+        if self.state.workflows.template_editor.name != text {
+            self.state.workflows.template_editor.name = text;
+            self.state.workflows.template_editor.error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_wf_tpl_desc_changed(&mut self, text: String, cx: &mut Context<Self>) {
+        if !matches!(
+            self.state.active_modal,
+            ActiveModal::WorkflowTemplateEditor { .. }
+        ) {
+            return;
+        }
+        if self.state.workflows.template_editor.description != text {
+            self.state.workflows.template_editor.description = text;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_wf_run_name_changed(&mut self, text: String, cx: &mut Context<Self>) {
+        if !matches!(
+            self.state.active_modal,
+            ActiveModal::WorkflowRunLauncher { .. }
+        ) {
+            return;
+        }
+        if self.state.workflows.run_launcher.name != text {
+            self.state.workflows.run_launcher.name = text;
+            self.state.workflows.run_launcher.error = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_wf_run_session_title_changed(
+        &mut self,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(
+            self.state.active_modal,
+            ActiveModal::WorkflowRunLauncher { .. }
+        ) {
+            return;
+        }
+        if self.state.workflows.run_launcher.session_title != text {
+            self.state.workflows.run_launcher.session_title = text;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_wf_run_input_title_changed(
+        &mut self,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(
+            self.state.active_modal,
+            ActiveModal::WorkflowRunLauncher { .. }
+        ) {
+            return;
+        }
+        if self.state.workflows.run_launcher.input_title != text {
+            self.state.workflows.run_launcher.input_title = text;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_wf_run_input_desc_changed(
+        &mut self,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(
+            self.state.active_modal,
+            ActiveModal::WorkflowRunLauncher { .. }
+        ) {
+            return;
+        }
+        if self.state.workflows.run_launcher.input_description != text {
+            self.state.workflows.run_launcher.input_description = text;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_wf_step_title_changed(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(target) = self.active_step_editor_target() else {
+            return;
+        };
+        let changed = match target {
+            WorkflowStepEditorTarget::Template => {
+                let d = &mut self.state.workflows.template_editor;
+                d.steps.get_mut(d.active_step_index).is_some_and(|step| {
+                    if step.title != text {
+                        step.title = text;
+                        true
+                    } else {
+                        false
+                    }
+                })
+            }
+            WorkflowStepEditorTarget::CustomRun => {
+                let d = &mut self.state.workflows.run_launcher;
+                d.custom_steps
+                    .get_mut(d.active_custom_step_index)
+                    .is_some_and(|step| {
+                        if step.title != text {
+                            step.title = text;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+            }
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_wf_step_prompt_changed(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(target) = self.active_step_editor_target() else {
+            return;
+        };
+        let changed = match target {
+            WorkflowStepEditorTarget::Template => {
+                let d = &mut self.state.workflows.template_editor;
+                d.steps.get_mut(d.active_step_index).is_some_and(|step| {
+                    if step.kind == WorkflowStepKind::AgentPrompt && step.prompt != text {
+                        step.prompt = text;
+                        d.error = None;
+                        true
+                    } else {
+                        false
+                    }
+                })
+            }
+            WorkflowStepEditorTarget::CustomRun => {
+                let d = &mut self.state.workflows.run_launcher;
+                d.custom_steps
+                    .get_mut(d.active_custom_step_index)
+                    .is_some_and(|step| {
+                        if step.kind == WorkflowStepKind::AgentPrompt && step.prompt != text {
+                            step.prompt = text;
+                            d.error = None;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+            }
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_workflow_template_modal(
+        &mut self,
+        template_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.server_handle.is_none() || self.state.workflows.offline_unavailable {
+            self.state.workflows.set_offline_unavailable(true);
+            self.state.workflows.action_error = Some(workflow_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        }
+        self.capture_previous_focus(window, cx);
+        let draft = template_id
+            .as_deref()
+            .and_then(|id| self.state.workflows.templates.iter().find(|t| t.id == id))
+            .map(WorkflowTemplateEditorDraft::from_template)
+            .unwrap_or_else(WorkflowTemplateEditorDraft::new_blank);
+        self.state.workflows.template_editor = draft;
+        self.state
+            .open_modal(ActiveModal::WorkflowTemplateEditor { template_id });
+        self.sync_workflow_template_inputs_from_draft(cx);
+        self.sync_workflow_step_inputs_to_active_step(cx);
+        let focus_handle = self.wf_tpl_name_input.read(cx).focus_handle().clone();
+        window.focus(&focus_handle);
+        cx.notify();
+    }
+
+    pub(crate) fn open_workflow_run_modal(
+        &mut self,
+        template_id: Option<String>,
+        attach_session_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.server_handle.is_none() || self.state.workflows.offline_unavailable {
+            self.state.workflows.set_offline_unavailable(true);
+            self.state.workflows.action_error = Some(workflow_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        }
+        self.capture_previous_focus(window, cx);
+        let draft = WorkflowRunLauncherDraft::from_context(
+            &self.state.workflows.templates,
+            &self.state.snapshot,
+            template_id.as_deref(),
+            attach_session_id.as_deref(),
+            self.state.selected_project.as_deref(),
+        );
+        self.state.workflows.run_launcher = draft;
+        self.state.open_modal(ActiveModal::WorkflowRunLauncher {
+            template_id,
+            attach_session_id,
+        });
+        self.sync_workflow_run_inputs_from_draft(cx);
+        self.sync_workflow_step_inputs_to_active_step(cx);
+        let focus_handle = self.wf_run_name_input.read(cx).focus_handle().clone();
+        window.focus(&focus_handle);
+        cx.notify();
+    }
+
+    fn handle_wf_step_select(
+        &mut self,
+        target: WorkflowStepEditorTarget,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_workflow_modal_inputs_to_draft(cx);
+        match target {
+            WorkflowStepEditorTarget::Template => {
+                if idx < self.state.workflows.template_editor.steps.len() {
+                    self.state.workflows.template_editor.active_step_index = idx;
+                }
+            }
+            WorkflowStepEditorTarget::CustomRun => {
+                if idx < self.state.workflows.run_launcher.custom_steps.len() {
+                    self.state.workflows.run_launcher.active_custom_step_index = idx;
+                }
+            }
+        }
+        self.sync_workflow_step_inputs_to_active_step(cx);
+        cx.notify();
+    }
+
+    fn handle_wf_step_add(
+        &mut self,
+        target: WorkflowStepEditorTarget,
+        kind: WorkflowStepKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_workflow_modal_inputs_to_draft(cx);
+        match target {
+            WorkflowStepEditorTarget::Template => {
+                self.state.workflows.template_editor.add_step(kind);
+            }
+            WorkflowStepEditorTarget::CustomRun => {
+                self.state.workflows.run_launcher.add_custom_step(kind);
+            }
+        }
+        self.sync_workflow_step_inputs_to_active_step(cx);
+        cx.notify();
+    }
+
+    fn handle_wf_step_remove(
+        &mut self,
+        target: WorkflowStepEditorTarget,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_workflow_modal_inputs_to_draft(cx);
+        let removed = match target {
+            WorkflowStepEditorTarget::Template => {
+                self.state.workflows.template_editor.remove_step(idx)
+            }
+            WorkflowStepEditorTarget::CustomRun => {
+                self.state.workflows.run_launcher.remove_custom_step(idx)
+            }
+        };
+        if removed {
+            self.sync_workflow_step_inputs_to_active_step(cx);
+            cx.notify();
+        }
+    }
+
+    fn handle_wf_step_move(
+        &mut self,
+        target: WorkflowStepEditorTarget,
+        idx: usize,
+        up: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_workflow_modal_inputs_to_draft(cx);
+        let moved = match (target, up) {
+            (WorkflowStepEditorTarget::Template, true) => {
+                self.state.workflows.template_editor.move_step_up(idx)
+            }
+            (WorkflowStepEditorTarget::Template, false) => {
+                self.state.workflows.template_editor.move_step_down(idx)
+            }
+            (WorkflowStepEditorTarget::CustomRun, true) => {
+                self.state.workflows.run_launcher.move_custom_step_up(idx)
+            }
+            (WorkflowStepEditorTarget::CustomRun, false) => {
+                self.state.workflows.run_launcher.move_custom_step_down(idx)
+            }
+        };
+        if moved {
+            self.sync_workflow_step_inputs_to_active_step(cx);
+            cx.notify();
+        }
+    }
+
+    fn handle_wf_step_insert_var(
+        &mut self,
+        target: WorkflowStepEditorTarget,
+        step_idx: usize,
+        token: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.flush_workflow_modal_inputs_to_draft(cx);
+        let updated = match target {
+            WorkflowStepEditorTarget::Template => self
+                .state
+                .workflows
+                .template_editor
+                .insert_variable(step_idx, token),
+            WorkflowStepEditorTarget::CustomRun => self
+                .state
+                .workflows
+                .run_launcher
+                .insert_custom_variable(step_idx, token),
+        };
+        if updated {
+            self.sync_workflow_step_inputs_to_active_step(cx);
+            let focus = self.wf_step_prompt_input.read(cx).focus_handle().clone();
+            window.focus(&focus);
+            cx.notify();
+        }
+    }
+
+    fn handle_wf_step_set_mode(
+        &mut self,
+        target: WorkflowStepEditorTarget,
+        step_idx: usize,
+        mode: WorkflowSessionMode,
+        cx: &mut Context<Self>,
+    ) {
+        let step = match target {
+            WorkflowStepEditorTarget::Template => {
+                self.state.workflows.template_editor.steps.get_mut(step_idx)
+            }
+            WorkflowStepEditorTarget::CustomRun => self
+                .state
+                .workflows
+                .run_launcher
+                .custom_steps
+                .get_mut(step_idx),
+        };
+        if let Some(step) = step
+            && step.kind == WorkflowStepKind::AgentPrompt
+        {
+            step.session_mode = mode;
+            cx.notify();
+        }
+    }
+
+    fn handle_wf_step_set_model(
+        &mut self,
+        target: WorkflowStepEditorTarget,
+        step_idx: usize,
+        model: String,
+        cx: &mut Context<Self>,
+    ) {
+        let step = match target {
+            WorkflowStepEditorTarget::Template => {
+                self.state.workflows.template_editor.steps.get_mut(step_idx)
+            }
+            WorkflowStepEditorTarget::CustomRun => self
+                .state
+                .workflows
+                .run_launcher
+                .custom_steps
+                .get_mut(step_idx),
+        };
+        if let Some(step) = step
+            && step.kind == WorkflowStepKind::AgentPrompt
+        {
+            step.model = model;
+            cx.notify();
+        }
+    }
+
+    fn run_workflow_engine_action<F>(
+        &mut self,
+        action: F,
+        on_success: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        on_error: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce(&WorkflowEngine, i64) -> Result<(), WorkflowError> + Send + 'static,
+    {
+        if self.state.workflows.action_pending {
+            return;
+        }
+        let Some(engine) = self.server_handle.as_ref().map(|h| h.workflow_engine()) else {
+            apply_workflow_engine_availability(&mut self.state.workflows, false);
+            on_error(self, workflow_offline_banner_text().to_string(), cx);
+            cx.notify();
+            return;
+        };
+
+        apply_workflow_engine_availability(&mut self.state.workflows, true);
+        self.state.workflows.action_pending = true;
+        self.state.workflows.action_error = None;
+        cx.notify();
+
+        let now_ms = now_epoch_ms();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { execute_workflow_action_blocking(&engine, now_ms, action) })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.state.workflows.action_pending = false;
+                match result {
+                    Ok((templates, runs)) => {
+                        view.state.replace_workflows(templates, runs);
+                        view.sync_workflow_checkpoint_note_input(cx);
+                        view.sync_composer_state(cx);
+                        on_success(view, cx);
+                    }
+                    Err(err) => {
+                        let msg = format_workflow_error(&err);
+                        on_error(view, msg, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn submit_workflow_template_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.workflows.template_editor.submitting || self.state.workflows.action_pending {
+            return;
+        }
+        self.flush_workflow_modal_inputs_to_draft(cx);
+        let input = match self.state.workflows.template_editor.build_template_input() {
+            Ok(input) => input,
+            Err(err_msg) => {
+                self.state.workflows.template_editor.error = Some(err_msg);
+                cx.notify();
+                return;
+            }
+        };
+        let Some(engine) = self.server_handle.as_ref().map(|h| h.workflow_engine()) else {
+            apply_workflow_engine_availability(&mut self.state.workflows, false);
+            self.state.workflows.template_editor.error =
+                Some(workflow_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+
+        let editing_id = self
+            .state
+            .workflows
+            .template_editor
+            .editing_template_id
+            .clone();
+        self.state.workflows.template_editor.submitting = true;
+        self.state.workflows.template_editor.error = None;
+        self.state.workflows.action_pending = true;
+        cx.notify();
+
+        let now_ms = now_epoch_ms();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let saved_id = match editing_id {
+                        Some(id) => engine.update_template(&id, input, now_ms)?.id,
+                        None => engine.create_template(input, now_ms)?.id,
+                    };
+                    let templates = engine.list_templates()?;
+                    let runs = engine.list_runs_for_state(MAX_FINISHED_WORKFLOW_RUNS_IN_STATE)?;
+                    Ok::<_, WorkflowError>((saved_id, templates, runs))
+                })
+                .await;
+
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.state.workflows.template_editor.submitting = false;
+                view.state.workflows.action_pending = false;
+                match result {
+                    Ok((saved_id, templates, runs)) => {
+                        view.state.replace_workflows(templates, runs);
+                        view.state.workflows.select_template(Some(saved_id));
+                        view.close_active_modal(window, cx);
+                    }
+                    Err(err) => {
+                        view.state.workflows.template_editor.error =
+                            Some(format_workflow_error(&err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn submit_workflow_run_launcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.workflows.run_launcher.submitting || self.state.workflows.action_pending {
+            return;
+        }
+        self.flush_workflow_modal_inputs_to_draft(cx);
+        let input = match self
+            .state
+            .workflows
+            .run_launcher
+            .build_start_run_input(&self.state.workflows.templates)
+        {
+            Ok(input) => input,
+            Err(err_msg) => {
+                self.state.workflows.run_launcher.error = Some(err_msg);
+                cx.notify();
+                return;
+            }
+        };
+        let Some(engine) = self.server_handle.as_ref().map(|h| h.workflow_engine()) else {
+            apply_workflow_engine_availability(&mut self.state.workflows, false);
+            self.state.workflows.run_launcher.error =
+                Some(workflow_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        };
+
+        self.state.workflows.run_launcher.submitting = true;
+        self.state.workflows.run_launcher.error = None;
+        self.state.workflows.action_pending = true;
+        cx.notify();
+
+        let now_ms = now_epoch_ms();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let started = engine.start_run(input, now_ms)?;
+                    let templates = engine.list_templates()?;
+                    let runs = engine.list_runs_for_state(MAX_FINISHED_WORKFLOW_RUNS_IN_STATE)?;
+                    Ok::<_, WorkflowError>((started.id, templates, runs))
+                })
+                .await;
+
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.state.workflows.run_launcher.submitting = false;
+                view.state.workflows.action_pending = false;
+                match result {
+                    Ok((run_id, templates, runs)) => {
+                        view.state.replace_workflows(templates, runs);
+                        view.state.open_workflows(WorkflowTab::Runs, Some(run_id));
+                        view.sync_workflow_checkpoint_note_input(cx);
+                        view.sync_composer_state(cx);
+                        view.close_active_modal(window, cx);
+                    }
+                    Err(err) => {
+                        view.state.workflows.run_launcher.error = Some(format_workflow_error(&err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_wf_delete_template(&mut self, template_id: String, cx: &mut Context<Self>) {
+        self.run_workflow_engine_action(
+            move |engine, now_ms| engine.delete_template(&template_id, now_ms),
+            |view, _cx| {
+                view.state.workflows.pending_delete_template_id = None;
+            },
+            |view, msg, _cx| {
+                view.state.workflows.action_error = Some(msg);
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn handle_wf_pause_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+        self.run_workflow_engine_action(
+            move |engine, now_ms| engine.pause_run(&run_id, now_ms).map(|_| ()),
+            |_, _| {},
+            |view, msg, _cx| {
+                view.state.workflows.action_error = Some(msg);
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn handle_wf_resume_run(
+        &mut self,
+        run_id: String,
+        action: ResumeRunAction,
+        retry_mode: WorkflowRetrySessionMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_workflow_engine_action(
+            move |engine, now_ms| {
+                engine
+                    .resume_run(
+                        &run_id,
+                        ResumeRunInput {
+                            action,
+                            retry_session_mode: Some(retry_mode),
+                            note: String::new(),
+                        },
+                        now_ms,
+                    )
+                    .map(|_| ())
+            },
+            |_, _| {},
+            |view, msg, _cx| {
+                view.state.workflows.action_error = Some(msg);
+            },
+            cx,
+        );
+    }
+
+    fn handle_wf_decide_checkpoint(
+        &mut self,
+        run_id: String,
+        action: CheckpointDecisionAction,
+        target_step_index: Option<usize>,
+        retry_mode: WorkflowRetrySessionMode,
+        cx: &mut Context<Self>,
+    ) {
+        let note = self.wf_checkpoint_note_input.read(cx).content().to_string();
+        self.run_workflow_engine_action(
+            move |engine, now_ms| {
+                engine
+                    .decide_checkpoint(
+                        &run_id,
+                        CheckpointDecisionInput {
+                            action,
+                            target_step_index,
+                            retry_session_mode: (action == CheckpointDecisionAction::Retry)
+                                .then_some(retry_mode),
+                            note,
+                        },
+                        now_ms,
+                    )
+                    .map(|_| ())
+            },
+            |view, cx| {
+                view.synced_wf_checkpoint_key = None;
+                view.wf_checkpoint_note_input
+                    .update(cx, |input, cx| input.restore_text(String::new(), cx));
+                view.state.workflows.checkpoint_retry_target_index = None;
+            },
+            |view, msg, _cx| {
+                view.state.workflows.action_error = Some(msg);
+            },
+            cx,
+        );
+    }
+
+    fn handle_wf_cancel_run(
+        &mut self,
+        run_id: String,
+        stop_active_session: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_workflow_engine_action(
+            move |engine, now_ms| {
+                engine
+                    .cancel_run(
+                        &run_id,
+                        CancelRunInput {
+                            stop_active_session,
+                        },
+                        now_ms,
+                    )
+                    .map(|_| ())
+            },
+            |view, _cx| {
+                view.state.workflows.cancel_stop_active_session = false;
+            },
+            |view, msg, _cx| {
+                view.state.workflows.action_error = Some(msg);
+            },
+            cx,
+        );
+    }
+
+    fn handle_wf_toggle_auto_approve(
+        &mut self,
+        run_id: String,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_workflow_engine_action(
+            move |engine, now_ms| {
+                engine
+                    .set_run_auto_approve(&run_id, enabled, now_ms)
+                    .map(|_| ())
+            },
+            |_, _| {},
+            |view, msg, _cx| {
+                view.state.workflows.action_error = Some(msg);
+            },
+            cx,
+        );
+    }
+
+    fn handle_wf_delete_run(&mut self, run_id: String, cx: &mut Context<Self>) {
+        self.run_workflow_engine_action(
+            move |engine, now_ms| engine.delete_run(&run_id, now_ms),
+            |view, _cx| {
+                view.state.workflows.pending_delete_run_id = None;
+            },
+            |view, msg, _cx| {
+                view.state.workflows.action_error = Some(msg);
+            },
+            cx,
+        );
+    }
+
+    /// Renders Column 3 when [`ChatViewMode::Workflows`] is active.
+    pub(crate) fn render_workflows_view(&self, _now_ms: i64, cx: &mut Context<Self>) -> Div {
+        let ui = &self.state.workflows;
+        let offline = ui.offline_unavailable;
+        let active_count = self.state.active_workflow_runs_count();
+        let subtitle = if offline {
+            "Máy chủ nội bộ ngoại tuyến · chế độ chỉ đọc".to_string()
+        } else {
+            format!(
+                "{} template · {} workflow đang chạy",
+                ui.templates.len(),
+                active_count
+            )
+        };
+
+        let mut header_left = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .items_center()
+            .gap(px(10.0));
+        if self.state.selected_session_id.is_some() {
+            header_left = header_left.child(
+                header_button("wf-back-to-chat-btn", "← Chat", false).on_click(cx.listener(
+                    |this, _event, _window, cx| {
+                        this.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
+                    },
+                )),
+            );
+        }
+        header_left = header_left.child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xf4f4f5))
+                                .child("Workflows"),
+                        )
+                        .when(active_count > 0, |el| {
+                            el.child(workflow_badge(
+                                format!("{active_count} đang chạy"),
+                                0x22c55e,
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(0xa1a1aa))
+                        .child(subtitle),
+                ),
+        );
+
+        let is_runs_tab = ui.tab == WorkflowTab::Runs;
+        let is_templates_tab = ui.tab == WorkflowTab::Templates;
+        let tabs_segment = div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(rgb(0x3f3f46))
+            .bg(rgb(0x18181b))
+            .child(
+                header_button(
+                    "wf-tab-runs",
+                    format!("Runs ({})", ui.runs.len()),
+                    is_runs_tab,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.state.workflows.set_tab(WorkflowTab::Runs);
+                    this.sync_workflow_checkpoint_note_input(cx);
+                    cx.notify();
+                })),
+            )
+            .child(
+                header_button(
+                    "wf-tab-templates",
+                    format!("Templates ({})", ui.templates.len()),
+                    is_templates_tab,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.state.workflows.set_tab(WorkflowTab::Templates);
+                    this.sync_workflow_checkpoint_note_input(cx);
+                    cx.notify();
+                })),
+            );
+
+        let create_tpl_btn = workflow_action_button(
+            "wf-new-template-btn",
+            "+ Tạo Template",
+            0x27272a,
+            0x3f3f46,
+            0xe4e4e7,
+            offline,
+        )
+        .when(!offline, |btn| {
+            btn.on_click(cx.listener(|this, _event, window, cx| {
+                this.open_workflow_template_modal(None, window, cx);
+            }))
+        });
+
+        let start_run_btn = workflow_action_button(
+            "wf-start-run-btn",
+            "▶ Chạy Workflow",
+            0x2563eb,
+            0x1d4ed8,
+            0xffffff,
+            offline,
+        )
+        .when(!offline, |btn| {
+            btn.on_click(cx.listener(|this, _event, window, cx| {
+                let preselect_tpl = (this.state.workflows.tab == WorkflowTab::Templates)
+                    .then(|| {
+                        this.state
+                            .workflows
+                            .selected_template()
+                            .map(|tpl| tpl.id.clone())
+                    })
+                    .flatten();
+                this.open_workflow_run_modal(preselect_tpl, None, window, cx);
+            }))
+        });
+
+        let header = div()
+            .min_h(px(52.0))
+            .px(px(16.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .flex_shrink_0()
+            .child(header_left)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_shrink_0()
+                    .child(tabs_segment)
+                    .child(create_tpl_btn)
+                    .child(start_run_btn),
+            );
+
+        let mut col = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .bg(rgb(0x09090b))
+            .flex()
+            .flex_col()
+            .child(header);
+
+        if offline {
+            col = col.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(rgb(0x78350f))
+                    .bg(rgb(0x271c0c))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xfcd34d))
+                    .child(workflow_offline_banner_text()),
+            );
+        }
+
+        if let Some(err) = ui.action_error.as_deref() {
+            col = col.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(rgb(0x7f1d1d))
+                    .bg(rgb(0x2a1215))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_xs()
+                            .text_color(rgb(0xfca5a5))
+                            .child(err.to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("wf-dismiss-action-err")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .hover(|style| style.bg(rgb(0x450a0a)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(0xfca5a5))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.state.workflows.action_error = None;
+                                cx.notify();
+                            }))
+                            .child("✕"),
+                    ),
+            );
+        }
+
+        let body: AnyElement = match ui.tab {
+            WorkflowTab::Runs => self.render_workflow_runs_tab(cx).into_any_element(),
+            WorkflowTab::Templates => self.render_workflow_templates_tab(cx).into_any_element(),
+        };
+
+        col.child(div().flex_1().min_h(px(0.0)).w_full().flex().child(body))
+    }
+
+    fn render_workflow_runs_tab(&self, cx: &mut Context<Self>) -> Div {
+        let ui = &self.state.workflows;
+        let active_only = ui.filter == WorkflowRunFilter::Active;
+        let active_count = self.state.active_workflow_runs_count();
+        let total_count = ui.runs.len();
+        let filtered_runs = self.state.filtered_workflow_runs();
+
+        let filter_bar = div()
+            .p(px(10.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .flex_shrink_0()
+            .child(
+                header_button(
+                    "wf-filter-active",
+                    format!("Đang chạy ({active_count})"),
+                    active_only,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.state.workflows.set_filter(WorkflowRunFilter::Active);
+                    this.sync_workflow_checkpoint_note_input(cx);
+                    cx.notify();
+                })),
+            )
+            .child(
+                header_button(
+                    "wf-filter-all",
+                    format!("Tất cả ({total_count})"),
+                    !active_only,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.state.workflows.set_filter(WorkflowRunFilter::All);
+                    this.sync_workflow_checkpoint_note_input(cx);
+                    cx.notify();
+                })),
+            );
+
+        let mut runs_list = div()
+            .id("wf-runs-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.wf_runs_scroll)
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0));
+
+        if filtered_runs.is_empty() {
+            let msg = if active_only {
+                "Không có workflow nào đang chạy."
+            } else {
+                "Chưa có workflow run nào."
+            };
+            runs_list = runs_list.child(empty_state_card(msg));
+        } else {
+            for (idx, run) in filtered_runs.iter().enumerate() {
+                let is_selected = ui.selected_run_id.as_deref() == Some(run.id.as_str());
+                let status_label = workflow_run_status_label(run.status);
+                let status_color = workflow_run_status_color(run.status);
+                let run_id = run.id.clone();
+                let step_progress = workflow_run_step_progress_label(run);
+                let run_title = if run.name.trim().is_empty() {
+                    run.id.clone()
+                } else {
+                    run.name.clone()
+                };
+                let mut meta_parts = Vec::new();
+                if !run.project_name.trim().is_empty() {
+                    meta_parts.push(run.project_name.clone());
+                }
+                meta_parts.push(step_progress);
+                if !run.template_name.trim().is_empty() {
+                    meta_parts.push(run.template_name.clone());
+                }
+
+                runs_list = runs_list.child(
+                    div()
+                        .id(("wf-run-row", idx))
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(if is_selected {
+                            rgb(0x3b82f6)
+                        } else {
+                            rgb(0x27272a)
+                        })
+                        .bg(if is_selected {
+                            rgb_alpha(0x2563eb, 0x1c)
+                        } else {
+                            rgb(0x18181b)
+                        })
+                        .hover(move |style| {
+                            style.bg(if is_selected {
+                                rgb_alpha(0x2563eb, 0x26)
+                            } else {
+                                rgb(0x27272a)
+                            })
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.state.workflows.select_run(Some(run_id.clone()));
+                            this.sync_workflow_checkpoint_note_input(cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xf4f4f5))
+                                        .child(run_title),
+                                )
+                                .child(workflow_badge(status_label, status_color)),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(0xa1a1aa))
+                                .child(meta_parts.join(" · ")),
+                        ),
+                );
+            }
+        }
+
+        let left_pane = div()
+            .w(px(300.0))
+            .h_full()
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x111113))
+            .flex()
+            .flex_col()
+            .child(filter_bar)
+            .child(runs_list);
+
+        let right_pane = div()
+            .id("wf-run-detail-scroll")
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.wf_run_detail_scroll)
+            .p(px(16.0))
+            .child(match ui.selected_run() {
+                Some(run) => self.render_workflow_run_detail(run, cx),
+                None => empty_state_card(
+                    "Chọn một workflow run bên trái hoặc bấm \"Chạy Workflow\" để bắt đầu.",
+                ),
+            });
+
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .flex()
+            .flex_row()
+            .child(left_pane)
+            .child(right_pane)
+    }
+
+    fn render_workflow_run_detail(&self, run: &WorkflowRun, cx: &mut Context<Self>) -> Div {
+        let ui = &self.state.workflows;
+        let disabled = ui.offline_unavailable || ui.action_pending;
+        let status_label = workflow_run_status_label(run.status);
+        let status_color = workflow_run_status_color(run.status);
+        let run_title = if run.name.trim().is_empty() {
+            run.id.clone()
+        } else {
+            run.name.clone()
+        };
+
+        let target_session_id = [
+            run.current_session_id.trim(),
+            run.attached_session_id.trim(),
+            run.parent_session_id.trim(),
+        ]
+        .into_iter()
+        .find(|sid| !sid.is_empty() && self.session_exists_in_state(sid))
+        .map(str::to_string);
+
+        let mut header_meta = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(workflow_badge(status_label, status_color));
+        if !run.project_name.trim().is_empty() {
+            header_meta = header_meta.child(workflow_badge(run.project_name.clone(), 0x3b82f6));
+        }
+        if !run.template_name.trim().is_empty() {
+            header_meta = header_meta.child(workflow_badge(
+                format!("Template: {}", run.template_name),
+                0xa855f7,
+            ));
+        }
+        header_meta = header_meta.child(
+            div()
+                .text_xs()
+                .text_color(rgb(0xa1a1aa))
+                .child(workflow_run_step_progress_label(run)),
+        );
+
+        let mut controls_row = div().flex().flex_wrap().items_center().gap(px(8.0));
+
+        if let Some(sid) = target_session_id {
+            controls_row = controls_row.child(
+                workflow_action_button(
+                    "wf-detail-open-session",
+                    "Mở phiên",
+                    0x1e3a8a,
+                    0x1d4ed8,
+                    0xdbeafe,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.handle_open_workflow_session(&sid, window, cx);
+                })),
+            );
+        }
+
+        if run.status.is_active() {
+            let aa_run_id = run.id.clone();
+            let next_aa = !run.auto_approve;
+            controls_row = controls_row.child(
+                workflow_action_button(
+                    "wf-detail-auto-approve",
+                    if run.auto_approve {
+                        "Tự duyệt: Bật"
+                    } else {
+                        "Tự duyệt: Tắt"
+                    },
+                    if run.auto_approve { 0x166534 } else { 0x27272a },
+                    if run.auto_approve { 0x15803d } else { 0x3f3f46 },
+                    if run.auto_approve { 0xbbf7d0 } else { 0xd4d4d8 },
+                    disabled,
+                )
+                .when(!disabled, |btn| {
+                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_wf_toggle_auto_approve(aa_run_id.clone(), next_aa, cx);
+                    }))
+                }),
+            );
+        }
+
+        if run.status == WorkflowRunStatus::Running {
+            let pause_id = run.id.clone();
+            controls_row = controls_row.child(
+                workflow_action_button(
+                    "wf-detail-pause",
+                    "Tạm dừng",
+                    0x27272a,
+                    0x3f3f46,
+                    0xfcd34d,
+                    disabled,
+                )
+                .when(!disabled, |btn| {
+                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_wf_pause_run(pause_id.clone(), cx);
+                    }))
+                }),
+            );
+        } else if matches!(
+            run.status,
+            WorkflowRunStatus::Paused | WorkflowRunStatus::Failed
+        ) {
+            let current_step = usize::try_from(run.current_step_index)
+                .ok()
+                .and_then(|idx| run.steps.get(idx));
+            let can_direct_resume = run.waiting_current_turn
+                || !run.waiting_target_session_id.trim().is_empty()
+                || current_step.is_none_or(|st| {
+                    matches!(
+                        st.status,
+                        WorkflowStepStatus::Running
+                            | WorkflowStepStatus::Pending
+                            | WorkflowStepStatus::Waiting
+                    )
+                });
+            let can_retry_modes = !run.waiting_current_turn
+                && run.waiting_target_session_id.trim().is_empty()
+                && current_step.is_some_and(|st| {
+                    st.spec.kind == WorkflowStepKind::AgentPrompt
+                        && matches!(
+                            st.status,
+                            WorkflowStepStatus::Failed | WorkflowStepStatus::Pending
+                        )
+                });
+            let can_skip = !run.waiting_current_turn
+                && (!run.waiting_target_session_id.trim().is_empty()
+                    || current_step.is_some_and(|st| {
+                        matches!(
+                            st.status,
+                            WorkflowStepStatus::Failed | WorkflowStepStatus::Pending
+                        )
+                    }));
+
+            if can_direct_resume {
+                let rid = run.id.clone();
+                controls_row = controls_row.child(
+                    workflow_action_button(
+                        "wf-detail-resume",
+                        "Tiếp tục",
+                        0x2563eb,
+                        0x1d4ed8,
+                        0xffffff,
+                        disabled,
+                    )
+                    .when(!disabled, |btn| {
+                        btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.handle_wf_resume_run(
+                                rid.clone(),
+                                ResumeRunAction::Retry,
+                                WorkflowRetrySessionMode::Reuse,
+                                cx,
+                            );
+                        }))
+                    }),
+                );
+            }
+            if can_retry_modes {
+                let rid_reuse = run.id.clone();
+                let rid_new = run.id.clone();
+                controls_row = controls_row
+                    .child(
+                        workflow_action_button(
+                            "wf-detail-retry-reuse",
+                            "Thử lại (Dùng lại phiên)",
+                            0x1e3a8a,
+                            0x1d4ed8,
+                            0xdbeafe,
+                            disabled,
+                        )
+                        .when(!disabled, |btn| {
+                            btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.handle_wf_resume_run(
+                                    rid_reuse.clone(),
+                                    ResumeRunAction::Retry,
+                                    WorkflowRetrySessionMode::Reuse,
+                                    cx,
+                                );
+                            }))
+                        }),
+                    )
+                    .child(
+                        workflow_action_button(
+                            "wf-detail-retry-new",
+                            "Thử lại (Phiên mới)",
+                            0x27272a,
+                            0x3f3f46,
+                            0xe4e4e7,
+                            disabled,
+                        )
+                        .when(!disabled, |btn| {
+                            btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.handle_wf_resume_run(
+                                    rid_new.clone(),
+                                    ResumeRunAction::Retry,
+                                    WorkflowRetrySessionMode::New,
+                                    cx,
+                                );
+                            }))
+                        }),
+                    );
+            }
+            if can_skip {
+                let rid_skip = run.id.clone();
+                controls_row = controls_row.child(
+                    workflow_action_button(
+                        "wf-detail-skip",
+                        "Bỏ qua bước",
+                        0x27272a,
+                        0x3f3f46,
+                        0xe4e4e7,
+                        disabled,
+                    )
+                    .when(!disabled, |btn| {
+                        btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.handle_wf_resume_run(
+                                rid_skip.clone(),
+                                ResumeRunAction::Skip,
+                                WorkflowRetrySessionMode::Reuse,
+                                cx,
+                            );
+                        }))
+                    }),
+                );
+            }
+        }
+
+        if run.status.is_active() {
+            if !run.current_session_id.trim().is_empty() {
+                let stop_on = ui.cancel_stop_active_session;
+                controls_row = controls_row.child(
+                    div()
+                        .id("wf-detail-cancel-stop-toggle")
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(if stop_on {
+                            rgb(0xef4444)
+                        } else {
+                            rgb(0x3f3f46)
+                        })
+                        .bg(if stop_on {
+                            rgb_alpha(0xef4444, 0x20)
+                        } else {
+                            rgb(0x18181b)
+                        })
+                        .hover(|style| style.bg(rgb(0x27272a)))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(if stop_on {
+                            rgb(0xfca5a5)
+                        } else {
+                            rgb(0xa1a1aa)
+                        })
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.state.workflows.cancel_stop_active_session =
+                                !this.state.workflows.cancel_stop_active_session;
+                            cx.notify();
+                        }))
+                        .child(if stop_on {
+                            "☑ Dừng phiên đang chạy"
+                        } else {
+                            "☐ Dừng phiên đang chạy"
+                        }),
+                );
+            }
+            let cancel_id = run.id.clone();
+            let stop_session = ui.cancel_stop_active_session;
+            controls_row = controls_row.child(
+                workflow_action_button(
+                    "wf-detail-cancel",
+                    "Hủy Workflow",
+                    0x7f1d1d,
+                    0x991b1b,
+                    0xfecaca,
+                    disabled,
+                )
+                .when(!disabled, |btn| {
+                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_wf_cancel_run(cancel_id.clone(), stop_session, cx);
+                    }))
+                }),
+            );
+        } else {
+            let pending_del = ui.pending_delete_run_id.as_deref() == Some(run.id.as_str());
+            if pending_del {
+                let del_id = run.id.clone();
+                controls_row = controls_row
+                    .child(
+                        workflow_action_button(
+                            "wf-detail-delete-confirm",
+                            "Xác nhận xóa",
+                            0xdc2626,
+                            0xb91c1c,
+                            0xffffff,
+                            disabled,
+                        )
+                        .when(!disabled, |btn| {
+                            btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.handle_wf_delete_run(del_id.clone(), cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        workflow_action_button(
+                            "wf-detail-delete-cancel",
+                            "Hủy",
+                            0x27272a,
+                            0x3f3f46,
+                            0xe4e4e7,
+                            false,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.state.workflows.pending_delete_run_id = None;
+                                cx.notify();
+                            },
+                        )),
+                    );
+            } else {
+                let req_del = run.id.clone();
+                controls_row = controls_row.child(
+                    workflow_action_button(
+                        "wf-detail-delete",
+                        "Xóa",
+                        0x2a1215,
+                        0x7f1d1d,
+                        0xfca5a5,
+                        disabled,
+                    )
+                    .when(!disabled, |btn| {
+                        btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.state.workflows.pending_delete_run_id = Some(req_del.clone());
+                            cx.notify();
+                        }))
+                    }),
+                );
+            }
+        }
+
+        let mut header_card = div()
+            .w_full()
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x111113))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xf4f4f5))
+                            .child(run_title),
+                    )
+                    .when(!run.workspace_path.trim().is_empty(), |el| {
+                        el.child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(0x71717a))
+                                .child(run.workspace_path.clone()),
+                        )
+                    }),
+            )
+            .child(header_meta)
+            .child(controls_row);
+
+        if run.waiting_current_turn {
+            header_card = header_card.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x06b6d4, 0x55))
+                    .bg(rgb_alpha(0x06b6d4, 0x16))
+                    .text_xs()
+                    .text_color(rgb(0xa5f3fc))
+                    .child(
+                        "Đang chờ lượt hiện tại của phiên gắn kèm kết thúc trước khi chạy Bước 1.",
+                    ),
+            );
+        }
+        if !run.pause_reason.trim().is_empty() {
+            header_card = header_card.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(0x78350f))
+                    .bg(rgb(0x271c0c))
+                    .text_xs()
+                    .text_color(rgb(0xfcd34d))
+                    .child(format!("Lý do tạm dừng: {}", run.pause_reason)),
+            );
+        }
+        if !run.error_message.trim().is_empty() {
+            header_card = header_card.child(metadata_error_banner(&run.error_message));
+        }
+
+        let mut detail = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(header_card);
+
+        if run.status == WorkflowRunStatus::WaitingCheckpoint {
+            detail = detail.child(self.render_workflow_checkpoint_card(run, false, cx));
+        }
+
+        let mut timeline = div().w_full().flex().flex_col().gap(px(8.0)).child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xa1a1aa))
+                .child(format!("Các bước ({})", run.steps.len())),
+        );
+
+        for (idx, step) in run.steps.iter().enumerate() {
+            let is_current = run.status.is_active()
+                && !run.waiting_current_turn
+                && run.current_step_index == idx as isize;
+            let st_label = workflow_step_status_label(step.status);
+            let st_color = workflow_step_status_color(step.status);
+            let toggle_key = workflow_step_toggle_key(&run.id, &step.spec.id, idx);
+            let show_rendered = ui.expanded_rendered_steps.contains(&toggle_key);
+            let show_output = ui.expanded_output_steps.contains(&toggle_key);
+
+            let kind_tag = match step.spec.kind {
+                WorkflowStepKind::AgentPrompt => workflow_session_mode_label(
+                    step.spec
+                        .session_mode
+                        .unwrap_or(WorkflowSessionMode::Continue),
+                )
+                .to_string(),
+                WorkflowStepKind::Checkpoint => "Checkpoint".to_string(),
+                WorkflowStepKind::UpdateTaskStatus => {
+                    if step.spec.target_status.trim().is_empty() {
+                        "Cập nhật Task".to_string()
+                    } else {
+                        format!("Task → {}", step.spec.target_status)
+                    }
+                }
+            };
+
+            let mut step_meta = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(workflow_badge(st_label, st_color))
+                .child(workflow_badge(kind_tag, 0x64748b));
+
+            if step.attempts > 1 {
+                step_meta =
+                    step_meta.child(workflow_badge(format!("Lần {}", step.attempts), 0x3b82f6));
+            }
+            if !step.spec.model.trim().is_empty() {
+                step_meta = step_meta.child(workflow_badge(step.spec.model.clone(), 0x71717a));
+            }
+            let step_sid = step.session_id.trim().to_string();
+            if !step_sid.is_empty() && self.session_exists_in_state(&step_sid) {
+                step_meta = step_meta.child(
+                    workflow_action_button(
+                        ("wf-step-open-sess", idx),
+                        "Mở phiên",
+                        0x1e3a8a,
+                        0x1d4ed8,
+                        0xdbeafe,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.handle_open_workflow_session(&step_sid, window, cx);
+                    })),
+                );
+            }
+
+            let mut step_card = div()
+                .w_full()
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(if is_current {
+                    rgb(0x3b82f6)
+                } else {
+                    rgb(0x27272a)
+                })
+                .bg(rgb(0x111113))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xf4f4f5))
+                                .child(step_display_title(&step.spec, idx)),
+                        )
+                        .child(step_meta),
+                );
+
+            if !step.note.trim().is_empty() {
+                step_card = step_card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xa5f3fc))
+                        .child(format!("Ghi chú: {}", step.note)),
+                );
+            }
+            if !step.error_message.trim().is_empty() {
+                step_card = step_card.child(metadata_error_banner(&step.error_message));
+            }
+
+            let has_rendered = !step.rendered_prompt.trim().is_empty();
+            let has_output = !step.output_summary.trim().is_empty();
+            if has_rendered || has_output {
+                let mut toggles = div().flex().flex_wrap().items_center().gap(px(6.0));
+                if has_rendered {
+                    let key_rendered = toggle_key.clone();
+                    toggles = toggles.child(
+                        workflow_action_button(
+                            ("wf-step-toggle-prompt", idx),
+                            if show_rendered {
+                                "Ẩn prompt đã gửi ▾"
+                            } else {
+                                "Xem prompt đã gửi ▸"
+                            },
+                            0x18181b,
+                            0x27272a,
+                            0xd4d4d8,
+                            false,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.state.workflows.toggle_rendered_step(&key_rendered);
+                                cx.notify();
+                            },
+                        )),
+                    );
+                }
+                if has_output {
+                    let key_output = toggle_key.clone();
+                    toggles = toggles.child(
+                        workflow_action_button(
+                            ("wf-step-toggle-output", idx),
+                            if show_output {
+                                "Ẩn kết quả ▾"
+                            } else {
+                                "Xem kết quả ▸"
+                            },
+                            0x18181b,
+                            0x27272a,
+                            0x93c5fd,
+                            false,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.state.workflows.toggle_output_step(&key_output);
+                                cx.notify();
+                            },
+                        )),
+                    );
+                }
+                step_card = step_card.child(toggles);
+            }
+
+            if show_rendered && has_rendered {
+                step_card = step_card.child(
+                    div()
+                        .w_full()
+                        .p(px(8.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(rgb(0x27272a))
+                        .bg(rgb(0x09090b))
+                        .text_xs()
+                        .text_color(rgb(0xd4d4d8))
+                        .child(step.rendered_prompt.clone()),
+                );
+            }
+            if show_output && has_output {
+                step_card = step_card.child(
+                    div()
+                        .w_full()
+                        .p(px(8.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(rgb(0x1e3a8a))
+                        .bg(rgb(0x0b1220))
+                        .text_xs()
+                        .text_color(rgb(0xbfdbfe))
+                        .child(step.output_summary.clone()),
+                );
+            }
+
+            timeline = timeline.child(step_card);
+        }
+
+        detail.child(timeline)
+    }
+
+    fn render_workflow_templates_tab(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let ui = &self.state.workflows;
+        let disabled = ui.offline_unavailable || ui.action_pending;
+
+        let mut list = div()
+            .id("wf-templates-scroll")
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.wf_templates_scroll)
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0));
+
+        if ui.templates.is_empty() {
+            return list.child(empty_state_card(
+                "Chưa có Workflow Template nào. Bấm \"+ Tạo Template\" để tạo mẫu quy trình tái sử dụng.",
+            ));
+        }
+
+        for (idx, tpl) in ui.templates.iter().enumerate() {
+            let is_selected = ui.selected_template_id.as_deref() == Some(tpl.id.as_str());
+            let pending_del = ui.pending_delete_template_id.as_deref() == Some(tpl.id.as_str());
+            let sel_id = tpl.id.clone();
+
+            let mut badges =
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(workflow_badge(
+                        format!("{} bước", tpl.steps.len()),
+                        0x3b82f6,
+                    ));
+            if !tpl.default_project_name.trim().is_empty() {
+                badges = badges.child(workflow_badge(
+                    format!("Dự án: {}", tpl.default_project_name),
+                    0x06b6d4,
+                ));
+            }
+            if tpl.auto_approve {
+                badges = badges.child(workflow_badge("Tự duyệt mặc định", 0x22c55e));
+            }
+
+            let mut actions = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+            if pending_del {
+                let del_id = tpl.id.clone();
+                actions = actions
+                    .child(
+                        workflow_action_button(
+                            ("wf-tpl-del-confirm", idx),
+                            "Xác nhận xóa",
+                            0xdc2626,
+                            0xb91c1c,
+                            0xffffff,
+                            disabled,
+                        )
+                        .when(!disabled, |btn| {
+                            btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.handle_wf_delete_template(del_id.clone(), cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        workflow_action_button(
+                            ("wf-tpl-del-cancel", idx),
+                            "Hủy",
+                            0x27272a,
+                            0x3f3f46,
+                            0xe4e4e7,
+                            false,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.state.workflows.pending_delete_template_id = None;
+                                cx.notify();
+                            },
+                        )),
+                    );
+            } else {
+                let run_tid = tpl.id.clone();
+                let edit_tid = tpl.id.clone();
+                let req_del_tid = tpl.id.clone();
+                actions = actions
+                    .child(
+                        workflow_action_button(
+                            ("wf-tpl-run", idx),
+                            "▶ Chạy ngay",
+                            0x2563eb,
+                            0x1d4ed8,
+                            0xffffff,
+                            disabled,
+                        )
+                        .when(!disabled, |btn| {
+                            btn.on_click(cx.listener(move |this, _event, window, cx| {
+                                cx.stop_propagation();
+                                this.open_workflow_run_modal(
+                                    Some(run_tid.clone()),
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                        }),
+                    )
+                    .child(
+                        workflow_action_button(
+                            ("wf-tpl-edit", idx),
+                            "Sửa",
+                            0x27272a,
+                            0x3f3f46,
+                            0xe4e4e7,
+                            disabled,
+                        )
+                        .when(!disabled, |btn| {
+                            btn.on_click(cx.listener(move |this, _event, window, cx| {
+                                cx.stop_propagation();
+                                this.open_workflow_template_modal(
+                                    Some(edit_tid.clone()),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                        }),
+                    )
+                    .child(
+                        workflow_action_button(
+                            ("wf-tpl-del", idx),
+                            "Xóa",
+                            0x2a1215,
+                            0x7f1d1d,
+                            0xfca5a5,
+                            disabled,
+                        )
+                        .when(!disabled, |btn| {
+                            btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.state.workflows.pending_delete_template_id =
+                                    Some(req_del_tid.clone());
+                                cx.notify();
+                            }))
+                        }),
+                    );
+            }
+
+            let step_chain: Vec<String> = tpl
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(s_idx, spec)| step_display_title(spec, s_idx))
+                .collect();
+
+            let mut card = div()
+                .id(("wf-tpl-card", idx))
+                .w_full()
+                .p(px(14.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(if is_selected {
+                    rgb(0x3b82f6)
+                } else {
+                    rgb(0x27272a)
+                })
+                .bg(rgb(0x111113))
+                .hover(|style| style.bg(rgb(0x18181b)))
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.state.workflows.select_template(Some(sel_id.clone()));
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xf4f4f5))
+                                        .child(tpl.name.clone()),
+                                )
+                                .when(!tpl.description.trim().is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0xa1a1aa))
+                                            .child(tpl.description.clone()),
+                                    )
+                                }),
+                        )
+                        .child(actions),
+                )
+                .child(badges);
+
+            if !step_chain.is_empty() {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x71717a))
+                        .child(step_chain.join("  →  ")),
+                );
+            }
+
+            list = list.child(card);
+        }
+
+        list
+    }
+
+    /// Renders the thin Workflow Status Strip shown inside [`ChatViewMode::Chat`] when the active
+    /// session is referenced by an active workflow run.
+    pub(crate) fn render_chat_workflow_strip(
+        &self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let run = self.state.active_workflow_for_session(session_id)?;
+        let status_label = workflow_run_status_label(run.status);
+        let status_color = workflow_run_status_color(run.status);
+        let progress = workflow_run_step_progress_label(run);
+        let disabled =
+            self.state.workflows.offline_unavailable || self.state.workflows.action_pending;
+
+        let current_step_sid = run.current_session_id.trim();
+        let jump_other_sid = (!current_step_sid.is_empty()
+            && current_step_sid != session_id.trim()
+            && self.session_exists_in_state(current_step_sid))
+        .then(|| current_step_sid.to_string());
+
+        let mut right = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+        if let Some(other_sid) = jump_other_sid {
+            right = right.child(
+                workflow_action_button(
+                    "chat-wf-strip-jump-sess",
+                    "Mở phiên bước",
+                    0x1e3a8a,
+                    0x1d4ed8,
+                    0xdbeafe,
+                    false,
+                )
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.handle_open_workflow_session(&other_sid, window, cx);
+                })),
+            );
+        }
+
+        if run.status == WorkflowRunStatus::Running {
+            let pid = run.id.clone();
+            right = right.child(
+                workflow_action_button(
+                    "chat-wf-strip-pause",
+                    "Tạm dừng",
+                    0x27272a,
+                    0x3f3f46,
+                    0xfcd34d,
+                    disabled,
+                )
+                .when(!disabled, |btn| {
+                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_wf_pause_run(pid.clone(), cx);
+                    }))
+                }),
+            );
+        } else if matches!(
+            run.status,
+            WorkflowRunStatus::Paused | WorkflowRunStatus::Failed
+        ) {
+            let rid = run.id.clone();
+            right = right.child(
+                workflow_action_button(
+                    "chat-wf-strip-resume",
+                    "Tiếp tục",
+                    0x2563eb,
+                    0x1d4ed8,
+                    0xffffff,
+                    disabled,
+                )
+                .when(!disabled, |btn| {
+                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_wf_resume_run(
+                            rid.clone(),
+                            ResumeRunAction::Retry,
+                            WorkflowRetrySessionMode::Reuse,
+                            cx,
+                        );
+                    }))
+                }),
+            );
+        }
+
+        let open_run_id = run.id.clone();
+        right = right.child(
+            workflow_action_button(
+                "chat-wf-strip-open",
+                "Mở Workflow",
+                0x18181b,
+                0x27272a,
+                0xe4e4e7,
+                false,
+            )
+            .on_click(cx.listener(move |this, _event, window, cx| {
+                this.handle_open_workflows(
+                    WorkflowTab::Runs,
+                    Some(open_run_id.clone()),
+                    window,
+                    cx,
+                );
+            })),
+        );
+
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(16.0))
+                .py(px(7.0))
+                .border_b_1()
+                .border_color(rgb_alpha(status_color, 0x45))
+                .bg(rgb_alpha(status_color, 0x14))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(workflow_badge(status_label, status_color))
+                        .child(
+                            div()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xf4f4f5))
+                                .child(format!("{} · {progress}", run.name)),
+                        ),
+                )
+                .child(right),
+        )
+    }
+
+    /// Renders the Composer lock quick-pause notice when `DisabledWorkflowLocked` is active.
+    pub(crate) fn render_workflow_locked_notice(
+        &self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let run = self.state.active_workflow_for_session(session_id)?;
+        let disabled =
+            self.state.workflows.offline_unavailable || self.state.workflows.action_pending;
+        let run_id = run.id.clone();
+        Some(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(16.0))
+                .py(px(7.0))
+                .border_t_1()
+                .border_color(rgb(0x78350f))
+                .bg(rgb(0x271c0c))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(0xfcd34d))
+                        .child("Workflow đang chạy bước trên phiên này — bấm Tạm dừng nếu muốn nhắn tay."),
+                )
+                .child(
+                    workflow_action_button(
+                        "composer-wf-quick-pause",
+                        "Tạm dừng Workflow",
+                        0x78350f,
+                        0x92400e,
+                        0xfef3c7,
+                        disabled,
+                    )
+                    .when(!disabled, |btn| {
+                        btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.handle_wf_pause_run(run_id.clone(), cx);
+                        }))
+                    }),
+                ),
+        )
+    }
+
+    /// Renders the inline `WorkflowCheckpointCard` (shared between `ChatViewMode::Chat` and `Workflows` detail).
+    pub(crate) fn render_workflow_checkpoint_card(
+        &self,
+        run: &WorkflowRun,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let ui = &self.state.workflows;
+        let disabled = ui.offline_unavailable || ui.action_pending;
+        let current_step = usize::try_from(run.current_step_index)
+            .ok()
+            .and_then(|idx| run.steps.get(idx));
+        let cp_title = current_step
+            .map(|st| {
+                step_display_title(
+                    &st.spec,
+                    usize::try_from(run.current_step_index).unwrap_or(0),
+                )
+            })
+            .unwrap_or_else(|| "Chờ duyệt Checkpoint".to_string());
+        let targets = WorkspaceState::checkpoint_retry_targets(run);
+        let selected_target =
+            effective_checkpoint_retry_target(ui.checkpoint_retry_target_index, &targets);
+        let retry_mode = ui.checkpoint_retry_mode;
+
+        let prev_output = run
+            .steps
+            .get(..usize::try_from(run.current_step_index).unwrap_or(0))
+            .and_then(|before| {
+                before.iter().rev().find(|st| {
+                    st.spec.kind == WorkflowStepKind::AgentPrompt
+                        && !st.output_summary.trim().is_empty()
+                })
+            })
+            .map(|st| st.output_summary.trim())
+            .filter(|s| !s.is_empty());
+
+        let mut card = div()
+            .w_full()
+            .p(px(if compact { 12.0 } else { 14.0 }))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(rgb_alpha(0xf59e0b, 0x88))
+            .bg(rgb(0x1c160b))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .min_w(px(0.0))
+                            .child(workflow_badge("Chờ duyệt Checkpoint", 0xf59e0b))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xfef3c7))
+                                    .child(cp_title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(rgb(0xfcd34d))
+                            .child(workflow_run_step_progress_label(run)),
+                    ),
+            );
+
+        if let Some(output) = prev_output {
+            card = card.child(
+                div()
+                    .w_full()
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x111113))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xa1a1aa))
+                            .child("Tóm tắt bước trước"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xe4e4e7))
+                            .child(truncate_chars(output, if compact { 220 } else { 500 })),
+                    ),
+            );
+        }
+
+        card = card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xfde68a))
+                        .child("Ghi chú phản hồi / hướng dẫn thêm cho bước sau (tùy chọn):"),
+                )
+                .child(self.wf_checkpoint_note_input.clone()),
+        );
+
+        if !targets.is_empty() {
+            let mut target_chips = div().flex().flex_wrap().items_center().gap(px(6.0));
+            for (step_idx, label) in &targets {
+                let is_picked = selected_target == Some(*step_idx);
+                let picked_idx = *step_idx;
+                target_chips = target_chips.child(
+                    header_button(("wf-cp-target", picked_idx), label.clone(), is_picked).on_click(
+                        cx.listener(move |this, _event, _window, cx| {
+                            this.state.workflows.checkpoint_retry_target_index = Some(picked_idx);
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+
+            let mode_row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xa1a1aa))
+                        .child("Chế độ chạy lại:"),
+                )
+                .child(
+                    header_button(
+                        "wf-cp-mode-reuse",
+                        "Dùng lại phiên",
+                        retry_mode == WorkflowRetrySessionMode::Reuse,
+                    )
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.state.workflows.checkpoint_retry_mode =
+                            WorkflowRetrySessionMode::Reuse;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    header_button(
+                        "wf-cp-mode-new",
+                        "Phiên mới",
+                        retry_mode == WorkflowRetrySessionMode::New,
+                    )
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.state.workflows.checkpoint_retry_mode = WorkflowRetrySessionMode::New;
+                        cx.notify();
+                    })),
+                );
+
+            card = card.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x141210))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xa1a1aa))
+                            .child("Nếu cần chạy lại, chọn bước quay lại:"),
+                    )
+                    .child(target_chips)
+                    .child(mode_row),
+            );
+        }
+
+        let approve_rid = run.id.clone();
+        let cancel_rid = run.id.clone();
+        let mut actions = div().flex().flex_wrap().items_center().gap(px(8.0)).child(
+            workflow_action_button(
+                "wf-cp-approve-btn",
+                "✓ Duyệt tiếp",
+                0x16a34a,
+                0x15803d,
+                0xffffff,
+                disabled,
+            )
+            .when(!disabled, |btn| {
+                btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.handle_wf_decide_checkpoint(
+                        approve_rid.clone(),
+                        CheckpointDecisionAction::Continue,
+                        None,
+                        WorkflowRetrySessionMode::Reuse,
+                        cx,
+                    );
+                }))
+            }),
+        );
+
+        if let Some(target_idx) = selected_target {
+            let retry_rid = run.id.clone();
+            actions = actions.child(
+                workflow_action_button(
+                    "wf-cp-retry-btn",
+                    "↺ Chạy lại bước đã chọn",
+                    0x2563eb,
+                    0x1d4ed8,
+                    0xffffff,
+                    disabled,
+                )
+                .when(!disabled, |btn| {
+                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_wf_decide_checkpoint(
+                            retry_rid.clone(),
+                            CheckpointDecisionAction::Retry,
+                            Some(target_idx),
+                            retry_mode,
+                            cx,
+                        );
+                    }))
+                }),
+            );
+        }
+
+        actions = actions.child(
+            workflow_action_button(
+                "wf-cp-cancel-btn",
+                "■ Hủy Workflow",
+                0x7f1d1d,
+                0x991b1b,
+                0xfecaca,
+                disabled,
+            )
+            .when(!disabled, |btn| {
+                btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.handle_wf_decide_checkpoint(
+                        cancel_rid.clone(),
+                        CheckpointDecisionAction::Cancel,
+                        None,
+                        WorkflowRetrySessionMode::Reuse,
+                        cx,
+                    );
+                }))
+            }),
+        );
+
+        card.child(actions)
+    }
+
+    /// Renders the `WorkflowTemplateEditor` modal dialog using IME-safe `ComposerView` inputs.
+    pub(crate) fn render_workflow_template_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let draft = &self.state.workflows.template_editor;
+        let is_editing = draft.editing_template_id.is_some();
+        let submitting = draft.submitting || self.state.workflows.action_pending;
+        let projects =
+            collect_workflow_project_options(&self.state.snapshot, &self.state.synthetic_sessions);
+
+        let header = div()
+            .px(px(14.0))
+            .py(px(10.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xf4f4f5))
+                    .child(if is_editing {
+                        "Sửa Workflow Template"
+                    } else {
+                        "Tạo Workflow Template"
+                    }),
+            )
+            .child(
+                div()
+                    .id("wf-tpl-modal-close")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.close_active_modal(window, cx);
+                    }))
+                    .child("✕"),
+            );
+
+        let mut project_chips = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
+            header_button(
+                "wf-tpl-proj-none",
+                "Không cố định",
+                draft.default_project_name.trim().is_empty(),
+            )
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.state
+                    .workflows
+                    .template_editor
+                    .default_project_name
+                    .clear();
+                cx.notify();
+            })),
+        );
+        let mut project_matched = false;
+        for (idx, opt) in projects.iter().enumerate() {
+            let is_picked = !draft.default_project_name.trim().is_empty()
+                && normalize_project_key(&draft.default_project_name)
+                    == normalize_project_key(&opt.project_name);
+            if is_picked {
+                project_matched = true;
+            }
+            let name = opt.project_name.clone();
+            project_chips = project_chips.child(
+                header_button(("wf-tpl-proj", idx), opt.project_name.clone(), is_picked).on_click(
+                    cx.listener(move |this, _event, _window, cx| {
+                        this.state.workflows.template_editor.default_project_name = name.clone();
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        if !project_matched && !draft.default_project_name.trim().is_empty() {
+            let current_name = draft.default_project_name.clone();
+            project_chips = project_chips.child(
+                header_button("wf-tpl-proj-custom", current_name.clone(), true).on_click(
+                    cx.listener(move |this, _event, _window, cx| {
+                        this.state.workflows.template_editor.default_project_name =
+                            current_name.clone();
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+
+        let mut body = div()
+            .id("wf-tpl-modal-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.wf_modal_scroll)
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0));
+
+        if let Some(err) = draft.error.as_deref() {
+            body = body.child(metadata_error_banner(err));
+        }
+
+        body = body
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xd4d4d8))
+                            .child("Tên Template *"),
+                    )
+                    .child(self.wf_tpl_name_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xd4d4d8))
+                            .child("Mô tả (tùy chọn)"),
+                    )
+                    .child(self.wf_tpl_desc_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xd4d4d8))
+                            .child("Dự án mặc định"),
+                    )
+                    .child(project_chips),
+            )
+            .child(
+                div().flex().items_center().gap(px(8.0)).child(
+                    header_button(
+                        "wf-tpl-auto-approve",
+                        if draft.auto_approve {
+                            "☑ Tự duyệt mặc định: Bật"
+                        } else {
+                            "☐ Tự duyệt mặc định: Tắt"
+                        },
+                        draft.auto_approve,
+                    )
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.state.workflows.template_editor.auto_approve =
+                            !this.state.workflows.template_editor.auto_approve;
+                        cx.notify();
+                    })),
+                ),
+            )
+            .child(self.render_workflow_step_editor_section(
+                WorkflowStepEditorTarget::Template,
+                submitting,
+                cx,
+            ));
+
+        let footer = div()
+            .px(px(14.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x0d0d10))
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                workflow_action_button(
+                    "wf-tpl-cancel-btn",
+                    "Hủy",
+                    0x27272a,
+                    0x3f3f46,
+                    0xe4e4e7,
+                    false,
+                )
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.close_active_modal(window, cx);
+                })),
+            )
+            .child(
+                workflow_action_button(
+                    "wf-tpl-submit-btn",
+                    if submitting {
+                        "Đang lưu..."
+                    } else if is_editing {
+                        "Lưu thay đổi"
+                    } else {
+                        "Tạo Template"
+                    },
+                    0x2563eb,
+                    0x1d4ed8,
+                    0xffffff,
+                    submitting,
+                )
+                .when(!submitting, |btn| {
+                    btn.on_click(cx.listener(|this, _event, window, cx| {
+                        this.submit_workflow_template_editor(window, cx);
+                    }))
+                }),
+            );
+
+        div()
+            .id("workflow-template-editor-modal")
+            .w(px(760.0))
+            .max_w_full()
+            .max_h(px(720.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(rgb(0x3f3f46))
+            .bg(rgb(0x111113))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header)
+            .child(body)
+            .child(footer)
+    }
+
+    /// Renders the `WorkflowRunLauncher` modal dialog using IME-safe `ComposerView` inputs.
+    pub(crate) fn render_workflow_run_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let draft = &self.state.workflows.run_launcher;
+        let templates = &self.state.workflows.templates;
+        let submitting = draft.submitting || self.state.workflows.action_pending;
+        let projects =
+            collect_workflow_project_options(&self.state.snapshot, &self.state.synthetic_sessions);
+        let attachable = collect_workflow_attachable_sessions(
+            &self.state,
+            (!draft.workspace_path.trim().is_empty()).then_some(draft.workspace_path.as_str()),
+        );
+        let uses_vars = draft.uses_template_variables(templates);
+
+        let header = div()
+            .px(px(14.0))
+            .py(px(10.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xf4f4f5))
+                    .child("Chạy Workflow"),
+            )
+            .child(
+                div()
+                    .id("wf-run-modal-close")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.close_active_modal(window, cx);
+                    }))
+                    .child("✕"),
+            );
+
+        let mode_row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                header_button(
+                    "wf-run-mode-tpl",
+                    "Từ Template",
+                    draft.mode == WorkflowRunLauncherMode::FromTemplate,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    let first_tpl = this.state.workflows.templates.first().cloned();
+                    this.state
+                        .workflows
+                        .run_launcher
+                        .select_template(first_tpl.as_ref());
+                    cx.notify();
+                })),
+            )
+            .child(
+                header_button(
+                    "wf-run-mode-custom",
+                    "Tạo bước nhanh",
+                    draft.mode == WorkflowRunLauncherMode::Custom,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.state.workflows.run_launcher.select_template(None);
+                    this.sync_workflow_step_inputs_to_active_step(cx);
+                    cx.notify();
+                })),
+            );
+
+        let mut body = div()
+            .id("wf-run-modal-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.wf_modal_scroll)
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(mode_row);
+
+        if let Some(err) = draft.error.as_deref() {
+            body = body.child(metadata_error_banner(err));
+        }
+
+        if draft.mode == WorkflowRunLauncherMode::FromTemplate {
+            let mut tpl_chips = div().flex().flex_wrap().items_center().gap(px(6.0));
+            if templates.is_empty() {
+                tpl_chips = tpl_chips.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xa1a1aa))
+                        .child("Chưa có template nào — hãy chuyển sang \"Tạo bước nhanh\" hoặc tạo Template trước."),
+                );
+            } else {
+                for (idx, tpl) in templates.iter().enumerate() {
+                    let picked = draft.template_id.as_deref() == Some(tpl.id.as_str());
+                    let tpl_clone = tpl.clone();
+                    tpl_chips = tpl_chips.child(
+                        header_button(("wf-run-pick-tpl", idx), tpl.name.clone(), picked).on_click(
+                            cx.listener(move |this, _event, _window, cx| {
+                                this.state
+                                    .workflows
+                                    .run_launcher
+                                    .select_template(Some(&tpl_clone));
+                                cx.notify();
+                            }),
+                        ),
+                    );
+                }
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xd4d4d8))
+                            .child("Chọn Template"),
+                    )
+                    .child(tpl_chips),
+            );
+        }
+
+        let mut proj_chips = div().flex().flex_wrap().items_center().gap(px(6.0));
+        if projects.is_empty() {
+            proj_chips = proj_chips.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xfca5a5))
+                    .child("Chưa có thư mục dự án khả dụng."),
+            );
+        } else {
+            let selected_ws_norm = normalize_project_path_for_compare(&draft.workspace_path);
+            for (idx, opt) in projects.iter().enumerate() {
+                let picked =
+                    normalize_project_path_for_compare(&opt.workspace_path) == selected_ws_norm;
+                let proj_name = opt.project_name.clone();
+                let ws_path = opt.workspace_path.clone();
+                proj_chips = proj_chips.child(
+                    header_button(("wf-run-pick-proj", idx), opt.project_name.clone(), picked)
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.state
+                                .workflows
+                                .run_launcher
+                                .select_workspace(proj_name.clone(), ws_path.clone());
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xd4d4d8))
+                        .child("Dự án (Workspace) *"),
+                )
+                .child(proj_chips)
+                .when(!draft.workspace_path.trim().is_empty(), |el| {
+                    el.child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(0x71717a))
+                            .child(draft.workspace_path.clone()),
+                    )
+                }),
+        );
+
+        let mut attach_chips = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
+            header_button(
+                "wf-run-attach-none",
+                "Không gắn (chạy độc lập)",
+                draft.attach_session_id.is_none(),
+            )
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.state.workflows.run_launcher.set_attach_session(None);
+                cx.notify();
+            })),
+        );
+        for (idx, sess_opt) in attachable.iter().take(12).enumerate() {
+            let picked = draft.attach_session_id.as_deref() == Some(sess_opt.id.as_str());
+            let blocked = sess_opt.disabled_reason.is_some();
+            let sid = sess_opt.id.clone();
+            let label = format!(
+                "{} · {}",
+                truncate_chars(&sess_opt.title, 26),
+                sess_opt.status_hint
+            );
+            attach_chips = attach_chips.child(
+                workflow_action_button(
+                    ("wf-run-attach-sess", idx),
+                    label,
+                    if picked { 0x2563eb } else { 0x27272a },
+                    if picked { 0x1d4ed8 } else { 0x3f3f46 },
+                    if picked { 0xffffff } else { 0xd4d4d8 },
+                    blocked && !picked,
+                )
+                .when(!blocked || picked, |btn| {
+                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                        let found = this
+                            .state
+                            .snapshot
+                            .sessions
+                            .iter()
+                            .find(|s| s.id == sid)
+                            .or_else(|| this.state.synthetic_sessions.get(&sid))
+                            .cloned();
+                        this.state
+                            .workflows
+                            .run_launcher
+                            .set_attach_session(found.as_ref());
+                        cx.notify();
+                    }))
+                }),
+            );
+        }
+
+        body = body
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xd4d4d8))
+                            .child("Tên Run (tùy chọn)"),
+                    )
+                    .child(self.wf_run_name_input.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xd4d4d8))
+                            .child("Gắn vào phiên hiện có (tùy chọn — tự đợi nếu phiên đang chạy)"),
+                    )
+                    .child(attach_chips),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xd4d4d8))
+                            .child("Tiêu đề phiên mới (tùy chọn)"),
+                    )
+                    .child(self.wf_run_session_title_input.clone()),
+            )
+            .child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(if uses_vars {
+                        rgb(0x3b82f6)
+                    } else {
+                        rgb(0x27272a)
+                    })
+                    .bg(rgb(0x0d0d10))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xe4e4e7))
+                                    .child("Biến đầu vào {{title}} & {{description}}"),
+                            )
+                            .when(uses_vars, |el| {
+                                el.child(workflow_badge("Đang dùng trong prompt", 0x3b82f6))
+                            }),
+                    )
+                    .child(self.wf_run_input_title_input.clone())
+                    .child(self.wf_run_input_desc_input.clone()),
+            )
+            .child(
+                div().flex().items_center().child(
+                    header_button(
+                        "wf-run-auto-approve",
+                        if draft.auto_approve {
+                            "☑ Tự duyệt (Auto-Approve): Bật"
+                        } else {
+                            "☐ Tự duyệt (Auto-Approve): Tắt"
+                        },
+                        draft.auto_approve,
+                    )
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.state.workflows.run_launcher.auto_approve =
+                            !this.state.workflows.run_launcher.auto_approve;
+                        cx.notify();
+                    })),
+                ),
+            );
+
+        if draft.mode == WorkflowRunLauncherMode::Custom {
+            body = body.child(self.render_workflow_step_editor_section(
+                WorkflowStepEditorTarget::CustomRun,
+                submitting,
+                cx,
+            ));
+        }
+
+        let footer = div()
+            .px(px(14.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x0d0d10))
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                workflow_action_button(
+                    "wf-run-cancel-btn",
+                    "Hủy",
+                    0x27272a,
+                    0x3f3f46,
+                    0xe4e4e7,
+                    false,
+                )
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.close_active_modal(window, cx);
+                })),
+            )
+            .child(
+                workflow_action_button(
+                    "wf-run-submit-btn",
+                    if submitting {
+                        "Đang khởi chạy..."
+                    } else {
+                        "▶ Bắt đầu chạy"
+                    },
+                    0x2563eb,
+                    0x1d4ed8,
+                    0xffffff,
+                    submitting,
+                )
+                .when(!submitting, |btn| {
+                    btn.on_click(cx.listener(|this, _event, window, cx| {
+                        this.submit_workflow_run_launcher(window, cx);
+                    }))
+                }),
+            );
+
+        div()
+            .id("workflow-run-launcher-modal")
+            .w(px(760.0))
+            .max_w_full()
+            .max_h(px(720.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(rgb(0x3f3f46))
+            .bg(rgb(0x111113))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header)
+            .child(body)
+            .child(footer)
+    }
+
+    fn render_workflow_step_editor_section(
+        &self,
+        target: WorkflowStepEditorTarget,
+        submitting: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (steps, active_idx): (&[WorkflowStepDraft], usize) = match target {
+            WorkflowStepEditorTarget::Template => (
+                &self.state.workflows.template_editor.steps,
+                self.state.workflows.template_editor.active_step_index,
+            ),
+            WorkflowStepEditorTarget::CustomRun => (
+                &self.state.workflows.run_launcher.custom_steps,
+                self.state.workflows.run_launcher.active_custom_step_index,
+            ),
+        };
+        let can_remove = steps.len() > 1;
+
+        let mut step_list = div().flex().flex_col().gap(px(6.0));
+        for (idx, step) in steps.iter().enumerate() {
+            let is_active = idx == active_idx;
+            let title = step_display_title(&step.to_spec(), idx);
+            let kind_badge = match step.kind {
+                WorkflowStepKind::AgentPrompt => workflow_session_mode_label(step.session_mode),
+                WorkflowStepKind::Checkpoint => "Checkpoint",
+                WorkflowStepKind::UpdateTaskStatus => "Task",
+            };
+
+            let move_up_disabled = submitting || idx == 0;
+            let move_down_disabled = submitting || idx.saturating_add(1) >= steps.len();
+            let remove_disabled = submitting || !can_remove;
+
+            let row_controls = div()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .flex_shrink_0()
+                .child(
+                    workflow_action_button(
+                        ("wf-step-up", idx),
+                        "↑",
+                        0x27272a,
+                        0x3f3f46,
+                        0xe4e4e7,
+                        move_up_disabled,
+                    )
+                    .when(!move_up_disabled, |btn| {
+                        btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.handle_wf_step_move(target, idx, true, cx);
+                        }))
+                    }),
+                )
+                .child(
+                    workflow_action_button(
+                        ("wf-step-down", idx),
+                        "↓",
+                        0x27272a,
+                        0x3f3f46,
+                        0xe4e4e7,
+                        move_down_disabled,
+                    )
+                    .when(!move_down_disabled, |btn| {
+                        btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.handle_wf_step_move(target, idx, false, cx);
+                        }))
+                    }),
+                )
+                .child(
+                    workflow_action_button(
+                        ("wf-step-remove", idx),
+                        "✕",
+                        0x2a1215,
+                        0x7f1d1d,
+                        0xfca5a5,
+                        remove_disabled,
+                    )
+                    .when(!remove_disabled, |btn| {
+                        btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                            cx.stop_propagation();
+                            this.handle_wf_step_remove(target, idx, cx);
+                        }))
+                    }),
+                );
+
+            step_list = step_list.child(
+                div()
+                    .id(("wf-step-item", idx))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(if is_active {
+                        rgb(0x3b82f6)
+                    } else {
+                        rgb(0x27272a)
+                    })
+                    .bg(if is_active {
+                        rgb_alpha(0x2563eb, 0x1c)
+                    } else {
+                        rgb(0x18181b)
+                    })
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_wf_step_select(target, idx, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xf4f4f5))
+                                    .child(title),
+                            )
+                            .child(workflow_badge(kind_badge, 0x64748b)),
+                    )
+                    .child(row_controls),
+            );
+        }
+
+        let mut section = div()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x0d0d10))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xe4e4e7))
+                            .child(format!("Danh sách bước ({})", steps.len())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                workflow_action_button(
+                                    "wf-step-add-agent",
+                                    "+ Bước Agent",
+                                    0x1e3a8a,
+                                    0x1d4ed8,
+                                    0xdbeafe,
+                                    submitting,
+                                )
+                                .when(!submitting, |btn| {
+                                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.handle_wf_step_add(
+                                            target,
+                                            WorkflowStepKind::AgentPrompt,
+                                            cx,
+                                        );
+                                    }))
+                                }),
+                            )
+                            .child(
+                                workflow_action_button(
+                                    "wf-step-add-cp",
+                                    "+ Checkpoint",
+                                    0x78350f,
+                                    0x92400e,
+                                    0xfef3c7,
+                                    submitting,
+                                )
+                                .when(!submitting, |btn| {
+                                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.handle_wf_step_add(
+                                            target,
+                                            WorkflowStepKind::Checkpoint,
+                                            cx,
+                                        );
+                                    }))
+                                }),
+                            ),
+                    ),
+            )
+            .child(step_list);
+
+        if let Some(active_step) = steps.get(active_idx) {
+            let mut inspector = div()
+                .pt(px(8.0))
+                .border_t_1()
+                .border_color(rgb(0x27272a))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0x93c5fd))
+                        .child(format!("Chi tiết Bước {}", active_idx.saturating_add(1))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xa1a1aa))
+                                .child("Tiêu đề bước (tùy chọn)"),
+                        )
+                        .child(self.wf_step_title_input.clone()),
+                );
+
+            if active_step.kind == WorkflowStepKind::AgentPrompt {
+                let modes = [
+                    WorkflowSessionMode::Continue,
+                    WorkflowSessionMode::New,
+                    WorkflowSessionMode::NewSub,
+                ];
+                let mut mode_chips = div().flex().flex_wrap().items_center().gap(px(6.0));
+                for (m_idx, mode) in modes.into_iter().enumerate() {
+                    let picked = active_step.session_mode == mode;
+                    mode_chips = mode_chips.child(
+                        header_button(
+                            ("wf-step-mode", m_idx),
+                            workflow_session_mode_label(mode),
+                            picked,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.handle_wf_step_set_mode(target, active_idx, mode, cx);
+                            },
+                        )),
+                    );
+                }
+
+                let mut var_chips = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xa1a1aa))
+                        .child("Chèn biến:"),
+                );
+                for (v_idx, var_token) in WORKFLOW_TEMPLATE_VARIABLES.iter().enumerate() {
+                    let token = (*var_token).to_string();
+                    var_chips = var_chips.child(
+                        workflow_action_button(
+                            ("wf-step-var", v_idx),
+                            *var_token,
+                            0x18181b,
+                            0x27272a,
+                            0x93c5fd,
+                            submitting,
+                        )
+                        .when(!submitting, |btn| {
+                            btn.on_click(cx.listener(move |this, _event, window, cx| {
+                                this.handle_wf_step_insert_var(
+                                    target, active_idx, &token, window, cx,
+                                );
+                            }))
+                        }),
+                    );
+                }
+
+                let mut model_chips = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xa1a1aa))
+                            .child("Model (tùy chọn):"),
+                    )
+                    .child(
+                        header_button(
+                            "wf-step-model-default",
+                            "Mặc định",
+                            active_step.model.trim().is_empty(),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.handle_wf_step_set_model(
+                                    target,
+                                    active_idx,
+                                    String::new(),
+                                    cx,
+                                );
+                            },
+                        )),
+                    );
+                for (m_idx, info) in self.state.available_models.iter().enumerate() {
+                    let mid = info.id.clone();
+                    let label = if info.name.trim().is_empty() {
+                        info.id.clone()
+                    } else {
+                        info.name.clone()
+                    };
+                    let picked = active_step.model.trim() == mid.trim();
+                    model_chips = model_chips.child(
+                        header_button(("wf-step-model", m_idx), label, picked).on_click(
+                            cx.listener(move |this, _event, _window, cx| {
+                                this.handle_wf_step_set_model(target, active_idx, mid.clone(), cx);
+                            }),
+                        ),
+                    );
+                }
+                let custom_model = active_step.model.trim();
+                if !custom_model.is_empty()
+                    && !self
+                        .state
+                        .available_models
+                        .iter()
+                        .any(|info| info.id.trim() == custom_model)
+                {
+                    let preserved = custom_model.to_string();
+                    model_chips = model_chips.child(
+                        header_button("wf-step-model-custom", preserved.clone(), true).on_click(
+                            cx.listener(move |this, _event, _window, cx| {
+                                this.handle_wf_step_set_model(
+                                    target,
+                                    active_idx,
+                                    preserved.clone(),
+                                    cx,
+                                );
+                            }),
+                        ),
+                    );
+                }
+
+                inspector = inspector
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xa1a1aa))
+                                    .child("Chế độ phiên"),
+                            )
+                            .child(mode_chips),
+                    )
+                    .child(model_chips)
+                    .child(var_chips)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(0xa1a1aa))
+                                    .child("Prompt cho Agent *"),
+                            )
+                            .child(self.wf_step_prompt_input.clone()),
+                    );
+            } else {
+                inspector = inspector.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xfcd34d))
+                        .child("Bước Checkpoint sẽ tạm dừng workflow để bạn duyệt hoặc nhập ghi chú cho các bước sau."),
+                );
+            }
+
+            section = section.child(inspector);
+        }
+
+        section
+    }
+
+    fn session_exists_in_state(&self, session_id: &str) -> bool {
+        let sid = session_id.trim();
+        !sid.is_empty()
+            && (self
+                .state
+                .snapshot
+                .sessions
+                .iter()
+                .any(|sess| sess.id == sid)
+                || self.state.synthetic_sessions.contains_key(sid))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use agent_desk_core::models::{AgentType, Project, Session, SessionStatus, WorkspaceSnapshot};
+    use agent_desk_core::workflow::{
+        WorkflowError, WorkflowRetrySessionMode, WorkflowRun, WorkflowRunStatus, WorkflowStepKind,
+        WorkflowStepRun, WorkflowStepSpec, WorkflowStepStatus,
+    };
+
+    use crate::state::WorkspaceState;
+    use crate::workflow_state::WorkflowUiState;
+
+    #[test]
+    fn offline_server_handle_none_marks_workflows_unavailable_without_panic() {
+        let mut ui = WorkflowUiState::default();
+        super::apply_workflow_engine_availability(&mut ui, false);
+        assert!(ui.offline_unavailable);
+        assert_eq!(
+            super::workflow_offline_banner_text(),
+            "Máy chủ nội bộ chưa khởi động — Workflows tạm thời không khả dụng"
+        );
+
+        super::apply_workflow_engine_availability(&mut ui, true);
+        assert!(!ui.offline_unavailable);
+    }
+
+    #[test]
+    fn workflow_view_formats_errors_colors_and_anti_race_guards() {
+        assert!(
+            super::format_workflow_error(&WorkflowError::Conflict {
+                code: "session_has_queue",
+                message: "queued".into(),
+            })
+            .contains("hàng chờ")
+        );
+        assert!(
+            super::format_workflow_error(&WorkflowError::Conflict {
+                code: "session_in_workflow",
+                message: "in wf".into(),
+            })
+            .contains("workflow")
+        );
+        assert!(
+            super::format_workflow_error(&WorkflowError::Conflict {
+                code: "session_locked_by_workflow",
+                message: "locked".into(),
+            })
+            .contains("Tạm dừng")
+        );
+        assert_ne!(
+            super::workflow_run_status_color(WorkflowRunStatus::Running),
+            super::workflow_run_status_color(WorkflowRunStatus::WaitingCheckpoint)
+        );
+        assert_ne!(
+            super::workflow_step_status_color(WorkflowStepStatus::Completed),
+            super::workflow_step_status_color(WorkflowStepStatus::Failed)
+        );
+
+        assert!(super::should_retain_queued_prompt_on_workflow_guard(
+            false,
+            Some(true)
+        ));
+        assert!(super::should_retain_queued_prompt_on_workflow_guard(
+            true,
+            Some(false)
+        ));
+        assert!(!super::should_retain_queued_prompt_on_workflow_guard(
+            false,
+            Some(false)
+        ));
+        assert!(!super::should_retain_queued_prompt_on_workflow_guard(
+            false, None
+        ));
+
+        assert_eq!(
+            super::session_mutation_workflow_error_code(false, Some(true), false),
+            Some("session_in_workflow")
+        );
+        assert_eq!(
+            super::session_mutation_workflow_error_code(false, Some(false), true),
+            Some("session_active")
+        );
+        assert_eq!(
+            super::session_mutation_workflow_error_code(false, Some(false), false),
+            None
+        );
+
+        let snap = WorkspaceSnapshot {
+            projects: vec![Project {
+                id: "p1".into(),
+                name: "proj-a".into(),
+                path: "/tmp/proj-a/".into(),
+                ..Default::default()
+            }],
+            sessions: vec![
+                Session {
+                    id: "s1".into(),
+                    project_name: "proj-a".into(),
+                    workspace_path: "/tmp/proj-a".into(),
+                    agent_type: AgentType::Antigravity,
+                    status: SessionStatus::Idle,
+                    ..Default::default()
+                },
+                Session {
+                    id: "s2".into(),
+                    project_name: "proj-b".into(),
+                    workspace_path: "/tmp/proj-b".into(),
+                    agent_type: AgentType::Antigravity,
+                    status: SessionStatus::Running,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let options = super::collect_workflow_project_options(&snap, &HashMap::new());
+        assert_eq!(options.len(), 2);
+
+        let ws_state = WorkspaceState::new(snap);
+        let attachable =
+            super::collect_workflow_attachable_sessions(&ws_state, Some("/tmp/proj-b"));
+        assert_eq!(attachable[0].id, "s2");
+    }
+
+    #[test]
+    fn workflow_progress_label_and_checkpoint_retry_target_resolution() {
+        let mut run = WorkflowRun {
+            id: "wfr-1".into(),
+            status: WorkflowRunStatus::Running,
+            waiting_current_turn: true,
+            current_step_index: -1,
+            steps: vec![
+                WorkflowStepRun {
+                    spec: WorkflowStepSpec {
+                        id: "s0".into(),
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "step 1".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                WorkflowStepRun {
+                    spec: WorkflowStepSpec {
+                        id: "s1".into(),
+                        kind: WorkflowStepKind::Checkpoint,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::workflow_run_step_progress_label(&run),
+            "Chờ lượt hiện tại (2 bước)"
+        );
+
+        run.waiting_current_turn = false;
+        run.current_step_index = 1;
+        assert_eq!(super::workflow_run_step_progress_label(&run), "Bước 2/2");
+
+        run.status = WorkflowRunStatus::Completed;
+        assert_eq!(
+            super::workflow_run_step_progress_label(&run),
+            "Hoàn tất 2/2"
+        );
+
+        let targets = vec![(0, "Bước 1".into()), (2, "Bước 3".into())];
+        assert_eq!(
+            super::effective_checkpoint_retry_target(None, &targets),
+            Some(2)
+        );
+        assert_eq!(
+            super::effective_checkpoint_retry_target(Some(0), &targets),
+            Some(0)
+        );
+        assert_eq!(
+            super::effective_checkpoint_retry_target(Some(99), &targets),
+            Some(2)
+        );
+        assert_eq!(
+            super::workflow_step_toggle_key("wfr-1", "", 1),
+            "wfr-1:idx-1"
+        );
+        assert_eq!(
+            super::workflow_step_toggle_key("wfr-1", "wfs-9", 1),
+            "wfr-1:wfs-9"
+        );
+        let _ = WorkflowRetrySessionMode::Reuse;
+    }
+}
