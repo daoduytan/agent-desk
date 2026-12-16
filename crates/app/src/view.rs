@@ -60,8 +60,9 @@ use crate::state::{
 };
 use crate::workflow_state::WorkflowTab;
 use crate::workflow_view::{
-    apply_workflow_engine_availability, format_workflow_error,
-    session_mutation_workflow_error_code, should_retain_queued_prompt_on_workflow_guard,
+    BackgroundWorkflowReloadResolution, apply_workflow_engine_availability, format_workflow_error,
+    resolve_background_workflow_reload, session_mutation_workflow_error_code,
+    should_retain_queued_prompt_on_workflow_guard,
 };
 
 gpui::actions!(
@@ -1952,6 +1953,7 @@ impl AgentDeskView {
             None
         };
         let now_ms = now_epoch_ms();
+        let wf_generation = self.workflow_refresh_generation;
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1991,7 +1993,7 @@ impl AgentDeskView {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                view.finish_background_reload(result, refresh_skills_and_diff, cx);
+                view.finish_background_reload(result, refresh_skills_and_diff, wf_generation, cx);
             });
         })
         .detach();
@@ -2021,6 +2023,7 @@ impl AgentDeskView {
             agent_desk_core::models::CoreError,
         >,
         refresh_skills_and_diff: bool,
+        wf_generation: u64,
         cx: &mut Context<Self>,
     ) {
         self.reload_in_flight = false;
@@ -2057,16 +2060,30 @@ impl AgentDeskView {
                     self.ensure_active_session_messages();
                 }
 
-                match workflows_result {
-                    Some(Ok((templates, runs))) => {
-                        apply_workflow_engine_availability(&mut self.state.workflows, true);
-                        self.state.replace_workflows(templates, runs);
+                match resolve_background_workflow_reload(
+                    workflows_result.is_some(),
+                    wf_generation,
+                    self.workflow_refresh_generation,
+                ) {
+                    BackgroundWorkflowReloadResolution::ApplyResult => {
+                        if let Some(res) = workflows_result {
+                            apply_workflow_engine_availability(&mut self.state.workflows, true);
+                            match res {
+                                Ok((templates, runs)) => {
+                                    self.state.replace_workflows(templates, runs);
+                                }
+                                Err(err) => {
+                                    self.state.workflows.action_error =
+                                        Some(format_workflow_error(&err));
+                                }
+                            }
+                        }
                     }
-                    Some(Err(err)) => {
+                    BackgroundWorkflowReloadResolution::RefetchFromEngine => {
                         apply_workflow_engine_availability(&mut self.state.workflows, true);
-                        self.state.workflows.action_error = Some(format_workflow_error(&err));
+                        self.refresh_workflows_from_engine(cx);
                     }
-                    None => {
+                    BackgroundWorkflowReloadResolution::MarkOffline => {
                         apply_workflow_engine_availability(&mut self.state.workflows, false);
                     }
                 }

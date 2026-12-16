@@ -227,13 +227,14 @@ pub(crate) struct InFlightDispatch {
     pub(crate) seq: u64,
     pub(crate) session_id: String,
     pub(crate) early_completed: bool,
+    pub(crate) early_completed_output: Option<String>,
     pub(crate) early_stopped: bool,
     pub(crate) early_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum EarlySessionEvent {
-    Completed,
+    Completed(String),
     Stopped,
     Error(String),
 }
@@ -328,6 +329,11 @@ impl RunnerSessionCache {
         self.get_entry(session_id)
             .and_then(|e| e.session.as_ref())
             .is_some_and(|s| s.is_local_busy)
+    }
+
+    pub(crate) fn is_session_busy(&self, session_id: &str) -> bool {
+        self.get_entry(session_id)
+            .is_some_and(|e| e.is_busy || e.session.as_ref().is_some_and(|s| s.is_local_busy))
     }
 
     pub(crate) fn session_summary(&self, session_id: &str) -> String {
@@ -814,20 +820,27 @@ impl WorkflowEngine {
 
         let input_title = input.input_title.trim().to_string();
         let input_description = input.input_description.trim().to_string();
-        let name = first_non_empty(&[
-            input.name.trim(),
-            template.as_ref().map(|t| t.name.trim()).unwrap_or(""),
-            &input_title,
-            &format!("Workflow {}", project_label(&project_name)),
-        ]);
-        if name.chars().count() > MAX_WORKFLOW_NAME_CHARS {
-            return Err(WorkflowError::InvalidInput {
-                code: "invalid_run_name",
-                message: format!(
-                    "Workflow run name must be at most {MAX_WORKFLOW_NAME_CHARS} characters"
-                ),
-            });
-        }
+        let explicit_name = input.name.trim();
+        let name = if !explicit_name.is_empty() {
+            if explicit_name.chars().count() > MAX_WORKFLOW_NAME_CHARS {
+                return Err(WorkflowError::InvalidInput {
+                    code: "invalid_run_name",
+                    message: format!(
+                        "Workflow run name must be at most {MAX_WORKFLOW_NAME_CHARS} characters"
+                    ),
+                });
+            }
+            explicit_name.to_string()
+        } else {
+            let fallback = first_non_empty(&[
+                template.as_ref().map(|t| t.name.trim()).unwrap_or(""),
+                &input_title,
+                &format!("Workflow {}", project_label(&project_name)),
+            ]);
+            truncate_chars(&fallback, MAX_WORKFLOW_NAME_CHARS)
+                .trim()
+                .to_string()
+        };
 
         let auto_approve = input
             .auto_approve
@@ -924,7 +937,7 @@ impl WorkflowEngine {
                 run.current_session_id = attach_sid.clone();
                 run.session_ids = vec![attach_sid.clone()];
 
-                if fresh_sess.is_local_busy {
+                if fresh_sess.is_local_busy || cache.is_session_busy(&attach_sid) {
                     run.waiting_current_turn = true;
                     run.current_step_index = -1;
                     upsert_workflow_run(store, &run)?;
@@ -956,11 +969,11 @@ impl WorkflowEngine {
                 {
                     AdvanceOutcome::Ready(eff) => {
                         self.rebuild_auto_approve_sessions_locked(store);
-                        (run, Some(eff), None, false)
+                        (run, Some(eff), None, auto_approve)
                     }
                     AdvanceOutcome::NeedSessionInfo(missing) => {
                         self.rebuild_auto_approve_sessions_locked(store);
-                        (run, None, Some(missing), false)
+                        (run, None, Some(missing), auto_approve)
                     }
                 }
             }
@@ -1122,7 +1135,10 @@ impl WorkflowEngine {
             .values_mut()
             .find(|d| d.session_id.trim() == sid)
         {
+            let fallback = cache.session_summary(sid);
+            let output = extract_output_from_cache(cache, sid, &fallback);
             in_flight.early_completed = true;
+            in_flight.early_completed_output = Some(output);
             consumed_event = true;
         } else if let Some(mut run) = self.find_running_run_by_session_locked(guard, store, sid) {
             consumed_event = true;
@@ -1216,10 +1232,12 @@ impl WorkflowEngine {
             && wake_need_retry.is_none()
             && has_pending_new_session_dispatch(guard)
         {
+            let fallback = cache.session_summary(sid);
+            let output = extract_output_from_cache(cache, sid, &fallback);
             prune_early_unmatched_locked(guard);
             guard.early_unmatched_events.insert(
                 sid.to_string(),
-                (Instant::now(), EarlySessionEvent::Completed),
+                (Instant::now(), EarlySessionEvent::Completed(output)),
             );
             // Leave `consumed_event = false` until the pending new-session handshake claims this ID.
         }
@@ -1355,7 +1373,7 @@ impl WorkflowEngine {
             if let Some(mut run) = self.find_active_run_for_stop_locked(&guard, store, sid) {
                 consumed_event = true;
                 if let Some(in_flight) = guard.in_flight_dispatch.get_mut(&run.id) {
-                    if in_flight.session_id == sid {
+                    if in_flight.session_id.trim() == sid {
                         in_flight.early_stopped = true;
                     }
                 } else if run.status == WorkflowRunStatus::Running && run.waiting_current_turn {
@@ -2129,6 +2147,7 @@ impl WorkflowEngine {
                             seq,
                             session_id: target_session_id.clone(),
                             early_completed: false,
+                            early_completed_output: None,
                             early_stopped: false,
                             early_error: None,
                         },
@@ -2382,8 +2401,8 @@ impl WorkflowEngine {
                     && run.current_step_index == job.step_index as isize
                     && run.steps[job.step_index].status == WorkflowStepStatus::Running
                 {
-                    let fallback = cache.session_summary(&job.session_id);
-                    let output = extract_output_from_cache(&cache, &job.session_id, &fallback);
+                    let output =
+                        resolve_step_completion_output(&in_flight, &cache, &job.session_id, None);
                     complete_step_locked(&mut run, job.step_index, output, now_ms);
                     let _ = upsert_workflow_run(store, &run);
 
@@ -2447,8 +2466,12 @@ impl WorkflowEngine {
                         if !in_flight.early_completed {
                             record_recent_sync_completed_locked(&mut guard, &job.session_id);
                         }
-                        let fallback = sess_opt.as_ref().map(|s| s.summary.as_str()).unwrap_or("");
-                        let output = extract_output_from_cache(&cache, &job.session_id, fallback);
+                        let output = resolve_step_completion_output(
+                            &in_flight,
+                            &cache,
+                            &job.session_id,
+                            sess_opt.as_ref(),
+                        );
                         complete_step_locked(&mut run, job.step_index, output, now_ms);
                         let _ = upsert_workflow_run(store, &run);
 
@@ -2621,7 +2644,10 @@ impl WorkflowEngine {
                     && let Some((_, ev)) = guard.early_unmatched_events.remove(&new_sid)
                 {
                     match ev {
-                        EarlySessionEvent::Completed => in_flight.early_completed = true,
+                        EarlySessionEvent::Completed(output) => {
+                            in_flight.early_completed = true;
+                            in_flight.early_completed_output = Some(output);
+                        }
                         EarlySessionEvent::Stopped => in_flight.early_stopped = true,
                         EarlySessionEvent::Error(msg) => {
                             if in_flight.early_error.is_none() {
@@ -2682,8 +2708,8 @@ impl WorkflowEngine {
                         && run.current_step_index == job.step_index as isize
                         && run.steps[job.step_index].status == WorkflowStepStatus::Running
                     {
-                        let fallback = cache.session_summary(&new_sid);
-                        let output = extract_output_from_cache(&cache, &new_sid, &fallback);
+                        let output =
+                            resolve_step_completion_output(&in_flight, &cache, &new_sid, None);
                         complete_step_locked(&mut run, job.step_index, output, now_ms);
                         let _ = upsert_workflow_run(store, &run);
                     } else {
@@ -2712,9 +2738,12 @@ impl WorkflowEngine {
                             if !in_flight.early_completed && !new_sid.is_empty() {
                                 record_recent_sync_completed_locked(&mut guard, &new_sid);
                             }
-                            let fallback =
-                                sess_opt.as_ref().map(|s| s.summary.as_str()).unwrap_or("");
-                            let output = extract_output_from_cache(&cache, &new_sid, fallback);
+                            let output = resolve_step_completion_output(
+                                &in_flight,
+                                &cache,
+                                &new_sid,
+                                sess_opt.as_ref(),
+                            );
                             complete_step_locked(&mut run, job.step_index, output, now_ms);
                             let _ = upsert_workflow_run(store, &run);
                             match self.advance_after_event_locked_with_cache(
@@ -3412,6 +3441,23 @@ pub(crate) fn extract_output_from_cache(
     }
 }
 
+fn resolve_step_completion_output(
+    in_flight: &InFlightDispatch,
+    cache: &RunnerSessionCache,
+    session_id: &str,
+    sess_opt: Option<&WorkflowSessionRef>,
+) -> String {
+    if in_flight.early_completed
+        && let Some(ref output) = in_flight.early_completed_output
+    {
+        return output.clone();
+    }
+    let fallback = sess_opt
+        .map(|s| s.summary.clone())
+        .unwrap_or_else(|| cache.session_summary(session_id));
+    extract_output_from_cache(cache, session_id, &fallback)
+}
+
 fn resolve_agent_step_target_from_cache(
     cache: &RunnerSessionCache,
     run: &WorkflowRun,
@@ -3871,12 +3917,14 @@ mod tests {
 
     type StartHook = Box<dyn Fn(&str, &WorkflowEngine) + Send + Sync>;
     type SendHook = Box<dyn Fn(&str, &WorkflowEngine) + Send + Sync>;
+    type ExtractHook = Box<dyn Fn(&str, &WorkflowEngine) + Send + Sync>;
     type StopHook = Box<dyn Fn(&str) + Send + Sync>;
 
     #[derive(Default)]
     struct FakeRunnerState {
         sessions: HashMap<String, WorkflowSessionRef>,
         outputs: HashMap<String, String>,
+        busy_overrides: HashMap<String, bool>,
         next_seq: u64,
         start_calls: Vec<RecordedStartCall>,
         send_calls: Vec<RecordedSendCall>,
@@ -3885,6 +3933,7 @@ mod tests {
         send_errors: VecDeque<WorkflowError>,
         on_start_hook: Option<StartHook>,
         on_send_hook: Option<SendHook>,
+        on_post_extract_hook: Option<ExtractHook>,
         on_stop_hook: Option<StopHook>,
         engine_slot: Option<WorkflowEngine>,
         reentrant_probe: bool,
@@ -3976,6 +4025,27 @@ mod tests {
             self.inner.lock().unwrap().on_send_hook = Some(hook);
         }
 
+        fn set_on_post_extract_hook(&self, hook: ExtractHook) {
+            self.inner.lock().unwrap().on_post_extract_hook = Some(hook);
+        }
+
+        fn set_busy_override(&self, session_id: &str, busy: bool) {
+            self.inner
+                .lock()
+                .unwrap()
+                .busy_overrides
+                .insert(session_id.trim().to_string(), busy);
+        }
+
+        fn clear_session_output(&self, session_id: &str) {
+            let mut g = self.inner.lock().unwrap();
+            let sid = session_id.trim();
+            g.outputs.remove(sid);
+            if let Some(s) = g.sessions.get_mut(sid) {
+                s.summary.clear();
+            }
+        }
+
         fn set_on_stop_hook(&self, hook: StopHook) {
             self.inner.lock().unwrap().on_stop_hook = Some(hook);
         }
@@ -4026,24 +4096,35 @@ mod tests {
 
         fn is_session_busy(&self, session_id: &str) -> bool {
             self.maybe_probe(session_id);
-            self.inner
-                .lock()
-                .unwrap()
-                .sessions
-                .get(session_id.trim())
-                .is_some_and(|s| s.is_local_busy)
+            let g = self.inner.lock().unwrap();
+            let sid = session_id.trim();
+            if let Some(ov) = g.busy_overrides.get(sid) {
+                return *ov;
+            }
+            g.sessions.get(sid).is_some_and(|s| s.is_local_busy)
         }
 
         fn extract_session_output(&self, session_id: &str) -> String {
             self.maybe_probe(session_id);
-            let g = self.inner.lock().unwrap();
-            if let Some(out) = g.outputs.get(session_id.trim()) {
-                return out.clone();
+            let (out, hook, engine_opt) = {
+                let mut g = self.inner.lock().unwrap();
+                let sid = session_id.trim();
+                let out = if let Some(out) = g.outputs.get(sid) {
+                    out.clone()
+                } else {
+                    g.sessions
+                        .get(sid)
+                        .map(|s| s.summary.clone())
+                        .unwrap_or_default()
+                };
+                let hook = g.on_post_extract_hook.take();
+                let engine_opt = g.engine_slot.clone();
+                (out, hook, engine_opt)
+            };
+            if let (Some(cb), Some(engine)) = (hook, engine_opt) {
+                cb(session_id, &engine);
             }
-            g.sessions
-                .get(session_id.trim())
-                .map(|s| s.summary.clone())
-                .unwrap_or_default()
+            out
         }
 
         fn start_new_session(
@@ -6067,6 +6148,525 @@ mod tests {
                 .auto_approve_session_snapshot()
                 .contains("sess-shared")
         );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn early_completed_preserves_live_output_across_continue_and_new_running_and_paused_states() {
+        // 1) finish_new_session_dispatch in Running state:
+        // `finish_new_session_dispatch` reads pre-lock empty cache, then `handle_session_completed`
+        // runs with live output before `lock_mu()`.
+        {
+            let env = TestEnv::new("early-out-new-running");
+            let runner = Arc::new(FakeRunner::new());
+            let notifier = Arc::new(FakeNotifier::new());
+            let engine = make_engine(&env, runner.clone(), notifier);
+
+            let r_start = runner.clone();
+            runner.set_on_start_hook(Box::new(move |sid, _eng| {
+                let r_extract = r_start.clone();
+                let sid_owned = sid.to_string();
+                r_start.set_on_post_extract_hook(Box::new(move |_extracted_sid, eng| {
+                    r_extract.set_session_idle(&sid_owned, "live completed output");
+                    assert!(!eng.handle_session_completed(&sid_owned, BASE_TS + 2_000));
+                }));
+            }));
+
+            let run = engine
+                .start_run(
+                    StartRunInput {
+                        name: "New Running Race".to_string(),
+                        workspace_path: "/ws/demo".to_string(),
+                        steps: vec![
+                            WorkflowStepSpec {
+                                title: "Step 0".to_string(),
+                                kind: WorkflowStepKind::AgentPrompt,
+                                prompt: "Start new".to_string(),
+                                session_mode: Some(WorkflowSessionMode::New),
+                                ..Default::default()
+                            },
+                            WorkflowStepSpec {
+                                title: "Gate".to_string(),
+                                kind: WorkflowStepKind::Checkpoint,
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    BASE_TS + 1_000,
+                )
+                .unwrap();
+            engine.wait_dispatches_for_test();
+
+            let after = engine.get_run(&run.id).unwrap();
+            assert_eq!(after.status, WorkflowRunStatus::WaitingCheckpoint);
+            assert_eq!(after.steps[0].status, WorkflowStepStatus::Completed);
+            assert_eq!(after.steps[0].output_summary, "live completed output");
+            engine.shutdown();
+        }
+
+        // 2) finish_continue_dispatch in Running state:
+        {
+            let env = TestEnv::new("early-out-cont-running");
+            let runner = Arc::new(FakeRunner::new());
+            let notifier = Arc::new(FakeNotifier::new());
+            let engine = make_engine(&env, runner.clone(), notifier);
+
+            runner.insert_session(WorkflowSessionRef {
+                id: "sess-cont-run".to_string(),
+                workspace_path: "/ws/demo".to_string(),
+                project_name: "demo".to_string(),
+                agent_type: AgentType::Antigravity,
+                status: SessionStatus::Idle,
+                ..Default::default()
+            });
+
+            let r_send = runner.clone();
+            runner.set_on_send_hook(Box::new(move |sid, _eng| {
+                let r_extract = r_send.clone();
+                let sid_owned = sid.to_string();
+                r_send.set_on_post_extract_hook(Box::new(move |_extracted_sid, eng| {
+                    r_extract.set_session_idle(&sid_owned, "live completed output");
+                    assert!(eng.handle_session_completed(&sid_owned, BASE_TS + 2_000));
+                }));
+            }));
+
+            let run = engine
+                .start_run(
+                    StartRunInput {
+                        name: "Continue Running Race".to_string(),
+                        workspace_path: "/ws/demo".to_string(),
+                        steps: vec![
+                            WorkflowStepSpec {
+                                title: "Step 0".to_string(),
+                                kind: WorkflowStepKind::AgentPrompt,
+                                prompt: "Continue work".to_string(),
+                                session_mode: Some(WorkflowSessionMode::Existing),
+                                target_session_id: "sess-cont-run".to_string(),
+                                ..Default::default()
+                            },
+                            WorkflowStepSpec {
+                                title: "Gate".to_string(),
+                                kind: WorkflowStepKind::Checkpoint,
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    BASE_TS + 1_000,
+                )
+                .unwrap();
+            engine.wait_dispatches_for_test();
+
+            let after = engine.get_run(&run.id).unwrap();
+            assert_eq!(after.status, WorkflowRunStatus::WaitingCheckpoint);
+            assert_eq!(after.steps[0].status, WorkflowStepStatus::Completed);
+            assert_eq!(after.steps[0].output_summary, "live completed output");
+            engine.shutdown();
+        }
+
+        // 3) finish_new_session_dispatch in Paused state:
+        {
+            let env = TestEnv::new("early-out-new-paused");
+            let runner = Arc::new(FakeRunner::new());
+            let notifier = Arc::new(FakeNotifier::new());
+            let engine = make_engine(&env, runner.clone(), notifier);
+
+            let r_start = runner.clone();
+            runner.set_on_start_hook(Box::new(move |sid, _eng| {
+                let r_extract = r_start.clone();
+                let sid_owned = sid.to_string();
+                r_start.set_on_post_extract_hook(Box::new(move |_extracted_sid, eng| {
+                    r_extract.set_session_idle(&sid_owned, "live completed output");
+                    assert!(!eng.handle_session_completed(&sid_owned, BASE_TS + 2_000));
+                    let rid = eng
+                        .list_runs(None, None, None)
+                        .unwrap()
+                        .into_iter()
+                        .find(|r| r.status == WorkflowRunStatus::Running)
+                        .unwrap()
+                        .id;
+                    eng.pause_run(&rid, BASE_TS + 2_100).unwrap();
+                }));
+            }));
+
+            let run = engine
+                .start_run(
+                    StartRunInput {
+                        name: "New Paused Race".to_string(),
+                        workspace_path: "/ws/demo".to_string(),
+                        steps: vec![WorkflowStepSpec {
+                            title: "Step 0".to_string(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "Start new paused".to_string(),
+                            session_mode: Some(WorkflowSessionMode::New),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    BASE_TS + 1_000,
+                )
+                .unwrap();
+            engine.wait_dispatches_for_test();
+
+            let after = engine.get_run(&run.id).unwrap();
+            assert_eq!(after.status, WorkflowRunStatus::Paused);
+            assert_eq!(after.steps[0].status, WorkflowStepStatus::Completed);
+            assert_eq!(after.steps[0].output_summary, "live completed output");
+            engine.shutdown();
+        }
+
+        // 4) finish_continue_dispatch in Paused state:
+        {
+            let env = TestEnv::new("early-out-cont-paused");
+            let runner = Arc::new(FakeRunner::new());
+            let notifier = Arc::new(FakeNotifier::new());
+            let engine = make_engine(&env, runner.clone(), notifier);
+
+            runner.insert_session(WorkflowSessionRef {
+                id: "sess-cont-pause".to_string(),
+                workspace_path: "/ws/demo".to_string(),
+                project_name: "demo".to_string(),
+                agent_type: AgentType::Antigravity,
+                status: SessionStatus::Idle,
+                ..Default::default()
+            });
+
+            let r_send = runner.clone();
+            runner.set_on_send_hook(Box::new(move |sid, _eng| {
+                let r_extract = r_send.clone();
+                let sid_owned = sid.to_string();
+                r_send.set_on_post_extract_hook(Box::new(move |_extracted_sid, eng| {
+                    r_extract.set_session_idle(&sid_owned, "live completed output");
+                    assert!(eng.handle_session_completed(&sid_owned, BASE_TS + 2_000));
+                    let rid = eng
+                        .list_runs(None, None, None)
+                        .unwrap()
+                        .into_iter()
+                        .find(|r| r.status == WorkflowRunStatus::Running)
+                        .unwrap()
+                        .id;
+                    eng.pause_run(&rid, BASE_TS + 2_100).unwrap();
+                }));
+            }));
+
+            let run = engine
+                .start_run(
+                    StartRunInput {
+                        name: "Continue Paused Race".to_string(),
+                        workspace_path: "/ws/demo".to_string(),
+                        steps: vec![WorkflowStepSpec {
+                            title: "Step 0".to_string(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "Continue paused".to_string(),
+                            session_mode: Some(WorkflowSessionMode::Existing),
+                            target_session_id: "sess-cont-pause".to_string(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    BASE_TS + 1_000,
+                )
+                .unwrap();
+            engine.wait_dispatches_for_test();
+
+            let after = engine.get_run(&run.id).unwrap();
+            assert_eq!(after.status, WorkflowRunStatus::Paused);
+            assert_eq!(after.steps[0].status, WorkflowStepStatus::Completed);
+            assert_eq!(after.steps[0].output_summary, "live completed output");
+            engine.shutdown();
+        }
+    }
+
+    #[test]
+    fn early_completed_inside_dispatch_hooks_preserves_output_when_cleared_before_finish() {
+        let env = TestEnv::new("early-out-hook-clear");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier);
+
+        let r_start = runner.clone();
+        runner.set_on_start_hook(Box::new(move |sid, eng| {
+            r_start.set_session_idle(sid, "live completed output");
+            assert!(!eng.handle_session_completed(sid, BASE_TS + 2_000));
+            r_start.clear_session_output(sid);
+        }));
+        let r_send = runner.clone();
+        runner.set_on_send_hook(Box::new(move |sid, eng| {
+            r_send.set_session_idle(sid, "live completed output");
+            assert!(eng.handle_session_completed(sid, BASE_TS + 3_000));
+            r_send.clear_session_output(sid);
+        }));
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Hook Clear Race".to_string(),
+                    workspace_path: "/ws/demo".to_string(),
+                    steps: vec![
+                        WorkflowStepSpec {
+                            title: "Step 0".to_string(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "New step".to_string(),
+                            session_mode: Some(WorkflowSessionMode::New),
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            title: "Step 1".to_string(),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "Continue step".to_string(),
+                            session_mode: Some(WorkflowSessionMode::Continue),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+
+        let done = engine.get_run(&run.id).unwrap();
+        assert_eq!(done.status, WorkflowRunStatus::Completed);
+        assert_eq!(done.steps[0].output_summary, "live completed output");
+        assert_eq!(done.steps[1].output_summary, "live completed output");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn start_run_truncates_auto_derived_name_and_sweeps_empty_attach_auto_approve() {
+        let env = TestEnv::new("auto-name-sweep");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier.clone());
+
+        runner.insert_session(WorkflowSessionRef {
+            id: "sess-existing-aa".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            project_name: "demo".to_string(),
+            agent_type: AgentType::Antigravity,
+            status: SessionStatus::Idle,
+            ..Default::default()
+        });
+
+        let too_long_explicit = "x".repeat(MAX_WORKFLOW_NAME_CHARS + 1);
+        let explicit_err = engine
+            .start_run(
+                StartRunInput {
+                    name: too_long_explicit,
+                    workspace_path: "/ws/demo".to_string(),
+                    steps: vec![WorkflowStepSpec {
+                        kind: WorkflowStepKind::Checkpoint,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap_err();
+        assert_eq!(explicit_err.code(), Some("invalid_run_name"));
+
+        let long_title = format!("Tiêu đề dài {}", "ă".repeat(MAX_WORKFLOW_NAME_CHARS + 20));
+        let run_from_title = engine
+            .start_run(
+                StartRunInput {
+                    name: "   ".to_string(),
+                    input_title: long_title,
+                    workspace_path: "/ws/demo".to_string(),
+                    auto_approve: Some(true),
+                    steps: vec![WorkflowStepSpec {
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "Check existing".to_string(),
+                        session_mode: Some(WorkflowSessionMode::Existing),
+                        target_session_id: "sess-existing-aa".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 2_000,
+            )
+            .unwrap();
+        assert_eq!(run_from_title.name.chars().count(), MAX_WORKFLOW_NAME_CHARS);
+        assert_eq!(notifier.sweeps(), 1);
+        engine.wait_dispatches_for_test();
+
+        let long_project = "proj-".to_string() + &"a".repeat(MAX_WORKFLOW_NAME_CHARS + 10);
+        let run_from_proj = engine
+            .start_run(
+                StartRunInput {
+                    name: String::new(),
+                    project_name: long_project,
+                    workspace_path: "/ws/demo".to_string(),
+                    steps: vec![WorkflowStepSpec {
+                        kind: WorkflowStepKind::Checkpoint,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 3_000,
+            )
+            .unwrap();
+        assert_eq!(run_from_proj.name.chars().count(), MAX_WORKFLOW_NAME_CHARS);
+        assert!(run_from_proj.name.starts_with("Workflow proj-"));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn handle_session_stopped_matches_untrimmed_in_flight_session_id() {
+        use std::sync::Condvar;
+
+        let env = TestEnv::new("stopped-untrimmed-inflight");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier);
+
+        runner.insert_session(WorkflowSessionRef {
+            id: "sess-pad".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            project_name: "demo".to_string(),
+            agent_type: AgentType::Antigravity,
+            status: SessionStatus::Idle,
+            ..Default::default()
+        });
+        {
+            let mut g = runner.inner.lock().unwrap();
+            g.sessions.get_mut("sess-pad").unwrap().id = "  sess-pad  ".to_string();
+        }
+
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_for_hook = gate.clone();
+        runner.set_on_send_hook(Box::new(move |_sid, _eng| {
+            let (lock, cvar) = &*gate_for_hook;
+            let mut st = lock.lock().unwrap();
+            st.0 = true;
+            cvar.notify_all();
+            while !st.1 {
+                st = cvar.wait(st).unwrap();
+            }
+        }));
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Untrimmed Stop".to_string(),
+                    workspace_path: "/ws/demo".to_string(),
+                    steps: vec![WorkflowStepSpec {
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "Run".to_string(),
+                        session_mode: Some(WorkflowSessionMode::Existing),
+                        target_session_id: "sess-pad".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                st = cvar.wait(st).unwrap();
+            }
+        }
+
+        assert!(engine.handle_session_stopped("sess-pad", BASE_TS + 1_500));
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cvar.notify_all();
+        }
+        engine.wait_dispatches_for_test();
+
+        let after = engine.get_run(&run.id).unwrap();
+        assert_eq!(after.status, WorkflowRunStatus::Paused);
+        assert_eq!(after.pause_reason, PAUSE_REASON_MANUAL_STOP);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn update_run_project_rejects_nul_bytes_and_busy_uses_runner_is_session_busy() {
+        let env = TestEnv::new("nul-project-and-runner-busy");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier);
+
+        // `sess-runner-busy` has `is_local_busy = false` on the snapshot, while
+        // `runner.is_session_busy("sess-runner-busy")` returns `true`.
+        runner.insert_session(WorkflowSessionRef {
+            id: "sess-runner-busy".to_string(),
+            workspace_path: "/ws/demo".to_string(),
+            project_name: "demo".to_string(),
+            agent_type: AgentType::Antigravity,
+            status: SessionStatus::Running,
+            is_local_busy: false,
+            ..Default::default()
+        });
+        runner.set_busy_override("sess-runner-busy", true);
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Runner Busy Parity".to_string(),
+                    attach_session_id: "sess-runner-busy".to_string(),
+                    steps: vec![WorkflowStepSpec {
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "After turn".to_string(),
+                        session_mode: Some(WorkflowSessionMode::Continue),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        assert!(run.waiting_current_turn);
+        assert_eq!(run.current_step_index, -1);
+
+        // Pause and resume while `runner.is_session_busy` is still true -> stays WaitingCurrentTurn.
+        engine.pause_run(&run.id, BASE_TS + 1_100).unwrap();
+        let resumed = engine
+            .resume_run(&run.id, ResumeRunInput::default(), BASE_TS + 1_200)
+            .unwrap();
+        assert_eq!(resumed.status, WorkflowRunStatus::Running);
+        assert!(resumed.waiting_current_turn);
+        assert!(runner.send_calls().is_empty());
+
+        // Turn finishes -> step 0 becomes Running, then pause/resume while busy override is true.
+        runner.set_busy_override("sess-runner-busy", false);
+        runner.set_session_idle("sess-runner-busy", "Initial output");
+        assert!(engine.handle_session_completed("sess-runner-busy", BASE_TS + 1_300));
+        engine.wait_dispatches_for_test();
+
+        // Simulate runner reporting busy while snapshot `is_local_busy` is false on active step.
+        runner.set_busy_override("sess-runner-busy", true);
+        engine.pause_run(&run.id, BASE_TS + 1_400).unwrap();
+        let resumed_step = engine
+            .resume_run(&run.id, ResumeRunInput::default(), BASE_TS + 1_500)
+            .unwrap();
+        assert_eq!(resumed_step.status, WorkflowRunStatus::Running);
+        assert_eq!(resumed_step.steps[0].status, WorkflowStepStatus::Running);
+
+        // Reject NUL bytes in update_run_project `project_name` and `node_id`.
+        engine.pause_run(&run.id, BASE_TS + 1_600).unwrap();
+        for (proj, node) in [("bad\0proj", ""), ("", "bad\0node")] {
+            let err = engine
+                .update_run_project(
+                    &run.id,
+                    UpdateRunProjectInput {
+                        workspace_path: "/ws/demo".to_string(),
+                        project_name: proj.to_string(),
+                        node_id: node.to_string(),
+                    },
+                    BASE_TS + 1_700,
+                )
+                .unwrap_err();
+            assert_eq!(err.code(), Some("invalid_input"));
+        }
+
         engine.shutdown();
     }
 }

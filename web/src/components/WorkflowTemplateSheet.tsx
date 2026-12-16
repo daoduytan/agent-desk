@@ -52,6 +52,12 @@ const EDITABLE_SESSION_MODES: readonly WorkflowSessionMode[] = [
   "new_sub",
 ];
 
+function guardImeEnterKeyDown(e: KeyboardEvent<HTMLInputElement>): void {
+  if (e.key === "Enter" && (e.nativeEvent.isComposing || e.keyCode === 229)) {
+    e.preventDefault();
+  }
+}
+
 export function WorkflowStepEditor({
   steps,
   activeStepIndex,
@@ -220,6 +226,7 @@ export function WorkflowStepEditor({
               }
               value={activeStep.title ?? ""}
               disabled={disabled}
+              onKeyDown={guardImeEnterKeyDown}
               onChange={(e) => patchActiveStep({ title: e.target.value })}
             />
           </div>
@@ -524,6 +531,7 @@ export function WorkflowTemplateSheet({
               placeholder="Mô tả ngắn gọn mục đích của quy trình..."
               value={description}
               disabled={submitting}
+              onKeyDown={guardImeEnterKeyDown}
               onChange={(e) => setDescription(e.target.value)}
             />
           </div>

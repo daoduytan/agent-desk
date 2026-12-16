@@ -321,6 +321,30 @@ pub(crate) fn should_refresh_workflows_on_error(err: &WorkflowError) -> bool {
     )
 }
 
+/// Outcome of reconciling a background reload's workflow snapshot against `workflow_refresh_generation`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackgroundWorkflowReloadResolution {
+    ApplyResult,
+    RefetchFromEngine,
+    MarkOffline,
+}
+
+/// Decides how `finish_background_reload` reconciles `workflows_result` against the current
+/// `workflow_refresh_generation` so older reloads cannot clobber newer workflow mutations.
+pub(crate) fn resolve_background_workflow_reload(
+    has_workflows_result: bool,
+    expected_generation: u64,
+    current_generation: u64,
+) -> BackgroundWorkflowReloadResolution {
+    if !has_workflows_result {
+        BackgroundWorkflowReloadResolution::MarkOffline
+    } else if should_apply_workflow_refresh(expected_generation, current_generation) {
+        BackgroundWorkflowReloadResolution::ApplyResult
+    } else {
+        BackgroundWorkflowReloadResolution::RefetchFromEngine
+    }
+}
+
 /// Returns `true` when an async workflow refresh response matches the latest expected generation.
 pub(crate) fn should_apply_workflow_refresh(
     expected_generation: u64,
@@ -329,14 +353,15 @@ pub(crate) fn should_apply_workflow_refresh(
     expected_generation == current_generation
 }
 
-/// Returns `state.workflows.action_error` for Chat view status banners when viewing `Chat` without
-/// an active modal.
+/// Returns `state.workflows.action_error` for Chat view status banners when viewing `Chat` or `Diff`
+/// without an active modal.
 pub(crate) fn workflow_action_error_for_status_banner<'a>(
     chat_view_mode: &ChatViewMode,
     active_modal: &ActiveModal,
     action_error: Option<&'a str>,
 ) -> Option<&'a str> {
-    (*chat_view_mode == ChatViewMode::Chat && *active_modal == ActiveModal::None)
+    (matches!(chat_view_mode, ChatViewMode::Chat | ChatViewMode::Diff)
+        && *active_modal == ActiveModal::None)
         .then_some(action_error)
         .flatten()
 }
@@ -392,6 +417,8 @@ impl WorkflowRunDetailActions {
                         WorkflowStepStatus::Running
                             | WorkflowStepStatus::Pending
                             | WorkflowStepStatus::Waiting
+                            | WorkflowStepStatus::Completed
+                            | WorkflowStepStatus::Skipped
                     )
                 }));
         let can_skip = !run.waiting_current_turn
@@ -4433,6 +4460,18 @@ mod tests {
 
         assert!(super::should_apply_workflow_refresh(3, 3));
         assert!(!super::should_apply_workflow_refresh(2, 3));
+        assert_eq!(
+            super::resolve_background_workflow_reload(false, 2, 3),
+            super::BackgroundWorkflowReloadResolution::MarkOffline
+        );
+        assert_eq!(
+            super::resolve_background_workflow_reload(true, 3, 3),
+            super::BackgroundWorkflowReloadResolution::ApplyResult
+        );
+        assert_eq!(
+            super::resolve_background_workflow_reload(true, 2, 3),
+            super::BackgroundWorkflowReloadResolution::RefetchFromEngine
+        );
 
         assert_eq!(
             super::workflow_action_error_for_status_banner(
@@ -4441,6 +4480,25 @@ mod tests {
                 Some("err"),
             ),
             Some("err")
+        );
+        assert_eq!(
+            super::workflow_action_error_for_status_banner(
+                &ChatViewMode::Diff,
+                &ActiveModal::None,
+                Some("err"),
+            ),
+            Some("err")
+        );
+        assert_eq!(
+            super::workflow_action_error_for_status_banner(
+                &ChatViewMode::Subagent {
+                    parent_session_id: "p1".into(),
+                    subagent_id: "s1".into(),
+                },
+                &ActiveModal::None,
+                Some("err"),
+            ),
+            None
         );
         assert_eq!(
             super::workflow_action_error_for_status_banner(
@@ -4542,6 +4600,21 @@ mod tests {
         assert!(!failed_agent.can_direct_resume);
         assert!(failed_agent.can_retry_modes);
         assert!(failed_agent.can_skip);
+
+        run.status = WorkflowRunStatus::Paused;
+        run.steps[0].status = WorkflowStepStatus::Completed;
+        let paused_completed_step = super::WorkflowRunDetailActions::for_run(&run)
+            .expect("paused completed step has actions");
+        assert!(paused_completed_step.can_direct_resume);
+        assert!(!paused_completed_step.can_retry_modes);
+        assert!(!paused_completed_step.can_skip);
+
+        run.steps[0].status = WorkflowStepStatus::Skipped;
+        let paused_skipped_step = super::WorkflowRunDetailActions::for_run(&run)
+            .expect("paused skipped step has actions");
+        assert!(paused_skipped_step.can_direct_resume);
+        assert!(!paused_skipped_step.can_retry_modes);
+        assert!(!paused_skipped_step.can_skip);
 
         run.status = WorkflowRunStatus::Running;
         assert!(super::WorkflowRunDetailActions::for_run(&run).is_none());

@@ -103,7 +103,7 @@ pub fn open_sqlite_readonly(path: &Path) -> Result<Connection, CoreError> {
     Ok(conn)
 }
 
-/// Reads the 15 needed `kv_records` buckets from `hub.db` without loading `permission` or `message`.
+/// Reads the 17 needed `kv_records` buckets from `hub.db` without loading `permission` or `message`.
 pub fn read_hub_data(db_path: &Path) -> Result<HubData, CoreError> {
     if !db_path.exists() {
         return Ok(HubData {

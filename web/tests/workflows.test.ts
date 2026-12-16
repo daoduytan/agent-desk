@@ -236,6 +236,42 @@ test("isSessionLockedByWorkflow locks ONLY when running step executes on session
     steps: [makeStepRun({ status: "running", sessionId: "sess-1" })],
   });
   assert.equal(isSessionLockedByWorkflow(paused, "sess-1"), false);
+
+  const initializingNewStep = makeRun({
+    status: "running",
+    waitingCurrentTurn: false,
+    currentStepIndex: 1,
+    currentSessionId: "sess-1",
+    steps: [
+      makeStepRun({ id: "wfs-0", status: "completed", sessionId: "sess-1" }),
+      makeStepRun({
+        id: "wfs-1",
+        kind: "agent_prompt",
+        sessionMode: "new",
+        status: "running",
+        sessionId: "",
+      }),
+    ],
+  });
+  assert.equal(isSessionLockedByWorkflow(initializingNewStep, "sess-1"), false);
+
+  const initializingNewSubStep = makeRun({
+    status: "running",
+    waitingCurrentTurn: false,
+    currentStepIndex: 1,
+    currentSessionId: "sess-1",
+    steps: [
+      makeStepRun({ id: "wfs-0", status: "completed", sessionId: "sess-1" }),
+      makeStepRun({
+        id: "wfs-1",
+        kind: "agent_prompt",
+        sessionMode: "new_sub",
+        status: "running",
+        sessionId: "",
+      }),
+    ],
+  });
+  assert.equal(isSessionLockedByWorkflow(initializingNewSubStep, "sess-1"), false);
 });
 
 test("getCheckpointRetryTargets lists only prior agent_prompt steps when waiting at a checkpoint", () => {
@@ -335,6 +371,36 @@ test("workflow helpers filter active runs, compute detail actions, validate step
     canRetryModes: true,
     canSkip: true,
   });
+  assert.deepEqual(
+    getWorkflowRunDetailActions(
+      makeRun({
+        id: "wfr-completed-step",
+        status: "paused",
+        currentStepIndex: 0,
+        steps: [makeStepRun({ status: "completed" })],
+      })
+    ),
+    {
+      canDirectResume: true,
+      canRetryModes: false,
+      canSkip: false,
+    }
+  );
+  assert.deepEqual(
+    getWorkflowRunDetailActions(
+      makeRun({
+        id: "wfr-skipped-step",
+        status: "failed",
+        currentStepIndex: 0,
+        steps: [makeStepRun({ status: "skipped" })],
+      })
+    ),
+    {
+      canDirectResume: true,
+      canRetryModes: false,
+      canSkip: false,
+    }
+  );
   assert.equal(getWorkflowRunDetailActions(activeRun), null);
 
   assert.equal(workflowRunStatusLabel("waiting_checkpoint"), "Chờ duyệt");

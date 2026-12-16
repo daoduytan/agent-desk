@@ -170,7 +170,7 @@ function isSingleRunLockingSession(run: WorkflowRun, sid: string): boolean {
     return false;
   }
   const stepSid = step.sessionId?.trim() ?? "";
-  return stepSid.length === 0 || stepSid === sid;
+  return stepSid === sid;
 }
 
 export function isSessionLockedByWorkflow(
@@ -376,7 +376,9 @@ export function getWorkflowRunDetailActions(
       !currentStep ||
       currentStep.status === "running" ||
       currentStep.status === "pending" ||
-      currentStep.status === "waiting");
+      currentStep.status === "waiting" ||
+      currentStep.status === "completed" ||
+      currentStep.status === "skipped");
 
   const canSkip =
     !run.waitingCurrentTurn &&
