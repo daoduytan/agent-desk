@@ -126,20 +126,21 @@ Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** 
 
 ### Chặng 3 — Thay thế hoàn toàn Server Go & Truy cập Điện thoại *(Đang triển khai — gần hoàn tất)*
 - [x] `server`: Máy chủ HTTP + WebSocket (`axum` + `tokio`), xác thực Bearer/Cookie/Query PIN token, đồng bộ trạng thái realtime (`/api/state`, `/ws`)
-- [x] `server`: REST endpoints cho các tính năng Chặng 1–4A-2a (`/api/health`, `/api/auth/*`, `/api/state`, `/api/labels/*`, `/api/groups/*`, `/api/skills`, `/api/sessions/*`, `/api/permissions/*/decide`, `/api/settings/*`, `/api/push/*`, `/hook/{event}`) — *các endpoint của Chặng 4A-2b–5 bổ sung theo từng chặng*
+- [x] `server`: REST endpoints cho các tính năng Chặng 1–4A-2b & 4C-1 (`/api/health`, `/api/auth/*`, `/api/state`, `/api/labels/*`, `/api/groups/*`, `/api/skills`, `/api/sessions/*`, `/api/sessions/*/subagents*`, `/api/permissions/*/decide`, `/api/settings/*`, `/api/push/*`, `/api/workflows/{templates,runs}*`, `/hook/{event}`) — *các endpoint của Chặng 4C-2–5 bổ sung theo từng chặng*
 - [x] `server` + `web`: Nhúng tĩnh và phục vụ giao diện **React Mobile PWA** (`web/dist/` qua `rust-embed`)
 - [x] `server`: **Web Push Notification** chuẩn VAPID (ES256) + mã hóa RFC 8291 (`aes128gcm`) và quản lý subscription/presence
 - [x] `core` + `app`: Phát hiện địa chỉ truy cập (**Local / LAN / Bonjour / Tailscale**) và **Keep-Awake** chống ngủ máy trên macOS
 - [ ] `core` + `app`: Hỗ trợ **ngrok / tunnel** (`--tunnel`), QR code, và CLI `up` với bộ flags đầy đủ (`--port`, `--token`, `--roots`, `--name`, `--tunnel`)
 
-### Chặng 4 — Không gian làm việc nâng cao (Tasks, Workflows, Automations) *(Đang triển khai — đã xong 4A-1 & 4A-2a)*
+### Chặng 4 — Không gian làm việc nâng cao (Tasks, Workflows, Automations) *(Đang triển khai — đã xong 4A-1, 4A-2a, 4A-2b & 4C-1)*
 - [x] `core` + `app` + `server` + `web`: Quản lý metadata Session 2 chiều (sửa tiêu đề, đổi project, ẩn/xóa phiên qua tombstone, CRUD **Labels** + gán nhãn, ghim/bỏ ghim **Pin**, vòng đời `active`/`on_hold`/`complete`/`dropped`)
 - [x] `core` + `app` + `server` + `web`: **Session Groups** theo project, **Sub-conversations** 1 cấp, tách nhánh **Branching** kèm handoff context & snapshot
 - [x] `core` + `app` + `server` + `web`: Xem & dừng **Runtime Subagents** *(Chặng 4A-2b)*
 - [x] `core` + `app`: **Spotlight Search (`Cmd+K`)** trên desktop GPUI (tìm nhanh Phiên/Dự án/Nhãn/Nhóm/Lệnh, hỗ trợ bỏ dấu tiếng Việt NFC/NFD & ghim trực tiếp)
 - [ ] `app`: Nâng cao trải nghiệm desktop — **Split Panes**, phím tắt tùy chỉnh và **Quote Reply**
-- [ ] `core` + `app` + `server`: **Kanban Tasks** (trạng thái `todo`/`reopen`/`doing`/`review`/`done`, lọc theo project, liên kết nhiều session, chạy trực tiếp task với agent)
-- [ ] `core` + `app` + `server` + `web`: **Workflows nhiều bước** *(tách 2 nhịp: **4C-1** — lõi engine, CRUD templates, chạy/điều khiển runs, checkpoint card, auto-approve & Web Push; **4C-2** — `+ Chain steps` Composer, sửa step đang chạy, đổi project run & Spotlight)*
+- [ ] `core` + `app` + `server`: **Kanban Tasks** (trạng thái `todo`/`reopen`/`doing`/`review`/`done`, lọc theo project, liên kết nhiều session, chạy trực tiếp task với agent) *(tạm hoãn theo ưu tiên hiện tại)*
+- [x] `core` + `app` + `server` + `web`: **Workflows nhiều bước — Nhịp 4C-1** (lõi `WorkflowEngine`, SQLite overlay `state.db` + read-only `hub.db`, CRUD templates, chạy/điều khiển runs, checkpoint card inline, dynamic auto-approve & Web Push trên Desktop GPUI + Mobile PWA)
+- [ ] `app` + `web`: **Workflows nhiều bước — Nhịp 4C-2** (`+ Chain steps` ngay trong Composer, UI sửa tail steps đang chạy, đổi project của run đang chạy & tích hợp Workflows vào Spotlight `Cmd+K`)
 - [ ] `core` + `app` + `server`: **Scheduled Automations** (lịch `once`/`daily`/`weekly`/`interval`, kích hoạt session hoặc workflow, chuỗi follow-up templates/steps, lịch sử run)
 
 ### Chặng 5 — Tích hợp GitHub/GitLab, Quản lý Project, Extensions & Vận hành *(Chưa triển khai)*
