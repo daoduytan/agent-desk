@@ -95,7 +95,7 @@ agent-desk-with-rust/
 
 ## 6. Danh sách Feature & Task toàn dự án (đối chiếu từ `agent-manager`)
 
-Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** để triển khai và brainstorm dần từng chặng một *(cập nhật trạng thái ngày 2026-12-15)*:
+Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** để triển khai và brainstorm dần từng chặng một *(cập nhật trạng thái ngày 2026-12-16)*:
 
 ### Chặng 0 — Khởi tạo Workspace & Cửa sổ GPUI tối giản *(Hoàn thành)*
 - [x] Tạo Cargo workspace root + `.gitignore`
@@ -115,7 +115,7 @@ Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** 
 - [x] `core`: Lõi **ACP JSON-RPC over stdio** cho **Antigravity** (`crates/core/src/acp/`)
 - [ ] `core`: Mở rộng ACP runner cho **Cline**, **Grok Build (`cursor`)**, **Devin**
 - [x] `core`: **Antigravity Hooks CLI** (`agent-desk hook [Event]`, `install-hooks`, `uninstall-hooks` ghi key `"agent-desk"` vào `~/.gemini/config/hooks.json`)
-- [ ] `core`: **Antigravity Language Server client**
+- [x] `core`: **Antigravity Language Server client** *(dừng cascade/steps ở Chặng 4A-2b; permission interaction polling để phần LS mở rộng)*
 - [ ] `core`: Adapter **OpenCode** và **Codex** (CLI/server runner, đồng bộ phiên, stream kết quả, danh sách model)
 - [ ] `core`: Chuyển đổi agent & model giữa phiên (**Cross-agent handoff** giữa 6 agent), chuẩn hóa thứ tự tin nhắn (`message_order`), và làm mới danh mục model đa agent
 - [x] `core` + `app` + `server`: Hàng đợi tin nhắn khi phiên đang bận (**Message Queue**), cơ chế **Auto-Approve** (global / project / session) và **Remote Intercept**
@@ -135,11 +135,11 @@ Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** 
 ### Chặng 4 — Không gian làm việc nâng cao (Tasks, Workflows, Automations) *(Đang triển khai — đã xong 4A-1 & 4A-2a)*
 - [x] `core` + `app` + `server` + `web`: Quản lý metadata Session 2 chiều (sửa tiêu đề, đổi project, ẩn/xóa phiên qua tombstone, CRUD **Labels** + gán nhãn, ghim/bỏ ghim **Pin**, vòng đời `active`/`on_hold`/`complete`/`dropped`)
 - [x] `core` + `app` + `server` + `web`: **Session Groups** theo project, **Sub-conversations** 1 cấp, tách nhánh **Branching** kèm handoff context & snapshot
-- [ ] `core` + `app` + `server` + `web`: Xem & dừng **Runtime Subagents** *(Chặng 4A-2b)*
+- [x] `core` + `app` + `server` + `web`: Xem & dừng **Runtime Subagents** *(Chặng 4A-2b)*
 - [x] `core` + `app`: **Spotlight Search (`Cmd+K`)** trên desktop GPUI (tìm nhanh Phiên/Dự án/Nhãn/Nhóm/Lệnh, hỗ trợ bỏ dấu tiếng Việt NFC/NFD & ghim trực tiếp)
 - [ ] `app`: Nâng cao trải nghiệm desktop — **Split Panes**, phím tắt tùy chỉnh và **Quote Reply**
 - [ ] `core` + `app` + `server`: **Kanban Tasks** (trạng thái `todo`/`reopen`/`doing`/`review`/`done`, lọc theo project, liên kết nhiều session, chạy trực tiếp task với agent)
-- [ ] `core` + `app` + `server`: **Workflows nhiều bước** (CRUD templates, engine chạy step `agent_prompt` continue/new/existing, `checkpoint`, `update_task_status`, pause/resume/retry/skip/cancel, gắn workflow vào composer)
+- [ ] `core` + `app` + `server` + `web`: **Workflows nhiều bước** *(tách 2 nhịp: **4C-1** — lõi engine, CRUD templates, chạy/điều khiển runs, checkpoint card, auto-approve & Web Push; **4C-2** — `+ Chain steps` Composer, sửa step đang chạy, đổi project run & Spotlight)*
 - [ ] `core` + `app` + `server`: **Scheduled Automations** (lịch `once`/`daily`/`weekly`/`interval`, kích hoạt session hoặc workflow, chuỗi follow-up templates/steps, lịch sử run)
 
 ### Chặng 5 — Tích hợp GitHub/GitLab, Quản lý Project, Extensions & Vận hành *(Chưa triển khai)*
