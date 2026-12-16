@@ -1723,6 +1723,7 @@ async fn prepare_branched_session_launch(
             model: normalized_model,
             dispatched_prompt: Some(dispatched_prompt),
             on_created: Some(on_created),
+            ..Default::default()
         },
     })
 }
@@ -1850,6 +1851,7 @@ async fn prepare_standard_session_launch(
             model: normalized_model,
             dispatched_prompt: None,
             on_created,
+            ..Default::default()
         },
     })
 }

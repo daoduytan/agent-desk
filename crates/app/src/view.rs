@@ -4135,6 +4135,7 @@ impl AgentDeskView {
                                             handle.broadcast_resync();
                                         }
                                     })),
+                                    ..Default::default()
                                 },
                             )
                             .map_err(|err| err.to_string())
@@ -4255,6 +4256,7 @@ impl AgentDeskView {
                     model,
                     dispatched_prompt: None,
                     on_created,
+                    ..Default::default()
                 },
             ) {
                 if let Some(active_draft) = &mut self.state.new_session_draft {
