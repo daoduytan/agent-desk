@@ -15,6 +15,7 @@ pub mod settings_store;
 pub mod skills;
 pub mod spotlight;
 pub mod time_parse;
+pub mod workflow;
 pub mod workspace;
 
 use std::path::{Path, PathBuf};

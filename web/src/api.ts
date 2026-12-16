@@ -4,6 +4,8 @@ import {
   type AskQuestionAnswer,
   type AutoApproveResponse,
   type AutoApproveScope,
+  type CancelWorkflowRunInput,
+  type CheckpointDecisionInput,
   type DeleteSessionResponse,
   type GroupsResponse,
   type HealthResponse,
@@ -14,6 +16,7 @@ import {
   type PushSubscriptionPayload,
   type PushTestResponse,
   type RemoteInterceptResponse,
+  type ResumeWorkflowRunInput,
   type Session,
   type SessionDiffSummary,
   type SessionFileDiff,
@@ -22,13 +25,21 @@ import {
   type SessionLifecycleState,
   type SetGroupSessionsResponse,
   type SkillsResponse,
+  type StartWorkflowRunInput,
   type StateResponse,
   type StopSubagentResponse,
   type SubagentMessagesResponse,
+  type UpdateWorkflowRunProjectInput,
   type VapidPublicKeyResponse,
+  type WorkflowRun,
+  type WorkflowRunsResponse,
+  type WorkflowStepSpec,
+  type WorkflowTemplate,
+  type WorkflowTemplateInput,
+  type WorkflowTemplatesResponse,
   type WsConnectionStatus,
   type WsServerMessage,
-} from "./types";
+} from "./types.ts";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -63,7 +74,28 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   session_not_found: "Phiên không còn tồn tại hoặc đã bị xóa.",
   session_active: "Không thể thực hiện khi phiên đang chạy hoặc chờ duyệt.",
   session_has_queue:
-    "Không thể đổi dự án khi phiên vẫn còn tin nhắn trong hàng chờ.",
+    "Phiên vẫn còn tin nhắn trong hàng chờ — hãy gửi hết hoặc xóa hàng chờ trước.",
+  session_in_workflow:
+    "Phiên đang gắn với workflow chưa kết thúc — hãy hoàn tất hoặc hủy workflow trước.",
+  session_locked_by_workflow:
+    "Workflow đang chạy bước trên phiên này — hãy tạm dừng workflow trước khi gửi tin nhắn tay.",
+  workflow_template_not_found:
+    "Không tìm thấy template workflow (có thể đã bị xóa).",
+  workflow_run_not_found:
+    "Không tìm thấy workflow run (có thể đã bị xóa).",
+  workflow_run_active:
+    "Không thể xóa workflow đang chạy — hãy hủy trước.",
+  workflow_run_not_active:
+    "Workflow đã kết thúc — không thể thay đổi.",
+  invalid_transition:
+    "Trạng thái workflow hiện tại không cho phép thực hiện thao tác này.",
+  invalid_workspace:
+    "Thư mục dự án (workspace) không hợp lệ hoặc không tồn tại trên đĩa.",
+  empty_steps: "Workflow cần có ít nhất 1 bước.",
+  invalid_template_name: "Tên template không hợp lệ (1–120 ký tự).",
+  invalid_run_name: "Tên workflow run không hợp lệ (tối đa 120 ký tự).",
+  invalid_step_title: "Tiêu đề bước tối đa 120 ký tự.",
+  payload_too_large: "Dữ liệu gửi lên vượt quá giới hạn 1 MiB.",
   invalid_group: `Tên nhóm không hợp lệ (1–${MAX_GROUP_NAME_CHARS} ký tự, không chứa ký tự rỗng).`,
   duplicate_group: "Tên nhóm này đã tồn tại trong dự án.",
   group_not_found: "Không tìm thấy nhóm này (có thể đã bị xóa).",
@@ -617,6 +649,167 @@ export function reportPushPresence(
     body: JSON.stringify({ endpoint, visible }),
     keepalive: !visible,
   });
+}
+
+export function listWorkflowTemplates(): Promise<WorkflowTemplatesResponse> {
+  return requestJson<WorkflowTemplatesResponse>("/api/workflows/templates");
+}
+
+export function getWorkflowTemplate(id: string): Promise<WorkflowTemplate> {
+  return requestJson<WorkflowTemplate>(
+    `/api/workflows/templates/${encodeURIComponent(id)}`
+  );
+}
+
+export function createWorkflowTemplate(
+  input: WorkflowTemplateInput
+): Promise<WorkflowTemplate> {
+  return requestJson<WorkflowTemplate>("/api/workflows/templates", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateWorkflowTemplate(
+  id: string,
+  input: WorkflowTemplateInput
+): Promise<WorkflowTemplate> {
+  return requestJson<WorkflowTemplate>(
+    `/api/workflows/templates/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function deleteWorkflowTemplate(id: string): Promise<OkResponse> {
+  return requestJson<OkResponse>(
+    `/api/workflows/templates/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function listWorkflowRuns(params?: {
+  status?: string;
+  project?: string;
+  sessionId?: string;
+}): Promise<WorkflowRunsResponse> {
+  const qs = new URLSearchParams();
+  if (params?.status?.trim()) qs.set("status", params.status.trim());
+  if (params?.project?.trim()) qs.set("project", params.project.trim());
+  if (params?.sessionId?.trim()) qs.set("sessionId", params.sessionId.trim());
+  const query = qs.toString();
+  return requestJson<WorkflowRunsResponse>(
+    query ? `/api/workflows/runs?${query}` : "/api/workflows/runs"
+  );
+}
+
+export function getWorkflowRun(id: string): Promise<WorkflowRun> {
+  return requestJson<WorkflowRun>(
+    `/api/workflows/runs/${encodeURIComponent(id)}`
+  );
+}
+
+export function startWorkflowRun(
+  input: StartWorkflowRunInput
+): Promise<WorkflowRun> {
+  return requestJson<WorkflowRun>("/api/workflows/runs", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateWorkflowRunProject(
+  id: string,
+  input: UpdateWorkflowRunProjectInput
+): Promise<WorkflowRun> {
+  return requestJson<WorkflowRun>(
+    `/api/workflows/runs/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function updateWorkflowRunSteps(
+  id: string,
+  steps: WorkflowStepSpec[]
+): Promise<WorkflowRun> {
+  return requestJson<WorkflowRun>(
+    `/api/workflows/runs/${encodeURIComponent(id)}/steps`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ steps }),
+    }
+  );
+}
+
+export function deleteWorkflowRun(id: string): Promise<OkResponse> {
+  return requestJson<OkResponse>(
+    `/api/workflows/runs/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function pauseWorkflowRun(id: string): Promise<WorkflowRun> {
+  return requestJson<WorkflowRun>(
+    `/api/workflows/runs/${encodeURIComponent(id)}/pause`,
+    { method: "POST" }
+  );
+}
+
+export function resumeWorkflowRun(
+  id: string,
+  input?: ResumeWorkflowRunInput
+): Promise<WorkflowRun> {
+  return requestJson<WorkflowRun>(
+    `/api/workflows/runs/${encodeURIComponent(id)}/resume`,
+    {
+      method: "POST",
+      body: JSON.stringify(input ?? {}),
+    }
+  );
+}
+
+export function decideWorkflowCheckpoint(
+  id: string,
+  input: CheckpointDecisionInput
+): Promise<WorkflowRun> {
+  return requestJson<WorkflowRun>(
+    `/api/workflows/runs/${encodeURIComponent(id)}/checkpoint`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function cancelWorkflowRun(
+  id: string,
+  input?: CancelWorkflowRunInput
+): Promise<WorkflowRun> {
+  return requestJson<WorkflowRun>(
+    `/api/workflows/runs/${encodeURIComponent(id)}/cancel`,
+    {
+      method: "POST",
+      body: JSON.stringify(input ?? {}),
+    }
+  );
+}
+
+export function setWorkflowRunAutoApprove(
+  id: string,
+  enabled: boolean
+): Promise<WorkflowRun> {
+  return requestJson<WorkflowRun>(
+    `/api/workflows/runs/${encodeURIComponent(id)}/auto-approve`,
+    {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }
+  );
 }
 
 export interface WsConnectionHandle {

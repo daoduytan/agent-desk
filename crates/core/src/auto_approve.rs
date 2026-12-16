@@ -1,5 +1,6 @@
-use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard};
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
@@ -205,10 +206,28 @@ pub fn evaluate_auto_approve(
     AutoApproveVerdict::ApproveTool
 }
 
+/// Thread-safe callback providing transient auto-approved session IDs (for example from active
+/// workflow runs) without persisting them into [`AutoApproveConfig`].
+pub type DynamicSessionProvider = Arc<dyn Fn() -> HashSet<String> + Send + Sync>;
+
 /// Thread-safe coordinator guarding [`AutoApproveConfig`] updates and atomic SQLite persistence.
-#[derive(Debug)]
 pub struct AutoApproveManager {
     inner: Mutex<AutoApproveConfig>,
+    dynamic_provider: Mutex<Option<DynamicSessionProvider>>,
+}
+
+impl fmt::Debug for AutoApproveManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let has_dynamic_provider = self
+            .dynamic_provider
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        f.debug_struct("AutoApproveManager")
+            .field("inner", &self.inner)
+            .field("has_dynamic_provider", &has_dynamic_provider)
+            .finish()
+    }
 }
 
 impl AutoApproveManager {
@@ -216,12 +235,43 @@ impl AutoApproveManager {
     pub fn new(initial: AutoApproveConfig) -> Self {
         Self {
             inner: Mutex::new(initial),
+            dynamic_provider: Mutex::new(None),
         }
     }
 
-    /// Returns a cloned snapshot of the current auto-approve configuration.
+    /// Registers a provider supplying transient auto-approved session IDs at evaluation time.
+    pub fn set_dynamic_session_provider(&self, provider: DynamicSessionProvider) {
+        let mut guard = self
+            .dynamic_provider
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(provider);
+    }
+
+    /// Returns a cloned snapshot of the persisted auto-approve configuration (excluding transient
+    /// dynamic workflow sessions).
     pub fn snapshot(&self) -> AutoApproveConfig {
         self.lock_inner().clone()
+    }
+
+    /// Returns the persisted snapshot merged with any dynamic session IDs from the registered
+    /// provider, acquiring and releasing `inner` before reading or invoking `dynamic_provider`.
+    pub fn effective_config(&self) -> AutoApproveConfig {
+        let mut cfg = self.snapshot();
+        let provider = self
+            .dynamic_provider
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(provider) = provider {
+            for raw_sid in provider() {
+                let sid = normalize_session_key(&raw_sid);
+                if !sid.is_empty() {
+                    cfg.sessions.insert(sid, true);
+                }
+            }
+        }
+        cfg
     }
 
     /// Returns whether auto-approve is active for `(session_id, project_name)`.
@@ -548,5 +598,31 @@ mod tests {
         assert!(after_fail.global);
         assert_eq!(after_fail.projects.get("agent-desk"), Some(&true));
         assert!(!after_fail.sessions.contains_key("s1"));
+    }
+
+    #[test]
+    fn dynamic_session_provider_merges_into_effective_config_without_polluting_snapshot() {
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        let mgr = Arc::new(AutoApproveManager::new(AutoApproveConfig::default()));
+        let mgr_cb = Arc::clone(&mgr);
+        mgr.set_dynamic_session_provider(Arc::new(move || {
+            // Calling snapshot() inside provider must not deadlock (inner lock dropped first).
+            let _ = mgr_cb.snapshot();
+            HashSet::from([" wf-sess ".to_string(), "   ".to_string()])
+        }));
+
+        let effective = mgr.effective_config();
+        assert!(effective.is_scope_active("wf-sess", None));
+        assert_eq!(
+            effective.active_source("wf-sess", None),
+            Some(AutoApproveScope::Session)
+        );
+        assert!(!effective.is_scope_active("other-sess", None));
+
+        let persisted_snapshot = mgr.snapshot();
+        assert!(persisted_snapshot.sessions.is_empty());
+        assert!(!persisted_snapshot.is_scope_active("wf-sess", None));
     }
 }

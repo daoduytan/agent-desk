@@ -33,6 +33,9 @@ use agent_desk_core::network::{AccessEndpoint, AccessUrlKind};
 use agent_desk_core::questions::{AskQuestionAnswer, split_recommended_option};
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::discover_installed_skills;
+use agent_desk_core::workflow::{
+    MAX_FINISHED_WORKFLOW_RUNS_IN_STATE, WorkflowError, WorkflowRunStatus,
+};
 use agent_desk_core::workspace::{
     SUBAGENT_STOP_GUARD_MS, WorkspacePaths, WorkspaceSnapshotWithMeta,
     load_session_messages_with_store, load_subagent_messages_for_parent,
@@ -51,9 +54,15 @@ use gpui::{
 use crate::composer::ComposerView;
 use crate::state::{
     ActiveHeaderPopover, ActiveModal, ChatRow, ChatViewMode, ComposerEligibility, DiffFilter,
-    DiffRow, InboxRow, InlineRenameState, NewSessionDraft, SpotlightActionKind, SpotlightItem,
-    SpotlightItemKind, SpotlightRow, StreamingTurn, WorkspaceState, chat_load_more_splice,
-    format_relative_time,
+    DiffRow, InboxRow, InlineRenameState, NewSessionDraft, QueuedPrompt, SpotlightActionKind,
+    SpotlightItem, SpotlightItemKind, SpotlightRow, StreamingTurn, WorkspaceState,
+    chat_load_more_splice, format_relative_time,
+};
+use crate::workflow_state::WorkflowTab;
+use crate::workflow_view::{
+    BackgroundWorkflowReloadResolution, apply_workflow_engine_availability, format_workflow_error,
+    resolve_background_workflow_reload, session_mutation_workflow_error_code,
+    should_retain_queued_prompt_on_workflow_guard,
 };
 
 gpui::actions!(
@@ -510,6 +519,9 @@ pub fn composer_disabled_hint(eligibility: &ComposerEligibility) -> Option<&'sta
         ComposerEligibility::DisabledMultiAgent => {
             Some("Chưa hỗ trợ gửi tin nhắn trực tiếp cho phiên Multi-Agent.")
         }
+        ComposerEligibility::DisabledWorkflowLocked => Some(
+            "Workflow đang chạy bước trên phiên này — hãy Tạm dừng workflow trước khi gửi tin nhắn tay.",
+        ),
         ComposerEligibility::DisabledNoWorkspacePath => {
             Some("Không có đường dẫn workspace hợp lệ để gửi tin nhắn.")
         }
@@ -586,6 +598,23 @@ fn find_session_workspace_path(state: &WorkspaceState, session_id: &str) -> Opti
         .or_else(|| state.synthetic_sessions.get(session_id))
         .map(|sess| sess.workspace_path.trim().to_string())
         .filter(|ws| !ws.is_empty())
+}
+
+fn capture_session_prompt_model(state: &WorkspaceState, session_id: &str) -> Option<String> {
+    state
+        .selected_model_by_session
+        .get(session_id)
+        .cloned()
+        .or_else(|| state.effective_model_for_active())
+}
+
+fn resolve_manual_prompt_dispatch_target(
+    state: &WorkspaceState,
+    session_id: &str,
+    captured_model: Option<String>,
+) -> Option<(String, Option<String>)> {
+    let workspace_path = find_session_workspace_path(state, session_id)?;
+    Some((workspace_path, captured_model))
 }
 
 fn collapse_whitespace_single_line(raw: &str) -> String {
@@ -668,7 +697,7 @@ fn should_refresh_diff_after_metadata_mutation(
     selection_changed || active_session_invalidated
 }
 
-fn truncate_chars(raw: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
@@ -704,11 +733,11 @@ fn truncate_chars(raw: &str, max_chars: usize) -> String {
     out
 }
 
-fn rgb_alpha(hex_rgb: u32, alpha: u8) -> Rgba {
+pub(crate) fn rgb_alpha(hex_rgb: u32, alpha: u8) -> Rgba {
     rgba((hex_rgb << 8) | u32::from(alpha))
 }
 
-fn now_epoch_ms() -> i64 {
+pub(crate) fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -752,7 +781,7 @@ fn attachment_display_name(att: &PromptAttachment) -> &str {
     "attachment"
 }
 
-fn header_button(
+pub(crate) fn header_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     active: bool,
@@ -1027,7 +1056,7 @@ fn label_usage_counts(state: &WorkspaceState) -> HashMap<String, usize> {
     counts
 }
 
-fn format_metadata_error(err: &MetadataError) -> String {
+pub(crate) fn format_metadata_error(err: &MetadataError) -> String {
     match err.code() {
         Some("session_active") => {
             "Phiên đang chạy hoặc chờ duyệt — vui lòng đợi hoàn tất hoặc dừng phiên trước."
@@ -1035,6 +1064,14 @@ fn format_metadata_error(err: &MetadataError) -> String {
         }
         Some("session_has_queue") => {
             "Phiên vẫn còn tin nhắn trong hàng chờ — hãy gửi hết hoặc xóa hàng chờ trước."
+                .to_string()
+        }
+        Some("session_in_workflow") => {
+            "Phiên đang gắn với workflow chưa kết thúc — hãy hoàn tất hoặc hủy workflow trước."
+                .to_string()
+        }
+        Some("session_locked_by_workflow") => {
+            "Workflow đang chạy bước trên phiên này — hãy Tạm dừng workflow trước khi gửi tin nhắn tay."
                 .to_string()
         }
         Some("duplicate_label") => "Tên nhãn này đã tồn tại.".to_string(),
@@ -1086,7 +1123,7 @@ fn format_metadata_error(err: &MetadataError) -> String {
     }
 }
 
-fn is_session_active_for_metadata(state: &WorkspaceState, session_id: &str) -> bool {
+pub(crate) fn is_session_active_for_metadata(state: &WorkspaceState, session_id: &str) -> bool {
     state.is_session_active_for_mutation(session_id)
 }
 
@@ -1155,7 +1192,7 @@ fn render_group_pill(name: &str) -> Div {
         .child(name.to_string())
 }
 
-fn metadata_error_banner(message: &str) -> Div {
+pub(crate) fn metadata_error_banner(message: &str) -> Div {
     div()
         .px(px(10.0))
         .py(px(6.0))
@@ -1178,7 +1215,7 @@ fn spotlight_kind_badge(kind: &SpotlightItemKind) -> (&'static str, u32) {
     }
 }
 
-fn normalize_project_path_for_compare(path: &str) -> String {
+pub(crate) fn normalize_project_path_for_compare(path: &str) -> String {
     let trimmed = path.trim();
     if trimmed == "/" {
         "/".to_string()
@@ -1394,7 +1431,7 @@ fn reload_workspace_state(paths: &WorkspacePaths, state: &mut WorkspaceState, no
     reload_workspace_state_with_store(paths, None, state, now_ms);
 }
 
-fn empty_state_card(message: &'static str) -> Div {
+pub(crate) fn empty_state_card(message: &'static str) -> Div {
     div()
         .p(px(16.0))
         .rounded(px(8.0))
@@ -1409,9 +1446,9 @@ fn empty_state_card(message: &'static str) -> Div {
 /// Pure-GPUI 3-column desktop workspace view (`Sidebar | Session Inbox | Chat Stream`).
 pub struct AgentDeskView {
     paths: WorkspacePaths,
-    state: WorkspaceState,
+    pub(crate) state: WorkspaceState,
     acp: Arc<AcpManager>,
-    server_handle: Option<Arc<EmbeddedServerHandle>>,
+    pub(crate) server_handle: Option<Arc<EmbeddedServerHandle>>,
     server_status: ServerRuntimeStatus,
     keep_awake: Arc<KeepAwakeManager>,
     settings_store: Option<Arc<SettingsStore>>,
@@ -1422,20 +1459,31 @@ pub struct AgentDeskView {
     auto_approve_pending: bool,
     show_access_urls: bool,
     copied_url: Option<String>,
-    composer: Entity<ComposerView>,
+    pub(crate) composer: Entity<ComposerView>,
     wizard_input: Entity<ComposerView>,
     spotlight_input: Entity<ComposerView>,
     rename_input: Entity<ComposerView>,
     label_name_input: Entity<ComposerView>,
     group_name_input: Entity<ComposerView>,
+    pub(crate) wf_checkpoint_note_input: Entity<ComposerView>,
+    pub(crate) wf_tpl_name_input: Entity<ComposerView>,
+    pub(crate) wf_tpl_desc_input: Entity<ComposerView>,
+    pub(crate) wf_run_name_input: Entity<ComposerView>,
+    pub(crate) wf_run_session_title_input: Entity<ComposerView>,
+    pub(crate) wf_run_input_title_input: Entity<ComposerView>,
+    pub(crate) wf_run_input_desc_input: Entity<ComposerView>,
+    pub(crate) wf_step_title_input: Entity<ComposerView>,
+    pub(crate) wf_step_prompt_input: Entity<ComposerView>,
     active_wizard_perm_id: Option<String>,
     synced_wizard_target: Option<(String, usize)>,
+    pub(crate) synced_wf_checkpoint_key: Option<(String, isize)>,
     expanded_perm_args: HashSet<String>,
     _wizard_observe_subscription: Subscription,
     _spotlight_observe_subscription: Subscription,
+    _wf_observe_subscriptions: Vec<Subscription>,
     _acp_pump_task: Task<()>,
     _server_ui_pump_task: Option<Task<()>>,
-    focus_handle: FocusHandle,
+    pub(crate) focus_handle: FocusHandle,
     modal_previous_focus: Option<FocusHandle>,
     sidebar_scroll: ScrollHandle,
     spotlight_scroll: ScrollHandle,
@@ -1446,6 +1494,10 @@ pub struct AgentDeskView {
     move_project_scroll: ScrollHandle,
     labels_popover_scroll: ScrollHandle,
     group_popover_scroll: ScrollHandle,
+    pub(crate) wf_runs_scroll: ScrollHandle,
+    pub(crate) wf_run_detail_scroll: ScrollHandle,
+    pub(crate) wf_templates_scroll: ScrollHandle,
+    pub(crate) wf_modal_scroll: ScrollHandle,
     inbox_list: ListState,
     chat_list: ListState,
     diff_list: ListState,
@@ -1466,6 +1518,9 @@ pub struct AgentDeskView {
     reload_queued: bool,
     reload_clear_errors_pending: bool,
     _subagent_poll_task: Option<Task<()>>,
+    wf_prompt_guard_in_flight: HashSet<String>,
+    wf_queue_guard_in_flight: HashSet<String>,
+    pub(crate) workflow_refresh_generation: u64,
 }
 
 impl AgentDeskView {
@@ -1508,6 +1563,7 @@ impl AgentDeskView {
                 Err(err) => WorkspaceState::from_error(format!("Không thể tải workspace: {err}")),
             };
         state.auto_approve = auto_approve.snapshot();
+        apply_workflow_engine_availability(&mut state.workflows, server_handle.is_some());
 
         let view_weak = cx.entity().downgrade();
         let composer = cx.new(|cx| {
@@ -1642,6 +1698,87 @@ impl AgentDeskView {
             input
         });
 
+        let make_wf_modal_input =
+            |placeholder: &'static str, single_line: bool, cx: &mut Context<Self>| {
+                let esc_weak = cx.entity().downgrade();
+                cx.new(|cx| {
+                    let mut input = ComposerView::new(placeholder, |_, _, _| {}, cx);
+                    input.set_single_line(single_line);
+                    input.set_allow_empty_submit(true);
+                    input.set_clear_on_submit(false);
+                    input.set_on_escape(move |window, cx| {
+                        let _ = esc_weak.update(cx, |this, cx| {
+                            this.close_active_modal(window, cx);
+                        });
+                    });
+                    input
+                })
+            };
+
+        let wf_checkpoint_note_input = cx.new(|cx| {
+            let mut input = ComposerView::new(
+                "Nhập ghi chú duyệt / hướng dẫn bổ sung (Shift+Enter xuống dòng)...",
+                |_, _, _| {},
+                cx,
+            );
+            input.set_single_line(false);
+            input.set_allow_empty_submit(true);
+            input.set_clear_on_submit(false);
+            input
+        });
+        let wf_tpl_name_input = make_wf_modal_input("Tên template (bắt buộc)...", true, cx);
+        let wf_tpl_desc_input = make_wf_modal_input("Mô tả ngắn cho template...", true, cx);
+        let wf_run_name_input = make_wf_modal_input("Tên workflow run (tùy chọn)...", true, cx);
+        let wf_run_session_title_input =
+            make_wf_modal_input("Tiêu đề phiên mới tạo (tùy chọn)...", true, cx);
+        let wf_run_input_title_input = make_wf_modal_input("{{title}} (tùy chọn)...", true, cx);
+        let wf_run_input_desc_input = make_wf_modal_input(
+            "{{description}} (tùy chọn — Shift+Enter xuống dòng)...",
+            false,
+            cx,
+        );
+        let wf_step_title_input = make_wf_modal_input("Tiêu đề bước (tùy chọn)...", true, cx);
+        let wf_step_prompt_input = make_wf_modal_input(
+            "Nhập prompt cho Agent... (Shift+Enter xuống dòng)",
+            false,
+            cx,
+        );
+
+        let wf_observe_subscriptions = vec![
+            cx.observe(&wf_tpl_name_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_wf_tpl_name_changed(text, cx);
+            }),
+            cx.observe(&wf_tpl_desc_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_wf_tpl_desc_changed(text, cx);
+            }),
+            cx.observe(&wf_run_name_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_wf_run_name_changed(text, cx);
+            }),
+            cx.observe(&wf_run_session_title_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_wf_run_session_title_changed(text, cx);
+            }),
+            cx.observe(&wf_run_input_title_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_wf_run_input_title_changed(text, cx);
+            }),
+            cx.observe(&wf_run_input_desc_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_wf_run_input_desc_changed(text, cx);
+            }),
+            cx.observe(&wf_step_title_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_wf_step_title_changed(text, cx);
+            }),
+            cx.observe(&wf_step_prompt_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_wf_step_prompt_changed(text, cx);
+            }),
+        ];
+
         let mut rx = acp_rx;
         let acp_pump_task = cx.spawn(async move |this, cx| {
             loop {
@@ -1711,11 +1848,22 @@ impl AgentDeskView {
             rename_input,
             label_name_input,
             group_name_input,
+            wf_checkpoint_note_input,
+            wf_tpl_name_input,
+            wf_tpl_desc_input,
+            wf_run_name_input,
+            wf_run_session_title_input,
+            wf_run_input_title_input,
+            wf_run_input_desc_input,
+            wf_step_title_input,
+            wf_step_prompt_input,
             active_wizard_perm_id: None,
             synced_wizard_target: None,
+            synced_wf_checkpoint_key: None,
             expanded_perm_args: HashSet::new(),
             _wizard_observe_subscription: wizard_observe_subscription,
             _spotlight_observe_subscription: spotlight_observe_subscription,
+            _wf_observe_subscriptions: wf_observe_subscriptions,
             _acp_pump_task: acp_pump_task,
             _server_ui_pump_task: server_ui_pump_task,
             focus_handle,
@@ -1729,6 +1877,10 @@ impl AgentDeskView {
             move_project_scroll: ScrollHandle::new(),
             labels_popover_scroll: ScrollHandle::new(),
             group_popover_scroll: ScrollHandle::new(),
+            wf_runs_scroll: ScrollHandle::new(),
+            wf_run_detail_scroll: ScrollHandle::new(),
+            wf_templates_scroll: ScrollHandle::new(),
+            wf_modal_scroll: ScrollHandle::new(),
             inbox_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             chat_list: ListState::new(0, ListAlignment::Bottom, px(320.0)),
             diff_list: ListState::new(0, ListAlignment::Top, px(240.0)),
@@ -1749,6 +1901,9 @@ impl AgentDeskView {
             reload_queued: false,
             reload_clear_errors_pending: false,
             _subagent_poll_task: None,
+            wf_prompt_guard_in_flight: HashSet::new(),
+            wf_queue_guard_in_flight: HashSet::new(),
+            workflow_refresh_generation: 0,
         };
         view.ensure_active_session_messages();
         view.rebuild_label_index();
@@ -1759,6 +1914,7 @@ impl AgentDeskView {
         view.sync_queued_sessions_to_server();
         view.request_skills_discovery(cx);
         view.sync_subagent_polling(cx);
+        view.refresh_workflows_from_engine(cx);
         view
     }
 
@@ -1768,7 +1924,7 @@ impl AgentDeskView {
         self.trigger_background_reload(true, cx);
     }
 
-    fn trigger_background_reload(&mut self, clear_errors: bool, cx: &mut Context<Self>) {
+    pub(crate) fn trigger_background_reload(&mut self, clear_errors: bool, cx: &mut Context<Self>) {
         if clear_errors {
             self.flush_wizard_input_to_draft(cx);
             self.state.session_errors.clear();
@@ -1790,12 +1946,14 @@ impl AgentDeskView {
 
         let paths = self.paths.clone();
         let store = self.settings_store.clone();
+        let workflow_engine = self.server_handle.as_ref().map(|h| h.workflow_engine());
         let target_session_id = if self.state.new_session_draft.is_none() {
             self.state.selected_session_id.clone()
         } else {
             None
         };
         let now_ms = now_epoch_ms();
+        let wf_generation = self.workflow_refresh_generation;
 
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1819,12 +1977,23 @@ impl AgentDeskView {
                                 )
                             })
                     });
-                    Ok::<_, agent_desk_core::models::CoreError>((meta, overrides, loaded_messages))
+                    let workflows_result = workflow_engine.map(|engine| {
+                        let templates = engine.list_templates()?;
+                        let runs =
+                            engine.list_runs_for_state(MAX_FINISHED_WORKFLOW_RUNS_IN_STATE)?;
+                        Ok::<_, WorkflowError>((templates, runs))
+                    });
+                    Ok::<_, agent_desk_core::models::CoreError>((
+                        meta,
+                        overrides,
+                        loaded_messages,
+                        workflows_result,
+                    ))
                 })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                view.finish_background_reload(result, refresh_skills_and_diff, cx);
+                view.finish_background_reload(result, refresh_skills_and_diff, wf_generation, cx);
             });
         })
         .detach();
@@ -1841,10 +2010,20 @@ impl AgentDeskView {
                     String,
                     Result<Vec<ChatMessage>, agent_desk_core::models::CoreError>,
                 )>,
+                Option<
+                    Result<
+                        (
+                            Vec<agent_desk_core::workflow::WorkflowTemplate>,
+                            Vec<agent_desk_core::workflow::WorkflowRun>,
+                        ),
+                        WorkflowError,
+                    >,
+                >,
             ),
             agent_desk_core::models::CoreError,
         >,
         refresh_skills_and_diff: bool,
+        wf_generation: u64,
         cx: &mut Context<Self>,
     ) {
         self.reload_in_flight = false;
@@ -1864,7 +2043,7 @@ impl AgentDeskView {
         self.keep_awake_enabled = self.keep_awake.is_enabled();
 
         match result {
-            Ok((meta, overrides, loaded_messages)) => {
+            Ok((meta, overrides, loaded_messages, workflows_result)) => {
                 let now_ms = now_epoch_ms();
                 self.state
                     .replace_snapshot_with_meta(meta, overrides.as_ref(), now_ms);
@@ -1880,9 +2059,41 @@ impl AgentDeskView {
                 } else {
                     self.ensure_active_session_messages();
                 }
+
+                match resolve_background_workflow_reload(
+                    workflows_result.is_some(),
+                    wf_generation,
+                    self.workflow_refresh_generation,
+                ) {
+                    BackgroundWorkflowReloadResolution::ApplyResult => {
+                        if let Some(res) = workflows_result {
+                            apply_workflow_engine_availability(&mut self.state.workflows, true);
+                            match res {
+                                Ok((templates, runs)) => {
+                                    self.state.replace_workflows(templates, runs);
+                                }
+                                Err(err) => {
+                                    self.state.workflows.action_error =
+                                        Some(format_workflow_error(&err));
+                                }
+                            }
+                        }
+                    }
+                    BackgroundWorkflowReloadResolution::RefetchFromEngine => {
+                        apply_workflow_engine_availability(&mut self.state.workflows, true);
+                        self.refresh_workflows_from_engine(cx);
+                    }
+                    BackgroundWorkflowReloadResolution::MarkOffline => {
+                        apply_workflow_engine_availability(&mut self.state.workflows, false);
+                    }
+                }
             }
             Err(err) => {
                 self.state.load_error = Some(format!("Không thể tải workspace: {err}"));
+                apply_workflow_engine_availability(
+                    &mut self.state.workflows,
+                    self.server_handle.is_some(),
+                );
             }
         }
 
@@ -1928,6 +2139,7 @@ impl AgentDeskView {
 
         self.sync_composer_state(cx);
         self.sync_wizard_input_to_active_step(cx);
+        self.sync_workflow_checkpoint_note_input(cx);
         self.sync_queued_sessions_to_server();
         if refresh_skills_and_diff {
             self.request_skills_discovery(cx);
@@ -2180,7 +2392,7 @@ impl AgentDeskView {
         }
     }
 
-    fn capture_previous_focus(&mut self, window: &Window, cx: &App) {
+    pub(crate) fn capture_previous_focus(&mut self, window: &Window, cx: &App) {
         let Some(current) = window.focused(cx) else {
             return;
         };
@@ -2189,6 +2401,14 @@ impl AgentDeskView {
             self.rename_input.read(cx).focus_handle(),
             self.label_name_input.read(cx).focus_handle(),
             self.group_name_input.read(cx).focus_handle(),
+            self.wf_tpl_name_input.read(cx).focus_handle(),
+            self.wf_tpl_desc_input.read(cx).focus_handle(),
+            self.wf_run_name_input.read(cx).focus_handle(),
+            self.wf_run_session_title_input.read(cx).focus_handle(),
+            self.wf_run_input_title_input.read(cx).focus_handle(),
+            self.wf_run_input_desc_input.read(cx).focus_handle(),
+            self.wf_step_title_input.read(cx).focus_handle(),
+            self.wf_step_prompt_input.read(cx).focus_handle(),
         ];
         if !modal_handles.contains(&&current) {
             self.modal_previous_focus = Some(current);
@@ -2199,7 +2419,9 @@ impl AgentDeskView {
         let composer_handle = self.composer.read(cx).focus_handle();
         let target = match self.modal_previous_focus.take() {
             Some(prev)
-                if prev == *composer_handle && !self.state.composer_eligibility().is_editable() =>
+                if prev == *composer_handle
+                    && (self.state.chat_view_mode == ChatViewMode::Workflows
+                        || !self.state.composer_eligibility().is_editable()) =>
             {
                 self.focus_handle.clone()
             }
@@ -2319,6 +2541,7 @@ impl AgentDeskView {
 
         self.sync_composer_state(cx);
         self.sync_wizard_input_to_active_step(cx);
+        self.sync_workflow_checkpoint_note_input(cx);
         self.sync_queued_sessions_to_server();
         self.sync_subagent_polling(cx);
     }
@@ -2419,9 +2642,10 @@ impl AgentDeskView {
         self.group_name_input.update(cx, |input, cx| {
             input.restore_text(String::new(), cx);
         });
+        self.clear_workflow_modal_inputs(cx);
     }
 
-    fn close_active_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close_active_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.active_modal == ActiveModal::None {
             return;
         }
@@ -3157,14 +3381,31 @@ impl AgentDeskView {
         if self.state.metadata_pending {
             return;
         }
+        if self.state.has_active_workflow_for_session(&session_id) {
+            self.state.metadata_error = Some(format_metadata_error(&MetadataError::Conflict {
+                code: "session_in_workflow",
+                message: "Session is attached to an active workflow".to_string(),
+            }));
+            cx.notify();
+            return;
+        }
         let is_active = is_session_active_for_metadata(&self.state, &session_id);
         let has_queue = session_has_queued_prompts(&self.state, &session_id);
         let snapshot_for_move = self.state.snapshot.clone();
         let acp = Arc::clone(&self.acp);
+        let workflow_engine = self.server_handle.as_ref().map(|h| h.workflow_engine());
         let sid_for_diff = session_id.clone();
 
         self.run_metadata_mutation(
             move |store, _paths, _now_ms| {
+                if let Some(engine) = workflow_engine.as_ref()
+                    && engine.has_active_run_for_session(&session_id)
+                {
+                    return Err(MetadataError::Conflict {
+                        code: "session_in_workflow",
+                        message: "Session is attached to an active workflow".to_string(),
+                    });
+                }
                 set_session_project(
                     store,
                     &snapshot_for_move,
@@ -3216,9 +3457,11 @@ impl AgentDeskView {
         if self.state.metadata_pending {
             return;
         }
-        if is_session_active_for_metadata(&self.state, &session_id) {
+        let state_has_wf = self.state.has_active_workflow_for_session(&session_id);
+        let other_active = is_session_active_for_metadata(&self.state, &session_id);
+        if let Some(code) = session_mutation_workflow_error_code(state_has_wf, None, other_active) {
             self.state.metadata_error = Some(format_metadata_error(&MetadataError::Conflict {
-                code: "session_active",
+                code,
                 message: "Cannot delete an active session".to_string(),
             }));
             cx.notify();
@@ -3238,12 +3481,25 @@ impl AgentDeskView {
         let paths = self.paths.clone();
         let acp = Arc::clone(&self.acp);
         let auto_approve = Arc::clone(&self.auto_approve);
+        let workflow_engine = self.server_handle.as_ref().map(|h| h.workflow_engine());
         let now_ms = now_epoch_ms();
         let sid = session_id;
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    if let Some(code) = session_mutation_workflow_error_code(
+                        false,
+                        workflow_engine
+                            .as_ref()
+                            .map(|engine| engine.has_active_run_for_session(&sid)),
+                        false,
+                    ) {
+                        return Err(MetadataError::Conflict {
+                            code,
+                            message: "Session is attached to an active workflow".to_string(),
+                        });
+                    }
                     delete_session(&store, &sid, false, now_ms)?;
                     let auto_approve_update = if auto_approve.snapshot().sessions.contains_key(&sid)
                     {
@@ -3331,6 +3587,15 @@ impl AgentDeskView {
                 &self.rename_input,
                 &self.label_name_input,
                 &self.group_name_input,
+                &self.wf_checkpoint_note_input,
+                &self.wf_tpl_name_input,
+                &self.wf_tpl_desc_input,
+                &self.wf_run_name_input,
+                &self.wf_run_session_title_input,
+                &self.wf_run_input_title_input,
+                &self.wf_run_input_desc_input,
+                &self.wf_step_title_input,
+                &self.wf_step_prompt_input,
             ]
             .into_iter()
             .any(|input| {
@@ -3367,7 +3632,7 @@ impl AgentDeskView {
         }
     }
 
-    fn sync_inbox_list(&mut self, force_reset: bool) {
+    pub(crate) fn sync_inbox_list(&mut self, force_reset: bool) {
         let next_rows = self.state.build_inbox_rows();
         if force_reset || next_rows != self.inbox_rows {
             let count = next_rows.len();
@@ -3561,11 +3826,13 @@ impl AgentDeskView {
         .detach();
     }
 
-    fn handle_set_chat_view_mode(&mut self, mode: ChatViewMode, cx: &mut Context<Self>) {
+    pub(crate) fn handle_set_chat_view_mode(&mut self, mode: ChatViewMode, cx: &mut Context<Self>) {
         if self.state.chat_view_mode == mode {
             return;
         }
         self.state.set_chat_view_mode(mode);
+        self.sync_workflow_checkpoint_note_input(cx);
+        self.sync_composer_state(cx);
         match &self.state.chat_view_mode {
             ChatViewMode::Chat | ChatViewMode::Subagent { .. } => {
                 self.sync_chat_list_reset();
@@ -3578,6 +3845,10 @@ impl AgentDeskView {
                 {
                     self.request_diff_summary_load(active_id, false, cx);
                 }
+                cx.notify();
+            }
+            ChatViewMode::Workflows => {
+                self.refresh_workflows_from_engine(cx);
                 cx.notify();
             }
         }
@@ -3640,7 +3911,7 @@ impl AgentDeskView {
         .detach();
     }
 
-    fn sync_composer_state(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_composer_state(&mut self, cx: &mut Context<Self>) {
         let eligibility = self.state.composer_eligibility();
         let disabled = !eligibility.is_editable();
         if disabled {
@@ -3787,54 +4058,48 @@ impl AgentDeskView {
         }
 
         if let Some((sid, queued)) = effect.dispatch_next_queued {
-            match find_session_workspace_path(&self.state, &sid) {
-                Some(workspace_path) => {
-                    match self.acp.send_prompt_with_model(
-                        sid.clone(),
-                        workspace_path,
-                        queued.prompt.clone(),
-                        queued.model.clone(),
-                    ) {
-                        Ok(()) => {
-                            self.state.session_errors.remove(&sid);
-                            self.state.streaming_turns.insert(
-                                sid.clone(),
-                                StreamingTurn {
-                                    user_prompt: queued.prompt,
-                                    assistant_text: String::new(),
-                                    thinking_text: String::new(),
-                                    activity: String::new(),
-                                    started_at_ms: now_ms,
-                                },
-                            );
-                            self.sync_inbox_list(false);
-                            if self.state.new_session_draft.is_none()
-                                && self.state.selected_session_id.as_deref() == Some(sid.as_str())
-                            {
-                                self.sync_chat_list_reset();
-                                chat_was_reset = true;
+            if let Some(handle) = self.server_handle.clone() {
+                let queued_id = queued.id;
+                self.state.requeue_prompt_front(&sid, queued);
+                self.sync_queued_sessions_to_server();
+                if self.wf_queue_guard_in_flight.insert(sid.clone()) {
+                    let engine = handle.workflow_engine();
+                    let sid_bg = sid.clone();
+                    cx.spawn(async move |this, cx| {
+                        let engine_active = cx
+                            .background_executor()
+                            .spawn(async move { engine.has_active_run_for_session(&sid_bg) })
+                            .await;
+                        let _ = this.update(cx, |view, cx| {
+                            view.wf_queue_guard_in_flight.remove(&sid);
+                            if should_retain_queued_prompt_on_workflow_guard(
+                                view.state.has_active_workflow_for_session(&sid),
+                                Some(engine_active),
+                            ) {
+                                view.refresh_workflows_from_engine(cx);
+                                view.sync_queued_sessions_to_server();
+                                cx.notify();
+                                return;
                             }
-                        }
-                        Err(err) => {
-                            self.state.requeue_prompt_front(&sid, queued);
-                            self.state
-                                .session_errors
-                                .insert(sid, format!("Không thể gửi tin nhắn chờ: {err}"));
-                            self.sync_inbox_list(false);
-                        }
-                    }
+                            if !view.state.is_local_turn_active(&sid)
+                                && let Some(q) =
+                                    view.state.take_queued_prompt_by_id(&sid, queued_id)
+                            {
+                                view.dispatch_queued_prompt_to_acp(sid, q, now_epoch_ms(), cx);
+                            }
+                        });
+                    })
+                    .detach();
                 }
-                None => {
-                    self.state.requeue_prompt_front(&sid, queued);
-                    self.state.session_errors.insert(
-                        sid,
-                        "Không thể gửi tin nhắn chờ: không có đường dẫn workspace hợp lệ."
-                            .to_string(),
-                    );
-                    self.sync_inbox_list(false);
-                }
+            } else if should_retain_queued_prompt_on_workflow_guard(
+                self.state.has_active_workflow_for_session(&sid),
+                None,
+            ) {
+                self.state.requeue_prompt_front(&sid, queued);
+                self.sync_queued_sessions_to_server();
+            } else {
+                chat_was_reset = self.dispatch_queued_prompt_to_acp(sid, queued, now_ms, cx);
             }
-            self.sync_queued_sessions_to_server();
         }
 
         if (reload_session_needs_chat_reset || effect.chat_reset) && !chat_was_reset {
@@ -4135,6 +4400,7 @@ impl AgentDeskView {
                                             handle.broadcast_resync();
                                         }
                                     })),
+                                    ..Default::default()
                                 },
                             )
                             .map_err(|err| err.to_string())
@@ -4255,6 +4521,7 @@ impl AgentDeskView {
                     model,
                     dispatched_prompt: None,
                     on_created,
+                    ..Default::default()
                 },
             ) {
                 if let Some(active_draft) = &mut self.state.new_session_draft {
@@ -4302,7 +4569,94 @@ impl AgentDeskView {
             return;
         };
 
-        let model = self.state.effective_model_for_active();
+        let model = capture_session_prompt_model(&self.state, &sess.id);
+
+        if let Some(handle) = self.server_handle.clone() {
+            if !self.wf_prompt_guard_in_flight.insert(sess.id.clone()) {
+                self.composer.update(cx, |composer, cx| {
+                    composer.restore_text(prompt, cx);
+                });
+                cx.notify();
+                return;
+            }
+            let engine = handle.workflow_engine();
+            let sid = sess.id.clone();
+            let sid_bg = sid.clone();
+            cx.spawn(async move |this, cx| {
+                let locked = cx
+                    .background_executor()
+                    .spawn(async move { engine.is_session_locked_by_running_step(&sid_bg) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.wf_prompt_guard_in_flight.remove(&sid);
+                    if locked || view.state.is_session_locked_by_workflow(&sid) {
+                        let msg = format_metadata_error(&MetadataError::Conflict {
+                            code: "session_locked_by_workflow",
+                            message: "Session is locked by active workflow step".to_string(),
+                        });
+                        if find_session_workspace_path(&view.state, &sid).is_some() {
+                            view.state.session_errors.insert(sid, msg);
+                        } else {
+                            view.state.metadata_error = Some(msg);
+                        }
+                        let existing = view.composer.read(cx).content().to_string();
+                        let restored =
+                            WorkspaceState::merge_queued_prompt_into_draft(&existing, &prompt);
+                        view.composer.update(cx, |composer, cx| {
+                            composer.restore_text(restored, cx);
+                        });
+                        view.refresh_workflows_from_engine(cx);
+                        view.sync_inbox_list(false);
+                        view.sync_composer_state(cx);
+                        cx.notify();
+                        return;
+                    }
+                    if resolve_manual_prompt_dispatch_target(&view.state, &sid, model.clone())
+                        .is_none()
+                    {
+                        view.dispatch_manual_prompt_to_acp(sid, prompt, model, cx);
+                        return;
+                    }
+                    if view.state.is_local_turn_active(&sid) {
+                        view.state.enqueue_prompt(&sid, prompt, model);
+                        view.sync_queued_sessions_to_server();
+                        cx.notify();
+                        return;
+                    }
+                    view.dispatch_manual_prompt_to_acp(sid, prompt, model, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+
+        self.dispatch_manual_prompt_to_acp(sess.id, prompt, model, cx);
+    }
+
+    fn dispatch_manual_prompt_to_acp(
+        &mut self,
+        session_id: String,
+        prompt: String,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((workspace_path, dispatch_model)) =
+            resolve_manual_prompt_dispatch_target(&self.state, &session_id, model)
+        else {
+            self.state.metadata_error = Some(
+                "Không thể gửi tin nhắn: phiên làm việc không còn tồn tại hoặc thiếu đường dẫn workspace."
+                    .to_string(),
+            );
+            let existing = self.composer.read(cx).content().to_string();
+            let restored = WorkspaceState::merge_queued_prompt_into_draft(&existing, &prompt);
+            self.composer.update(cx, |composer, cx| {
+                composer.restore_text(restored, cx);
+            });
+            self.sync_inbox_list(false);
+            self.sync_composer_state(cx);
+            cx.notify();
+            return;
+        };
 
         if self.state.chat_view_mode == ChatViewMode::Diff {
             self.state.set_chat_view_mode(ChatViewMode::Chat);
@@ -4311,14 +4665,18 @@ impl AgentDeskView {
         }
 
         if let Err(err) = self.acp.send_prompt_with_model(
-            sess.id.clone(),
-            sess.workspace_path,
+            session_id.clone(),
+            workspace_path,
             prompt.clone(),
-            model,
+            dispatch_model,
         ) {
-            self.state.session_errors.insert(sess.id, err.to_string());
+            self.state
+                .session_errors
+                .insert(session_id, err.to_string());
+            let existing = self.composer.read(cx).content().to_string();
+            let restored = WorkspaceState::merge_queued_prompt_into_draft(&existing, &prompt);
             self.composer.update(cx, |composer, cx| {
-                composer.restore_text(prompt, cx);
+                composer.restore_text(restored, cx);
             });
             self.sync_inbox_list(false);
             self.sync_composer_state(cx);
@@ -4326,18 +4684,13 @@ impl AgentDeskView {
         }
     }
 
-    fn handle_send_queued_now(
+    fn dispatch_queued_prompt_to_acp(
         &mut self,
         session_id: String,
-        queue_id: u64,
+        queued: QueuedPrompt,
+        now_ms: i64,
         cx: &mut Context<Self>,
-    ) {
-        if self.state.is_local_turn_active(&session_id) {
-            return;
-        }
-        let Some(queued) = self.state.take_queued_prompt_by_id(&session_id, queue_id) else {
-            return;
-        };
+    ) -> bool {
         let Some(workspace_path) = find_session_workspace_path(&self.state, &session_id) else {
             self.state.requeue_prompt_front(&session_id, queued);
             self.sync_queued_sessions_to_server();
@@ -4347,10 +4700,11 @@ impl AgentDeskView {
             );
             self.sync_inbox_list(false);
             cx.notify();
-            return;
+            return false;
         };
 
         self.state.close_composer_pickers();
+        let mut chat_was_reset = false;
         match self.acp.send_prompt_with_model(
             session_id.clone(),
             workspace_path,
@@ -4366,7 +4720,7 @@ impl AgentDeskView {
                         assistant_text: String::new(),
                         thinking_text: String::new(),
                         activity: String::new(),
-                        started_at_ms: now_epoch_ms(),
+                        started_at_ms: now_ms,
                     },
                 );
                 if self.state.new_session_draft.is_none()
@@ -4376,6 +4730,7 @@ impl AgentDeskView {
                         self.state.set_chat_view_mode(ChatViewMode::Chat);
                     }
                     self.sync_chat_list_reset();
+                    chat_was_reset = true;
                 }
                 self.sync_inbox_list(false);
                 self.sync_composer_state(cx);
@@ -4392,6 +4747,74 @@ impl AgentDeskView {
                 cx.notify();
             }
         }
+        chat_was_reset
+    }
+
+    fn handle_send_queued_now(
+        &mut self,
+        session_id: String,
+        queue_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.is_local_turn_active(&session_id) {
+            return;
+        }
+        if self.state.has_active_workflow_for_session(&session_id) {
+            self.state.session_errors.insert(
+                session_id,
+                format_metadata_error(&MetadataError::Conflict {
+                    code: "session_in_workflow",
+                    message: "Session is attached to an active workflow".to_string(),
+                }),
+            );
+            self.sync_inbox_list(false);
+            cx.notify();
+            return;
+        }
+        if let Some(handle) = self.server_handle.clone() {
+            if !self.wf_queue_guard_in_flight.insert(session_id.clone()) {
+                return;
+            }
+            let engine = handle.workflow_engine();
+            let sid_bg = session_id.clone();
+            cx.spawn(async move |this, cx| {
+                let engine_active = cx
+                    .background_executor()
+                    .spawn(async move { engine.has_active_run_for_session(&sid_bg) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.wf_queue_guard_in_flight.remove(&session_id);
+                    if should_retain_queued_prompt_on_workflow_guard(
+                        view.state.has_active_workflow_for_session(&session_id),
+                        Some(engine_active),
+                    ) {
+                        view.state.session_errors.insert(
+                            session_id,
+                            format_metadata_error(&MetadataError::Conflict {
+                                code: "session_in_workflow",
+                                message: "Session is attached to an active workflow".to_string(),
+                            }),
+                        );
+                        view.refresh_workflows_from_engine(cx);
+                        view.sync_inbox_list(false);
+                        cx.notify();
+                        return;
+                    }
+                    if !view.state.is_local_turn_active(&session_id)
+                        && let Some(queued) =
+                            view.state.take_queued_prompt_by_id(&session_id, queue_id)
+                    {
+                        view.dispatch_queued_prompt_to_acp(session_id, queued, now_epoch_ms(), cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        let Some(queued) = self.state.take_queued_prompt_by_id(&session_id, queue_id) else {
+            return;
+        };
+        self.dispatch_queued_prompt_to_acp(session_id, queued, now_epoch_ms(), cx);
     }
 
     fn handle_edit_queued_prompt(
@@ -5100,7 +5523,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn update_selection_and_notify(
+    pub(crate) fn update_selection_and_notify(
         &mut self,
         cx: &mut Context<Self>,
         update: impl FnOnce(&mut WorkspaceState),
@@ -5135,6 +5558,7 @@ impl AgentDeskView {
         }
         self.sync_composer_state(cx);
         self.sync_wizard_input_to_active_step(cx);
+        self.sync_workflow_checkpoint_note_input(cx);
         self.sync_subagent_polling(cx);
         cx.notify();
     }
@@ -5144,11 +5568,45 @@ impl AgentDeskView {
             "filter-all-sessions",
             "Tất cả phiên",
             self.state.snapshot.sessions.len(),
-            self.state.selected_project.is_none(),
+            self.state.selected_project.is_none()
+                && self.state.chat_view_mode != ChatViewMode::Workflows,
             None,
         )
         .on_click(cx.listener(|this, _event, _window, cx| {
-            this.update_selection_and_notify(cx, |state| state.select_project(None));
+            this.update_selection_and_notify(cx, |state| {
+                if state.chat_view_mode == ChatViewMode::Workflows {
+                    state.set_chat_view_mode(ChatViewMode::Chat);
+                }
+                state.select_project(None);
+            });
+        }));
+
+        let active_wf_count = self.state.active_workflow_runs_count();
+        let is_workflows_mode = self.state.chat_view_mode == ChatViewMode::Workflows;
+        let has_waiting_cp = self
+            .state
+            .workflows
+            .runs
+            .iter()
+            .any(|run| run.status == WorkflowRunStatus::WaitingCheckpoint);
+        let wf_dot = if self.state.workflows.offline_unavailable {
+            Some(0x71717a)
+        } else if has_waiting_cp {
+            Some(0xf59e0b)
+        } else if active_wf_count > 0 {
+            Some(0x22c55e)
+        } else {
+            None
+        };
+        let workflows_row = sidebar_filter_row(
+            "sidebar-workflows-btn",
+            "Workflows",
+            active_wf_count,
+            is_workflows_mode,
+            wf_dot,
+        )
+        .on_click(cx.listener(|this, _event, window, cx| {
+            this.handle_open_workflows(WorkflowTab::Runs, None, window, cx);
         }));
 
         let scroll_body = div()
@@ -5165,7 +5623,14 @@ impl AgentDeskView {
                     .flex_col()
                     .w_full()
                     .gap(px(14.0))
-                    .child(all_row)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(all_row)
+                            .child(workflows_row),
+                    )
                     .child(self.render_sidebar_projects(cx))
                     .child(self.render_sidebar_lifecycles(cx))
                     .child(self.render_sidebar_labels(cx)),
@@ -6406,7 +6871,7 @@ impl AgentDeskView {
                         "Subagent này chưa ghi nhận tin nhắn nào."
                     }
                 }
-                ChatViewMode::Chat | ChatViewMode::Diff => {
+                ChatViewMode::Chat | ChatViewMode::Diff | ChatViewMode::Workflows => {
                     chat_empty_state_text(self.state.load_error.as_deref())
                 }
             };
@@ -6461,16 +6926,17 @@ impl AgentDeskView {
                                 .subagent_messages
                                 .get(subagent_id)
                                 .and_then(|msgs| msgs.get(*message_index)),
-                            ChatViewMode::Chat | ChatViewMode::Diff => view
-                                .state
-                                .selected_session_id
-                                .as_deref()
-                                .and_then(|session_id| {
-                                    view.state
-                                        .messages_by_session
-                                        .get(session_id)
-                                        .and_then(|msgs| msgs.get(*message_index))
-                                }),
+                            ChatViewMode::Chat | ChatViewMode::Diff | ChatViewMode::Workflows => {
+                                view.state
+                                    .selected_session_id
+                                    .as_deref()
+                                    .and_then(|session_id| {
+                                        view.state
+                                            .messages_by_session
+                                            .get(session_id)
+                                            .and_then(|msgs| msgs.get(*message_index))
+                                    })
+                            }
                         };
                         let Some(msg) = msg else {
                             return div().into_any_element();
@@ -6578,6 +7044,14 @@ impl AgentDeskView {
         if draft.is_none()
             && self.state.chat_view_mode == ChatViewMode::Chat
             && let Some(sess) = active_session
+            && let Some(wf_strip) = self.render_chat_workflow_strip(&sess.id, cx)
+        {
+            col = col.child(wf_strip);
+        }
+
+        if draft.is_none()
+            && self.state.chat_view_mode == ChatViewMode::Chat
+            && let Some(sess) = active_session
             && let Some(subagents_card) = self.render_subagents_card(sess, cx)
         {
             col = col.child(subagents_card);
@@ -6604,6 +7078,26 @@ impl AgentDeskView {
             col = col.child(perms_panel);
         }
 
+        if draft.is_none()
+            && self.state.chat_view_mode == ChatViewMode::Chat
+            && let Some(sess) = active_session
+            && let Some(wf_run) = self.state.active_workflow_for_session(&sess.id)
+            && wf_run.status == WorkflowRunStatus::WaitingCheckpoint
+        {
+            col = col.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(16.0))
+                    .pt(px(8.0))
+                    .pb(px(4.0))
+                    .border_t_1()
+                    .border_color(rgb(0x27272a))
+                    .bg(rgb(0x0b0b0e))
+                    .child(self.render_workflow_checkpoint_card(wf_run, true, cx)),
+            );
+        }
+
         if matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. }) {
             col.child(self.render_subagent_readonly_footer(cx))
         } else {
@@ -6615,7 +7109,13 @@ impl AgentDeskView {
                 col = col.child(picker_popover);
             }
 
-            if let Some(notice) = self.render_external_running_notice(active_session) {
+            if draft.is_none()
+                && self.state.composer_eligibility() == ComposerEligibility::DisabledWorkflowLocked
+                && let Some(sess) = active_session
+                && let Some(lock_notice) = self.render_workflow_locked_notice(&sess.id, cx)
+            {
+                col = col.child(lock_notice);
+            } else if let Some(notice) = self.render_external_running_notice(active_session) {
                 col = col.child(notice);
             }
 
@@ -9535,11 +10035,17 @@ impl AgentDeskView {
             ))
         .then_some(self.state.metadata_error.as_deref())
         .flatten();
+        let workflow_action_error = crate::workflow_view::workflow_action_error_for_status_banner(
+            &self.state.chat_view_mode,
+            &self.state.active_modal,
+            self.state.workflows.action_error.as_deref(),
+        );
         let warnings_summary = format_warnings_summary(&self.state.snapshot.warnings);
         if error.is_none()
             && session_error.is_none()
             && subagent_error.is_none()
             && metadata_error.is_none()
+            && workflow_action_error.is_none()
             && warnings_summary.is_none()
         {
             return None;
@@ -9651,6 +10157,13 @@ impl AgentDeskView {
                             .child("×"),
                     ),
             );
+        }
+        if let Some(err) = workflow_action_error {
+            strip = strip.child(self.render_workflow_action_error_banner(
+                "chat-wf-dismiss-action-err",
+                format!("Lỗi workflow: {err}"),
+                cx,
+            ));
         }
         if let Some(summary) = warnings_summary {
             strip = strip.child(
@@ -11899,6 +12412,14 @@ impl AgentDeskView {
                 "delete-session-backdrop",
                 self.render_delete_session_confirm_modal(session_id, cx),
             ),
+            ActiveModal::WorkflowTemplateEditor { .. } => (
+                "workflow-template-editor-backdrop",
+                self.render_workflow_template_modal(cx),
+            ),
+            ActiveModal::WorkflowRunLauncher { .. } => (
+                "workflow-run-launcher-backdrop",
+                self.render_workflow_run_modal(cx),
+            ),
         };
 
         Some(
@@ -13371,9 +13892,14 @@ impl AgentDeskView {
             .map(|s| normalize_project_key(&s.project_name))
             .unwrap_or_default();
 
+        let in_workflow = self.state.has_active_workflow_for_session(session_id);
         let is_active = is_session_active_for_metadata(&self.state, session_id);
         let has_queue = session_has_queued_prompts(&self.state, session_id);
-        let blocked_reason = if is_active {
+        let blocked_reason = if in_workflow {
+            Some(
+                "Phiên đang gắn với workflow chưa kết thúc — hãy hoàn tất hoặc hủy workflow trước.",
+            )
+        } else if is_active {
             Some("Không thể đổi dự án khi phiên đang chạy hoặc chờ duyệt.")
         } else if has_queue {
             Some("Không thể đổi dự án khi phiên vẫn còn tin nhắn trong hàng chờ.")
@@ -13609,6 +14135,7 @@ impl AgentDeskView {
                 }
             })
             .unwrap_or_else(|| session_id.to_string());
+        let in_workflow = self.state.has_active_workflow_for_session(session_id);
         let is_active = is_session_active_for_metadata(&self.state, session_id);
         let confirm_disabled = is_active || self.state.metadata_pending;
 
@@ -13693,7 +14220,11 @@ impl AgentDeskView {
                     .bg(rgb(0x271c0c))
                     .text_xs()
                     .text_color(rgb(0xfcd34d))
-                    .child("Phiên đang chạy hoặc chờ duyệt — hãy dừng phiên trước khi xóa."),
+                    .child(if in_workflow {
+                        "Phiên đang gắn với workflow chưa kết thúc — hãy hoàn tất hoặc hủy workflow trước khi xóa."
+                    } else {
+                        "Phiên đang chạy hoặc chờ duyệt — hãy dừng phiên trước khi xóa."
+                    }),
             );
         }
 
@@ -13801,9 +14332,12 @@ impl Render for AgentDeskView {
             root = root.child(self.render_sidebar(cx));
         }
 
-        root = root
-            .child(self.render_inbox(now_ms, cx))
-            .child(self.render_chat(now_ms, cx));
+        let col3 = if self.state.chat_view_mode == ChatViewMode::Workflows {
+            self.render_workflows_view(now_ms, cx)
+        } else {
+            self.render_chat(now_ms, cx)
+        };
+        root = root.child(self.render_inbox(now_ms, cx)).child(col3);
 
         if let Some(modal) = self.render_active_modal(cx) {
             root = root.child(modal);
@@ -14064,6 +14598,7 @@ mod tests {
         let disabled_cases = [
             ComposerEligibility::DisabledNonAntigravity,
             ComposerEligibility::DisabledMultiAgent,
+            ComposerEligibility::DisabledWorkflowLocked,
             ComposerEligibility::DisabledNoWorkspacePath,
             ComposerEligibility::DisabledCreatingSession,
         ];
@@ -14074,7 +14609,7 @@ mod tests {
             assert!(!hint.trim().is_empty(), "empty hint for {reason:?}");
             assert!(seen.insert(hint), "duplicate hint for {reason:?}: {hint}");
         }
-        assert_eq!(seen.len(), 4);
+        assert_eq!(seen.len(), 5);
     }
 
     #[test]
@@ -14093,6 +14628,7 @@ mod tests {
         for reason in [
             ComposerEligibility::DisabledNonAntigravity,
             ComposerEligibility::DisabledMultiAgent,
+            ComposerEligibility::DisabledWorkflowLocked,
             ComposerEligibility::DisabledNoWorkspacePath,
             ComposerEligibility::DisabledCreatingSession,
         ] {
@@ -14352,6 +14888,62 @@ mod tests {
         assert_eq!(
             collapse_whitespace_single_line("  dòng 1\n\tdòng 2   xong "),
             "dòng 1 dòng 2 xong"
+        );
+    }
+
+    #[test]
+    fn submit_prompt_async_guard_uses_pre_await_model_and_fresh_workspace_and_bails_when_session_missing()
+     {
+        let mut s1 = Session {
+            id: "s1".into(),
+            project_name: "p1".into(),
+            workspace_path: "/tmp/old-ws".into(),
+            model: "model-s1-default".into(),
+            updated_at_ms: 20,
+            ..Default::default()
+        };
+        let s2 = Session {
+            id: "s2".into(),
+            project_name: "p2".into(),
+            workspace_path: "/tmp/s2-ws".into(),
+            model: "model-s2-default".into(),
+            updated_at_ms: 10,
+            ..Default::default()
+        };
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s1.clone(), s2.clone()],
+            ..WorkspaceSnapshot::default()
+        });
+        state.select_session("s1".to_string());
+        state
+            .selected_model_by_session
+            .insert("s2".into(), "model-s2-selected".into());
+
+        // Capture model pre-await while s1 is selected.
+        let captured_model = capture_session_prompt_model(&state, "s1");
+        assert_eq!(captured_model.as_deref(), Some("model-s1-default"));
+
+        // During await, active selection moves to s2 and s1 moves to a new workspace path.
+        state.select_session("s2".to_string());
+        s1.workspace_path = "/tmp/moved-ws".into();
+        state.replace_snapshot(WorkspaceSnapshot {
+            sessions: vec![s1, s2],
+            ..WorkspaceSnapshot::default()
+        });
+
+        assert_eq!(
+            resolve_manual_prompt_dispatch_target(&state, "s1", captured_model.clone()),
+            Some((
+                "/tmp/moved-ws".to_string(),
+                Some("model-s1-default".to_string()),
+            ))
+        );
+
+        // If s1 vanishes during await, dispatch target must return None instead of using stale state.
+        state.prune_deleted_session("s1");
+        assert_eq!(
+            resolve_manual_prompt_dispatch_target(&state, "s1", captured_model),
+            None
         );
     }
 
@@ -15075,6 +15667,20 @@ mod tests {
                     message: "raw unsupported_agent".into(),
                 },
                 "Antigravity",
+            ),
+            (
+                MetadataError::Conflict {
+                    code: "session_in_workflow",
+                    message: "raw session_in_workflow".into(),
+                },
+                "workflow",
+            ),
+            (
+                MetadataError::Conflict {
+                    code: "session_locked_by_workflow",
+                    message: "raw session_locked_by_workflow".into(),
+                },
+                "Tạm dừng workflow",
             ),
         ];
 

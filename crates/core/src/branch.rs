@@ -78,6 +78,33 @@ pub fn strip_nested_handoff_blocks(text: &str) -> String {
     cur.trim().to_string()
 }
 
+/// Injects `hidden_context` into a single `[AGENT_MANAGER_HANDOFF_START]...[AGENT_MANAGER_HANDOFF_END]`
+/// block ahead of `prompt`, merging into an existing leading handoff block when present so
+/// nested sentinels are never produced.
+pub fn prepend_hidden_context(hidden_context: &str, prompt: &str) -> String {
+    let stripped_hidden = strip_nested_handoff_blocks(hidden_context);
+    let hidden = stripped_hidden.trim();
+    if hidden.is_empty() {
+        return prompt.to_string();
+    }
+
+    let trimmed_left = prompt.trim_start_matches([' ', '\t', '\r', '\n']);
+    if let Some(after_start) = trimmed_left.strip_prefix(HANDOFF_START_MARKER)
+        && let Some(end_idx) = after_start.find(HANDOFF_END_MARKER)
+    {
+        let existing_body = strip_nested_handoff_blocks(&after_start[..end_idx]);
+        let clean_tail = crate::antigravity::strip_handoff_context(prompt);
+        let merged = if existing_body.trim().is_empty() {
+            hidden.to_string()
+        } else {
+            format!("{}\n\n{hidden}", existing_body.trim())
+        };
+        return format!("{HANDOFF_START_MARKER}\n{merged}\n{HANDOFF_END_MARKER}\n\n{clean_tail}");
+    }
+
+    format!("{HANDOFF_START_MARKER}\n{hidden}\n{HANDOFF_END_MARKER}\n\n{prompt}")
+}
+
 /// Packs `user`/`assistant` turns and up to [`MAX_HANDOFF_FILES`] touched files from
 /// `snapshot_messages` into a `[AGENT_MANAGER_HANDOFF_START]...[AGENT_MANAGER_HANDOFF_END]`
 /// block prepended to `user_prompt`, capped at [`MAX_BRANCH_HANDOFF_BYTES`] on UTF-8 boundaries.
@@ -487,5 +514,51 @@ mod tests {
             build_branch_handoff_prompt(AgentType::Antigravity, &tool_only_huge_path, user_prompt),
             (user_prompt.to_string(), false)
         );
+    }
+
+    #[test]
+    fn prepend_hidden_context_merges_without_nested_sentinels() {
+        assert_eq!(
+            prepend_hidden_context("   ", "Plain user prompt"),
+            "Plain user prompt"
+        );
+
+        let wrapped = prepend_hidden_context("Step 1/2 role directive", "Plain user prompt");
+        assert_eq!(wrapped.matches(HANDOFF_START_MARKER).count(), 1);
+        assert_eq!(wrapped.matches(HANDOFF_END_MARKER).count(), 1);
+        assert!(wrapped.contains("Step 1/2 role directive"));
+        assert_eq!(strip_handoff_context(&wrapped), "Plain user prompt");
+
+        let branch_msgs = vec![ChatMessage {
+            step_index: 0,
+            role: "user".to_string(),
+            agent_type: Some(AgentType::Antigravity),
+            content: "Prior branch turn".to_string(),
+            ..Default::default()
+        }];
+        let (branch_prompt, used) =
+            build_branch_handoff_prompt(AgentType::Antigravity, &branch_msgs, "Continue feature");
+        assert!(used);
+
+        let merged = prepend_hidden_context(
+            &format!("Step 2/2 {HANDOFF_START_MARKER} hidden role {HANDOFF_END_MARKER}"),
+            &branch_prompt,
+        );
+        // Matched [START]...[END] inside hidden_context is stripped; test stray marker and normal merge:
+        assert_eq!(merged.matches(HANDOFF_START_MARKER).count(), 1);
+        assert_eq!(merged.matches(HANDOFF_END_MARKER).count(), 1);
+        assert!(merged.contains("Step 2/2"));
+        assert!(!merged.contains("hidden role"));
+
+        let merged_stray = prepend_hidden_context(
+            &format!("Step 2/2 {HANDOFF_START_MARKER} hidden role"),
+            &branch_prompt,
+        );
+        assert_eq!(merged_stray.matches(HANDOFF_START_MARKER).count(), 1);
+        assert_eq!(merged_stray.matches(HANDOFF_END_MARKER).count(), 1);
+        assert!(merged_stray.contains("Prior branch turn"));
+        assert!(merged_stray.contains("Step 2/2"));
+        assert!(merged_stray.contains("hidden role"));
+        assert_eq!(strip_handoff_context(&merged_stray), "Continue feature");
     }
 }

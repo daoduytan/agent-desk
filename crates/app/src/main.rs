@@ -1,6 +1,8 @@
 mod composer;
 mod state;
 mod view;
+mod workflow_state;
+mod workflow_view;
 
 use std::io::Read as _;
 use std::path::PathBuf;

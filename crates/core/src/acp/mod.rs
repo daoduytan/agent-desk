@@ -6,7 +6,9 @@ pub use client::{
     AcpProcess, AcpStarter, AcpTransport, DefaultAcpStarter, build_acp_args, resolve_agy_binary,
 };
 pub use manager::{
-    AcpConfig, AcpEvent, AcpManager, ResolvedSubagentParent, SubagentParentResolver,
+    AcpConfig, AcpEvent, AcpManager, ResolvedSubagentParent, SendPromptOptions,
+    SessionCreateFailedCallback, SessionCreatedCallback, StartSessionOptions,
+    SubagentParentResolver,
 };
 pub use wire::{
     AcpPermissionOption, AcpUpdateKind, AgentModelInfo, ParsedAcpModels, ParsedPermissionRequest,
