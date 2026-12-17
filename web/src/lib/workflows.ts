@@ -2,9 +2,12 @@ import {
   countUnicodeChars,
   MAX_WORKFLOW_NAME_CHARS,
   MAX_WORKFLOW_STEP_TITLE_CHARS,
+  normalizePathForCompare,
+  type AgentType,
   type CheckpointDecisionAction,
   type CheckpointDecisionInput,
   type Project,
+  type ServerStreamingTurn,
   type Session,
   type StartWorkflowRunInput,
   type WorkflowRetrySessionMode,
@@ -542,10 +545,11 @@ export function cleanStepSpecForSubmit(
 
 export function validateWorkflowSteps(
   steps: readonly WorkflowStepSpec[] | null | undefined,
-  isTemplate: boolean
+  isTemplate: boolean,
+  allowEmpty = false
 ): string | null {
   if (!Array.isArray(steps) || steps.length === 0) {
-    return "Workflow cần có ít nhất 1 bước.";
+    return allowEmpty ? null : "Workflow cần có ít nhất 1 bước.";
   }
   for (let i = 0; i < steps.length; i += 1) {
     const step = steps[i];
@@ -729,4 +733,625 @@ export function collectWorkflowProjectOptions(
         sensitivity: "base",
       }) || a.workspacePath.localeCompare(b.workspacePath)
   );
+}
+
+export interface WorkflowAttachDraft {
+  source: "template" | "custom";
+  templateId?: string;
+  templateName?: string;
+  combineMode: "append" | "template_vars";
+  steps: WorkflowStepSpec[];
+}
+
+export interface WorkflowTargetSession {
+  session: Session;
+  inWorkflow: boolean;
+  externalRunning: boolean;
+  localRunning: boolean;
+  statusHint: string;
+  disabledReason: string | null;
+}
+
+export interface CollectWorkflowTargetSessionsContext {
+  workspacePath?: string;
+  streamingTurns?: Readonly<Record<string, ServerStreamingTurn>>;
+  excludeSessionId?: string;
+}
+
+export interface BuildAttachedWorkflowRunParams {
+  draft: WorkflowAttachDraft;
+  prompt: string;
+  workspacePath: string;
+  projectName?: string;
+  nodeId?: string;
+  attachSessionId?: string;
+  parentSessionId?: string;
+  groupId?: string;
+  sessionTitle?: string;
+  defaultAgent?: AgentType | null;
+  autoApprove?: boolean;
+  firstStepSessionMode?: WorkflowSessionMode;
+}
+
+function truncateUnicodeChars(text: string, maxChars: number): string {
+  if (maxChars <= 0 || !text) return "";
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) return text;
+  return chars.slice(0, maxChars).join("");
+}
+
+function firstNonEmptyLine(text: string, maxChars: number): string {
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length > 0) {
+      return truncateUnicodeChars(trimmed, maxChars);
+    }
+  }
+  return "";
+}
+
+function stripStepForAttachDraft(step: WorkflowStepSpec): WorkflowStepSpec {
+  if (step.kind === "checkpoint") {
+    return {
+      kind: "checkpoint",
+      ...(step.title !== undefined ? { title: step.title } : {}),
+    };
+  }
+  if (step.kind === "update_task_status") {
+    return {
+      kind: "update_task_status",
+      ...(step.title !== undefined ? { title: step.title } : {}),
+      targetStatus: step.targetStatus ?? "review",
+    };
+  }
+  const mode: WorkflowSessionMode =
+    step.sessionMode === "new" || step.sessionMode === "new_sub"
+      ? step.sessionMode
+      : "continue";
+  return {
+    kind: "agent_prompt",
+    ...(step.title !== undefined ? { title: step.title } : {}),
+    prompt: step.prompt ?? "",
+    sessionMode: mode,
+    ...(step.model !== undefined ? { model: step.model } : {}),
+    ...(step.hiddenContext !== undefined ? { hiddenContext: step.hiddenContext } : {}),
+    ...(step.subagentId !== undefined ? { subagentId: step.subagentId } : {}),
+    ...(step.agentType !== undefined ? { agentType: step.agentType } : {}),
+    ...(step.attachments
+      ? { attachments: step.attachments.map((att) => ({ ...att })) }
+      : {}),
+  };
+}
+
+function forceFirstStepSessionMode(
+  steps: WorkflowStepSpec[],
+  mode?: WorkflowSessionMode
+): WorkflowStepSpec[] {
+  if (!mode || steps.length === 0) return steps;
+  const first = steps[0];
+  if (
+    first.kind !== "agent_prompt" ||
+    first.sessionMode === "existing" ||
+    (mode === "new" && first.sessionMode === "new_sub")
+  ) {
+    return steps;
+  }
+  return [{ ...first, sessionMode: mode }, ...steps.slice(1)];
+}
+
+export function createAttachedDraftFromTemplate(
+  tpl: WorkflowTemplate
+): WorkflowAttachDraft {
+  const steps = (tpl.steps ?? []).map(stripStepForAttachDraft);
+  return {
+    source: "template",
+    templateId: tpl.id,
+    templateName: tpl.name,
+    combineMode: usesTemplateVariables(steps) ? "template_vars" : "append",
+    steps,
+  };
+}
+
+export function createCustomAttachedDraft(): WorkflowAttachDraft {
+  return {
+    source: "custom",
+    combineMode: "append",
+    steps: [makeDefaultStepSpec("agent_prompt")],
+  };
+}
+
+export function createExistingSessionAttachedDraft(
+  session: Pick<Session, "id" | "title">
+): WorkflowAttachDraft {
+  const sid = session.id.trim();
+  const title = session.title.trim();
+  const label = title.length > 0 ? `Handoff: ${title}` : `Handoff: ${sid}`;
+  return {
+    source: "custom",
+    combineMode: "append",
+    steps: [
+      {
+        ...makeDefaultStepSpec("agent_prompt"),
+        title: truncateUnicodeChars(label, 60),
+        sessionMode: "existing",
+        targetSessionId: sid,
+      },
+    ],
+  };
+}
+
+export function validateAttachedWorkflowDraft(
+  draft: WorkflowAttachDraft
+): string | null {
+  return validateWorkflowSteps(draft.steps, false);
+}
+
+export function canSubmitComposer({
+  prompt,
+  attachDraft,
+  sending,
+}: {
+  prompt: string;
+  attachDraft: WorkflowAttachDraft | null;
+  sending: boolean;
+}): boolean {
+  if (sending) return false;
+  return prompt.trim().length > 0 || attachDraft !== null;
+}
+
+export function shouldShowComposerSendButton({
+  isRunning,
+  hasAttachDraft,
+  hasActiveWorkflow,
+  canSendPrompt,
+  workflowLocked,
+}: {
+  isRunning: boolean;
+  hasAttachDraft: boolean;
+  hasActiveWorkflow: boolean;
+  canSendPrompt: boolean;
+  workflowLocked: boolean;
+}): boolean {
+  if (!canSendPrompt || workflowLocked) return false;
+  if (!isRunning) return true;
+  return hasAttachDraft && !hasActiveWorkflow;
+}
+
+export type ComposerSubmitMode = "prompt" | "attach" | "attach_conflict";
+
+export function resolveComposerSubmitMode({
+  attachDraft,
+  hasActiveWorkflow,
+}: {
+  attachDraft: WorkflowAttachDraft | null;
+  hasActiveWorkflow: boolean;
+}): ComposerSubmitMode {
+  if (attachDraft) {
+    return hasActiveWorkflow ? "attach_conflict" : "attach";
+  }
+  return "prompt";
+}
+
+export function formatAttachedWorkflowPreviewSteps(
+  draft: WorkflowAttachDraft,
+  prompt: string
+): string[] {
+  const baseSteps = (draft.steps ?? []).map((step, index) =>
+    workflowStepDisplayTitle(step, index)
+  );
+  if (draft.combineMode === "append" && prompt.trim().length > 0) {
+    return ["Yêu cầu của bạn", ...baseSteps];
+  }
+  return baseSteps;
+}
+
+export function buildAttachedWorkflowRunInput(
+  params: BuildAttachedWorkflowRunParams
+): { input?: StartWorkflowRunInput; error?: string } {
+  const ws = params.workspacePath.trim();
+  if (!ws) {
+    return { error: "Vui lòng chọn dự án (workspace) để chạy workflow." };
+  }
+
+  const promptText = params.prompt.trim();
+  let steps: WorkflowStepSpec[] = (params.draft.steps ?? []).map((step) => ({
+    ...step,
+  }));
+  if (params.draft.combineMode === "append" && promptText.length > 0) {
+    steps.unshift({
+      title: firstNonEmptyLine(promptText, 60),
+      kind: "agent_prompt",
+      prompt: promptText,
+      sessionMode: params.firstStepSessionMode ?? "continue",
+    });
+  }
+  steps = forceFirstStepSessionMode(steps, params.firstStepSessionMode);
+
+  const stepError = validateWorkflowSteps(steps, false);
+  if (stepError) {
+    return { error: stepError };
+  }
+  const cleanedSteps = steps.map((step) => cleanStepSpecForSubmit(step, false));
+
+  const inputTitle = promptText ? firstNonEmptyLine(promptText, 80) : "";
+  const inputDescription = promptText;
+  const promptShortTitle = firstNonEmptyLine(promptText, 60);
+  const templateName = params.draft.templateName?.trim() ?? "";
+
+  const shortTitle =
+    !templateName && !promptShortTitle
+      ? truncateUnicodeChars(cleanedSteps[0]?.title?.trim() ?? "", 60)
+      : promptShortTitle;
+  const rawName = templateName
+    ? shortTitle
+      ? `${templateName} · ${shortTitle}`
+      : templateName
+    : shortTitle;
+
+  if (
+    rawName.includes("\0") ||
+    inputTitle.includes("\0") ||
+    inputDescription.includes("\0") ||
+    (params.sessionTitle ?? "").includes("\0") ||
+    params.workspacePath.includes("\0") ||
+    (params.projectName ?? "").includes("\0")
+  ) {
+    return { error: "Dữ liệu đầu vào workflow không được chứa ký tự rỗng (NUL)." };
+  }
+
+  const name = truncateUnicodeChars(rawName, 80);
+  const templateId =
+    params.draft.source === "template"
+      ? (params.draft.templateId?.trim() ?? "")
+      : "";
+  const fallbackProj = ws.split("/").filter(Boolean).pop() ?? "";
+  const projectName = params.projectName?.trim() || fallbackProj;
+
+  return {
+    input: {
+      ...(name ? { name } : {}),
+      ...(templateId ? { templateId } : {}),
+      ...(params.nodeId?.trim() ? { nodeId: params.nodeId.trim() } : {}),
+      workspacePath: ws,
+      ...(projectName ? { projectName } : {}),
+      ...(params.attachSessionId?.trim()
+        ? { attachSessionId: params.attachSessionId.trim() }
+        : {}),
+      ...(params.parentSessionId?.trim()
+        ? { parentSessionId: params.parentSessionId.trim() }
+        : {}),
+      ...(params.groupId?.trim() ? { groupId: params.groupId.trim() } : {}),
+      ...(params.sessionTitle?.trim()
+        ? { sessionTitle: params.sessionTitle.trim() }
+        : {}),
+      ...(params.defaultAgent ? { defaultAgent: params.defaultAgent } : {}),
+      ...(params.autoApprove !== undefined
+        ? { autoApprove: params.autoApprove }
+        : {}),
+      ...(inputTitle ? { inputTitle } : {}),
+      ...(inputDescription ? { inputDescription } : {}),
+      steps: cleanedSteps,
+    },
+  };
+}
+
+export function canEditWorkflowRunSteps(
+  run: Pick<WorkflowRun, "status"> | null | undefined
+): boolean {
+  if (!run) return false;
+  return (
+    run.status === "running" ||
+    run.status === "paused" ||
+    run.status === "waiting_checkpoint" ||
+    run.status === "failed"
+  );
+}
+
+export function getEditableStepStartIndex(
+  run:
+    | Pick<
+        WorkflowRun,
+        "waitingCurrentTurn" | "waitingTargetSessionId" | "currentStepIndex" | "steps"
+      >
+    | null
+    | undefined
+): number {
+  if (!run) return 0;
+  const steps = run.steps ?? [];
+  if (
+    run.waitingCurrentTurn ||
+    !Number.isFinite(run.currentStepIndex) ||
+    run.currentStepIndex < 0
+  ) {
+    return 0;
+  }
+  const cur = Math.floor(run.currentStepIndex);
+  if (cur >= steps.length) {
+    return steps.length;
+  }
+  const step = steps[cur];
+  if (
+    step &&
+    (step.status === "pending" ||
+      step.status === "failed" ||
+      (step.status === "waiting" &&
+        (run.waitingTargetSessionId?.trim() ?? "").length > 0))
+  ) {
+    return cur;
+  }
+  return Math.min(steps.length, cur + 1);
+}
+
+export function collectWorkflowTargetSessions(
+  sessions: readonly Session[] | null | undefined,
+  runs: readonly WorkflowRun[] | null | undefined,
+  ctx: CollectWorkflowTargetSessionsContext = {}
+): WorkflowTargetSession[] {
+  if (!Array.isArray(sessions) || sessions.length === 0) return [];
+  const runList = Array.isArray(runs) ? runs : [];
+  const targetNorm = ctx.workspacePath
+    ? normalizePathForCompare(ctx.workspacePath)
+    : "";
+  const hasStreamingMap = ctx.streamingTurns !== undefined;
+  const excludeId = ctx.excludeSessionId?.trim() ?? "";
+
+  const entries: Array<{
+    wsMatches: boolean;
+    item: WorkflowTargetSession;
+  }> = [];
+
+  for (const session of sessions) {
+    if (
+      (excludeId && session.id === excludeId) ||
+      session.agentType !== "antigravity" ||
+      session.isMultiAgent ||
+      session.workspacePath.trim().length === 0
+    ) {
+      continue;
+    }
+
+    const inWorkflow = Boolean(getActiveWorkflowForSession(runList, session.id));
+    const isRunning = session.status === "running";
+    const hasLocalTurn = hasStreamingMap
+      ? Boolean(ctx.streamingTurns?.[session.id])
+      : false;
+    const localRunning = hasLocalTurn;
+    const externalRunning = !inWorkflow && !hasLocalTurn && isRunning;
+
+    let statusHint = "Sẵn sàng";
+    let disabledReason: string | null = null;
+    if (inWorkflow) {
+      statusHint = "Đang trong workflow";
+      disabledReason = "Đang gắn workflow khác";
+    } else if (externalRunning) {
+      statusHint = "Đang chạy IDE ngoài";
+      disabledReason = "Đang chạy ở IDE ngoài";
+    } else if (localRunning) {
+      statusHint = "Đang chạy (sẽ đợi xong)";
+    }
+
+    const wsMatches =
+      targetNorm.length > 0 &&
+      normalizePathForCompare(session.workspacePath) === targetNorm;
+
+    entries.push({
+      wsMatches,
+      item: {
+        session,
+        inWorkflow,
+        externalRunning,
+        localRunning,
+        statusHint,
+        disabledReason,
+      },
+    });
+  }
+
+  entries.sort((a, b) => {
+    if (a.wsMatches !== b.wsMatches) {
+      return a.wsMatches ? -1 : 1;
+    }
+    const aDisabled = a.item.disabledReason !== null;
+    const bDisabled = b.item.disabledReason !== null;
+    if (aDisabled !== bDisabled) {
+      return aDisabled ? 1 : -1;
+    }
+    if (a.item.session.updatedAt !== b.item.session.updatedAt) {
+      return b.item.session.updatedAt - a.item.session.updatedAt;
+    }
+    return a.item.session.id.localeCompare(b.item.session.id);
+  });
+
+  return entries.map((entry) => entry.item);
+}
+
+export function pickHandoffTargetSession(
+  targetSessions: readonly WorkflowTargetSession[] | null | undefined,
+  currentSessionId?: string | null
+): WorkflowTargetSession | null {
+  if (!Array.isArray(targetSessions) || targetSessions.length === 0) {
+    return null;
+  }
+  const curId = currentSessionId?.trim() ?? "";
+  return (
+    targetSessions.find(
+      (item) =>
+        item.disabledReason === null && (!curId || item.session.id !== curId)
+    ) ?? null
+  );
+}
+
+export function normalizeWorkspaceForCompare(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length > 0 && /^\/+$/.test(trimmed)) {
+    return "/";
+  }
+  return trimmed.replace(/\/+$/, "");
+}
+
+export function toWorkflowStepSpec(step: WorkflowStepSpec): WorkflowStepSpec {
+  const cleanId = step.id?.trim() ?? "";
+  if (step.kind === "checkpoint") {
+    return {
+      ...(cleanId ? { id: cleanId } : {}),
+      title: step.title ?? "",
+      kind: "checkpoint",
+    };
+  }
+  if (step.kind === "update_task_status") {
+    return {
+      ...(cleanId ? { id: cleanId } : {}),
+      title: step.title ?? "",
+      kind: "update_task_status",
+      targetStatus: step.targetStatus ?? "review",
+    };
+  }
+  const targetSessionId = step.targetSessionId?.trim() ?? "";
+  return {
+    ...(cleanId ? { id: cleanId } : {}),
+    title: step.title ?? "",
+    kind: "agent_prompt",
+    sessionMode: step.sessionMode ?? "continue",
+    ...(targetSessionId ? { targetSessionId } : {}),
+    prompt: step.prompt ?? "",
+    model: step.model ?? "",
+    ...(step.hiddenContext !== undefined ? { hiddenContext: step.hiddenContext } : {}),
+    ...(step.subagentId !== undefined ? { subagentId: step.subagentId } : {}),
+    ...(step.agentType !== undefined ? { agentType: step.agentType } : {}),
+    ...(step.attachments
+      ? { attachments: step.attachments.map((att) => ({ ...att })) }
+      : {}),
+  };
+}
+
+export interface SaveWorkflowRunEditParams<T = WorkflowRun> {
+  updateSteps: () => Promise<T>;
+  updateProject: () => Promise<T>;
+  workspaceChanged: boolean;
+}
+
+export async function saveWorkflowRunEdit<T = WorkflowRun>({
+  updateSteps,
+  updateProject,
+  workspaceChanged,
+}: SaveWorkflowRunEditParams<T>): Promise<T> {
+  const afterSteps = await updateSteps();
+  if (!workspaceChanged) {
+    return afterSteps;
+  }
+  return await updateProject();
+}
+
+export interface SyncEditingRunStateResult {
+  closeEditor: boolean;
+  lockedSteps: WorkflowStepSpec[];
+  editingSteps: WorkflowStepSpec[];
+  lockedChanged: boolean;
+  pruned: boolean;
+  tailChanged: boolean;
+  prependedCount: number;
+}
+
+export function syncEditingRunState(params: {
+  updatedRun: WorkflowRun | null | undefined;
+  prevLockedSteps: readonly WorkflowStepSpec[];
+  prevEditingSteps: readonly WorkflowStepSpec[];
+}): SyncEditingRunStateResult {
+  const { updatedRun, prevLockedSteps, prevEditingSteps } = params;
+  if (!updatedRun || !canEditWorkflowRunSteps(updatedRun)) {
+    return {
+      closeEditor: true,
+      lockedSteps: [],
+      editingSteps: [],
+      lockedChanged: prevLockedSteps.length > 0,
+      pruned: false,
+      tailChanged: prevEditingSteps.length > 0,
+      prependedCount: 0,
+    };
+  }
+
+  const newStart = getEditableStepStartIndex(updatedRun);
+  const nextLocked = updatedRun.steps.slice(0, newStart).map(toWorkflowStepSpec);
+  const lockedChanged =
+    nextLocked.length !== prevLockedSteps.length ||
+    nextLocked.some(
+      (step, idx) =>
+        (step.id?.trim() ?? "") !== (prevLockedSteps[idx]?.id?.trim() ?? "") ||
+        step.kind !== prevLockedSteps[idx]?.kind ||
+        (step.title ?? "") !== (prevLockedSteps[idx]?.title ?? "")
+    );
+
+  const lockedIds = new Set(
+    nextLocked
+      .map((step) => step.id?.trim() ?? "")
+      .filter((id) => id.length > 0)
+  );
+  const hadSteps = prevEditingSteps.length > 0;
+  const filteredTail =
+    lockedIds.size > 0
+      ? prevEditingSteps.filter((step) => {
+          const sid = step.id?.trim() ?? "";
+          return sid.length === 0 || !lockedIds.has(sid);
+        })
+      : [...prevEditingSteps];
+  const pruned = filteredTail.length !== prevEditingSteps.length;
+
+  const prevLockedIds = new Set(
+    prevLockedSteps
+      .map((step) => step.id?.trim() ?? "")
+      .filter((id) => id.length > 0)
+  );
+  const existingTailIds = new Set(
+    filteredTail
+      .map((step) => step.id?.trim() ?? "")
+      .filter((id) => id.length > 0)
+  );
+  const unlockedSteps: WorkflowStepSpec[] = [];
+  if (prevLockedIds.size > 0) {
+    for (const step of updatedRun.steps.slice(newStart)) {
+      const sid = step.id?.trim() ?? "";
+      if (
+        sid.length > 0 &&
+        prevLockedIds.has(sid) &&
+        !lockedIds.has(sid) &&
+        !existingTailIds.has(sid)
+      ) {
+        unlockedSteps.push(toWorkflowStepSpec(step));
+      }
+    }
+  }
+
+  const nextTail =
+    unlockedSteps.length > 0
+      ? [...unlockedSteps, ...filteredTail]
+      : filteredTail;
+  const tailChanged = pruned || unlockedSteps.length > 0;
+  const closeEditor = hadSteps && pruned && nextTail.length === 0;
+
+  return {
+    closeEditor,
+    lockedSteps: nextLocked,
+    editingSteps: nextTail,
+    lockedChanged,
+    pruned,
+    tailChanged,
+    prependedCount: unlockedSteps.length,
+  };
+}
+
+export function reconcileEditingRunTransition(params: {
+  updatedRun: WorkflowRun | null | undefined;
+  prevLockedSteps: readonly WorkflowStepSpec[];
+  prevEditingSteps: readonly WorkflowStepSpec[];
+  editError: string | null;
+}): SyncEditingRunStateResult & { promotedActionError: string | null } {
+  const synced = syncEditingRunState({
+    updatedRun: params.updatedRun,
+    prevLockedSteps: params.prevLockedSteps,
+    prevEditingSteps: params.prevEditingSteps,
+  });
+  return {
+    ...synced,
+    promotedActionError: synced.closeEditor ? params.editError : null,
+  };
 }
