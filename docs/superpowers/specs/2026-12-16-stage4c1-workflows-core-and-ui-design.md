@@ -22,7 +22,7 @@ Sau Chặng 3 + 4A (`Sessions`, `Session Groups`, `Sub-conversations 1 cấp`, `
 **Stage 4C-1** giải quyết bài toán tự động hóa chuỗi nhiều bước trên cùng nền tảng hiện có — **không phụ thuộc Kanban**:
 1. Cho phép tạo/lưu **Workflow Templates** tái sử dụng và khởi chạy **Workflow Runs** gồm các bước `agent_prompt` (`continue` / `new` / `new_sub` / `existing`) xen kẽ `checkpoint` (dừng chờ người duyệt kèm ghi chú), tự nội suy ngữ cảnh (`{{title}}`, `{{description}}`, `{{prev_output}}`, `{{checkpoint_note}}`) giữa các bước.
 2. Cho phép **gắn workflow vào phiên đang chạy** (`attachSessionId` → `waitingCurrentTurn`) để sau khi lượt hiện tại kết thúc, engine tự động chạy tiếp chuỗi bước phía sau.
-3. Dùng **một `WorkflowEngine` duy nhất** ở `crates/core` phục vụ chung cho cả Desktop GPUI và Mobile PWA, đồng thời trừu tượng hóa thao tác phiên qua trait `WorkflowSessionRunner` để sau này nối **Codex / OpenCode / ACP agents** (Chặng 2E) hoặc **Kanban** (Chặng 4B) mà không phải viết lại máy trạng thái.
+3. Dùng **một `WorkflowEngine` duy nhất** ở `crates/core` phục vụ chung cho cả Desktop GPUI và Mobile PWA, đồng thời trừu tượng hóa thao tác phiên qua trait `WorkflowSessionRunner` để sau này nối **Codex / OpenCode / ACP agents** (Chặng 2F) hoặc **Kanban** (Chặng 4B) mà không phải viết lại máy trạng thái.
 
 ---
 
@@ -52,8 +52,8 @@ Sau Chặng 3 + 4A (`Sessions`, `Session Groups`, `Sub-conversations 1 cấp`, `
   - UI đổi Project của run giữa chừng (`PATCH /api/workflows/runs/{id}`) và tích hợp tìm nhanh Workflow trong Spotlight `Cmd+K`.
 - **Các chặng sau theo lộ trình:**
   - **Chặng 4B (Kanban):** `taskId` UI & tạo bước `update_task_status` từ UI (ở 4C-1 vẫn đọc/decode được từ `hub.db`, và khi gặp bước `update_task_status` lúc chạy sẽ tự chuyển `skipped` với `note = "No linked Task"`).
-  - **Chặng 2E (Đa Coding Agent):** Chạy bước với `codex` / `opencode` / `cline` / `cursor` / `devin` (ở 4C-1 từ chối rõ nếu tạo/chạy bước đòi agent khác `Antigravity` khi chưa nối runner, trong khi vẫn decode bình thường template cũ từ `hub.db`).
-  - **Chặng 2F / 5 / 4D:** `PromptAttachment` trong bước workflow (`attachments`), tra cứu Custom Subagent Role (`subagentId`), và `Scheduled Automations`.
+  - **Chặng 2F (Đa Coding Agent):** Chạy bước với `codex` / `opencode` / `cline` / `cursor` / `devin` (ở 4C-1 từ chối rõ nếu tạo/chạy bước đòi agent khác `Antigravity` khi chưa nối runner, trong khi vẫn decode bình thường template cũ từ `hub.db`).
+  - **Chặng 2E-2 / 2F / 4D:** `PromptAttachment` trong bước workflow (`attachments`, nhịp 2E-2 của Chặng 2E Prompt Attachments), tra cứu Custom Subagent Role (`subagentId`, liên quan đa Coding Agent Chặng 2F), và `Scheduled Automations` (đã hoàn thành ở 4D).
 
 ### Anti-Goals
 - **Không kéo `tokio`, `axum`, `reqwest`, `regex`, `uuid`, `gpui` vào `crates/core`; không kéo `gpui` vào `crates/server`.**
@@ -119,7 +119,7 @@ Toàn bộ struct dùng `#[serde(rename_all = "camelCase", default)]` giống h�
   - `title: String` *(skip if empty)*
   - `kind: WorkflowStepKind`
   - `prompt: String` *(skip if empty)*
-  - `attachments: Vec<PromptAttachment>` *(default rỗng, giữ nguyên để decode từ `hub.db` và sẵn sàng cho Chặng 2F)*
+  - `attachments: Vec<PromptAttachment>` *(default rỗng, giữ nguyên để decode từ `hub.db` và sẵn sàng cho Chặng 2E-2)*
   - `session_mode: Option<WorkflowSessionMode>` *(skip if None)*
   - `target_session_id: String` *(skip if empty)*
   - `subagent_id: String` *(skip if empty; giữ field decode từ `hub.db`)*
@@ -181,7 +181,7 @@ Toàn bộ struct dùng `#[serde(rename_all = "camelCase", default)]` giống h�
 ### 4.5. Máy trạng thái Engine, Trait Boundaries & Lock Discipline (`workflow/engine.rs`, `controls.rs`)
 
 #### Trait `WorkflowSessionRunner` & `WorkflowNotifier`
-Đặt tại `crates/core/src/workflow/engine.rs` để `core` không phụ thuộc `axum`/`tokio`/`gpui`, và sau này Stage 2E cắm thêm Codex/OpenCode chỉ cần mở rộng adapter:
+Đặt tại `crates/core/src/workflow/engine.rs` để `core` không phụ thuộc `axum`/`tokio`/`gpui`, và sau này Stage 2F cắm thêm Codex/OpenCode chỉ cần mở rộng adapter:
 ```rust
 pub struct WorkflowSessionRef {
     pub id: String,
