@@ -4,11 +4,14 @@ import {
   automationRunStatusLabel,
   automationRunTriggerLabel,
   automationSessionModeLabel,
+  buildAutomationJobPayload,
   buildAutomationJobPayloadPreservingAdvanced,
   buildAutomationSchedule,
   computeNextAutomationPreview,
+  expandSkipDateRange,
   formatAutomationDateTime,
   formatAutomationSchedule,
+  formatFollowUpChainPreview,
   hasEnabledAutomation,
   hasPreservedAutomationAdvancedFields,
   mergeAutomationScheduleAdvancedFields,
@@ -105,7 +108,7 @@ test("formatAutomationSchedule renders all 5 kinds in Vietnamese with advanced h
     "Một lần"
   );
 
-  // Advanced fields hints.
+  // Advanced fields hints (no duplicate +N khung giờ when slots are already listed).
   assert.equal(
     formatAutomationSchedule(
       makeSchedule({
@@ -113,7 +116,16 @@ test("formatAutomationSchedule renders all 5 kinds in Vietnamese with advanced h
         timesOfDay: ["08:00", "18:00"],
       })
     ),
-    "Hàng ngày · 08:00, 18:00 (+1 khung giờ)"
+    "Hàng ngày · 08:00, 18:00"
+  );
+  assert.equal(
+    formatAutomationSchedule(
+      makeSchedule({
+        timeOfDay: "08:00",
+        timesOfDay: ["08:00", "09:00", "10:00", "11:00", "12:00"],
+      })
+    ),
+    "Hàng ngày · 08:00, 09:00, 10:00 +2"
   );
   assert.equal(
     formatAutomationSchedule(
@@ -577,4 +589,113 @@ test("parseWorkflowHashTab extracts schedules tab from push deep links", () => {
   assert.equal(parseWorkflowHashTab("#/workflows?tab=unknown"), null);
   assert.equal(parseWorkflowHashTab("#/session/sess-1"), null);
   assert.equal(parseWorkflowHashTab(""), null);
+});
+
+test("expandSkipDateRange handles single date, year/leap boundaries, and rejects invalid ranges", () => {
+  assert.deepEqual(expandSkipDateRange("2026-12-25"), { dates: ["2026-12-25"] });
+  assert.deepEqual(expandSkipDateRange("2026-12-30", "2027-01-02"), {
+    dates: ["2026-12-30", "2026-12-31", "2027-01-01", "2027-01-02"],
+  });
+  assert.deepEqual(expandSkipDateRange("2028-02-28", "2028-03-01"), {
+    dates: ["2028-02-28", "2028-02-29", "2028-03-01"],
+  });
+  assert.equal(expandSkipDateRange("2026-01-01", "2026-03-31").dates?.length, 90);
+  assert.ok(expandSkipDateRange("2026-01-01", "2026-04-01").error);
+  assert.ok(expandSkipDateRange("2026-12-10", "2026-12-05").error);
+  assert.ok(expandSkipDateRange("2026-02-30").error);
+  assert.ok(expandSkipDateRange("").error);
+});
+
+test("buildAutomationSchedule supports multi-times, multi-once, skipWeekdays, and skipDates", () => {
+  const daily = buildAutomationSchedule({
+    kind: "daily",
+    timesOfDay: ["18:00", "08:30", "18:00"],
+    skipWeekdays: [6, 0, 6],
+    skipDates: ["2026-12-25", "2026-12-24", "2026-12-25"],
+  });
+  assert.equal(daily.error, undefined);
+  assert.deepEqual(daily.schedule, {
+    kind: "daily",
+    timeOfDay: "08:30",
+    timesOfDay: ["08:30", "18:00"],
+    skipWeekdays: [0, 6],
+    skipDates: ["2026-12-24", "2026-12-25"],
+  });
+
+  // All 7 skipWeekdays rejected.
+  assert.ok(
+    buildAutomationSchedule({
+      kind: "daily",
+      timesOfDay: ["08:00"],
+      skipWeekdays: [0, 1, 2, 3, 4, 5, 6],
+    }).error
+  );
+
+  // Weekly omits skipWeekdays but keeps skipDates.
+  const weekly = buildAutomationSchedule({
+    kind: "weekly",
+    timesOfDay: ["09:00"],
+    weekdays: [1, 3],
+    skipWeekdays: [0],
+    skipDates: ["2026-12-25"],
+  });
+  assert.equal(weekly.schedule?.skipWeekdays, undefined);
+  assert.deepEqual(weekly.schedule?.skipDates, ["2026-12-25"]);
+
+  // Once supports multiple timestamps sorted & deduped.
+  const once = buildAutomationSchedule({
+    kind: "once",
+    onceDateTimeInputs: ["2026-12-25T14:00", "2026-12-20T09:00", "2026-12-20T09:00"],
+    skipDates: ["2026-12-25"],
+  });
+  assert.equal(once.error, undefined);
+  assert.equal(once.schedule?.runAts?.length, 2);
+  assert.equal(once.schedule?.runAt, once.schedule?.runAts?.[0]);
+  assert.equal(once.schedule?.skipDates, undefined);
+});
+
+test("buildAutomationJobPayload allows clearing advanced fields when editing", () => {
+  const existing = makeJob({
+    schedule: {
+      kind: "daily",
+      timeOfDay: "08:00",
+      timesOfDay: ["08:00", "18:00"],
+      skipWeekdays: [0, 6],
+      skipDates: ["2026-12-25"],
+    },
+    action: makeAction({
+      followUpTemplateIds: ["wft-1"],
+      followUpTemplateNames: ["Old"],
+      followUpSteps: [{ id: "", title: "Check", kind: "checkpoint" }],
+    }),
+  });
+  const res = buildAutomationJobPayload({
+    job: existing,
+    name: "Cleaned",
+    enabled: true,
+    autoApprove: false,
+    titleTimestamp: true,
+    schedule: { kind: "daily", timeOfDay: "09:00" },
+    action: makeAction({ followUpTemplateIds: [], followUpSteps: [] }),
+  });
+  assert.equal(res.error, undefined);
+  assert.deepEqual(res.patch?.schedule?.skipWeekdays ?? [], []);
+  assert.deepEqual(res.patch?.schedule?.skipDates ?? [], []);
+  assert.deepEqual(res.patch?.schedule?.timesOfDay ?? [], []);
+  assert.deepEqual(res.patch?.action?.followUpTemplateIds ?? [], []);
+  assert.deepEqual(res.patch?.action?.followUpSteps ?? [], []);
+});
+
+test("formatFollowUpChainPreview builds concise Vietnamese chain summary", () => {
+  assert.equal(formatFollowUpChainPreview("Phiên mới", [], [], [], 0), "");
+  assert.equal(
+    formatFollowUpChainPreview(
+      "Review",
+      ["wft-1", "wft-deleted"],
+      ["Old", "Deleted Name"],
+      [{ id: "wft-1", name: "Live Name" }],
+      2
+    ),
+    "Chuỗi chạy: Review → Live Name → Deleted Name → +2 bước tùy chỉnh"
+  );
 });

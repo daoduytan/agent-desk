@@ -1793,7 +1793,7 @@ fn remove_step_from_list(
     remove_step_from_list_with_min(steps, active_index, index, 1)
 }
 
-fn remove_step_from_list_with_min(
+pub(crate) fn remove_step_from_list_with_min(
     steps: &mut Vec<WorkflowStepDraft>,
     active_index: &mut usize,
     index: usize,
@@ -1813,7 +1813,7 @@ fn remove_step_from_list_with_min(
     true
 }
 
-fn move_step_in_list(
+pub(crate) fn move_step_in_list(
     steps: &mut [WorkflowStepDraft],
     active_index: &mut usize,
     from: usize,
@@ -1831,7 +1831,7 @@ fn move_step_in_list(
     true
 }
 
-fn insert_variable_in_step_list(
+pub(crate) fn insert_variable_in_step_list(
     steps: &mut [WorkflowStepDraft],
     step_index: usize,
     token: &str,
@@ -1842,7 +1842,7 @@ fn insert_variable_in_step_list(
     step.insert_variable(token)
 }
 
-fn set_step_mode_in_list(
+pub(crate) fn set_step_mode_in_list(
     steps: &mut [WorkflowStepDraft],
     index: usize,
     mode: WorkflowSessionMode,
@@ -1857,7 +1857,7 @@ fn set_step_mode_in_list(
     true
 }
 
-fn set_target_session_in_list(
+pub(crate) fn set_target_session_in_list(
     steps: &mut [WorkflowStepDraft],
     index: usize,
     session_id: &str,

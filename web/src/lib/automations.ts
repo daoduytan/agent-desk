@@ -3,6 +3,8 @@ import {
   MAX_AUTOMATION_INTERVAL_MINUTES,
   MAX_AUTOMATION_NAME_CHARS,
   MAX_AUTOMATION_RUN_ATS,
+  MAX_AUTOMATION_SKIP_DATE_RANGE_DAYS,
+  MAX_AUTOMATION_SKIP_DATES,
   MAX_AUTOMATION_TIMES_OF_DAY,
   type AutomationAction,
   type AutomationActionKind,
@@ -86,6 +88,47 @@ function parseSkipDateString(
     return null;
   }
   return { year, month, day, formatted: trimmed };
+}
+
+/**
+ * Expands a single YYYY-MM-DD date (when `toRaw` is omitted/empty) or an inclusive
+ * range `fromRaw..=toRaw` (max 90 days per add, mirrors `agent-manager`).
+ */
+export function expandSkipDateRange(
+  fromRaw?: string,
+  toRaw?: string
+): { dates?: string[]; error?: string } {
+  const fromParsed = parseSkipDateString(fromRaw);
+  if (!fromParsed) {
+    return { error: "Vui lòng nhập ngày bắt đầu hợp lệ (YYYY-MM-DD)." };
+  }
+  const toTrim = String(toRaw ?? "").trim();
+  if (!toTrim || toTrim === fromParsed.formatted) {
+    return { dates: [fromParsed.formatted] };
+  }
+  const toParsed = parseSkipDateString(toTrim);
+  if (!toParsed) {
+    return { error: "Vui lòng nhập ngày kết thúc hợp lệ (YYYY-MM-DD)." };
+  }
+  if (fromParsed.formatted > toParsed.formatted) {
+    return { error: "Ngày kết thúc phải lớn hơn hoặc bằng ngày bắt đầu." };
+  }
+  const out: string[] = [];
+  const cursor = new Date(fromParsed.year, fromParsed.month - 1, fromParsed.day);
+  while (true) {
+    if (out.length >= MAX_AUTOMATION_SKIP_DATE_RANGE_DAYS) {
+      return {
+        error: `Mỗi lần thêm khoảng ngày tối đa ${MAX_AUTOMATION_SKIP_DATE_RANGE_DAYS} ngày.`,
+      };
+    }
+    const formatted = formatLocalDateISO(cursor);
+    out.push(formatted);
+    if (formatted === toParsed.formatted) {
+      break;
+    }
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return { dates: out };
 }
 
 export function formatLocalDateISO(date: Date): string {
@@ -262,11 +305,6 @@ function formatSkipSuffix(schedule: AutomationSchedule): string {
   return count > 0 ? ` (bỏ qua ${count} ngày)` : "";
 }
 
-function formatExtraTimesSuffix(schedule: AutomationSchedule): string {
-  const extra = effectiveTimeStrings(schedule).length - 1;
-  return extra > 0 ? ` (+${extra} khung giờ)` : "";
-}
-
 /**
  * Formats an automation schedule as a concise Vietnamese summary string,
  * e.g. "Hàng ngày · 09:00", "T2, T4, T6 · 08:30", "Mỗi 60 phút",
@@ -277,12 +315,11 @@ export function formatAutomationSchedule(
 ): string {
   if (!schedule) return "Chưa lên lịch";
   const skipSuffix = formatSkipSuffix(schedule);
-  const extraTimesSuffix = formatExtraTimesSuffix(schedule);
   switch (schedule.kind) {
     case "daily": {
       const slots = getEffectiveTimesOfDay(schedule);
       const timeText = formatTimeList(slots, schedule.timeOfDay);
-      return `Hàng ngày · ${timeText}${extraTimesSuffix}${skipSuffix}`;
+      return `Hàng ngày · ${timeText}${skipSuffix}`;
     }
     case "weekly": {
       const slots = getEffectiveTimesOfDay(schedule);
@@ -297,7 +334,7 @@ export function formatAutomationSchedule(
         .map((d) => WEEKDAY_LABEL_BY_VALUE[d] ?? "?");
       const base =
         labels.length > 0 ? `${labels.join(", ")} · ${timeText}` : `Hàng tuần · ${timeText}`;
-      return `${base}${extraTimesSuffix}${skipSuffix}`;
+      return `${base}${skipSuffix}`;
     }
     case "monthly": {
       const slots = getEffectiveTimesOfDay(schedule);
@@ -317,7 +354,7 @@ export function formatAutomationSchedule(
         days.length > 0
           ? `Hàng tháng (ngày ${daysLabel}) · ${timeText}`
           : `Hàng tháng · ${timeText}`;
-      return `${base}${extraTimesSuffix}${skipSuffix}`;
+      return `${base}${skipSuffix}`;
     }
     case "interval": {
       const mins = Number(schedule.intervalMinutes ?? 0);
@@ -573,10 +610,46 @@ export function parseAutomationDaysOfMonthInput(raw?: string): number[] {
 export interface BuildAutomationScheduleParams {
   kind: AutomationScheduleKind;
   onceDateTimeInput?: string;
+  onceDateTimeInputs?: readonly string[];
   timeOfDay?: string;
+  timesOfDay?: readonly string[];
   weekdays?: readonly number[];
   daysOfMonth?: readonly number[];
   intervalMinutes?: number;
+  skipWeekdays?: readonly number[];
+  skipDates?: readonly string[];
+}
+
+function parseTimeSlotList(
+  timesOfDay?: readonly string[],
+  singleTime?: string
+): { times?: string[]; error?: string } {
+  const rawList =
+    timesOfDay && timesOfDay.length > 0
+      ? timesOfDay
+      : singleTime !== undefined
+        ? [singleTime]
+        : [];
+  if (rawList.length === 0) {
+    return { error: "Vui lòng nhập giờ hợp lệ (HH:MM)." };
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of rawList) {
+    const parsed = parseAutomationTimeOfDay(raw);
+    if (!parsed) {
+      return { error: "Vui lòng nhập giờ hợp lệ (HH:MM)." };
+    }
+    if (!seen.has(parsed.formatted)) {
+      seen.add(parsed.formatted);
+      out.push(parsed.formatted);
+    }
+  }
+  if (out.length > MAX_AUTOMATION_TIMES_OF_DAY) {
+    return { error: `Tối đa ${MAX_AUTOMATION_TIMES_OF_DAY} khung giờ trong ngày.` };
+  }
+  out.sort();
+  return { times: out };
 }
 
 export function buildAutomationSchedule(
@@ -596,19 +669,59 @@ export function buildAutomationSchedule(
       )
     )
   ).sort((a, b) => a - b);
+  const allowSkipWeekdays =
+    params.kind === "daily" ||
+    params.kind === "monthly" ||
+    params.kind === "interval";
+  const cleanSkipWeekdays = allowSkipWeekdays
+    ? Array.from(
+        new Set(
+          (params.skipWeekdays ?? []).filter(
+            (d) => Number.isInteger(d) && d >= 0 && d <= 6
+          )
+        )
+      ).sort((a, b) => a - b)
+    : [];
+  if (cleanSkipWeekdays.length >= MAX_AUTOMATION_SKIP_WEEKDAYS) {
+    return { error: "Không thể loại trừ cả 7 ngày trong tuần." };
+  }
+  const allowSkipDates = params.kind !== "once";
+  const cleanSkipDates = allowSkipDates
+    ? Array.from(
+        new Set(
+          (params.skipDates ?? [])
+            .map((d) => parseSkipDateString(d)?.formatted ?? "")
+            .filter(Boolean)
+        )
+      ).sort()
+    : [];
+  if (cleanSkipDates.length > MAX_AUTOMATION_SKIP_DATES) {
+    return { error: `Tổng số ngày loại trừ tối đa ${MAX_AUTOMATION_SKIP_DATES} ngày.` };
+  }
+  const skipFields: Partial<AutomationSchedule> = {
+    ...(cleanSkipWeekdays.length > 0 ? { skipWeekdays: cleanSkipWeekdays } : {}),
+    ...(cleanSkipDates.length > 0 ? { skipDates: cleanSkipDates } : {}),
+  };
 
   switch (params.kind) {
     case "daily": {
-      const parsed = parseAutomationTimeOfDay(params.timeOfDay);
-      if (!parsed) {
-        return { error: "Vui lòng nhập giờ hợp lệ (HH:MM)." };
+      const parsed = parseTimeSlotList(params.timesOfDay, params.timeOfDay);
+      if (parsed.error || !parsed.times) {
+        return { error: parsed.error };
       }
-      return { schedule: { kind: "daily", timeOfDay: parsed.formatted } };
+      return {
+        schedule: {
+          kind: "daily",
+          timeOfDay: parsed.times[0],
+          ...(parsed.times.length > 1 ? { timesOfDay: parsed.times } : {}),
+          ...skipFields,
+        },
+      };
     }
     case "weekly": {
-      const parsed = parseAutomationTimeOfDay(params.timeOfDay);
-      if (!parsed) {
-        return { error: "Vui lòng nhập giờ hợp lệ (HH:MM)." };
+      const parsed = parseTimeSlotList(params.timesOfDay, params.timeOfDay);
+      if (parsed.error || !parsed.times) {
+        return { error: parsed.error };
       }
       if (cleanWeekdays.length === 0) {
         return { error: "Vui lòng chọn ít nhất một thứ trong tuần." };
@@ -616,15 +729,17 @@ export function buildAutomationSchedule(
       return {
         schedule: {
           kind: "weekly",
-          timeOfDay: parsed.formatted,
+          timeOfDay: parsed.times[0],
+          ...(parsed.times.length > 1 ? { timesOfDay: parsed.times } : {}),
           weekdays: cleanWeekdays,
+          ...skipFields,
         },
       };
     }
     case "monthly": {
-      const parsed = parseAutomationTimeOfDay(params.timeOfDay);
-      if (!parsed) {
-        return { error: "Vui lòng nhập giờ hợp lệ (HH:MM)." };
+      const parsed = parseTimeSlotList(params.timesOfDay, params.timeOfDay);
+      if (parsed.error || !parsed.times) {
+        return { error: parsed.error };
       }
       if (cleanDays.length === 0) {
         return { error: "Vui lòng chọn ít nhất một ngày trong tháng." };
@@ -632,8 +747,10 @@ export function buildAutomationSchedule(
       return {
         schedule: {
           kind: "monthly",
-          timeOfDay: parsed.formatted,
+          timeOfDay: parsed.times[0],
+          ...(parsed.times.length > 1 ? { timesOfDay: parsed.times } : {}),
           daysOfMonth: cleanDays,
+          ...skipFields,
         },
       };
     }
@@ -648,15 +765,41 @@ export function buildAutomationSchedule(
           error: `Khoảng cách phải từ 1 đến ${MAX_AUTOMATION_INTERVAL_MINUTES.toLocaleString("vi-VN")} phút.`,
         };
       }
-      return { schedule: { kind: "interval", intervalMinutes: mins } };
+      return {
+        schedule: { kind: "interval", intervalMinutes: mins, ...skipFields },
+      };
     }
     case "once": {
-      const ms = localDateTimeInputToMs(params.onceDateTimeInput);
-      if (ms === null) {
+      const rawInputs =
+        params.onceDateTimeInputs && params.onceDateTimeInputs.length > 0
+          ? params.onceDateTimeInputs
+          : params.onceDateTimeInput !== undefined
+            ? [params.onceDateTimeInput]
+            : [];
+      if (rawInputs.length === 0) {
         return { error: "Vui lòng chọn ngày giờ hợp lệ cho lịch chạy một lần." };
       }
+      const seenSec = new Set<number>();
+      const runAts: number[] = [];
+      for (const raw of rawInputs) {
+        const ms = localDateTimeInputToMs(raw);
+        if (ms === null) {
+          return { error: "Vui lòng chọn ngày giờ hợp lệ cho lịch chạy một lần." };
+        }
+        const secMs = Math.floor(ms / 1000) * 1000;
+        if (!seenSec.has(secMs)) {
+          seenSec.add(secMs);
+          runAts.push(secMs);
+        }
+      }
+      if (runAts.length > MAX_AUTOMATION_RUN_ATS) {
+        return {
+          error: `Tối đa ${MAX_AUTOMATION_RUN_ATS} mốc thời gian cho lịch một lần.`,
+        };
+      }
+      runAts.sort((a, b) => a - b);
       return {
-        schedule: { kind: "once", runAt: ms, runAts: [ms] },
+        schedule: { kind: "once", runAt: runAts[0], runAts },
       };
     }
     default:
@@ -752,8 +895,9 @@ export interface BuildAutomationPayloadResult {
  * (extra times/runAts, skip rules) and the follow-up chain are preserved
  * from the existing job — see Review Focus #3.
  */
-export function buildAutomationJobPayloadPreservingAdvanced(
-  params: BuildAutomationPayloadParams
+function buildAutomationJobPayloadInternal(
+  params: BuildAutomationPayloadParams,
+  preserveLegacyAdvanced: boolean
 ): BuildAutomationPayloadResult {
   const cleanName = params.name.trim();
   if (!cleanName) {
@@ -825,13 +969,12 @@ export function buildAutomationJobPayloadPreservingAdvanced(
     }
   }
 
-  const mergedSchedule = mergeAutomationScheduleAdvancedFields(
-    schedule,
-    params.job?.schedule ?? null
-  );
+  const finalSchedule = preserveLegacyAdvanced
+    ? mergeAutomationScheduleAdvancedFields(schedule, params.job?.schedule ?? null)
+    : { ...schedule };
 
-  // The 4D-1 form cannot edit follow-up chains — always carry them over.
-  const prevAction = params.job?.action;
+  // Legacy 4D-1 path carried over unedited follow-up chains; 4D-2 sends exact edited fields.
+  const prevAction = preserveLegacyAdvanced ? params.job?.action : undefined;
   if (prevAction) {
     if (
       (!cleanAction.followUpTemplateIds ||
@@ -866,7 +1009,7 @@ export function buildAutomationJobPayloadPreservingAdvanced(
       enabled: params.enabled,
       autoApprove: params.autoApprove,
       ...titleTs,
-      schedule: mergedSchedule,
+      schedule: finalSchedule,
       action: cleanAction,
     };
     return { patch };
@@ -877,11 +1020,60 @@ export function buildAutomationJobPayloadPreservingAdvanced(
     enabled: params.enabled,
     autoApprove: params.autoApprove,
     triggerKind: "schedule",
-    schedule: mergedSchedule,
+    schedule: finalSchedule,
     action: cleanAction,
     ...titleTs,
   };
   return { input };
+}
+
+/**
+ * Builds the create/update payload using the exact edited schedule and action
+ * fields (allowing users to clear previously saved advanced fields in 4D-2).
+ */
+export function buildAutomationJobPayload(
+  params: BuildAutomationPayloadParams
+): BuildAutomationPayloadResult {
+  return buildAutomationJobPayloadInternal(params, false);
+}
+
+/** Legacy 4D-1 helper retained for existing preservation tests. */
+export function buildAutomationJobPayloadPreservingAdvanced(
+  params: BuildAutomationPayloadParams
+): BuildAutomationPayloadResult {
+  return buildAutomationJobPayloadInternal(params, true);
+}
+
+/** Builds a concise Vietnamese execution-chain preview string when follow-ups exist. */
+export function formatFollowUpChainPreview(
+  primaryLabel: string,
+  followUpTemplateIds: readonly string[],
+  followUpTemplateNames: readonly string[],
+  templates: readonly { id: string; name?: string }[],
+  followUpStepsCount: number
+): string {
+  const cleanIds = followUpTemplateIds.map((id) => id.trim()).filter(Boolean);
+  if (cleanIds.length === 0 && followUpStepsCount <= 0) {
+    return "";
+  }
+  const byId = new Map<string, string>();
+  for (const tpl of templates) {
+    const label = String(tpl.name ?? "").trim();
+    if (tpl.id && label) {
+      byId.set(tpl.id, label);
+    }
+  }
+  const parts = [primaryLabel.trim() || "Bước chính"];
+  for (let i = 0; i < followUpTemplateIds.length; i++) {
+    const id = followUpTemplateIds[i].trim();
+    if (!id) continue;
+    const label = byId.get(id) || String(followUpTemplateNames[i] ?? "").trim() || id;
+    parts.push(label);
+  }
+  if (followUpStepsCount > 0) {
+    parts.push(`+${followUpStepsCount} bước tùy chỉnh`);
+  }
+  return `Chuỗi chạy: ${parts.join(" → ")}`;
 }
 
 /** True when the job carries 4D-2-only configuration the core form cannot edit. */

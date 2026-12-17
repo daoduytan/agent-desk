@@ -812,7 +812,10 @@ export const MAX_AUTOMATION_NAME_CHARS = 120;
 export const MAX_AUTOMATION_INTERVAL_MINUTES = 43200;
 export const MAX_AUTOMATION_RUN_ATS = 20;
 export const MAX_AUTOMATION_SKIP_DATES = 365;
+export const MAX_AUTOMATION_SKIP_DATE_RANGE_DAYS = 90;
 export const MAX_AUTOMATION_TIMES_OF_DAY = 24;
+export const MAX_AUTOMATION_FOLLOW_UP_TEMPLATES = 5;
+export const MAX_AUTOMATION_FOLLOW_UP_STEPS = 10;
 
 export interface AutomationSchedule {
   kind: AutomationScheduleKind;
