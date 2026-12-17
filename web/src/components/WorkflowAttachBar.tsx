@@ -30,6 +30,7 @@ export interface WorkflowAttachTriggerProps {
   stepCount?: number;
   open: boolean;
   disabled: boolean;
+  title?: string;
   onClick: () => void;
 }
 
@@ -38,6 +39,7 @@ export function WorkflowAttachTrigger({
   stepCount = 0,
   open,
   disabled,
+  title,
   onClick,
 }: WorkflowAttachTriggerProps) {
   return (
@@ -45,6 +47,7 @@ export function WorkflowAttachTrigger({
       type="button"
       className={`composer-pill ${attached ? "composer-pill--active" : ""}`}
       disabled={disabled}
+      title={title}
       aria-expanded={open}
       aria-pressed={attached}
       onClick={onClick}

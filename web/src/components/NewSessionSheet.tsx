@@ -1,12 +1,28 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent,
+  type DragEvent,
   type FormEvent,
   type KeyboardEvent,
 } from "react";
-import { createSession, formatApiError } from "../api";
+import {
+  createSession,
+  deleteAttachment,
+  formatApiError,
+  uploadAttachment,
+} from "../api";
+import {
+  COMPOSER_FILE_ACCEPT,
+  extractClipboardFiles,
+  hasTransferFiles,
+  type ComposerAttachmentItem,
+} from "../lib/attachments";
+import { useComposerAttachments } from "../lib/useComposerAttachments";
+import { useFileMentionPicker } from "../lib/useFileMentionPicker";
 import {
   normalizePathForCompare,
   sessionDisplayTitle,
@@ -16,6 +32,9 @@ import {
   type Session,
   type SessionGroup,
 } from "../types";
+import { AttachmentStrip } from "./AttachmentStrip";
+import { FileMentionPicker } from "./FileMentionPicker";
+import { ImageLightboxModal } from "./ImageLightboxModal";
 
 interface NewSessionSheetProps {
   open: boolean;
@@ -52,10 +71,31 @@ export function NewSessionSheet({
   const [prompt, setPrompt] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [attItems, setAttItems] = useState<ComposerAttachmentItem[]>([]);
+  const [lightboxImage, setLightboxImage] = useState<{
+    src: string;
+    name: string;
+  } | null>(null);
   const wasOpenRef = useRef(false);
   const wsComposingRef = useRef(false);
   const projectsRef = useRef(projects);
   projectsRef.current = projects;
+  const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const att = useComposerAttachments({
+    items: attItems,
+    onChange: setAttItems,
+    uploadAttachment,
+    deleteAttachment,
+    onError: (msg) => setLocalError(msg),
+  });
+
+  const mention = useFileMentionPicker({
+    workspacePath,
+    enabled: open && workspacePath.trim().length > 0,
+    onError: (msg) => setLocalError(msg),
+  });
 
   useEffect(() => {
     const wasOpen = wasOpenRef.current;
@@ -116,6 +156,26 @@ export function NewSessionSheet({
     }
   }, [groupId, projectGroups]);
 
+  // Drop stale `@` workspace chips when the workspace path changes (uploads stay).
+  const prevWorkspacePathRef = useRef(workspacePath);
+  useEffect(() => {
+    const prev = prevWorkspacePathRef.current;
+    prevWorkspacePathRef.current = workspacePath;
+    if (prev === workspacePath) return;
+    setAttItems((items) =>
+      items.filter((item) => item.attachment?.kind !== "workspace")
+    );
+  }, [workspacePath]);
+
+  // Clean up draft uploads whenever the sheet closes.
+  useEffect(() => {
+    if (open) return;
+    att.clearAttachments({ deleteDrafts: true });
+    setAttItems([]);
+    mention.dismiss();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
   if (!open) return null;
 
   const displayedError = localError ?? pendingCreateError;
@@ -139,12 +199,17 @@ export function NewSessionSheet({
     event.preventDefault();
     const ws = workspacePath.trim();
     const trimmedPrompt = prompt.trim();
+    const readyAttachments = att.readyAttachments;
     if (!ws) {
       setLocalError("Vui lòng chọn dự án hoặc nhập đường dẫn workspace.");
       return;
     }
-    if (!trimmedPrompt) {
-      setLocalError("Vui lòng nhập yêu cầu ban đầu.");
+    if (!trimmedPrompt && readyAttachments.length === 0) {
+      setLocalError("Vui lòng nhập yêu cầu ban đầu hoặc đính kèm tệp.");
+      return;
+    }
+    if (attItems.some((item) => item.status !== "ready")) {
+      setLocalError("Vui lòng đợi tải lên xong hoặc xóa các tệp bị lỗi.");
       return;
     }
 
@@ -162,14 +227,90 @@ export function NewSessionSheet({
           ? presetParentSession.id
           : undefined,
         groupId: !presetParentSession && groupId ? groupId : undefined,
+        attachments:
+          readyAttachments.length > 0 ? readyAttachments : undefined,
       });
       setPrompt("");
+      // Bound server-side — clear chips without deleting drafts.
+      att.clearAttachments();
+      setAttItems([]);
     } catch (err) {
       setSubmitting(false);
       onMarkSubmitting(false);
       setLocalError(formatApiError(err, "Không thể tạo phiên mới."));
     }
   };
+
+  const syncMentionFromTextarea = useCallback(() => {
+    const el = promptRef.current;
+    if (!el) return;
+    mention.syncCursor(prompt, el.selectionStart ?? prompt.length);
+  }, [mention, prompt]);
+
+  const handlePromptKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLTextAreaElement>) => {
+      if (!mention.handleKeyDown(e.key)) return;
+      e.preventDefault();
+      if (e.key === "Enter" || e.key === "Tab") {
+        const selection = mention.confirmSelection(prompt);
+        if (selection) {
+          mention.dismiss();
+          att.addWorkspaceFile(selection.entry);
+          setPrompt(selection.text);
+          window.requestAnimationFrame(() => {
+            const el = promptRef.current;
+            if (el) {
+              el.focus();
+              el.setSelectionRange(selection.cursor, selection.cursor);
+            }
+          });
+        }
+      }
+    },
+    [mention, prompt, att]
+  );
+
+  const handlePromptPaste = useCallback(
+    (e: ClipboardEvent<HTMLTextAreaElement>) => {
+      const files = extractClipboardFiles(e.clipboardData);
+      if (files.length === 0) return;
+      e.preventDefault();
+      void att.addDeviceFiles(files);
+    },
+    [att]
+  );
+
+  const handlePromptDragOver = useCallback((e: DragEvent) => {
+    if (hasTransferFiles(e.dataTransfer)) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+    }
+  }, []);
+
+  const handlePromptDrop = useCallback(
+    (e: DragEvent) => {
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      if (files.length === 0) return;
+      e.preventDefault();
+      void att.addDeviceFiles(files);
+    },
+    [att]
+  );
+
+  const insertAtTrigger = useCallback(() => {
+    const el = promptRef.current;
+    const pos = el?.selectionStart ?? prompt.length;
+    const nextText = `${prompt.slice(0, pos)}@${prompt.slice(pos)}`;
+    setPrompt(nextText);
+    window.requestAnimationFrame(() => {
+      const ta = promptRef.current;
+      if (ta) {
+        ta.focus();
+        ta.setSelectionRange(pos + 1, pos + 1);
+        mention.syncCursor(nextText, pos + 1);
+      }
+    });
+  }, [prompt, mention]);
 
   return (
     <div
@@ -316,17 +457,102 @@ export function NewSessionSheet({
             </div>
           )}
 
-          <div className="field-group">
+          <div
+            className="field-group"
+            onDragOver={handlePromptDragOver}
+            onDrop={handlePromptDrop}
+          >
             <label className="field-label" htmlFor="new-prompt">
               Prompt ban đầu
             </label>
+            <AttachmentStrip
+              items={attItems}
+              workspacePath={workspacePath}
+              disabled={submitting}
+              onRemove={att.removeAttachment}
+              onRetry={(clientId) => void att.retryAttachment(clientId)}
+              onPreviewImage={(image) => setLightboxImage(image)}
+            />
+            {mention.isOpen && (
+              <FileMentionPicker
+                files={mention.files}
+                loading={mention.loading}
+                error={mention.error}
+                truncated={mention.truncated}
+                selectedIndex={mention.selectedIndex}
+                query={mention.query?.query}
+                onSelect={() => {
+                  const selection = mention.confirmSelection(prompt);
+                  mention.dismiss();
+                  if (selection) {
+                    att.addWorkspaceFile(selection.entry);
+                    setPrompt(selection.text);
+                    window.requestAnimationFrame(() => {
+                      const el = promptRef.current;
+                      if (el) {
+                        el.focus();
+                        el.setSelectionRange(selection.cursor, selection.cursor);
+                      }
+                    });
+                  }
+                }}
+              />
+            )}
+            <div className="composer-toolbar" style={{ marginBottom: 6 }}>
+              <button
+                type="button"
+                className="composer-pill"
+                disabled={submitting}
+                title="Đính kèm ảnh hoặc tệp"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <span>📎 Ảnh/Tệp</span>
+              </button>
+              <button
+                type="button"
+                className="composer-pill"
+                disabled={submitting || workspacePath.trim().length === 0}
+                title={
+                  workspacePath.trim().length === 0
+                    ? "Chọn workspace trước để dùng @ mention tệp"
+                    : "Chèn tham chiếu tệp workspace (@)"
+                }
+                onClick={insertAtTrigger}
+              >
+                <span>@ File</span>
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept={COMPOSER_FILE_ACCEPT}
+                multiple
+                hidden
+                onChange={(e) => {
+                  const files = e.target.files;
+                  e.target.value = "";
+                  if (files && files.length > 0) {
+                    void att.addDeviceFiles(files);
+                  }
+                }}
+              />
+            </div>
             <textarea
               id="new-prompt"
+              ref={promptRef}
               className="text-area"
               rows={4}
               placeholder="Mô tả công việc bạn muốn Antigravity thực hiện..."
               value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setPrompt(next);
+                mention.syncCursor(next, e.target.selectionStart ?? next.length);
+              }}
+              onSelect={syncMentionFromTextarea}
+              onKeyUp={syncMentionFromTextarea}
+              onClick={syncMentionFromTextarea}
+              onKeyDown={handlePromptKeyDown}
+              onPaste={handlePromptPaste}
               disabled={submitting}
             />
           </div>
@@ -337,7 +563,8 @@ export function NewSessionSheet({
             disabled={
               submitting ||
               workspacePath.trim().length === 0 ||
-              prompt.trim().length === 0
+              (prompt.trim().length === 0 && att.readyAttachments.length === 0) ||
+              attItems.some((item) => item.status !== "ready")
             }
           >
             {submitting
@@ -348,6 +575,10 @@ export function NewSessionSheet({
           </button>
         </form>
       </div>
+      <ImageLightboxModal
+        image={lightboxImage}
+        onClose={() => setLightboxImage(null)}
+      />
     </div>
   );
 }

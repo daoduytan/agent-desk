@@ -679,7 +679,9 @@ pub fn set_session_project(
 }
 
 /// Atomically hides/deletes `session_id` via a `deleted_session` tombstone and removes its
-/// eight writable override buckets from `state.db` without modifying `hub.db` or Antigravity files.
+/// writable override buckets, `session_msg_attachments` bindings, and unbound session upload
+/// records from `state.db` without modifying `hub.db`, `~/.agent-manager/`, or Antigravity files.
+/// Managed upload directories under `<state.db parent>/attachments/<id>` are removed after commit.
 pub fn delete_session(
     store: &SettingsStore,
     session_id: &str,
@@ -694,7 +696,7 @@ pub fn delete_session(
         });
     }
 
-    store.with_transaction(|tx| {
+    let removed_attachment_ids = store.with_transaction(|tx| {
         let tombstone_payload = to_json_string(
             &DeletedAtRecord { deleted_at: now_ms },
             BUCKET_DELETED_SESSION,
@@ -709,11 +711,30 @@ pub fn delete_session(
             BUCKET_SESSION_GROUP,
             BUCKET_SESSION_PARENT,
             BUCKET_SESSION_BRANCH,
+            crate::attachments::BUCKET_SESSION_MSG_ATTACHMENTS,
         ] {
             tx.delete_kv(bucket, sid)?;
         }
-        Ok(())
+
+        // Remove this session's upload records that are not claimed by a workflow run
+        // (workflow-bound records are preserved for Stage 2E-2 cleanup).
+        let mut removed_ids = Vec::new();
+        for (att_id, raw) in tx.list_bucket(crate::attachments::BUCKET_ATTACHMENT)? {
+            let Ok(rec) = serde_json::from_str::<crate::attachments::AttachmentRecord>(&raw) else {
+                continue;
+            };
+            if rec.session_id.trim() == sid && rec.workflow_run_id.trim().is_empty() {
+                tx.delete_kv(crate::attachments::BUCKET_ATTACHMENT, &att_id)?;
+                removed_ids.push(att_id);
+            }
+        }
+        Ok(removed_ids)
     })?;
+
+    let attachments_dir = store.attachments_dir();
+    for att_id in &removed_attachment_ids {
+        let _ = crate::attachments::remove_managed_attachment_dir(&attachments_dir, att_id);
+    }
 
     Ok(())
 }
@@ -4312,5 +4333,137 @@ mod tests {
             store.get_kv("session_group", "s-alpha-child").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn delete_session_removes_bindings_and_session_uploads_only_in_state_db() {
+        use crate::attachments::{self, AttachmentStatus, MessageAttachmentBinding};
+        use crate::models::PromptAttachment;
+
+        let env = TempEnv::new("delete-session-attachments");
+        let paths = env.paths();
+        let store = env.open_store();
+        let now_ms = 1_800_000_000_000i64;
+
+        // Legacy hub.db attachment + file that must remain untouched.
+        {
+            let conn = create_hub_db(&paths.hub_db);
+            let hub_att_dir = env
+                .home
+                .join(".agent-manager")
+                .join("attachments")
+                .join("att-hub");
+            std::fs::create_dir_all(&hub_att_dir).unwrap();
+            let hub_file = hub_att_dir.join("legacy.png");
+            std::fs::write(&hub_file, b"\x89PNG\r\n\x1a\nlegacy").unwrap();
+            let payload = format!(
+                r#"{{"attachment":{{"id":"att-hub","kind":"upload","name":"legacy.png","mimeType":"image/png","sizeBytes":17,"isImage":true}},"diskPath":{},"status":"bound","sessionId":"s-del","createdAt":"2026-12-01T10:00:00Z"}}"#,
+                serde_json::to_string(&hub_file.display().to_string()).unwrap()
+            );
+            insert_kv(&conn, "attachment", "att-hub", &payload);
+            insert_kv(
+                &conn,
+                "session_msg_attachments",
+                "s-del",
+                r#"[{"id":"mb-hub","sessionId":"s-del","cleanContent":"hub prompt","attachments":[{"id":"att-hub","kind":"upload","name":"legacy.png","mimeType":"image/png","sizeBytes":17,"isImage":true}]}]"#,
+            );
+        }
+        let hub_db_bytes_before = std::fs::read(&paths.hub_db).unwrap();
+        let hub_file = env
+            .home
+            .join(".agent-manager")
+            .join("attachments")
+            .join("att-hub")
+            .join("legacy.png");
+
+        // Session-bound upload (no workflow run) -> deleted with the session.
+        let bound =
+            attachments::save_uploaded_attachment(&store, "bound.txt", b"bound", now_ms).unwrap();
+        attachments::bind_attachments_to_session(
+            &store,
+            "s-del",
+            std::slice::from_ref(&bound.attachment.id),
+        )
+        .unwrap();
+
+        // Workflow-run-bound upload for the same session -> preserved for 2E-2.
+        let wf = attachments::save_uploaded_attachment(&store, "wf.txt", b"wf", now_ms).unwrap();
+        let mut wf_rec = attachments::get_attachment_record(&store, &wf.attachment.id)
+            .unwrap()
+            .unwrap();
+        wf_rec.status = AttachmentStatus::Bound;
+        wf_rec.session_id = "s-del".to_string();
+        wf_rec.workflow_run_id = "run-1".to_string();
+        store
+            .set_kv(
+                attachments::BUCKET_ATTACHMENT,
+                &wf.attachment.id,
+                &serde_json::to_string(&wf_rec).unwrap(),
+            )
+            .unwrap();
+
+        // Another session's draft upload -> preserved.
+        let other =
+            attachments::save_uploaded_attachment(&store, "other.txt", b"other", now_ms).unwrap();
+
+        // Message attachment binding for s-del in state.db -> deleted.
+        attachments::record_message_attachment_binding(
+            &store,
+            MessageAttachmentBinding {
+                id: "mb-1".to_string(),
+                session_id: "s-del".to_string(),
+                clean_content: "hello".to_string(),
+                dispatched_content: String::new(),
+                normalized_match_keys: Vec::new(),
+                baseline_user_count: 0,
+                attachments: vec![PromptAttachment {
+                    id: bound.attachment.id.clone(),
+                    kind: attachments::ATTACHMENT_KIND_UPLOAD.to_string(),
+                    name: "bound.txt".to_string(),
+                    mime_type: "text/plain; charset=utf-8".to_string(),
+                    size_bytes: 5,
+                    is_image: false,
+                    ..Default::default()
+                }],
+                created_at_ms: now_ms,
+            },
+        )
+        .unwrap();
+
+        delete_session(&store, "s-del", false, now_ms).unwrap();
+
+        // state.db: session upload record + binding gone; workflow + other session kept.
+        assert!(
+            attachments::get_attachment_record(&store, &bound.attachment.id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!store.attachments_dir().join(&bound.attachment.id).exists());
+        assert!(
+            attachments::get_attachment_record(&store, &wf.attachment.id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(store.attachments_dir().join(&wf.attachment.id).exists());
+        assert!(
+            attachments::get_attachment_record(&store, &other.attachment.id)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store
+                .get_kv(attachments::BUCKET_SESSION_MSG_ATTACHMENTS, "s-del")
+                .unwrap(),
+            None
+        );
+
+        // hub.db and legacy attachments dir are byte-for-byte untouched.
+        assert_eq!(std::fs::read(&paths.hub_db).unwrap(), hub_db_bytes_before);
+        assert!(hub_file.exists());
+        let hub_bindings =
+            attachments::load_message_attachment_bindings(Some(&store), &paths.hub_db, "s-del")
+                .unwrap();
+        assert_eq!(hub_bindings.len(), 1);
+        assert_eq!(hub_bindings[0].id, "mb-hub");
     }
 }

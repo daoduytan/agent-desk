@@ -6,9 +6,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::manager::{SessionCreatedCallback, StartSessionOptions};
-use agent_desk_core::acp::{AcpEvent, AcpManager, AgentModelInfo, PendingPermissionInfo};
+use agent_desk_core::acp::{
+    AcpEvent, AcpManager, AgentModelInfo, PendingPermissionInfo, SendPromptOptions,
+    build_acp_prompt_text,
+};
 use agent_desk_core::antigravity::resolve_subagent_lineage;
 use agent_desk_core::antigravity_ls::cancel_cascade_direct;
+use agent_desk_core::attachments::{
+    ATTACHMENT_KIND_UPLOAD, EMPTY_ATTACHMENT_PROMPT_FALLBACK, MAX_IMAGE_ATTACHMENT_BYTES,
+    MessageAttachmentBinding, ResolvedPromptAttachment, bind_attachments_to_session,
+    delete_draft_attachment, detect_raster_image_mime, get_attachment_record_with_hub_fallback,
+    is_supported_raster_image_mime, read_verified_upload_attachment,
+    record_message_attachment_binding, remove_message_attachment_binding, save_uploaded_attachment,
+};
 use agent_desk_core::auto_approve::{
     AutoApproveConfig, AutoApproveManager, AutoApproveScope, AutoApproveVerdict,
     evaluate_auto_approve,
@@ -34,8 +44,8 @@ use agent_desk_core::metadata::{
     set_session_pin, set_session_project, set_session_title, update_label,
 };
 use agent_desk_core::models::{
-    AgentType, ChatMessage, CoreError, Project, Session, SessionBranchOrigin, SessionGroup,
-    SessionLabel, SessionStatus, SubagentInfo, WorkspaceSnapshot,
+    AgentType, ChatMessage, CoreError, Project, PromptAttachment, Session, SessionBranchOrigin,
+    SessionGroup, SessionLabel, SessionStatus, SubagentInfo, WorkspaceSnapshot,
 };
 use agent_desk_core::network::AccessEndpoint;
 use agent_desk_core::questions::{
@@ -56,7 +66,11 @@ use agent_desk_core::workspace::{
     load_workspace_snapshot_with_meta, load_workspace_snapshot_with_store, read_state_overrides,
     resolve_subagent_parent_with_name, subagent_transcript_path,
 };
-use axum::body::Bytes;
+use agent_desk_core::workspace_files::{
+    DEFAULT_WORKSPACE_FILES_LIMIT, WorkspaceFileCache, WorkspaceFilesResponse,
+    list_workspace_files, read_workspace_image_file, resolve_prompt_attachments,
+};
+use axum::body::{Body, Bytes};
 use axum::extract::DefaultBodyLimit;
 use axum::extract::rejection::{BytesRejection, ExtensionRejection, JsonRejection, QueryRejection};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -83,6 +97,8 @@ const DEFAULT_MESSAGES_LIMIT: usize = 30;
 const MIN_MESSAGES_LIMIT: usize = 1;
 const MAX_MESSAGES_LIMIT: usize = 200;
 const MAX_WORKFLOW_BODY_BYTES: usize = 1024 * 1024;
+/// Multipart upload body ceiling: 10 MiB image limit plus multipart overhead.
+const MAX_ATTACHMENT_UPLOAD_BODY_BYTES: usize = MAX_IMAGE_ATTACHMENT_BYTES + 256 * 1024;
 const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Out-of-band server events delivered to the desktop GPUI shell over `std::sync::mpsc`.
@@ -116,6 +132,11 @@ pub struct AppServerState {
     pub queued_sessions: Arc<RwLock<HashSet<String>>>,
     pub workflow_engine: Option<Arc<WorkflowEngine>>,
     pub automation_engine: Option<Arc<AutomationEngine>>,
+    /// Process-local TTL cache of workspace file candidates for `@`-mention pickers.
+    pub workspace_file_cache: Arc<WorkspaceFileCache>,
+    /// Upload attachment IDs currently claimed by in-flight session creations so
+    /// the orphan sweeper does not delete them mid-dispatch.
+    pub protected_attachment_ids: Arc<RwLock<HashSet<String>>>,
 }
 
 impl AppServerState {
@@ -254,6 +275,17 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         .route("/api/sessions/{id}/diff", get(get_session_diff))
         .route("/api/sessions/{id}/diff/file", get(get_session_diff_file))
         .route("/api/permissions/{id}/decide", post(decide_permission))
+        .route(
+            "/api/attachments",
+            post(upload_attachment).layer(DefaultBodyLimit::max(MAX_ATTACHMENT_UPLOAD_BODY_BYTES)),
+        )
+        .route("/api/attachments/{id}", delete(delete_attachment))
+        .route("/api/attachments/{id}/content", get(get_attachment_content))
+        .route("/api/workspace-files", get(list_workspace_files_handler))
+        .route(
+            "/api/workspace-files/content",
+            get(get_workspace_file_content_handler),
+        )
         .merge(workflow_routes)
         .route("/ws", get(ws_upgrade))
         .route_layer(middleware::from_fn_with_state(
@@ -282,7 +314,7 @@ pub(crate) struct ApiError {
 }
 
 impl ApiError {
-    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, message: impl Into<String>) -> Self {
         Self {
             status,
             code: None,
@@ -290,7 +322,11 @@ impl ApiError {
         }
     }
 
-    fn with_code(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn with_code(
+        status: StatusCode,
+        code: &'static str,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             status,
             code: Some(code),
@@ -298,27 +334,27 @@ impl ApiError {
         }
     }
 
-    fn unauthorized() -> Self {
+    pub(crate) fn unauthorized() -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized")
     }
 
-    fn bad_request(message: impl Into<String>) -> Self {
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, message)
     }
 
-    fn not_found(message: impl Into<String>) -> Self {
+    pub(crate) fn not_found(message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, message)
     }
 
-    fn conflict(message: impl Into<String>) -> Self {
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, message)
     }
 
-    fn service_unavailable(message: impl Into<String>) -> Self {
+    pub(crate) fn service_unavailable(message: impl Into<String>) -> Self {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, message)
     }
 
-    fn internal(message: impl Into<String>) -> Self {
+    pub(crate) fn internal(message: impl Into<String>) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
     }
 }
@@ -1634,6 +1670,8 @@ struct CreateSessionRequest {
     branch_from_session_id: Option<String>,
     #[serde(default)]
     branch_from_step_index: Option<i64>,
+    #[serde(default)]
+    attachments: Vec<PromptAttachment>,
 }
 
 struct PreparedSessionLaunch {
@@ -1647,7 +1685,7 @@ async fn create_session(
     payload: Result<Json<CreateSessionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(mut body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    if body.prompt.trim().is_empty() {
+    if body.prompt.trim().is_empty() && body.attachments.is_empty() {
         return Err(ApiError::bad_request("prompt must not be empty"));
     }
 
@@ -1678,16 +1716,40 @@ async fn create_session(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let launch = if let Some(branch_from_id) = clean_branch_from {
+    let mut launch = if let Some(branch_from_id) = clean_branch_from {
         prepare_branched_session_launch(&state, branch_from_id, body, normalized_model).await?
     } else {
         prepare_standard_session_launch(&state, body, normalized_model).await?
     };
 
-    state
-        .acp
-        .start_session_with_options(launch.workspace_path, launch.display_prompt, launch.options)
-        .map_err(map_acp_error)?;
+    // Protect freshly resolved uploads from the orphan sweeper until the
+    // session-create callback binds them (or creation fails).
+    let protected_ids = protect_attachment_ids(&state, &launch.options.attachments);
+    if !protected_ids.is_empty() {
+        let unprotect_state = Arc::clone(&state);
+        let unprotect_ids = protected_ids.clone();
+        let inner_on_created = launch.options.on_created.take();
+        launch.options.on_created = Some(Box::new(move |new_sid: &str| {
+            if let Some(cb) = inner_on_created {
+                cb(new_sid);
+            }
+            unprotect_attachment_ids(&unprotect_state, &unprotect_ids);
+        }));
+        let fail_state = Arc::clone(&state);
+        let fail_ids = protected_ids.clone();
+        launch.options.on_create_failed = Some(Box::new(move |_err| {
+            unprotect_attachment_ids(&fail_state, &fail_ids);
+        }));
+    }
+
+    if let Err(err) = state.acp.start_session_with_options(
+        launch.workspace_path,
+        launch.display_prompt,
+        launch.options,
+    ) {
+        unprotect_attachment_ids(&state, &protected_ids);
+        return Err(map_acp_error(err));
+    }
 
     Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))).into_response())
 }
@@ -1780,8 +1842,21 @@ async fn prepare_branched_session_launch(
     .await
     .map_err(|err| ApiError::internal(format!("branch preparation task failed: {err}")))??;
 
+    let canonical_ws_str = canonical_ws.to_string_lossy().into_owned();
+    let resolved_attachments =
+        resolve_session_prompt_attachments(state, &canonical_ws_str, &body.attachments, None)
+            .await?;
+
+    let handoff_input = if body.prompt.trim().is_empty() {
+        EMPTY_ATTACHMENT_PROMPT_FALLBACK
+    } else {
+        body.prompt.as_str()
+    };
     let (dispatched_prompt, _used_handoff) =
-        build_branch_handoff_prompt(AgentType::Antigravity, &snapshot_msgs, &body.prompt);
+        build_branch_handoff_prompt(AgentType::Antigravity, &snapshot_msgs, handoff_input);
+    // The ACP text the agent actually receives (handoff + workspace refs +
+    // fallback prompt) — recorded for transcript rehydration matching.
+    let acp_dispatched_text = build_acp_prompt_text(&dispatched_prompt, &resolved_attachments);
     let origin = SessionBranchOrigin {
         source_session_id: source_sess.id,
         source_session_title: source_sess.title,
@@ -1806,6 +1881,14 @@ async fn prepare_branched_session_launch(
         }
         emit_metadata_resync(&state_for_cb);
     });
+    let on_created = with_attachment_session_binding(
+        Some(on_created),
+        Some(Arc::clone(&store)),
+        resolved_attachments.clone(),
+        body.prompt.clone(),
+        acp_dispatched_text,
+        Arc::clone(state),
+    );
 
     Ok(PreparedSessionLaunch {
         workspace_path: canonical_ws.to_string_lossy().into_owned(),
@@ -1813,7 +1896,8 @@ async fn prepare_branched_session_launch(
         options: StartSessionOptions {
             model: normalized_model,
             dispatched_prompt: Some(dispatched_prompt),
-            on_created: Some(on_created),
+            attachments: resolved_attachments,
+            on_created,
             ..Default::default()
         },
     })
@@ -1837,7 +1921,8 @@ async fn prepare_standard_session_launch(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let store_opt = if clean_parent_id.is_some() || clean_group_id.is_some() {
+    let has_attachments = !body.attachments.is_empty();
+    let store_opt = if clean_parent_id.is_some() || clean_group_id.is_some() || has_attachments {
         Some(require_settings_store(state)?)
     } else {
         None
@@ -1851,8 +1936,16 @@ async fn prepare_standard_session_launch(
     .await
     .map_err(|err| ApiError::internal(format!("workspace validation task failed: {err}")))??;
 
+    let canonical_ws_str = canonical_ws.to_string_lossy().into_owned();
+    let resolved_attachments =
+        resolve_session_prompt_attachments(state, &canonical_ws_str, &body.attachments, None)
+            .await?;
+    // ACP text actually dispatched (display prompt + workspace refs + fallback).
+    let acp_dispatched_text = build_acp_prompt_text(&body.prompt, &resolved_attachments);
+
     let on_created: Option<SessionCreatedCallback> = if let Some(raw_parent) = clean_parent_id {
         let store = store_opt
+            .clone()
             .ok_or_else(|| ApiError::service_unavailable("metadata store is unavailable"))?;
         let (snapshot, _overrides) = load_merged_snapshot(state).await?;
         let effective_parent_id = resolve_root_session_id(&snapshot.sessions, &raw_parent)
@@ -1877,6 +1970,7 @@ async fn prepare_standard_session_launch(
         }))
     } else if let Some(raw_group) = clean_group_id {
         let store = store_opt
+            .clone()
             .ok_or_else(|| ApiError::service_unavailable("metadata store is unavailable"))?;
         let (snapshot, _overrides) = load_merged_snapshot(state).await?;
         let grp = snapshot
@@ -1934,6 +2028,14 @@ async fn prepare_standard_session_launch(
     } else {
         None
     };
+    let on_created = with_attachment_session_binding(
+        on_created,
+        store_opt.clone(),
+        resolved_attachments.clone(),
+        body.prompt.clone(),
+        acp_dispatched_text,
+        Arc::clone(state),
+    );
 
     Ok(PreparedSessionLaunch {
         workspace_path: canonical_ws.to_string_lossy().into_owned(),
@@ -1941,6 +2043,7 @@ async fn prepare_standard_session_launch(
         options: StartSessionOptions {
             model: normalized_model,
             dispatched_prompt: None,
+            attachments: resolved_attachments,
             on_created,
             ..Default::default()
         },
@@ -2011,6 +2114,402 @@ async fn get_session_messages(
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Prompt attachments & workspace files (Stage 2E-1)
+// ---------------------------------------------------------------------------
+
+const TEXT_PLAIN_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
+
+async fn upload_attachment(
+    State(state): State<Arc<AppServerState>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Response, ApiError> {
+    let store = require_settings_store(&state)?;
+    let bytes = body.map_err(|err| {
+        if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::with_code(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "attachment_too_large",
+                "attachment exceeds the upload size limit",
+            )
+        } else {
+            ApiError::bad_request(err.body_text())
+        }
+    })?;
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let (filename, data) = crate::attachments::parse_multipart_file(&content_type, &bytes)?;
+    let now_ms = now_epoch_ms();
+    let rec = tokio::task::spawn_blocking(move || {
+        save_uploaded_attachment(&store, &filename, &data, now_ms)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("attachment upload task failed: {err}")))?
+    .map_err(crate::attachments::map_attachment_error)?;
+    Ok((StatusCode::CREATED, Json(rec.attachment)).into_response())
+}
+
+async fn delete_attachment(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = require_settings_store(&state)?;
+    tokio::task::spawn_blocking(move || delete_draft_attachment(&store, &id))
+        .await
+        .map_err(|err| ApiError::internal(format!("delete attachment task failed: {err}")))?
+        .map_err(crate::attachments::map_attachment_error)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn get_attachment_content(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let store_opt = state.settings_store.clone();
+    let hub_db = state.paths.hub_db.clone();
+    let id_for_lookup = id.trim().to_string();
+    let lookup = tokio::task::spawn_blocking(move || {
+        get_attachment_record_with_hub_fallback(store_opt.as_deref(), &hub_db, &id_for_lookup)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("attachment lookup task failed: {err}")))?
+    .map_err(crate::attachments::map_attachment_error)?;
+    let Some((rec, attachments_dir)) = lookup else {
+        return Err(ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "attachment_not_found",
+            format!("attachment '{id}' not found"),
+        ));
+    };
+
+    let rec_for_read = rec.clone();
+    let dir_for_read = attachments_dir.clone();
+    let data = tokio::task::spawn_blocking(move || {
+        read_verified_upload_attachment(&dir_for_read, &rec_for_read)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("attachment read task failed: {err}")))?
+    .map_err(crate::attachments::map_attachment_error)?;
+
+    // Only verified raster images are served inline; everything else (including
+    // SVG and disguised uploads) is downgraded to a plain-text attachment.
+    let (content_type, disposition) =
+        if rec.attachment.is_image && is_supported_raster_image_mime(&rec.attachment.mime_type) {
+            match detect_raster_image_mime(&data) {
+                Some(mime) => (mime.to_string(), "inline"),
+                None => (TEXT_PLAIN_CONTENT_TYPE.to_string(), "attachment"),
+            }
+        } else {
+            (TEXT_PLAIN_CONTENT_TYPE.to_string(), "attachment")
+        };
+    let content_disposition =
+        crate::attachments::format_content_disposition(disposition, &rec.attachment.name);
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static(TEXT_PLAIN_CONTENT_TYPE)),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&content_disposition)
+            .map_err(|_| ApiError::internal("invalid content-disposition header"))?,
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=86400"),
+    );
+    Ok((StatusCode::OK, headers, Body::from(data)).into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceFilesQuery {
+    workspace_path: Option<String>,
+    session_id: Option<String>,
+    q: Option<String>,
+    limit: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceFileContentQuery {
+    workspace_path: Option<String>,
+    session_id: Option<String>,
+    rel_path: Option<String>,
+}
+
+async fn resolve_workspace_files_root(
+    state: &Arc<AppServerState>,
+    workspace_path: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<String, ApiError> {
+    if let Some(raw) = workspace_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.contains('\0') {
+            return Err(ApiError::bad_request(
+                "workspacePath must not contain NUL bytes",
+            ));
+        }
+        return Ok(raw.to_string());
+    }
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let session = resolve_session(state, sid).await?;
+        let ws = session.workspace_path.trim().to_string();
+        if ws.is_empty() {
+            return Err(ApiError::bad_request("session has no workspace path"));
+        }
+        return Ok(ws);
+    }
+    Err(ApiError::bad_request(
+        "workspacePath or sessionId is required",
+    ))
+}
+
+async fn list_workspace_files_handler(
+    State(state): State<Arc<AppServerState>>,
+    query: Result<Query<WorkspaceFilesQuery>, QueryRejection>,
+) -> Result<Json<WorkspaceFilesResponse>, ApiError> {
+    let Query(params) = query.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let workspace = resolve_workspace_files_root(
+        &state,
+        params.workspace_path.as_deref(),
+        params.session_id.as_deref(),
+    )
+    .await?;
+    let q = params.q.unwrap_or_default();
+    let limit = match params
+        .limit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| ApiError::bad_request("invalid limit query parameter"))?,
+        None => DEFAULT_WORKSPACE_FILES_LIMIT,
+    };
+    let cache = Arc::clone(&state.workspace_file_cache);
+    let allowed_roots = state.config.allowed_roots.clone();
+    let home_dir = state.config.home_dir.clone();
+    let response = tokio::task::spawn_blocking(move || {
+        list_workspace_files(
+            &cache,
+            &workspace,
+            &q,
+            limit,
+            allowed_roots.as_deref(),
+            home_dir.as_deref(),
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("workspace files task failed: {err}")))?
+    .map_err(crate::attachments::map_attachment_error)?;
+    Ok(Json(response))
+}
+
+async fn get_workspace_file_content_handler(
+    State(state): State<Arc<AppServerState>>,
+    query: Result<Query<WorkspaceFileContentQuery>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(params) = query.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let workspace = resolve_workspace_files_root(
+        &state,
+        params.workspace_path.as_deref(),
+        params.session_id.as_deref(),
+    )
+    .await?;
+    let rel_path = params
+        .rel_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad_request("relPath is required"))?
+        .to_string();
+    let allowed_roots = state.config.allowed_roots.clone();
+    let home_dir = state.config.home_dir.clone();
+    let (data, mime_type, name) = tokio::task::spawn_blocking(move || {
+        read_workspace_image_file(
+            &workspace,
+            &rel_path,
+            allowed_roots.as_deref(),
+            home_dir.as_deref(),
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("workspace file task failed: {err}")))?
+    .map_err(crate::attachments::map_attachment_error)?;
+
+    let content_disposition = crate::attachments::format_content_disposition("inline", &name);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&mime_type)
+            .unwrap_or_else(|_| HeaderValue::from_static(TEXT_PLAIN_CONTENT_TYPE)),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&content_disposition)
+            .map_err(|_| ApiError::internal("invalid content-disposition header"))?,
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    Ok((StatusCode::OK, headers, Body::from(data)).into_response())
+}
+
+/// Wraps `base` (if any) in a [`SessionCreatedCallback`] that additionally binds
+/// resolved upload attachments to the new session and records a
+/// [`MessageAttachmentBinding`] for transcript rehydration.
+fn with_attachment_session_binding(
+    base: Option<SessionCreatedCallback>,
+    store: Option<Arc<SettingsStore>>,
+    resolved: Vec<ResolvedPromptAttachment>,
+    clean_content: String,
+    dispatched_content: String,
+    state: Arc<AppServerState>,
+) -> Option<SessionCreatedCallback> {
+    if resolved.is_empty() {
+        return base;
+    }
+    let Some(store) = store else {
+        return base;
+    };
+    let upload_ids: Vec<String> = resolved
+        .iter()
+        .filter(|item| item.attachment.kind == ATTACHMENT_KIND_UPLOAD)
+        .map(|item| item.attachment.id.clone())
+        .collect();
+    let binding_attachments: Vec<PromptAttachment> = resolved
+        .iter()
+        .map(|item| item.attachment.clone())
+        .collect();
+    Some(Box::new(move |new_sid: &str| {
+        if let Some(base_cb) = base {
+            base_cb(new_sid);
+        }
+        if !upload_ids.is_empty()
+            && let Err(err) = bind_attachments_to_session(&store, new_sid, &upload_ids)
+        {
+            eprintln!(
+                "[agent-desk-server] warning: failed to bind attachments for session {new_sid}: {err}"
+            );
+        }
+        let binding = MessageAttachmentBinding {
+            session_id: new_sid.to_string(),
+            clean_content: clean_content.clone(),
+            dispatched_content: dispatched_content.clone(),
+            baseline_user_count: 0,
+            attachments: binding_attachments.clone(),
+            created_at_ms: now_epoch_ms(),
+            ..Default::default()
+        };
+        if let Err(err) = record_message_attachment_binding(&store, binding) {
+            eprintln!(
+                "[agent-desk-server] warning: failed to record attachment binding for session {new_sid}: {err}"
+            );
+        }
+        emit_metadata_resync(&state);
+    }))
+}
+
+/// Registers upload attachment IDs as protected against the orphan sweeper for
+/// the duration of an in-flight session creation.
+fn protect_attachment_ids(
+    state: &AppServerState,
+    resolved: &[ResolvedPromptAttachment],
+) -> Vec<String> {
+    let ids: Vec<String> = resolved
+        .iter()
+        .filter(|item| item.attachment.kind == ATTACHMENT_KIND_UPLOAD)
+        .map(|item| item.attachment.id.clone())
+        .collect();
+    if ids.is_empty() {
+        return ids;
+    }
+    match state.protected_attachment_ids.write() {
+        Ok(mut guard) => {
+            for id in &ids {
+                guard.insert(id.clone());
+            }
+        }
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            for id in &ids {
+                guard.insert(id.clone());
+            }
+        }
+    }
+    ids
+}
+
+fn unprotect_attachment_ids(state: &AppServerState, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    match state.protected_attachment_ids.write() {
+        Ok(mut guard) => {
+            for id in ids {
+                guard.remove(id);
+            }
+        }
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            for id in ids {
+                guard.remove(id);
+            }
+        }
+    }
+}
+
+/// Resolves client-supplied prompt attachments against `state.db` (plus
+/// read-only `hub.db` fallback) and the session workspace. Upload lookups and
+/// workspace file checks run on the blocking pool.
+async fn resolve_session_prompt_attachments(
+    state: &Arc<AppServerState>,
+    workspace_path: &str,
+    attachments: &[PromptAttachment],
+    target_session_id: Option<&str>,
+) -> Result<Vec<ResolvedPromptAttachment>, ApiError> {
+    if attachments.is_empty() {
+        return Ok(Vec::new());
+    }
+    let store = state.settings_store.clone();
+    let hub_db = state.paths.hub_db.clone();
+    let workspace = workspace_path.to_string();
+    let attachments = attachments.to_vec();
+    let allowed_roots = state.config.allowed_roots.clone();
+    let home_dir = state.config.home_dir.clone();
+    let target = target_session_id.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        resolve_prompt_attachments(
+            store.as_deref(),
+            Some(&hub_db),
+            Some(&workspace),
+            &attachments,
+            allowed_roots.as_deref(),
+            home_dir.as_deref(),
+            target.as_deref(),
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("attachment resolution task failed: {err}")))?
+    .map_err(crate::attachments::map_attachment_error)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SendPromptRequest {
@@ -2018,6 +2517,8 @@ struct SendPromptRequest {
     prompt: String,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    attachments: Vec<PromptAttachment>,
 }
 
 async fn send_session_prompt(
@@ -2026,7 +2527,7 @@ async fn send_session_prompt(
     payload: Result<Json<SendPromptRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
-    if body.prompt.trim().is_empty() {
+    if body.prompt.trim().is_empty() && body.attachments.is_empty() {
         return Err(ApiError::bad_request("prompt must not be empty"));
     }
 
@@ -2046,20 +2547,122 @@ async fn send_session_prompt(
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty());
 
+    let ws_path = session.workspace_path.clone();
+    let sid_for_bind = session.id.clone();
+    let resolved_attachments =
+        resolve_session_prompt_attachments(&state, &ws_path, &body.attachments, Some(&session.id))
+            .await?;
+
+    let dispatched_content = if resolved_attachments.is_empty() {
+        String::new()
+    } else {
+        build_acp_prompt_text(&body.prompt, &resolved_attachments)
+    };
+
+    // Record the message->attachment binding BEFORE dispatch so transcript
+    // rehydration works even for fast turns; rolled back if dispatch fails.
+    let binding_id = if resolved_attachments.is_empty() {
+        String::new()
+    } else {
+        let Some(store) = state.settings_store.clone() else {
+            return Err(ApiError::service_unavailable(
+                "metadata store is unavailable",
+            ));
+        };
+        // Baseline: count existing non-branch user messages so rehydration
+        // skips prompts that predate this binding.
+        let baseline = {
+            let paths = state.paths.clone();
+            let session_for_count = session.clone();
+            let store_for_count = store.clone();
+            tokio::task::spawn_blocking(move || {
+                load_session_messages_with_store(
+                    &paths,
+                    &session_for_count,
+                    Some(store_for_count.as_ref()),
+                )
+            })
+            .await
+            .map_err(|err| ApiError::internal(format!("messages task failed: {err}")))?
+            .map_err(|err| ApiError::internal(err.to_string()))?
+            .iter()
+            .filter(|m| m.role == "user" && !m.is_branch_context)
+            .count()
+        };
+        let binding = MessageAttachmentBinding {
+            session_id: sid_for_bind.clone(),
+            clean_content: body.prompt.clone(),
+            dispatched_content: dispatched_content.clone(),
+            baseline_user_count: baseline,
+            attachments: resolved_attachments
+                .iter()
+                .map(|item| item.attachment.clone())
+                .collect(),
+            created_at_ms: now_epoch_ms(),
+            ..Default::default()
+        };
+        let store_for_record = Arc::clone(&store);
+        match tokio::task::spawn_blocking(move || {
+            record_message_attachment_binding(&store_for_record, binding)
+        })
+        .await
+        {
+            Ok(Ok(id)) => id,
+            Ok(Err(err)) => return Err(crate::attachments::map_attachment_error(err)),
+            Err(err) => {
+                return Err(ApiError::internal(format!(
+                    "attachment binding task failed: {err}"
+                )));
+            }
+        }
+    };
+
     let ws_rx_opt = state
         .workflow_engine
         .as_ref()
         .map(|_| state.ws_tx.subscribe());
 
-    state
-        .acp
-        .send_prompt_with_model(
-            session.id.clone(),
-            session.workspace_path,
-            body.prompt,
-            normalized_model,
-        )
-        .map_err(map_acp_error)?;
+    let send_result = state.acp.send_prompt_with_options(
+        session.id.clone(),
+        session.workspace_path.clone(),
+        body.prompt.clone(),
+        SendPromptOptions {
+            model: normalized_model,
+            dispatched_prompt: None,
+            attachments: resolved_attachments.clone(),
+        },
+    );
+
+    if let Err(err) = send_result {
+        // Roll back the binding; uploads remain Draft for retry/orphan sweep.
+        if !binding_id.is_empty()
+            && let Some(store) = state.settings_store.clone()
+        {
+            let sid = session.id.clone();
+            let bid = binding_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                remove_message_attachment_binding(&store, &sid, &bid)
+            })
+            .await;
+        }
+        return Err(map_acp_error(err));
+    }
+
+    // Best-effort: mark upload attachments Bound to this session.
+    let upload_ids: Vec<String> = resolved_attachments
+        .iter()
+        .filter(|item| item.attachment.kind == ATTACHMENT_KIND_UPLOAD)
+        .map(|item| item.attachment.id.clone())
+        .collect();
+    if !upload_ids.is_empty()
+        && let Some(store) = state.settings_store.clone()
+    {
+        let sid = session.id.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            bind_attachments_to_session(&store, &sid, &upload_ids)
+        })
+        .await;
+    }
 
     if let Some(mut ws_rx) = ws_rx_opt {
         let sid = session.id;

@@ -20,6 +20,7 @@ import {
   type LabelsResponse,
   type MessagesResponse,
   type OkResponse,
+  type PromptAttachment,
   type PushSubscriptionPayload,
   type PushTestResponse,
   type RemoteInterceptResponse,
@@ -44,6 +45,7 @@ import {
   type WorkflowTemplate,
   type WorkflowTemplateInput,
   type WorkflowTemplatesResponse,
+  type WorkspaceFilesResponse,
   type WsConnectionStatus,
   type WsServerMessage,
 } from "./types.ts";
@@ -116,6 +118,14 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   unsupported_agent: "Chỉ hỗ trợ tạo hoặc rẽ nhánh phiên Antigravity.",
   subagent_not_found:
     "Không tìm thấy subagent này hoặc không thuộc phiên đã chọn.",
+  attachment_not_found: "Không tìm thấy tệp đính kèm (có thể đã bị xóa).",
+  attachment_bound:
+    "Tệp đính kèm đã được gắn vào một tin nhắn — không thể xóa.",
+  attachment_forbidden: "Không có quyền truy cập tệp đính kèm này.",
+  attachment_too_large: "Tệp đính kèm vượt quá giới hạn cho phép.",
+  unsupported_attachment_type:
+    "Định dạng tệp không được hỗ trợ. Chỉ chấp nhận ảnh PNG/JPEG/WebP/GIF hoặc tệp văn bản UTF-8.",
+  invalid_attachment: "Tệp đính kèm không hợp lệ.",
 };
 
 export function formatApiError(err: unknown, fallback: string): string {
@@ -140,7 +150,7 @@ export function formatApiError(err: unknown, fallback: string): string {
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
-  if (init?.body && !headers.has("Content-Type")) {
+  if (init?.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
 
@@ -221,6 +231,7 @@ export function createSession(params: {
   groupId?: string;
   branchFromSessionId?: string;
   branchFromStepIndex?: number;
+  attachments?: PromptAttachment[];
 }): Promise<AcceptedResponse> {
   const payload: {
     workspacePath?: string;
@@ -231,6 +242,7 @@ export function createSession(params: {
     groupId?: string;
     branchFromSessionId?: string;
     branchFromStepIndex?: number;
+    attachments?: PromptAttachment[];
   } = {
     prompt: params.prompt,
   };
@@ -257,6 +269,9 @@ export function createSession(params: {
   }
   if (params.branchFromStepIndex !== undefined) {
     payload.branchFromStepIndex = params.branchFromStepIndex;
+  }
+  if (params.attachments && params.attachments.length > 0) {
+    payload.attachments = params.attachments;
   }
 
   return requestJson<AcceptedResponse>("/api/sessions", {
@@ -310,7 +325,7 @@ export function stopSubagent(
 
 export function sendSessionPrompt(
   sessionId: string,
-  params: { prompt: string; model?: string }
+  params: { prompt: string; model?: string; attachments?: PromptAttachment[] }
 ): Promise<AcceptedResponse> {
   return requestJson<AcceptedResponse>(
     `/api/sessions/${encodeURIComponent(sessionId)}/prompt`,
@@ -319,6 +334,10 @@ export function sendSessionPrompt(
       body: JSON.stringify({
         prompt: params.prompt,
         model: params.model && params.model.trim().length > 0 ? params.model.trim() : undefined,
+        attachments:
+          params.attachments && params.attachments.length > 0
+            ? params.attachments
+            : undefined,
       }),
     }
   );
@@ -893,6 +912,85 @@ export function listAutomationRuns(params?: {
   return requestJson<AutomationRunsResponse>(
     query ? `/api/automations/runs?${query}` : "/api/automations/runs"
   ).then((res) => res.runs ?? []);
+}
+
+// ---------------------------------------------------------------------------
+// Prompt attachments & workspace files (Stage 2E-1)
+// ---------------------------------------------------------------------------
+
+/** Uploads a device file as a draft prompt attachment (multipart/form-data). */
+export async function uploadAttachment(file: File): Promise<PromptAttachment> {
+  const formData = new FormData();
+  formData.append("file", file);
+  // Do NOT set Content-Type manually — the browser must attach the multipart boundary.
+  return requestJson<PromptAttachment>("/api/attachments", {
+    method: "POST",
+    body: formData,
+  });
+}
+
+/** Deletes a draft (unbound) attachment. Bound attachments return 409. */
+export function deleteAttachment(id: string): Promise<OkResponse> {
+  return requestJson<OkResponse>(
+    `/api/attachments/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+/** Lists workspace files for the `@` mention picker. */
+export function listWorkspaceFiles(params: {
+  workspacePath?: string;
+  sessionId?: string;
+  q?: string;
+  limit?: number;
+}): Promise<WorkspaceFilesResponse> {
+  const qs = new URLSearchParams();
+  const workspacePath = params.workspacePath?.trim() ?? "";
+  const sessionId = params.sessionId?.trim() ?? "";
+  if (workspacePath) qs.set("workspacePath", workspacePath);
+  if (sessionId) qs.set("sessionId", sessionId);
+  if (params.q !== undefined && params.q !== "") qs.set("q", params.q);
+  if (params.limit !== undefined) qs.set("limit", String(params.limit));
+  const query = qs.toString();
+  return requestJson<WorkspaceFilesResponse>(
+    query ? `/api/workspace-files?${query}` : "/api/workspace-files"
+  );
+}
+
+/**
+ * Builds the authenticated content URL for an attachment thumbnail/preview.
+ * Authentication rides on the HttpOnly `agent_desk_token` cookie
+ * (`credentials: "same-origin"`), so no token is ever embedded in the query.
+ * Returns `null` for workspace non-image files or missing identifiers.
+ */
+export function buildAttachmentContentUrl(
+  attachment: PromptAttachment,
+  opts: { workspacePath?: string; sessionId?: string } = {}
+): string | null {
+  if (attachment.kind === "upload") {
+    const id = String(attachment.id || "").trim();
+    if (!id) return null;
+    return `/api/attachments/${encodeURIComponent(id)}/content`;
+  }
+
+  if (attachment.kind === "workspace") {
+    if (!attachment.isImage) return null;
+    const relPath = String(attachment.relPath || "").trim();
+    if (!relPath) return null;
+    const workspacePath = String(opts.workspacePath || "").trim();
+    const sessionId = String(opts.sessionId || "").trim();
+    if (!workspacePath && !sessionId) return null;
+    const params = new URLSearchParams();
+    if (workspacePath) {
+      params.set("workspacePath", workspacePath);
+    } else {
+      params.set("sessionId", sessionId);
+    }
+    params.set("relPath", relPath);
+    return `/api/workspace-files/content?${params.toString()}`;
+  }
+
+  return null;
 }
 
 export interface WsConnectionHandle {

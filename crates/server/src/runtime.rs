@@ -6,6 +6,9 @@ use std::thread::{self, JoinHandle};
 
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpEvent, AcpManager, PendingPermissionInfo, ResolvedSubagentParent};
+use agent_desk_core::attachments::{
+    ATTACHMENT_ORPHAN_MAX_AGE_MS, cleanup_orphan_draft_attachments,
+};
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use agent_desk_core::automation::{AutomationEngine, AutomationEngineConfig};
 use agent_desk_core::keepawake::KeepAwakeManager;
@@ -20,6 +23,7 @@ use agent_desk_core::workflow::{
 use agent_desk_core::workspace::{
     WorkspacePaths, resolve_subagent_parent_with_name, subagent_transcript_path,
 };
+use agent_desk_core::workspace_files::WorkspaceFileCache;
 use tokio::sync::{broadcast, mpsc as tokio_mpsc, watch};
 
 use crate::hook_bridge::{HOOK_PERM_ID_PREFIX, HookBridge, HookDecision};
@@ -56,6 +60,8 @@ pub struct EmbeddedServerHandle {
     workflow_engine: Arc<WorkflowEngine>,
     automation_engine: Arc<AutomationEngine>,
     bridge_sync: Arc<AcpBridgeSync>,
+    protected_attachment_ids: Arc<RwLock<HashSet<String>>>,
+    composer_protected_attachment_ids: Arc<RwLock<HashSet<String>>>,
     http_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -184,6 +190,26 @@ impl EmbeddedServerHandle {
             .filter(|sid| !sid.is_empty())
             .collect();
         let mut guard = write_unpoisoned(&self.queued_sessions);
+        *guard = normalized;
+    }
+
+    /// Returns the shared set of upload attachment IDs protected from the
+    /// orphan sweeper while session creation is in flight.
+    pub fn protected_attachment_ids(&self) -> Arc<RwLock<HashSet<String>>> {
+        Arc::clone(&self.protected_attachment_ids)
+    }
+
+    /// Replaces the set of upload attachment IDs referenced by desktop composer
+    /// drafts and in-memory queued prompts so the orphan sweeper never deletes
+    /// them. Kept separate from `protected_attachment_ids` (in-flight session
+    /// creates) so neither side clobbers the other.
+    pub fn set_protected_attachment_ids(&self, ids: HashSet<String>) {
+        let normalized: HashSet<String> = ids
+            .into_iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let mut guard = write_unpoisoned(&self.composer_protected_attachment_ids);
         *guard = normalized;
     }
 
@@ -454,6 +480,9 @@ fn start_inner(
     }
     let hook_bridge = Arc::new(HookBridge::new(initial_remote_intercept));
     let queued_sessions = Arc::new(RwLock::new(HashSet::new()));
+    let workspace_file_cache = Arc::new(WorkspaceFileCache::new());
+    let protected_attachment_ids = Arc::new(RwLock::new(HashSet::new()));
+    let composer_protected_attachment_ids = Arc::new(RwLock::new(HashSet::new()));
 
     let (push_tx, push_rx_opt) = if push.is_some() {
         let (tx, rx) = tokio_mpsc::unbounded_channel::<PushPayload>();
@@ -539,6 +568,8 @@ fn start_inner(
         queued_sessions: Arc::clone(&queued_sessions),
         workflow_engine: Some(Arc::clone(&workflow_engine)),
         automation_engine: Some(Arc::clone(&automation_engine)),
+        workspace_file_cache,
+        protected_attachment_ids: Arc::clone(&protected_attachment_ids),
     });
 
     let bridge_live = Arc::clone(&live);
@@ -575,6 +606,10 @@ fn start_inner(
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
     let mut serve_shutdown_rx = shutdown_rx.clone();
     let mut push_shutdown_rx = shutdown_rx.clone();
+    let mut sweep_shutdown_rx = shutdown_rx.clone();
+    let sweep_store = handle_settings_store.clone();
+    let sweep_protected_ids = Arc::clone(&protected_attachment_ids);
+    let sweep_composer_protected_ids = Arc::clone(&composer_protected_attachment_ids);
     let http_thread = match thread::Builder::new()
         .name("agent-desk-http".to_string())
         .spawn(move || {
@@ -623,6 +658,41 @@ fn start_inner(
                     } else {
                         None
                     };
+
+                // Orphan draft-attachment sweeper: one startup pass (matching
+                // the Go reference, which sweeps at server start) followed by
+                // a periodic pass every 6h.
+                if let Some(sweep_store) = sweep_store {
+                    // Startup sweep: best-effort, bounded by the SQLite busy
+                    // timeout; runs before the router starts serving.
+                    sweep_orphan_draft_attachments(
+                        Arc::clone(&sweep_store),
+                        Arc::clone(&sweep_protected_ids),
+                        Arc::clone(&sweep_composer_protected_ids),
+                        "startup",
+                    )
+                    .await;
+                    let periodic_store = sweep_store;
+                    let periodic_protected = Arc::clone(&sweep_protected_ids);
+                    let periodic_composer_protected = Arc::clone(&sweep_composer_protected_ids);
+                    tokio::spawn(async move {
+                        const SWEEP_INTERVAL: std::time::Duration =
+                            std::time::Duration::from_secs(6 * 60 * 60);
+                        loop {
+                            tokio::select! {
+                                _ = tokio::time::sleep(SWEEP_INTERVAL) => {}
+                                _ = wait_for_shutdown(&mut sweep_shutdown_rx) => break,
+                            }
+                            sweep_orphan_draft_attachments(
+                                Arc::clone(&periodic_store),
+                                Arc::clone(&periodic_protected),
+                                Arc::clone(&periodic_composer_protected),
+                                "periodic",
+                            )
+                            .await;
+                        }
+                    });
+                }
 
                 let router = build_router(state);
                 let _ = ready_tx.send(Ok(()));
@@ -693,6 +763,8 @@ fn start_inner(
                 workflow_engine,
                 automation_engine,
                 bridge_sync,
+                protected_attachment_ids,
+                composer_protected_attachment_ids,
                 http_thread: Mutex::new(Some(http_thread)),
             })
         }
@@ -712,6 +784,43 @@ fn start_inner(
             let _ = http_thread.join();
             Err("embedded HTTP server thread exited before becoming ready".to_string())
         }
+    }
+}
+
+/// Runs one orphan draft-attachment sweep pass on the blocking pool.
+/// Best-effort: errors are logged and never propagate to the caller.
+async fn sweep_orphan_draft_attachments(
+    store: Arc<SettingsStore>,
+    protected_ids: Arc<RwLock<HashSet<String>>>,
+    composer_protected_ids: Arc<RwLock<HashSet<String>>>,
+    phase: &'static str,
+) {
+    // Union of in-flight session-create protections and desktop composer/queue
+    // draft protections; both sets are read fresh at sweep time.
+    let mut protected = read_unpoisoned(&protected_ids).clone();
+    protected.extend(read_unpoisoned(&composer_protected_ids).iter().cloned());
+    let sweep_result = tokio::task::spawn_blocking(move || {
+        cleanup_orphan_draft_attachments(
+            &store,
+            ATTACHMENT_ORPHAN_MAX_AGE_MS,
+            now_epoch_ms(),
+            &protected,
+        )
+    })
+    .await;
+    match sweep_result {
+        Ok(Ok(removed)) if removed > 0 => {
+            eprintln!("[agent-desk-server] {phase} orphan sweep removed {removed} attachment(s)");
+        }
+        Ok(Err(err)) => {
+            eprintln!("[agent-desk-server] warning: {phase} orphan attachment sweep failed: {err}");
+        }
+        Err(err) => {
+            eprintln!(
+                "[agent-desk-server] warning: {phase} orphan attachment sweep task failed: {err}"
+            );
+        }
+        _ => {}
     }
 }
 
@@ -1420,6 +1529,7 @@ mod tests {
             AcpEvent::TurnStarted {
                 session_id: "s-bridge".to_string(),
                 prompt: "First".to_string(),
+                attachments: Vec::new(),
             },
             now_ms + 10,
         );

@@ -11,11 +11,16 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{
-    AcpConfig, AcpManager, AcpStarter, AcpTransport, PendingPermissionInfo,
+    AcpConfig, AcpManager, AcpStarter, AcpTransport, PendingPermissionInfo, build_acp_prompt_text,
+};
+use agent_desk_core::attachments::{
+    EMPTY_ATTACHMENT_PROMPT_FALLBACK, ResolvedPromptAttachment, get_attachment_record,
+    save_uploaded_attachment,
 };
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveManager};
+use agent_desk_core::branch::{build_branch_handoff_prompt, filter_messages_up_to_step};
 use agent_desk_core::keepawake::{KeepAwakeManager, SleepInhibitor};
-use agent_desk_core::models::CoreError;
+use agent_desk_core::models::{AgentType, ChatMessage, CoreError, PromptAttachment};
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::workspace::WorkspacePaths;
 use agent_desk_server::live::{ServerLiveState, WsServerMessage};
@@ -324,6 +329,7 @@ struct HttpResponse {
     status: u16,
     headers: HashMap<String, Vec<String>>,
     body: String,
+    body_bytes: Vec<u8>,
 }
 
 impl HttpResponse {
@@ -347,6 +353,16 @@ async fn send_http(
     headers: &[(&str, &str)],
     body: Option<&str>,
 ) -> HttpResponse {
+    send_http_bytes(addr, method, path, headers, body.map(str::as_bytes)).await
+}
+
+async fn send_http_bytes(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+) -> HttpResponse {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
     for (k, v) in headers {
@@ -356,15 +372,25 @@ async fn send_http(
         req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
     }
     req.push_str("\r\n");
+    // Best-effort write: the server may reject an oversized body early and
+    // close the connection while we are still flushing request bytes.
+    let _ = stream.write_all(req.as_bytes()).await;
     if let Some(payload) = body {
-        req.push_str(payload);
+        let _ = stream.write_all(payload).await;
     }
+    let _ = stream.flush().await;
 
-    stream.write_all(req.as_bytes()).await.unwrap();
-    stream.flush().await.unwrap();
-
+    // Read until EOF; tolerate ConnectionReset which can arrive after the
+    // server already sent its response (e.g. early 413 on oversized bodies).
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
     let split_idx = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -395,20 +421,22 @@ async fn send_http(
         vals.iter()
             .any(|v| v.to_ascii_lowercase().contains("chunked"))
     });
-    let decoded_body = if is_chunked {
-        decode_chunked(body_bytes)
+    let decoded_bytes = if is_chunked {
+        decode_chunked_bytes(body_bytes)
     } else {
-        String::from_utf8_lossy(body_bytes).into_owned()
+        body_bytes.to_vec()
     };
+    let decoded_body = String::from_utf8_lossy(&decoded_bytes).into_owned();
 
     HttpResponse {
         status,
         headers: parsed_headers,
         body: decoded_body,
+        body_bytes: decoded_bytes,
     }
 }
 
-fn decode_chunked(mut data: &[u8]) -> String {
+fn decode_chunked_bytes(mut data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
         let size_str = String::from_utf8_lossy(&data[..pos]);
@@ -427,7 +455,7 @@ fn decode_chunked(mut data: &[u8]) -> String {
             data = &data[2..];
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 /// Minimal RFC 6455 client-side text frame reader over an upgraded TcpStream.
@@ -2050,6 +2078,8 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
         queued_sessions: Arc::new(RwLock::new(HashSet::new())),
         workflow_engine: None,
         automation_engine: None,
+        workspace_file_cache: Arc::new(agent_desk_core::workspace_files::WorkspaceFileCache::new()),
+        protected_attachment_ids: Arc::new(RwLock::new(HashSet::new())),
     });
     let bare_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bare_addr = bare_listener.local_addr().unwrap();
@@ -8656,6 +8686,8 @@ async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() 
         queued_sessions: Arc::new(RwLock::new(HashSet::new())),
         workflow_engine: None,
         automation_engine: None,
+        workspace_file_cache: Arc::new(agent_desk_core::workspace_files::WorkspaceFileCache::new()),
+        protected_attachment_ids: Arc::new(RwLock::new(HashSet::new())),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -9624,6 +9656,1119 @@ async fn dynamic_auto_approve_merges_workflow_and_automation_transient_sessions(
             .sessions
             .contains_key("s-aut-aa")
     );
+
+    handle.shutdown();
+    acp.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2E-1: prompt attachments & workspace @-mention files
+// ---------------------------------------------------------------------------
+
+/// Fake ACP starter that hands out sequential session IDs (`<prefix>-1`,
+/// `<prefix>-2`, ...) so multi-session attachment flows stay deterministic.
+struct SequentialAcpStarter {
+    prefix: String,
+    counter: Arc<AtomicUsize>,
+    reply_text: String,
+}
+
+impl AcpStarter for SequentialAcpStarter {
+    fn start(&self, _binary: &str, _args: &[String]) -> Result<AcpTransport, CoreError> {
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+        let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+        let prefix = self.prefix.clone();
+        let counter = Arc::clone(&self.counter);
+        let reply_text = self.reply_text.clone();
+        let out_tx_shutdown = out_tx.clone();
+        let shutdown_guard: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> =
+            Arc::new(Mutex::new(Some(out_tx_shutdown)));
+        let shutdown_guard_for_cb = Arc::clone(&shutdown_guard);
+
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(PipeReader::new(in_rx));
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = msg.get("id").cloned();
+
+                match method {
+                    "initialize" => {
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "protocolVersion": 1 }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    "session/new" => {
+                        if let Some(id) = id {
+                            let session_id = format!(
+                                "{}-{}",
+                                prefix,
+                                counter.fetch_add(1, Ordering::SeqCst) + 1
+                            );
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "sessionId": session_id,
+                                    "models": {
+                                        "availableModels": [
+                                            { "modelId": "claude-sonnet", "name": "Claude Sonnet" }
+                                        ],
+                                        "currentModelId": "claude-sonnet"
+                                    }
+                                }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    "session/prompt" => {
+                        let sid = msg
+                            .pointer("/params/sessionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": reply_text }
+                                }
+                            }
+                        });
+                        let _ = out_tx.send(format!("{notif}\n").into_bytes());
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                    _ => {
+                        if let Some(id) = id {
+                            let resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {}
+                            });
+                            let _ = out_tx.send(format!("{resp}\n").into_bytes());
+                        }
+                    }
+                }
+            }
+            if let Ok(mut guard) = shutdown_guard.lock() {
+                guard.take();
+            }
+        });
+
+        Ok(AcpTransport {
+            stdin: Box::new(PipeWriter { tx: in_tx }),
+            stdout: Box::new(PipeReader::new(out_rx)),
+            stderr: Some(Box::new(Cursor::new(Vec::<u8>::new()))),
+            shutdown: Box::new(move || {
+                if let Ok(mut guard) = shutdown_guard_for_cb.lock() {
+                    guard.take();
+                }
+            }),
+        })
+    }
+}
+
+fn make_sequential_fake_acp(prefix: &str, reply_text: &str) -> (Arc<AcpManager>, Arc<AtomicUsize>) {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let cfg = AcpConfig {
+        binary_path: Some(PathBuf::from("fake-agy")),
+        app_data_dir: "antigravity".to_string(),
+        disable_sandbox: true,
+        starter: Arc::new(SequentialAcpStarter {
+            prefix: prefix.to_string(),
+            counter: Arc::clone(&counter),
+            reply_text: reply_text.to_string(),
+        }),
+    };
+    let (mgr, _rx) = AcpManager::new(cfg);
+    (Arc::new(mgr), counter)
+}
+
+fn png_fixture() -> Vec<u8> {
+    let mut data = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    data.extend_from_slice(&[
+        0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0,
+    ]);
+    data
+}
+
+fn build_multipart_upload(boundary: &str, disposition_params: &str, data: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!("Content-Disposition: form-data; name=\"file\"; {disposition_params}\r\n")
+            .as_bytes(),
+    );
+    body.extend_from_slice(b"Content-Type: application/octet-stream\r\n\r\n");
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+async fn upload_attachment_http(
+    addr: SocketAddr,
+    boundary: &str,
+    disposition_params: &str,
+    data: &[u8],
+) -> HttpResponse {
+    let body = build_multipart_upload(boundary, disposition_params, data);
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    send_http_bytes(
+        addr,
+        "POST",
+        "/api/attachments",
+        &[("Content-Type", content_type.as_str())],
+        Some(&body),
+    )
+    .await
+}
+
+async fn wait_session_status(addr: SocketAddr, sid: &str, wanted: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let resp = send_http(addr, "GET", "/api/state", &[], None).await;
+        let state = resp.json();
+        let found = state
+            .get("sessions")
+            .and_then(Value::as_array)
+            .map(|sessions| {
+                sessions.iter().any(|s| {
+                    s.get("id").and_then(Value::as_str) == Some(sid)
+                        && s.get("status").and_then(Value::as_str) == Some(wanted)
+                })
+            })
+            .unwrap_or(false);
+        if found {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "session {sid} never reached status {wanted}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn transcript_line(step_index: i64, source: &str, kind: &str, content: &str) -> String {
+    serde_json::to_string(&json!({
+        "step_index": step_index,
+        "source": source,
+        "type": kind,
+        "content": content,
+    }))
+    .unwrap()
+}
+
+fn user_transcript_line(step_index: i64, dispatched_content: &str) -> String {
+    transcript_line(
+        step_index,
+        "USER_EXPLICIT",
+        "USER_INPUT",
+        &format!("<USER_REQUEST>{dispatched_content}</USER_REQUEST>"),
+    )
+}
+
+fn assistant_transcript_line(step_index: i64, content: &str) -> String {
+    transcript_line(step_index, "MODEL", "PLANNER_RESPONSE", content)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachment_upload_content_delete_and_hub_fallback() {
+    let temp = TempDir::new("attachments-api");
+    let home = temp.path().to_path_buf();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let store_path = temp.path().join(".agent-desk").join("state.db");
+    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+    let store = Arc::new(SettingsStore::open(store_path.clone()).unwrap());
+    let paths = WorkspacePaths::from_home(&home);
+
+    // Seed a legacy hub.db attachment record + file (read-only fallback path).
+    let hub_db_path = paths.hub_db.clone();
+    std::fs::create_dir_all(hub_db_path.parent().unwrap()).unwrap();
+    let hub_store = SettingsStore::open(hub_db_path.clone()).unwrap();
+    let hub_id = "att-hub-legacy-1";
+    let hub_png = png_fixture();
+    let hub_dir = hub_db_path
+        .parent()
+        .unwrap()
+        .join("attachments")
+        .join(hub_id);
+    std::fs::create_dir_all(&hub_dir).unwrap();
+    let hub_file = hub_dir.join("legacy.png");
+    std::fs::write(&hub_file, &hub_png).unwrap();
+    let hub_record = json!({
+        "attachment": {
+            "id": hub_id,
+            "kind": "upload",
+            "name": "legacy.png",
+            "relPath": "",
+            "mimeType": "image/png",
+            "sizeBytes": hub_png.len(),
+            "isImage": true,
+        },
+        "diskPath": hub_file.display().to_string(),
+        "status": "draft",
+        "sessionId": "",
+        "workflowRunId": "",
+        "createdAt": "2026-12-01T10:00:00Z",
+    });
+    hub_store
+        .set_kv("attachment", hub_id, &hub_record.to_string())
+        .unwrap();
+
+    let acp = make_fake_acp("s-unused", "ok");
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: None,
+        allowed_roots: Some(vec![temp.path().to_path_buf()]),
+        home_dir: Some(home.clone()),
+    };
+    let (keep_awake, _) = make_fake_keep_awake();
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+
+    // 1. PNG upload with RFC 5987 filename* (Vietnamese name round-trips).
+    let png = png_fixture();
+    let resp = upload_attachment_http(
+        addr,
+        "bnd-png",
+        "filename*=UTF-8''%E1%BA%A3nh%20ch%E1%BB%A5p.png",
+        &png,
+    )
+    .await;
+    assert_eq!(resp.status, 201, "body: {}", resp.body);
+    let att = resp.json();
+    assert_eq!(att["name"], "ảnh chụp.png");
+    assert_eq!(att["kind"], "upload");
+    assert_eq!(att["isImage"], true);
+    assert_eq!(att["mimeType"], "image/png");
+    let png_id = att["id"].as_str().unwrap().to_string();
+    assert!(png_id.starts_with("att-"));
+
+    // 2. Content round-trip: verified raster image served inline.
+    let resp = send_http(
+        addr,
+        "GET",
+        &format!("/api/attachments/{png_id}/content"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body_bytes, png);
+    assert_eq!(
+        resp.header_values("content-type")
+            .first()
+            .copied()
+            .unwrap_or(""),
+        "image/png"
+    );
+    let disposition = resp
+        .header_values("content-disposition")
+        .first()
+        .copied()
+        .unwrap_or("")
+        .to_string();
+    assert!(disposition.starts_with("inline;"), "got: {disposition}");
+    assert!(disposition.contains("filename*=UTF-8''"));
+    assert_eq!(
+        resp.header_values("x-content-type-options")
+            .first()
+            .copied()
+            .unwrap_or(""),
+        "nosniff"
+    );
+
+    // 3. SVG upload is accepted as plain text but never served inline.
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#;
+    let resp = upload_attachment_http(addr, "bnd-svg", "filename=\"icon.svg\"", svg).await;
+    assert_eq!(resp.status, 201, "body: {}", resp.body);
+    let svg_att = resp.json();
+    assert_eq!(svg_att["isImage"], false);
+    assert_eq!(svg_att["mimeType"], "text/plain; charset=utf-8");
+    let svg_id = svg_att["id"].as_str().unwrap().to_string();
+
+    let resp = send_http(
+        addr,
+        "GET",
+        &format!("/api/attachments/{svg_id}/content"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body_bytes, svg.to_vec());
+    assert_eq!(
+        resp.header_values("content-type")
+            .first()
+            .copied()
+            .unwrap_or(""),
+        "text/plain; charset=utf-8"
+    );
+    let disposition = resp
+        .header_values("content-disposition")
+        .first()
+        .copied()
+        .unwrap_or("")
+        .to_string();
+    assert!(disposition.starts_with("attachment;"), "got: {disposition}");
+
+    // 4. Oversized body exceeds the multipart ceiling -> 413 attachment_too_large.
+    let huge = vec![b'A'; 10 * 1024 * 1024 + 512 * 1024];
+    let resp = upload_attachment_http(addr, "bnd-huge", "filename=\"big.bin.txt\"", &huge).await;
+    assert_eq!(resp.status, 413, "body: {}", resp.body);
+    assert_eq!(resp.json()["code"], "attachment_too_large");
+
+    // 5. Disallowed types are rejected: non-image bytes under a raster
+    //    extension are refused outright, and blocked binary magic is refused.
+    let fake_png_name = upload_attachment_http(
+        addr,
+        "bnd-fake",
+        "filename=\"fake.png\"",
+        b"not an image at all",
+    )
+    .await;
+    assert_eq!(fake_png_name.status, 400, "body: {}", fake_png_name.body);
+    assert_eq!(fake_png_name.json()["code"], "unsupported_attachment_type");
+
+    let pdf =
+        upload_attachment_http(addr, "bnd-pdf", "filename=\"doc.pdf\"", b"%PDF-1.4 fake").await;
+    assert_eq!(pdf.status, 400, "body: {}", pdf.body);
+    assert_eq!(pdf.json()["code"], "unsupported_attachment_type");
+
+    // 6. Malformed multipart -> 400.
+    let resp = send_http_bytes(
+        addr,
+        "POST",
+        "/api/attachments",
+        &[("Content-Type", "application/json")],
+        Some(b"{}"),
+    )
+    .await;
+    assert_eq!(resp.status, 400);
+
+    // 7. Hub fallback serves the legacy record read-only.
+    let resp = send_http(
+        addr,
+        "GET",
+        &format!("/api/attachments/{hub_id}/content"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 200, "body: {}", resp.body);
+    assert_eq!(resp.body_bytes, hub_png);
+    assert_eq!(
+        resp.header_values("content-type")
+            .first()
+            .copied()
+            .unwrap_or(""),
+        "image/png"
+    );
+
+    // 8. Missing attachment -> 404 attachment_not_found.
+    let resp = send_http(
+        addr,
+        "GET",
+        "/api/attachments/att-does-not-exist/content",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 404);
+    assert_eq!(resp.json()["code"], "attachment_not_found");
+
+    // 9. Draft delete succeeds; content then 404s.
+    let resp = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/attachments/{svg_id}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 200, "body: {}", resp.body);
+    assert_eq!(resp.json()["ok"], true);
+    let resp = send_http(
+        addr,
+        "GET",
+        &format!("/api/attachments/{svg_id}/content"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 404);
+
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn startup_orphan_sweep_removes_old_draft_attachments() {
+    let temp = TempDir::new("att-startup-sweep");
+    let home = temp.path().to_path_buf();
+    let store_path = temp.path().join(".agent-desk").join("state.db");
+    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+    let store = Arc::new(SettingsStore::open(store_path).unwrap());
+    let paths = WorkspacePaths::from_home(&home);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    // Draft older than the 24h orphan threshold is swept at startup;
+    // a fresh draft must survive.
+    let old = save_uploaded_attachment(&store, "old.txt", b"old", now_ms - 25 * 3_600_000).unwrap();
+    let fresh = save_uploaded_attachment(&store, "fresh.txt", b"fresh", now_ms).unwrap();
+
+    let acp = make_fake_acp("s-sweep", "ok");
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: None,
+        allowed_roots: Some(vec![temp.path().to_path_buf()]),
+        home_dir: Some(home.clone()),
+    };
+    let (keep_awake, _) = make_fake_keep_awake();
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    // The startup sweep runs before the server reports ready.
+    assert!(
+        get_attachment_record(&store, &old.attachment.id)
+            .unwrap()
+            .is_none(),
+        "old draft attachment should be swept at startup"
+    );
+    assert!(
+        get_attachment_record(&store, &fresh.attachment.id)
+            .unwrap()
+            .is_some(),
+        "fresh draft attachment should survive the startup sweep"
+    );
+
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_files_listing_and_image_endpoint_enforce_containment() {
+    let temp = TempDir::new("workspace-files-api");
+    let home = temp.path().to_path_buf();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("assets")).unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join("src").join("main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(repo.join("README.md"), "# demo\n").unwrap();
+    std::fs::write(repo.join(".env.local"), "SECRET=1\n").unwrap();
+    std::fs::write(repo.join(".env.example"), "SECRET=\n").unwrap();
+    let certs = repo.join("certs");
+    std::fs::create_dir_all(&certs).unwrap();
+    std::fs::write(certs.join("dev.key"), "KEY\n").unwrap();
+    std::fs::write(repo.join("id_rsa"), "KEY\n").unwrap();
+    std::fs::write(repo.join(".git").join("config"), "git\n").unwrap();
+    std::fs::write(repo.join("assets").join("logo.png"), png_fixture()).unwrap();
+    std::fs::write(
+        repo.join("assets").join("pic.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+    )
+    .unwrap();
+    std::fs::write(temp.path().join("outside.png"), png_fixture()).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        temp.path().join("outside.png"),
+        repo.join("assets").join("link.png"),
+    )
+    .unwrap();
+
+    let store_path = temp.path().join(".agent-desk").join("state.db");
+    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+    let store = Arc::new(SettingsStore::open(store_path.clone()).unwrap());
+    let paths = WorkspacePaths::from_home(&home);
+
+    let acp = make_fake_acp("s-ws", "ok");
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: None,
+        allowed_roots: Some(vec![temp.path().to_path_buf()]),
+        home_dir: Some(home.clone()),
+    };
+    let (keep_awake, _) = make_fake_keep_awake();
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let repo_str = repo.to_string_lossy().into_owned();
+
+    // Missing both workspacePath and sessionId -> 400.
+    let resp = send_http(addr, "GET", "/api/workspace-files", &[], None).await;
+    assert_eq!(resp.status, 400);
+
+    // Secret files are excluded from discovery; .env.example is allowed.
+    let resp = send_http(
+        addr,
+        "GET",
+        &format!(
+            "/api/workspace-files?workspacePath={}",
+            urlencoding(&repo_str)
+        ),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 200, "body: {}", resp.body);
+    let files = resp.json()["files"].as_array().unwrap().clone();
+    let rels: Vec<&str> = files.iter().filter_map(|f| f["relPath"].as_str()).collect();
+    assert!(rels.contains(&".env.example"), "rels: {rels:?}");
+    assert!(!rels.contains(&".env.local"), "rels: {rels:?}");
+    assert!(
+        !rels.iter().any(|r| r.contains("dev.key")),
+        "rels: {rels:?}"
+    );
+    assert!(!rels.iter().any(|r| r.contains("id_rsa")), "rels: {rels:?}");
+    assert!(!rels.iter().any(|r| r.contains(".git")), "rels: {rels:?}");
+    assert!(!rels.contains(&"link.png"), "rels: {rels:?}");
+
+    // Query filtering + image flag.
+    let resp = send_http(
+        addr,
+        "GET",
+        &format!(
+            "/api/workspace-files?workspacePath={}&q=logo",
+            urlencoding(&repo_str)
+        ),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let files = resp.json()["files"].as_array().unwrap().clone();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["relPath"], "assets/logo.png");
+    assert_eq!(files[0]["isImage"], true);
+    assert_eq!(files[0]["mimeType"], "image/png");
+
+    // sessionId resolution: create a session then query by sessionId.
+    let resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[("Content-Type", "application/json")],
+        Some(
+            json!({ "workspacePath": repo_str, "prompt": "hi" })
+                .to_string()
+                .as_str(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status, 202, "body: {}", resp.body);
+    wait_session_status(addr, "s-ws", "idle").await;
+    let resp = send_http(
+        addr,
+        "GET",
+        "/api/workspace-files?sessionId=s-ws&q=main.rs",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 200, "body: {}", resp.body);
+    let files = resp.json()["files"].as_array().unwrap().clone();
+    assert!(
+        files.iter().any(|f| f["relPath"] == "src/main.rs"),
+        "files: {files:?}"
+    );
+
+    // Unknown sessionId -> 404.
+    let resp = send_http(
+        addr,
+        "GET",
+        "/api/workspace-files?sessionId=nope",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 404);
+
+    // Image content endpoint serves verified raster inline.
+    let resp = send_http(
+        addr,
+        "GET",
+        &format!(
+            "/api/workspace-files/content?workspacePath={}&relPath=assets/logo.png",
+            urlencoding(&repo_str)
+        ),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 200, "body: {}", resp.body);
+    assert_eq!(resp.body_bytes, png_fixture());
+    assert_eq!(
+        resp.header_values("content-type")
+            .first()
+            .copied()
+            .unwrap_or(""),
+        "image/png"
+    );
+    assert!(
+        resp.header_values("content-disposition")
+            .first()
+            .copied()
+            .unwrap_or("")
+            .starts_with("inline;")
+    );
+    assert_eq!(
+        resp.header_values("cache-control")
+            .first()
+            .copied()
+            .unwrap_or(""),
+        "private, no-cache"
+    );
+
+    // SVG, traversal, secrets, and symlink escapes are all rejected.
+    for (label, rel) in [
+        ("svg", "assets/pic.svg"),
+        ("traversal", "../outside.png"),
+        ("secret-env", ".env.local"),
+        ("symlink-escape", "assets/link.png"),
+        ("missing", "assets/nope.png"),
+    ] {
+        let resp = send_http(
+            addr,
+            "GET",
+            &format!(
+                "/api/workspace-files/content?workspacePath={}&relPath={}",
+                urlencoding(&repo_str),
+                urlencoding(rel)
+            ),
+            &[],
+            None,
+        )
+        .await;
+        match label {
+            "svg" => assert_eq!(resp.status, 400, "{label}: {}", resp.body),
+            "missing" => assert_eq!(resp.status, 404, "{label}: {}", resp.body),
+            _ => assert_eq!(resp.status, 403, "{label}: {}", resp.body),
+        }
+    }
+
+    handle.shutdown();
+    acp.shutdown();
+}
+
+fn urlencoding(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '/') {
+                c.to_string()
+            } else {
+                let mut buf = [0u8; 4];
+                c.encode_utf8(&mut buf)
+                    .bytes()
+                    .map(|b| format!("%{b:02X}"))
+                    .collect()
+            }
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_create_prompt_branch_rehydrate_and_delete_cleanup() {
+    let temp = TempDir::new("attachments-session-flow");
+    let home = temp.path().to_path_buf();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    std::fs::write(repo.join("docs").join("guide.txt"), "guide contents\n").unwrap();
+    let store_path = temp.path().join(".agent-desk").join("state.db");
+    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+    let store = Arc::new(SettingsStore::open(store_path.clone()).unwrap());
+    let paths = WorkspacePaths::from_home(&home);
+    let attachments_dir = store.attachments_dir();
+
+    let (acp, _counter) = make_sequential_fake_acp("s-att", "ack");
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: None,
+        allowed_roots: Some(vec![temp.path().to_path_buf()]),
+        home_dir: Some(home.clone()),
+    };
+    let (keep_awake, _) = make_fake_keep_awake();
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths.clone(),
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let repo_str = repo.to_string_lossy().into_owned();
+
+    // --- Upload attachment 1 (image) -------------------------------------
+    let resp = upload_attachment_http(addr, "b1", "filename=\"pixel.png\"", &png_fixture()).await;
+    assert_eq!(resp.status, 201, "body: {}", resp.body);
+    let att1_json = resp.json();
+    let att1_id = att1_json["id"].as_str().unwrap().to_string();
+    let att1_typed: PromptAttachment = serde_json::from_value(att1_json.clone()).unwrap();
+
+    // --- POST /api/sessions with empty prompt + attachment -----------------
+    let resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[("Content-Type", "application/json")],
+        Some(
+            json!({
+                "workspacePath": repo_str,
+                "prompt": "",
+                "attachments": [att1_json.clone()],
+            })
+            .to_string()
+            .as_str(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status, 202, "body: {}", resp.body);
+    wait_session_status(addr, "s-att-1", "idle").await;
+
+    // Bound uploads reject DELETE with 409 attachment_bound.
+    let resp = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/attachments/{att1_id}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 409, "body: {}", resp.body);
+    assert_eq!(resp.json()["code"], "attachment_bound");
+
+    // Synthetic session title falls back to the attachment name.
+    let state = send_http(addr, "GET", "/api/state", &[], None).await.json();
+    let sess1 = state["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "s-att-1")
+        .cloned()
+        .expect("s-att-1 should exist");
+    assert_eq!(sess1["title"], "pixel.png");
+
+    // Seed transcript: user msg carries the dispatched ACP text.
+    let resolved1 = vec![ResolvedPromptAttachment {
+        attachment: att1_typed.clone(),
+        abs_path: PathBuf::new(),
+    }];
+    let dispatched1 = build_acp_prompt_text("", &resolved1);
+    assert_eq!(dispatched1, EMPTY_ATTACHMENT_PROMPT_FALLBACK);
+    write_brain_transcript(
+        &paths,
+        "s-att-1",
+        &[
+            user_transcript_line(1, &dispatched1),
+            assistant_transcript_line(2, "ack one"),
+        ],
+    );
+
+    // Messages rehydrate: user msg gets the attachment + clean (empty) content.
+    let resp = send_http(
+        addr,
+        "GET",
+        "/api/sessions/s-att-1/messages?limit=200",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 200, "body: {}", resp.body);
+    let msgs = resp.json()["messages"].as_array().unwrap().clone();
+    let user1 = msgs
+        .iter()
+        .find(|m| m["role"] == "user" && m["stepIndex"] == 1)
+        .expect("user msg step 1");
+    assert_eq!(user1["attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(user1["attachments"][0]["id"], att1_id);
+    assert_eq!(user1["content"], "");
+
+    // --- POST /api/sessions/{id}/prompt with upload + workspace file ------
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    std::fs::write(repo.join("docs").join("guide.txt"), "guide contents\n").unwrap();
+    let resp = upload_attachment_http(addr, "b2", "filename=\"second.png\"", &png_fixture()).await;
+    assert_eq!(resp.status, 201, "body: {}", resp.body);
+    let att2_json = resp.json();
+    let att2_id = att2_json["id"].as_str().unwrap().to_string();
+    let att2_typed: PromptAttachment = serde_json::from_value(att2_json.clone()).unwrap();
+    let ws_att_json = json!({
+        "id": "ws-guide-1",
+        "kind": "workspace",
+        "name": "guide.txt",
+        "relPath": "docs/guide.txt",
+        "mimeType": "",
+        "sizeBytes": 0,
+        "isImage": false,
+    });
+
+    let resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions/s-att-1/prompt",
+        &[("Content-Type", "application/json")],
+        Some(
+            json!({
+                "prompt": "",
+                "attachments": [att2_json.clone(), ws_att_json.clone()],
+            })
+            .to_string()
+            .as_str(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status, 202, "body: {}", resp.body);
+    wait_session_status(addr, "s-att-1", "idle").await;
+
+    let resp = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/attachments/{att2_id}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 409, "body: {}", resp.body);
+
+    // Compute the exact dispatched ACP text the agent received.
+    let ws_resolved = ResolvedPromptAttachment {
+        attachment: PromptAttachment {
+            id: "ws-guide-1".to_string(),
+            kind: "workspace".to_string(),
+            name: "guide.txt".to_string(),
+            rel_path: "docs/guide.txt".to_string(),
+            mime_type: "text/plain; charset=utf-8".to_string(),
+            size_bytes: 11,
+            is_image: false,
+        },
+        abs_path: repo.join("docs").join("guide.txt"),
+    };
+    let dispatched2 = build_acp_prompt_text(
+        "",
+        &[
+            ResolvedPromptAttachment {
+                attachment: att2_typed.clone(),
+                abs_path: PathBuf::new(),
+            },
+            ws_resolved,
+        ],
+    );
+    assert!(dispatched2.contains("Attached workspace file(s):"));
+    assert!(dispatched2.contains("- docs/guide.txt"));
+
+    // Append the second turn to the transcript (rewrite whole file).
+    write_brain_transcript(
+        &paths,
+        "s-att-1",
+        &[
+            user_transcript_line(1, &dispatched1),
+            assistant_transcript_line(2, "ack one"),
+            user_transcript_line(3, &dispatched2),
+            assistant_transcript_line(4, "ack two"),
+        ],
+    );
+
+    let resp = send_http(
+        addr,
+        "GET",
+        "/api/sessions/s-att-1/messages?limit=200",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 200, "body: {}", resp.body);
+    let msgs = resp.json()["messages"].as_array().unwrap().clone();
+    let user_msgs: Vec<&Value> = msgs.iter().filter(|m| m["role"] == "user").collect();
+    assert_eq!(user_msgs.len(), 2, "msgs: {msgs:?}");
+    let user3 = user_msgs
+        .iter()
+        .find(|m| m["stepIndex"] == 3)
+        .expect("user msg step 3");
+    let atts3 = user3["attachments"].as_array().unwrap();
+    assert_eq!(atts3.len(), 2, "atts: {atts3:?}");
+    assert!(atts3.iter().any(|a| a["id"] == att2_id));
+    assert!(atts3.iter().any(|a| a["relPath"] == "docs/guide.txt"));
+    assert_eq!(user3["content"], "");
+    // First user message keeps its own binding (no cross-talk).
+    let user1_again = user_msgs
+        .iter()
+        .find(|m| m["stepIndex"] == 1)
+        .expect("user msg step 1");
+    assert_eq!(user1_again["attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(user1_again["attachments"][0]["id"], att1_id);
+
+    // --- Branch from s-att-1 with another attachment ----------------------
+    let resp = upload_attachment_http(addr, "b3", "filename=\"branch.png\"", &png_fixture()).await;
+    assert_eq!(resp.status, 201, "body: {}", resp.body);
+    let att3_json = resp.json();
+    let att3_id = att3_json["id"].as_str().unwrap().to_string();
+
+    // Compute the expected branch handoff from the source messages (up to
+    // step 2) exactly as the server does.
+    let source_msgs_resp = send_http(
+        addr,
+        "GET",
+        "/api/sessions/s-att-1/messages?limit=200",
+        &[],
+        None,
+    )
+    .await;
+    let source_msgs: Vec<ChatMessage> =
+        serde_json::from_value(source_msgs_resp.json()["messages"].clone()).unwrap();
+    let snapshot_msgs = filter_messages_up_to_step(&source_msgs, 2);
+    let (expected_handoff, _used) =
+        build_branch_handoff_prompt(AgentType::Antigravity, &snapshot_msgs, "branch prompt");
+    let att3_typed: PromptAttachment = serde_json::from_value(att3_json.clone()).unwrap();
+    let expected_dispatched3 = build_acp_prompt_text(
+        &expected_handoff,
+        &[ResolvedPromptAttachment {
+            attachment: att3_typed.clone(),
+            abs_path: PathBuf::new(),
+        }],
+    );
+
+    let resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[("Content-Type", "application/json")],
+        Some(
+            json!({
+                "workspacePath": repo_str,
+                "prompt": "branch prompt",
+                "branchFromSessionId": "s-att-1",
+                "branchFromStepIndex": 2,
+                "attachments": [att3_json.clone()],
+            })
+            .to_string()
+            .as_str(),
+        ),
+    )
+    .await;
+    assert_eq!(resp.status, 202, "body: {}", resp.body);
+    wait_session_status(addr, "s-att-2", "idle").await;
+
+    // Branch session transcript: the dispatched text is the handoff prompt.
+    write_brain_transcript(
+        &paths,
+        "s-att-2",
+        &[
+            user_transcript_line(1, &expected_dispatched3),
+            assistant_transcript_line(2, "branch ack"),
+        ],
+    );
+
+    let resp = send_http(
+        addr,
+        "GET",
+        "/api/sessions/s-att-2/messages?limit=200",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 200, "body: {}", resp.body);
+    let msgs = resp.json()["messages"].as_array().unwrap().clone();
+    // The non-branch-context user message rehydrates att3 and shows clean text.
+    let branch_user = msgs
+        .iter()
+        .find(|m| m["role"] == "user" && m["isBranchContext"] == false)
+        .expect("branch user msg");
+    assert_eq!(branch_user["content"], "branch prompt");
+    let branch_atts = branch_user["attachments"].as_array().unwrap();
+    assert_eq!(branch_atts.len(), 1, "atts: {branch_atts:?}");
+    assert_eq!(branch_atts[0]["id"], att3_id);
+
+    let resp = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/attachments/{att3_id}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 409, "body: {}", resp.body);
+
+    // --- Delete sessions cleans bound upload records + dirs ---------------
+    let resp = send_http(addr, "DELETE", "/api/sessions/s-att-1", &[], None).await;
+    assert_eq!(resp.status, 200, "body: {}", resp.body);
+    for id in [&att1_id, &att2_id] {
+        assert!(
+            get_attachment_record(&store, id).unwrap().is_none(),
+            "attachment {id} record should be removed"
+        );
+        assert!(
+            !attachments_dir.join(id).exists(),
+            "attachment {id} dir should be removed"
+        );
+    }
+    assert!(get_attachment_record(&store, &att3_id).unwrap().is_some());
+    assert!(attachments_dir.join(&att3_id).exists());
+
+    let resp = send_http(addr, "DELETE", "/api/sessions/s-att-2", &[], None).await;
+    assert_eq!(resp.status, 200, "body: {}", resp.body);
+    assert!(get_attachment_record(&store, &att3_id).unwrap().is_none());
+    assert!(!attachments_dir.join(&att3_id).exists());
 
     handle.shutdown();
     acp.shutdown();

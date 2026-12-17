@@ -45,6 +45,7 @@ pub fn default_state_db_path(home_dir: &Path) -> PathBuf {
 #[derive(Debug)]
 pub struct SettingsStore {
     conn: Mutex<Connection>,
+    db_path: PathBuf,
 }
 
 /// Active SQLite transaction handle for atomic multi-record reads and writes in `state.db`.
@@ -88,7 +89,21 @@ impl SettingsStore {
 
         Ok(Self {
             conn: Mutex::new(conn),
+            db_path,
         })
+    }
+
+    /// Returns the path of the underlying `state.db` SQLite database.
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Returns the managed attachments directory (`<db parent>/attachments`).
+    pub fn attachments_dir(&self) -> PathBuf {
+        self.db_path
+            .parent()
+            .map(|parent| parent.join("attachments"))
+            .unwrap_or_else(|| PathBuf::from("attachments"))
     }
 
     /// Executes `f` inside an atomic SQLite transaction, committing on `Ok` and rolling back on `Err`.
@@ -490,6 +505,15 @@ mod tests {
                 .unwrap();
             assert!(store.get_auto_approve_config().is_err());
         }
+    }
+
+    #[test]
+    fn attachments_dir_resolves_beside_state_db() {
+        let dir = TempDir::new("attachments-dir");
+        let db_path = dir.path().join("state.db");
+        let store = SettingsStore::open(db_path.clone()).unwrap();
+        assert_eq!(store.db_path(), db_path.as_path());
+        assert_eq!(store.attachments_dir(), dir.path().join("attachments"));
     }
 
     #[test]

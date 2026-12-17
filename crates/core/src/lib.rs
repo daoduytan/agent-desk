@@ -1,6 +1,7 @@
 pub mod acp;
 pub mod antigravity;
 pub mod antigravity_ls;
+pub mod attachments;
 pub mod auto_approve;
 pub mod automation;
 pub mod branch;
@@ -18,6 +19,7 @@ pub mod spotlight;
 pub mod time_parse;
 pub mod workflow;
 pub mod workspace;
+pub mod workspace_files;
 
 use std::path::{Path, PathBuf};
 

@@ -1,3 +1,5 @@
+// Pure attachment/`@` mention state; consumed by view.rs wiring.
+mod attachment_state;
 mod automation_state;
 mod automation_view;
 mod composer;
