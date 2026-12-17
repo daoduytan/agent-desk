@@ -13,16 +13,17 @@ use crate::acp::client::{
     AcpProcess, AcpStarter, AcpTransport, DefaultAcpStarter, build_acp_args, resolve_agy_binary,
 };
 use crate::acp::wire::{
-    AcpUpdateKind, AgentModelInfo, ParsedAcpModels, PendingPermissionInfo, build_initialize_params,
-    build_permission_cancelled_result, build_permission_selected_result,
+    AcpUpdateKind, AgentModelInfo, ParsedAcpModels, PendingPermissionInfo, build_acp_prompt_blocks,
+    build_initialize_params, build_permission_cancelled_result, build_permission_selected_result,
     build_session_cancel_params, build_session_load_params, build_session_new_params,
-    build_session_prompt_params, build_session_set_model_params, parse_acp_models,
+    build_session_prompt_params_with_blocks, build_session_set_model_params, parse_acp_models,
     parse_permission_request, parse_session_update,
 };
+use crate::attachments::ResolvedPromptAttachment;
 use crate::auto_approve::{
     AutoApproveConfig, AutoApproveManager, AutoApproveVerdict, evaluate_auto_approve,
 };
-use crate::models::CoreError;
+use crate::models::{CoreError, PromptAttachment};
 use crate::questions::AskQuestionItem;
 
 const DEFAULT_APP_DATA_DIR: &str = "antigravity";
@@ -79,6 +80,8 @@ pub enum AcpEvent {
         workspace_path: String,
         project_name: String,
         prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<PromptAttachment>,
     },
     SessionCreateFailed {
         workspace_path: String,
@@ -88,6 +91,8 @@ pub enum AcpEvent {
     TurnStarted {
         session_id: String,
         prompt: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<PromptAttachment>,
     },
     Update {
         session_id: String,
@@ -198,6 +203,7 @@ pub type SessionCreateFailedCallback = Box<dyn FnOnce(String) + Send>;
 pub struct StartSessionOptions {
     pub model: Option<String>,
     pub dispatched_prompt: Option<String>,
+    pub attachments: Vec<ResolvedPromptAttachment>,
     pub on_created: Option<SessionCreatedCallback>,
     pub on_create_failed: Option<SessionCreateFailedCallback>,
 }
@@ -207,6 +213,7 @@ impl fmt::Debug for StartSessionOptions {
         f.debug_struct("StartSessionOptions")
             .field("model", &self.model)
             .field("has_dispatched_prompt", &self.dispatched_prompt.is_some())
+            .field("attachments", &self.attachments.len())
             .field("has_on_created", &self.on_created.is_some())
             .field("has_on_create_failed", &self.on_create_failed.is_some())
             .finish()
@@ -218,6 +225,7 @@ impl fmt::Debug for StartSessionOptions {
 pub struct SendPromptOptions {
     pub model: Option<String>,
     pub dispatched_prompt: Option<String>,
+    pub attachments: Vec<ResolvedPromptAttachment>,
 }
 
 /// Lifecycle, session dispatch, and permission coordinator for a lazy `agy acp` subprocess.
@@ -324,12 +332,22 @@ impl AcpManager {
                 "workspace path must not be empty".to_string(),
             ));
         }
-        if prompt.trim().is_empty() {
+        if prompt.trim().is_empty() && options.attachments.is_empty() {
             return Err(CoreError::Acp("prompt must not be empty".to_string()));
         }
         if self.inner.shutting_down.load(Ordering::Acquire) {
             return Err(CoreError::Acp("acp manager closed".to_string()));
         }
+
+        // Pre-build the ACP prompt blocks synchronously so missing/corrupt
+        // attachment files fail fast BEFORE registering `startup_cancels` or
+        // spawning the session worker.
+        let effective_prompt = options
+            .dispatched_prompt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(prompt.as_str());
+        let prompt_blocks = build_acp_prompt_blocks(effective_prompt, &options.attachments)?;
 
         let startup_id = self.inner.next_seq.fetch_add(1, Ordering::Relaxed);
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -353,6 +371,7 @@ impl AcpManager {
                 ws_for_worker,
                 prompt_for_worker,
                 options,
+                prompt_blocks,
                 cancel_for_worker,
             );
         });
@@ -393,6 +412,7 @@ impl AcpManager {
             SendPromptOptions {
                 model,
                 dispatched_prompt: None,
+                attachments: Vec::new(),
             },
         )
     }
@@ -413,12 +433,23 @@ impl AcpManager {
         if sid.is_empty() {
             return Err(CoreError::Acp("session_id must not be empty".to_string()));
         }
-        if prompt.trim().is_empty() {
+        if prompt.trim().is_empty() && options.attachments.is_empty() {
             return Err(CoreError::Acp("prompt must not be empty".to_string()));
         }
         if self.inner.shutting_down.load(Ordering::Acquire) {
             return Err(CoreError::Acp("acp manager closed".to_string()));
         }
+
+        // Pre-build the ACP prompt blocks synchronously so missing/corrupt
+        // attachment files fail fast BEFORE claiming `active_turns` or
+        // emitting `TurnStarted`.
+        let effective_prompt = options
+            .dispatched_prompt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(prompt.as_str());
+        let prompt_blocks = build_acp_prompt_blocks(effective_prompt, &options.attachments)?;
+        let event_attachments = attachment_metadata(&options.attachments);
 
         let trimmed_ws = workspace_path.trim().to_string();
         let turn_id = self.inner.next_seq.fetch_add(1, Ordering::Relaxed);
@@ -451,6 +482,7 @@ impl AcpManager {
         self.inner.emit_event(AcpEvent::TurnStarted {
             session_id: sid.clone(),
             prompt: prompt.clone(),
+            attachments: event_attachments,
         });
 
         let sid_for_worker = sid.clone();
@@ -460,8 +492,8 @@ impl AcpManager {
                 worker_inner,
                 sid_for_worker,
                 trimmed_ws,
-                prompt,
                 options,
+                prompt_blocks,
                 turn_id,
                 cancel_for_worker,
             );
@@ -814,12 +846,19 @@ fn spawn_worker_into_state(
     Ok(())
 }
 
+/// Extracts the display metadata carried by [`AcpEvent::SessionCreated`] and
+/// [`AcpEvent::TurnStarted`] from resolved prompt attachments.
+fn attachment_metadata(items: &[ResolvedPromptAttachment]) -> Vec<PromptAttachment> {
+    items.iter().map(|item| item.attachment.clone()).collect()
+}
+
 fn run_start_session_worker(
     inner: Arc<ManagerInner>,
     startup_id: u64,
     workspace_path: String,
     prompt: String,
     options: StartSessionOptions,
+    prompt_blocks: Vec<Value>,
     cancel_flag: Arc<AtomicBool>,
 ) {
     let created = create_session_and_register(&inner, startup_id, &workspace_path, &cancel_flag);
@@ -855,6 +894,7 @@ fn run_start_session_worker(
         workspace_path,
         project_name,
         prompt: prompt.clone(),
+        attachments: attachment_metadata(&options.attachments),
     });
     emit_models_discovered(&inner, Some(session_id.clone()), parsed_models);
 
@@ -874,15 +914,11 @@ fn run_start_session_worker(
         return;
     }
 
-    let prompt_to_dispatch = options
-        .dispatched_prompt
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(prompt);
     execute_prompt_turn(
         &inner,
         &managed.proc,
         session_id,
-        prompt_to_dispatch,
+        prompt_blocks,
         turn_id,
         cancel_flag,
     );
@@ -964,8 +1000,8 @@ fn run_send_prompt_worker(
     inner: Arc<ManagerInner>,
     session_id: String,
     workspace_path: String,
-    prompt: String,
     options: SendPromptOptions,
+    prompt_blocks: Vec<Value>,
     turn_id: u64,
     cancel_flag: Arc<AtomicBool>,
 ) {
@@ -999,15 +1035,11 @@ fn run_send_prompt_worker(
         return;
     }
 
-    let prompt_to_dispatch = options
-        .dispatched_prompt
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(prompt);
     execute_prompt_turn(
         &inner,
         &managed.proc,
         session_id,
-        prompt_to_dispatch,
+        prompt_blocks,
         turn_id,
         cancel_flag,
     );
@@ -1130,7 +1162,7 @@ fn execute_prompt_turn(
     inner: &Arc<ManagerInner>,
     proc: &Arc<AcpProcess>,
     session_id: String,
-    prompt: String,
+    prompt_blocks: Vec<Value>,
     turn_id: u64,
     cancel_flag: Arc<AtomicBool>,
 ) {
@@ -1139,7 +1171,7 @@ fn execute_prompt_turn(
     } else {
         proc.call_with_cancel(
             "session/prompt",
-            build_session_prompt_params(&session_id, &prompt),
+            build_session_prompt_params_with_blocks(&session_id, prompt_blocks),
             &cancel_flag,
             ACP_PROMPT_TIMEOUT,
         )
@@ -2107,6 +2139,7 @@ mod tests {
                     workspace_path: "/ws/agent-desk/".to_string(),
                     project_name: "agent-desk".to_string(),
                     prompt: "  hello world\n".to_string(),
+                    attachments: Vec::new(),
                 },
                 AcpEvent::Update {
                     session_id: "sess-1".to_string(),
@@ -2397,8 +2430,9 @@ mod tests {
         });
         assert!(matches!(
             &events_until_perm[0],
-            AcpEvent::TurnStarted { session_id, prompt }
-            if session_id == "sess-42" && prompt == "first prompt"
+            AcpEvent::TurnStarted {
+                session_id, prompt, ..
+            } if session_id == "sess-42" && prompt == "first prompt"
         ));
         let perm_info = events_until_perm
             .iter()
@@ -2446,6 +2480,7 @@ mod tests {
                 AcpEvent::TurnStarted {
                     session_id: "sess-42".to_string(),
                     prompt: "second prompt".to_string(),
+                    attachments: Vec::new(),
                 },
                 AcpEvent::TurnCompleted {
                     session_id: "sess-42".to_string(),
@@ -3383,6 +3418,7 @@ mod tests {
                 AcpEvent::TurnStarted {
                     session_id: "sess-late".to_string(),
                     prompt: "turn 2".to_string(),
+                    attachments: Vec::new(),
                 },
                 AcpEvent::TurnCompleted {
                     session_id: "sess-late".to_string(),
@@ -3891,6 +3927,7 @@ mod tests {
                 workspace_path: "/ws/demo".to_string(),
                 project_name: "demo".to_string(),
                 prompt: "ping all".to_string(),
+                attachments: Vec::new(),
             },
             AcpEvent::Update {
                 session_id: "sess-fanout".to_string(),
@@ -4030,6 +4067,7 @@ mod tests {
         let turn_started_json = serde_json::to_value(AcpEvent::TurnStarted {
             session_id: "sess-1".to_string(),
             prompt: "hello".to_string(),
+            attachments: Vec::new(),
         })
         .expect("TurnStarted should serialize");
         assert_eq!(
@@ -6137,6 +6175,7 @@ mod tests {
                 SendPromptOptions {
                     model: None,
                     dispatched_prompt: Some(dispatched_prompt),
+                    attachments: Vec::new(),
                 },
             )
             .expect("send_prompt_with_options succeeds");
@@ -6146,8 +6185,9 @@ mod tests {
         });
         assert!(events.iter().any(|ev| matches!(
             ev,
-            AcpEvent::TurnStarted { session_id, prompt }
-                if session_id == "sess-wf-1" && prompt == &clean_prompt
+            AcpEvent::TurnStarted {
+                session_id, prompt, ..
+            } if session_id == "sess-wf-1" && prompt == &clean_prompt
         )));
 
         manager.shutdown();
@@ -6254,6 +6294,231 @@ mod tests {
         );
         assert!(saw_allow.load(Ordering::Acquire));
         assert!(auto_approve.snapshot().sessions.is_empty());
+
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn acp_manager_supports_empty_prompt_with_image_and_fails_fast_on_missing_attachment() {
+        use base64::Engine as _;
+
+        use crate::attachments::{ATTACHMENT_KIND_UPLOAD, ResolvedPromptAttachment};
+        use crate::models::PromptAttachment;
+
+        // --- Fail-fast: missing attachment file errors synchronously ---
+        let fail_starter = ScriptedAcpStarter::new(|_| Ok(Box::new(|_, _reader, _writer| {})));
+        let (fail_manager, fail_rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: fail_starter.clone(),
+        });
+
+        let missing_dir = TempDir::new("missing-att");
+        let missing_att = ResolvedPromptAttachment {
+            attachment: PromptAttachment {
+                id: "att-missing".to_string(),
+                kind: ATTACHMENT_KIND_UPLOAD.to_string(),
+                name: "gone.png".to_string(),
+                rel_path: String::new(),
+                mime_type: "image/png".to_string(),
+                size_bytes: 12,
+                is_image: true,
+            },
+            abs_path: missing_dir.path().join("gone.png"),
+        };
+
+        // start_session_with_options: Err before any subprocess spawn.
+        let err = fail_manager
+            .start_session_with_options(
+                "/ws/att".to_string(),
+                String::new(),
+                StartSessionOptions {
+                    attachments: vec![missing_att.clone()],
+                    ..Default::default()
+                },
+            )
+            .expect_err("missing attachment must fail synchronously");
+        assert!(matches!(err, CoreError::Acp(_)));
+        assert_eq!(fail_starter.start_count(), 0);
+        assert!(matches!(fail_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        // send_prompt_with_options: Err before claiming active_turns / TurnStarted.
+        let err = fail_manager
+            .send_prompt_with_options(
+                "sess-missing".to_string(),
+                "/ws/att".to_string(),
+                String::new(),
+                SendPromptOptions {
+                    attachments: vec![missing_att],
+                    ..Default::default()
+                },
+            )
+            .expect_err("missing attachment must fail synchronously");
+        assert!(matches!(err, CoreError::Acp(_)));
+        assert_eq!(fail_starter.start_count(), 0);
+        assert!(matches!(fail_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        // active_turns was NOT claimed: a plain empty prompt still reports the
+        // validation error rather than "already has an active turn".
+        let err = fail_manager
+            .send_prompt_with_options(
+                "sess-missing".to_string(),
+                "/ws/att".to_string(),
+                String::new(),
+                SendPromptOptions::default(),
+            )
+            .expect_err("empty prompt without attachments must fail");
+        assert!(err.to_string().contains("prompt must not be empty"));
+
+        fail_manager.shutdown();
+        fail_starter.join_servers();
+
+        // --- Happy path: image-only prompt sends text + image blocks ---
+        let img_dir = TempDir::new("img-att");
+        let png_path = img_dir.path().join("pixel.png");
+        let png_bytes: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02, 0x03,
+        ];
+        fs::write(&png_path, png_bytes).expect("write png");
+        let image_att = ResolvedPromptAttachment {
+            attachment: PromptAttachment {
+                id: "att-img".to_string(),
+                kind: ATTACHMENT_KIND_UPLOAD.to_string(),
+                name: "pixel.png".to_string(),
+                rel_path: String::new(),
+                mime_type: "image/png".to_string(),
+                size_bytes: png_bytes.len() as i64,
+                is_image: true,
+            },
+            abs_path: png_path,
+        };
+        let expected_meta = image_att.attachment.clone();
+
+        let prompt_params = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let params_for_handler = Arc::clone(&prompt_params);
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let params = Arc::clone(&params_for_handler);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                // initialize
+                let init_req = read_json_line(&mut reader).expect("initialize req");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+                // session/new
+                let new_req = read_json_line(&mut reader).expect("session/new req");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "result": { "sessionId": "sess-img" }
+                    }),
+                );
+                // session/prompt turns (loop for the follow-up send_prompt)
+                while let Some(req) = read_json_line(&mut reader) {
+                    if req["method"] == "session/prompt" {
+                        params
+                            .lock()
+                            .expect("params lock")
+                            .push(req["params"].clone());
+                        write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": { "stopReason": "end_turn" }
+                            }),
+                        );
+                    }
+                }
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: false,
+            starter: starter.clone(),
+        });
+
+        // Image-only start_session: empty display prompt is allowed.
+        manager
+            .start_session_with_options(
+                "/ws/att".to_string(),
+                String::new(),
+                StartSessionOptions {
+                    attachments: vec![image_att.clone()],
+                    ..Default::default()
+                },
+            )
+            .expect("image-only start_session dispatches");
+
+        let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        let created = events
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::SessionCreated { attachments, .. } => Some(attachments.clone()),
+                _ => None,
+            })
+            .expect("SessionCreated emitted");
+        assert_eq!(created, vec![expected_meta.clone()]);
+
+        // Follow-up turn on the same session carries attachments on TurnStarted.
+        manager
+            .send_prompt_with_options(
+                "sess-img".to_string(),
+                "/ws/att".to_string(),
+                String::new(),
+                SendPromptOptions {
+                    attachments: vec![image_att],
+                    ..Default::default()
+                },
+            )
+            .expect("image-only send_prompt dispatches");
+
+        let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        let turn_started = events
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::TurnStarted {
+                    session_id,
+                    attachments,
+                    ..
+                } if session_id == "sess-img" => Some(attachments.clone()),
+                _ => None,
+            })
+            .expect("TurnStarted emitted");
+        assert_eq!(turn_started, vec![expected_meta]);
+
+        // Both session/prompt calls carried text + image blocks.
+        let captured = prompt_params.lock().expect("params lock").clone();
+        assert_eq!(captured.len(), 2);
+        for params in &captured {
+            let blocks = params["prompt"].as_array().expect("prompt blocks");
+            assert_eq!(blocks.len(), 2);
+            assert_eq!(blocks[0]["type"], "text");
+            assert_eq!(
+                blocks[0]["text"],
+                crate::attachments::EMPTY_ATTACHMENT_PROMPT_FALLBACK
+            );
+            assert_eq!(blocks[1]["type"], "image");
+            assert_eq!(blocks[1]["mimeType"], "image/png");
+            assert_eq!(
+                blocks[1]["data"],
+                base64::engine::general_purpose::STANDARD.encode(png_bytes)
+            );
+        }
 
         manager.shutdown();
         starter.join_servers();

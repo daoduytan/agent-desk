@@ -79,6 +79,7 @@ impl ServerLiveState {
                 workspace_path,
                 project_name,
                 prompt,
+                ..
             } => {
                 let resolved_project = {
                     let trimmed = project_name.trim();
@@ -118,7 +119,9 @@ impl ServerLiveState {
             AcpEvent::SessionCreateFailed { .. } => {
                 // No session_id to attach; event is still broadcast over `/ws`.
             }
-            AcpEvent::TurnStarted { session_id, prompt } => {
+            AcpEvent::TurnStarted {
+                session_id, prompt, ..
+            } => {
                 self.session_errors.remove(session_id);
                 self.last_completed_outputs.remove(session_id);
                 self.streaming_turns.insert(
@@ -453,6 +456,7 @@ mod tests {
                 workspace_path: "/Users/dev/my-workspace".to_string(),
                 project_name: "   ".to_string(),
                 prompt: long_vn_prompt.to_string(),
+                attachments: Vec::new(),
             },
             1_000,
         );
@@ -488,6 +492,7 @@ mod tests {
                 workspace_path: "/Users/dev/other".to_string(),
                 project_name: "CustomName".to_string(),
                 prompt: "   \n\t  ".to_string(),
+                attachments: Vec::new(),
             },
             1_050,
         );
@@ -650,6 +655,7 @@ mod tests {
             &AcpEvent::TurnStarted {
                 session_id: "s-blank".to_string(),
                 prompt: "Retry prompt".to_string(),
+                attachments: Vec::new(),
             },
             1_800,
         );
@@ -767,6 +773,7 @@ mod tests {
                 workspace_path: "/tmp/repo".to_string(),
                 project_name: "repo".to_string(),
                 prompt: "Synthetic dup".to_string(),
+                attachments: Vec::new(),
             },
             300,
         );
@@ -776,6 +783,7 @@ mod tests {
                 workspace_path: "/tmp/repo".to_string(),
                 project_name: "repo".to_string(),
                 prompt: "Brand new".to_string(),
+                attachments: Vec::new(),
             },
             500,
         );
@@ -963,6 +971,7 @@ mod tests {
             event: AcpEvent::TurnStarted {
                 session_id: "s-2".to_string(),
                 prompt: "hi".to_string(),
+                attachments: Vec::new(),
             },
         };
         let turn_json: Value =
@@ -1025,6 +1034,7 @@ mod tests {
                 workspace_path: "/tmp/repo".to_string(),
                 project_name: "repo".to_string(),
                 prompt: "Parent prompt".to_string(),
+                attachments: Vec::new(),
             },
             1_000,
         );
@@ -1081,6 +1091,7 @@ mod tests {
             &AcpEvent::TurnStarted {
                 session_id: "s-live".to_string(),
                 prompt: "First".to_string(),
+                attachments: Vec::new(),
             },
             1_000,
         );
@@ -1113,6 +1124,7 @@ mod tests {
             &AcpEvent::TurnStarted {
                 session_id: "s-live".to_string(),
                 prompt: "Second".to_string(),
+                attachments: Vec::new(),
             },
             1_200,
         );
@@ -1143,6 +1155,7 @@ mod tests {
                 &AcpEvent::TurnStarted {
                     session_id: "s-live".to_string(),
                     prompt: "Retry".to_string(),
+                    attachments: Vec::new(),
                 },
                 1_400,
             );
