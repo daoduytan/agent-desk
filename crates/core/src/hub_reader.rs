@@ -6,6 +6,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::de::Deserializer;
 use serde::{Deserialize, de::DeserializeOwned};
 
+use crate::automation::models::{AutomationJob, AutomationRun};
 use crate::models::{
     AgentType, ChatMessage, CoreError, Project, Session, SessionBranchOrigin, SessionGroup,
     SessionLabel, SessionLifecycleState,
@@ -32,13 +33,21 @@ const HUB_BUCKETS_SQL: &str = "SELECT bucket, id, payload FROM kv_records WHERE 
     'deleted_session',
     'session_agent_meta',
     'workflow_template',
-    'workflow_run'
+    'workflow_run',
+    'automation_job',
+    'automation_run'
 )";
 
 const HUB_WORKFLOW_BUCKETS_SQL: &str =
     "SELECT bucket, id, payload FROM kv_records WHERE bucket IN (
     'workflow_template',
     'workflow_run'
+)";
+
+const HUB_AUTOMATION_BUCKETS_SQL: &str =
+    "SELECT bucket, id, payload FROM kv_records WHERE bucket IN (
+    'automation_job',
+    'automation_run'
 )";
 
 const HUB_BRANCH_ORIGINS_SQL: &str = "SELECT
@@ -91,6 +100,8 @@ pub struct HubData {
     pub session_branch_origins: HashMap<String, SessionBranchOrigin>,
     pub workflow_templates: HashMap<String, WorkflowTemplate>,
     pub workflow_runs: HashMap<String, WorkflowRun>,
+    pub automation_jobs: HashMap<String, AutomationJob>,
+    pub automation_runs: HashMap<String, AutomationRun>,
     pub warnings: Vec<String>,
 }
 
@@ -103,7 +114,7 @@ pub fn open_sqlite_readonly(path: &Path) -> Result<Connection, CoreError> {
     Ok(conn)
 }
 
-/// Reads the 17 needed `kv_records` buckets from `hub.db` without loading `permission` or `message`.
+/// Reads the 19 needed `kv_records` buckets from `hub.db` without loading `permission` or `message`.
 pub fn read_hub_data(db_path: &Path) -> Result<HubData, CoreError> {
     if !db_path.exists() {
         return Ok(HubData {
@@ -168,6 +179,39 @@ pub(crate) fn read_hub_workflow_data(db_path: &Path) -> Result<HubWorkflowData, 
         apply_hub_workflow_record(&mut templates, &mut runs, None, &bucket, &id, &payload);
     }
     Ok((templates, runs))
+}
+
+/// Automation jobs and runs loaded read-only from `hub.db`.
+pub type HubAutomationData = (
+    HashMap<String, AutomationJob>,
+    HashMap<String, AutomationRun>,
+);
+
+/// Fast read-only query of only `'automation_job'` and `'automation_run'` buckets from `hub.db`.
+pub fn read_hub_automation_data(hub_db_path: &Path) -> Result<HubAutomationData, CoreError> {
+    if !hub_db_path.exists() {
+        return Ok((HashMap::new(), HashMap::new()));
+    }
+
+    let conn = open_sqlite_readonly(hub_db_path)?;
+    let mut stmt = match conn.prepare(HUB_AUTOMATION_BUCKETS_SQL) {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_kv_records_table(&err) => {
+            return Ok((HashMap::new(), HashMap::new()));
+        }
+        Err(err) => return Err(sqlite_err(err)),
+    };
+
+    let mut jobs = HashMap::new();
+    let mut runs = HashMap::new();
+    let mut rows = stmt.query([]).map_err(sqlite_err)?;
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        let bucket: String = row.get(0).map_err(sqlite_err)?;
+        let id: String = row.get(1).map_err(sqlite_err)?;
+        let payload: String = row.get(2).map_err(sqlite_err)?;
+        apply_hub_automation_record(&mut jobs, &mut runs, None, &bucket, &id, &payload);
+    }
+    Ok((jobs, runs))
 }
 
 fn load_hub_branch_origins(conn: &Connection, data: &mut HubData) -> Result<(), CoreError> {
@@ -521,6 +565,16 @@ fn apply_hub_record(data: &mut HubData, bucket: &str, id: &str, payload: &str) {
                 payload,
             );
         }
+        "automation_job" | "automation_run" => {
+            apply_hub_automation_record(
+                &mut data.automation_jobs,
+                &mut data.automation_runs,
+                Some(&mut data.warnings),
+                bucket,
+                id,
+                payload,
+            );
+        }
         _ => {}
     }
 }
@@ -556,6 +610,60 @@ fn apply_hub_workflow_record(
             }
         },
         "workflow_run" => match serde_json::from_str::<WorkflowRun>(payload) {
+            Ok(mut run) => {
+                let run_id = if run.id.trim().is_empty() {
+                    trimmed_id.to_string()
+                } else {
+                    run.id.trim().to_string()
+                };
+                if !run_id.is_empty() {
+                    run.id = run_id.clone();
+                    runs.insert(run_id, run);
+                }
+            }
+            Err(err) => {
+                if let Some(w) = warnings {
+                    w.push(format!(
+                        "corrupt JSON in hub.db bucket '{bucket}' id '{id}': {err}"
+                    ));
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+fn apply_hub_automation_record(
+    jobs: &mut HashMap<String, AutomationJob>,
+    runs: &mut HashMap<String, AutomationRun>,
+    warnings: Option<&mut Vec<String>>,
+    bucket: &str,
+    id: &str,
+    payload: &str,
+) {
+    let trimmed_id = id.trim();
+    match bucket {
+        "automation_job" => match serde_json::from_str::<AutomationJob>(payload) {
+            Ok(mut job) => {
+                let job_id = if job.id.trim().is_empty() {
+                    trimmed_id.to_string()
+                } else {
+                    job.id.trim().to_string()
+                };
+                if !job_id.is_empty() {
+                    job.id = job_id.clone();
+                    jobs.insert(job_id, job);
+                }
+            }
+            Err(err) => {
+                if let Some(w) = warnings {
+                    w.push(format!(
+                        "corrupt JSON in hub.db bucket '{bucket}' id '{id}': {err}"
+                    ));
+                }
+            }
+        },
+        "automation_run" => match serde_json::from_str::<AutomationRun>(payload) {
             Ok(mut run) => {
                 let run_id = if run.id.trim().is_empty() {
                     trimmed_id.to_string()
@@ -1556,5 +1664,67 @@ mod tests {
         let (fast_tpls, fast_runs) = read_hub_workflow_data(db.path()).unwrap();
         assert_eq!(fast_tpls.len(), 1);
         assert_eq!(fast_runs.len(), 1);
+    }
+
+    #[test]
+    fn read_hub_data_and_fast_reader_load_automation_buckets_and_warn_on_corrupt_json() {
+        let db = TempDb::new("automation-buckets");
+        let conn = db.create_kv_db();
+
+        insert_kv(
+            &conn,
+            "automation_job",
+            "aut-1",
+            r#"{
+                "id":"aut-1",
+                "name":"Morning Review",
+                "enabled":true,
+                "triggerKind":"schedule",
+                "schedule":{"kind":"once","runAt":"2026-12-17T09:30:00+07:00"},
+                "action":{"kind":"session","prompt":"Check repo"},
+                "nextRunAt":"2026-12-17T02:30:00Z",
+                "createdAt":"2026-12-10T08:00:00Z",
+                "updatedAt":"2026-12-10T09:00:00Z"
+            }"#,
+        );
+        insert_kv(&conn, "automation_job", "aut-bad", "{not json");
+        insert_kv(
+            &conn,
+            "automation_run",
+            "aur-1",
+            r#"{
+                "id":"aur-1",
+                "jobId":"aut-1",
+                "jobName":"Morning Review",
+                "triggerSource":"schedule",
+                "status":"dispatching",
+                "actionKind":"session",
+                "startedAt":"2026-12-17T02:30:00Z"
+            }"#,
+        );
+        insert_kv(&conn, "automation_run", "aur-bad", "{bad run json");
+        drop(conn);
+
+        let data = read_hub_data(db.path()).unwrap();
+        assert_eq!(data.automation_jobs.len(), 1);
+        assert_eq!(data.automation_jobs["aut-1"].name, "Morning Review");
+        assert!(data.automation_jobs["aut-1"].enabled);
+        assert_eq!(data.automation_runs.len(), 1);
+        assert_eq!(data.automation_runs["aur-1"].job_id, "aut-1");
+        assert_eq!(
+            data.automation_runs["aur-1"].status,
+            crate::automation::models::AutomationRunStatus::Dispatching
+        );
+        assert_eq!(data.warnings.len(), 2);
+
+        let (jobs, runs) = read_hub_automation_data(db.path()).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(runs.len(), 1);
+
+        let missing = TempDb::new("automation-missing");
+        assert!(!missing.path().exists());
+        let (missing_jobs, missing_runs) = read_hub_automation_data(missing.path()).unwrap();
+        assert!(missing_jobs.is_empty());
+        assert!(missing_runs.is_empty());
     }
 }

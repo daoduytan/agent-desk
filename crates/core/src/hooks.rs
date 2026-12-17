@@ -354,14 +354,13 @@ fn parse_http_target(node_url: &str, event: &str) -> Option<ParsedHttpTarget> {
         let remainder = &after_open[close_idx.checked_add(1)?..];
         let port = if remainder.is_empty() {
             80
-        } else if let Some(port_str) = remainder.strip_prefix(':') {
+        } else {
+            let port_str = remainder.strip_prefix(':')?;
             let parsed = port_str.parse::<u16>().ok()?;
             if parsed == 0 {
                 return None;
             }
             parsed
-        } else {
-            return None;
         };
         let host_header = if port == 80 {
             format!("[{ipv6_host}]")

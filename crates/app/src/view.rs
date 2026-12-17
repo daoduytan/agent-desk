@@ -51,6 +51,10 @@ use gpui::{
     SharedString, Stateful, Subscription, Task, Window, div, list, prelude::*, px, rgb, rgba,
 };
 
+use crate::automation_state::{
+    AutomationEditorField, apply_automation_engine_availability,
+    automation_session_delete_guard_message,
+};
 use crate::composer::ComposerView;
 use crate::state::{
     ActiveHeaderPopover, ActiveModal, ChatRow, ChatViewMode, ComposerEligibility, DiffFilter,
@@ -1500,8 +1504,8 @@ pub struct AgentDeskView {
     settings_store: Option<Arc<SettingsStore>>,
     auto_approve: Arc<AutoApproveManager>,
     access_urls: Vec<AccessEndpoint>,
-    keep_awake_enabled: bool,
-    keep_awake_pending: bool,
+    pub(crate) keep_awake_enabled: bool,
+    pub(crate) keep_awake_pending: bool,
     auto_approve_pending: bool,
     show_access_urls: bool,
     copied_url: Option<String>,
@@ -1521,6 +1525,14 @@ pub struct AgentDeskView {
     pub(crate) wf_step_title_input: Entity<ComposerView>,
     pub(crate) wf_step_prompt_input: Entity<ComposerView>,
     pub(crate) wf_run_editor_workspace_input: Entity<ComposerView>,
+    pub(crate) aut_name_input: Entity<ComposerView>,
+    pub(crate) aut_once_datetime_input: Entity<ComposerView>,
+    pub(crate) aut_time_of_day_input: Entity<ComposerView>,
+    pub(crate) aut_days_of_month_input: Entity<ComposerView>,
+    pub(crate) aut_interval_minutes_input: Entity<ComposerView>,
+    pub(crate) aut_prompt_input: Entity<ComposerView>,
+    pub(crate) aut_input_title_input: Entity<ComposerView>,
+    pub(crate) aut_input_desc_input: Entity<ComposerView>,
     active_wizard_perm_id: Option<String>,
     synced_wizard_target: Option<(String, usize)>,
     pub(crate) synced_wf_checkpoint_key: Option<(String, isize)>,
@@ -1545,6 +1557,7 @@ pub struct AgentDeskView {
     pub(crate) wf_run_detail_scroll: ScrollHandle,
     pub(crate) wf_templates_scroll: ScrollHandle,
     pub(crate) wf_modal_scroll: ScrollHandle,
+    pub(crate) aut_schedules_scroll: ScrollHandle,
     inbox_list: ListState,
     chat_list: ListState,
     diff_list: ListState,
@@ -1569,6 +1582,7 @@ pub struct AgentDeskView {
     wf_queue_guard_in_flight: HashSet<String>,
     wf_attach_submit_in_flight: bool,
     pub(crate) workflow_refresh_generation: u64,
+    pub(crate) automation_refresh_generation: u64,
 }
 
 impl AgentDeskView {
@@ -1612,6 +1626,7 @@ impl AgentDeskView {
             };
         state.auto_approve = auto_approve.snapshot();
         apply_workflow_engine_availability(&mut state.workflows, server_handle.is_some());
+        apply_automation_engine_availability(&mut state.automations, server_handle.is_some());
 
         let view_weak = cx.entity().downgrade();
         let composer = cx.new(|cx| {
@@ -1808,6 +1823,29 @@ impl AgentDeskView {
             })
         };
 
+        let aut_name_input = make_wf_modal_input("Tên lịch (bắt buộc)...", true, cx);
+        let aut_once_datetime_input =
+            make_wf_modal_input("YYYY-MM-DD HH:MM (giờ địa phương)...", true, cx);
+        let aut_time_of_day_input = make_wf_modal_input("HH:MM (VD: 08:30)...", true, cx);
+        let aut_days_of_month_input = make_wf_modal_input(
+            "Ngày trong tháng, phân tách bởi dấu phẩy (VD: 1, 15)...",
+            true,
+            cx,
+        );
+        let aut_interval_minutes_input =
+            make_wf_modal_input("Số phút giữa các lần chạy (VD: 30)...", true, cx);
+        let aut_prompt_input = make_wf_modal_input(
+            "Nhập prompt gửi cho agent... (Shift+Enter xuống dòng)",
+            false,
+            cx,
+        );
+        let aut_input_title_input = make_wf_modal_input("{{title}} (tùy chọn)...", true, cx);
+        let aut_input_desc_input = make_wf_modal_input(
+            "{{description}} (tùy chọn — Shift+Enter xuống dòng)...",
+            false,
+            cx,
+        );
+
         let wf_observe_subscriptions = vec![
             cx.observe(&wf_tpl_name_input, |this, input, cx| {
                 let text = input.read(cx).content().to_string();
@@ -1844,6 +1882,62 @@ impl AgentDeskView {
             cx.observe(&wf_run_editor_workspace_input, |this, input, cx| {
                 let text = input.read(cx).content().to_string();
                 this.handle_wf_run_editor_workspace_changed(text, cx);
+            }),
+            cx.observe(&aut_name_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_automation_editor_text_changed(AutomationEditorField::Name, text, cx);
+            }),
+            cx.observe(&aut_once_datetime_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_automation_editor_text_changed(
+                    AutomationEditorField::OnceDateTime,
+                    text,
+                    cx,
+                );
+            }),
+            cx.observe(&aut_time_of_day_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_automation_editor_text_changed(
+                    AutomationEditorField::TimeOfDay,
+                    text,
+                    cx,
+                );
+            }),
+            cx.observe(&aut_days_of_month_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_automation_editor_text_changed(
+                    AutomationEditorField::DaysOfMonth,
+                    text,
+                    cx,
+                );
+            }),
+            cx.observe(&aut_interval_minutes_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_automation_editor_text_changed(
+                    AutomationEditorField::IntervalMinutes,
+                    text,
+                    cx,
+                );
+            }),
+            cx.observe(&aut_prompt_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_automation_editor_text_changed(AutomationEditorField::Prompt, text, cx);
+            }),
+            cx.observe(&aut_input_title_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_automation_editor_text_changed(
+                    AutomationEditorField::InputTitle,
+                    text,
+                    cx,
+                );
+            }),
+            cx.observe(&aut_input_desc_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_automation_editor_text_changed(
+                    AutomationEditorField::InputDescription,
+                    text,
+                    cx,
+                );
             }),
             cx.observe(&composer, |this, _input, cx| {
                 if this.state.workflows.attach.is_some() {
@@ -1931,6 +2025,14 @@ impl AgentDeskView {
             wf_step_title_input,
             wf_step_prompt_input,
             wf_run_editor_workspace_input,
+            aut_name_input,
+            aut_once_datetime_input,
+            aut_time_of_day_input,
+            aut_days_of_month_input,
+            aut_interval_minutes_input,
+            aut_prompt_input,
+            aut_input_title_input,
+            aut_input_desc_input,
             active_wizard_perm_id: None,
             synced_wizard_target: None,
             synced_wf_checkpoint_key: None,
@@ -1955,6 +2057,7 @@ impl AgentDeskView {
             wf_run_detail_scroll: ScrollHandle::new(),
             wf_templates_scroll: ScrollHandle::new(),
             wf_modal_scroll: ScrollHandle::new(),
+            aut_schedules_scroll: ScrollHandle::new(),
             inbox_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             chat_list: ListState::new(0, ListAlignment::Bottom, px(320.0)),
             diff_list: ListState::new(0, ListAlignment::Top, px(240.0)),
@@ -1979,6 +2082,7 @@ impl AgentDeskView {
             wf_queue_guard_in_flight: HashSet::new(),
             wf_attach_submit_in_flight: false,
             workflow_refresh_generation: 0,
+            automation_refresh_generation: 0,
         };
         view.ensure_active_session_messages();
         view.rebuild_label_index();
@@ -1990,6 +2094,7 @@ impl AgentDeskView {
         view.request_skills_discovery(cx);
         view.sync_subagent_polling(cx);
         view.refresh_workflows_from_engine(cx);
+        view.refresh_automations_from_engine(cx);
         view
     }
 
@@ -2220,6 +2325,7 @@ impl AgentDeskView {
             self.request_skills_discovery(cx);
         }
         self.sync_subagent_polling(cx);
+        self.refresh_automations_from_engine(cx);
         cx.notify();
 
         if self.reload_queued {
@@ -2316,7 +2422,7 @@ impl AgentDeskView {
         .detach();
     }
 
-    fn toggle_keep_awake(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_keep_awake(&mut self, cx: &mut Context<Self>) {
         if self.keep_awake_pending {
             return;
         }
@@ -2485,6 +2591,14 @@ impl AgentDeskView {
             self.wf_step_title_input.read(cx).focus_handle(),
             self.wf_step_prompt_input.read(cx).focus_handle(),
             self.wf_run_editor_workspace_input.read(cx).focus_handle(),
+            self.aut_name_input.read(cx).focus_handle(),
+            self.aut_once_datetime_input.read(cx).focus_handle(),
+            self.aut_time_of_day_input.read(cx).focus_handle(),
+            self.aut_days_of_month_input.read(cx).focus_handle(),
+            self.aut_interval_minutes_input.read(cx).focus_handle(),
+            self.aut_prompt_input.read(cx).focus_handle(),
+            self.aut_input_title_input.read(cx).focus_handle(),
+            self.aut_input_desc_input.read(cx).focus_handle(),
         ];
         if !modal_handles.contains(&&current) {
             self.modal_previous_focus = Some(current);
@@ -2719,6 +2833,7 @@ impl AgentDeskView {
             input.restore_text(String::new(), cx);
         });
         self.clear_workflow_modal_inputs(cx);
+        self.clear_automation_modal_inputs(cx);
         self.sync_composer_state(cx);
     }
 
@@ -3571,6 +3686,7 @@ impl AgentDeskView {
         let acp = Arc::clone(&self.acp);
         let auto_approve = Arc::clone(&self.auto_approve);
         let workflow_engine = self.server_handle.as_ref().map(|h| h.workflow_engine());
+        let automation_engine = self.server_handle.as_ref().map(|h| h.automation_engine());
         let now_ms = now_epoch_ms();
         let sid = session_id;
         cx.spawn_in(window, async move |this, cx| {
@@ -3587,6 +3703,16 @@ impl AgentDeskView {
                         return Err(MetadataError::Conflict {
                             code,
                             message: "Session is attached to an active workflow".to_string(),
+                        });
+                    }
+                    if let Some((has_automation, blocking_names)) = automation_engine
+                        .as_ref()
+                        .map(|engine| engine.has_active_automation_for_session(&sid))
+                        && has_automation
+                    {
+                        return Err(MetadataError::Conflict {
+                            code: "session_in_automation",
+                            message: automation_session_delete_guard_message(&blocking_names),
                         });
                     }
                     delete_session(&store, &sid, false, now_ms)?;
@@ -3686,6 +3812,14 @@ impl AgentDeskView {
                 &self.wf_step_title_input,
                 &self.wf_step_prompt_input,
                 &self.wf_run_editor_workspace_input,
+                &self.aut_name_input,
+                &self.aut_once_datetime_input,
+                &self.aut_time_of_day_input,
+                &self.aut_days_of_month_input,
+                &self.aut_interval_minutes_input,
+                &self.aut_prompt_input,
+                &self.aut_input_title_input,
+                &self.aut_input_desc_input,
             ]
             .into_iter()
             .any(|input| {
@@ -13303,6 +13437,14 @@ impl AgentDeskView {
             ActiveModal::WorkflowAttachEditor => (
                 "workflow-attach-editor-backdrop",
                 self.render_workflow_attach_modal(cx),
+            ),
+            ActiveModal::AutomationJobEditor => (
+                "automation-job-editor-backdrop",
+                self.render_automation_job_modal(cx),
+            ),
+            ActiveModal::AutomationDeleteConfirm => (
+                "automation-delete-confirm-backdrop",
+                self.render_automation_delete_confirm_modal(cx),
             ),
         };
 

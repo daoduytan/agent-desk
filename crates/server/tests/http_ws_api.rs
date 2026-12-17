@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
@@ -637,7 +637,7 @@ async fn health_is_public_and_protected_routes_enforce_pin_bearer_query_and_cook
     // Cookie auth works
     let cookie_pair = set_cookies[0].split(';').next().unwrap();
     let by_cookie = send_http(addr, "GET", "/api/state", &[("Cookie", cookie_pair)], None).await;
-    assert_eq!(by_cookie.status, 200);
+    assert_eq!(by_cookie.status, 200, "body: {}", by_cookie.body);
 
     // Bearer auth works
     let bearer_val = format!("Bearer {token}");
@@ -804,7 +804,7 @@ async fn state_messages_skills_and_diff_endpoints_serve_temp_workspace_and_rejec
     let deadline = Instant::now() + Duration::from_secs(3);
     let state_json = loop {
         let resp = send_http(addr, "GET", "/api/state", &[], None).await;
-        assert_eq!(resp.status, 200);
+        assert_eq!(resp.status, 200, "body: {}", resp.body);
         let body = resp.json();
         let found = body["sessions"].as_array().is_some_and(|arr| {
             arr.iter()
@@ -2049,6 +2049,7 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
         auto_approve: make_default_auto_approve(),
         queued_sessions: Arc::new(RwLock::new(HashSet::new())),
         workflow_engine: None,
+        automation_engine: None,
     });
     let bare_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bare_addr = bare_listener.local_addr().unwrap();
@@ -8654,6 +8655,7 @@ async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() 
         auto_approve: make_default_auto_approve(),
         queued_sessions: Arc::new(RwLock::new(HashSet::new())),
         workflow_engine: None,
+        automation_engine: None,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -8936,6 +8938,693 @@ async fn sweep_auto_approve_acp_subagent_permission_emits_resync() {
     }
 
     drop(ws);
+    handle.shutdown();
+    acp.shutdown();
+}
+
+fn test_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn automations_crud_filters_state_snapshot_and_run_history() {
+    let temp = TempDir::new("automations-crud");
+    let proj_dir = temp.path().join("proj-crud");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let paths = WorkspacePaths::from_home(temp.path());
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+    let acp = make_fake_acp("s-aut-unused", "noop");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("aut-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth = ("Authorization", "Bearer aut-pin");
+    let ct = ("Content-Type", "application/json");
+
+    // Protected route requires the PIN token.
+    let unauth = send_http(addr, "GET", "/api/automations", &[], None).await;
+    assert_eq!(unauth.status, 401);
+
+    let action_json = json!({
+        "kind": "session",
+        "sessionMode": "new",
+        "workspacePath": proj_dir.display().to_string(),
+        "projectName": "ProjCrud",
+        "prompt": "run the daily task"
+    });
+
+    // 1. POST disabled daily job -> 201 AutomationJob
+    let created_disabled = send_http(
+        addr,
+        "POST",
+        "/api/automations",
+        &[auth, ct],
+        Some(
+            &json!({
+                "name": "Disabled Daily",
+                "enabled": false,
+                "autoApprove": false,
+                "schedule": { "kind": "daily", "timesOfDay": ["09:00"] },
+                "action": action_json,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(created_disabled.status, 201);
+    let disabled_job = created_disabled.json();
+    let disabled_id = disabled_job["id"].as_str().unwrap().to_string();
+    assert!(disabled_id.starts_with("aut-"));
+    assert_eq!(disabled_job["enabled"], false);
+    // `importedFromHub` is skip-serialized when false, so a state.db job omits the field.
+    assert!(disabled_job.get("importedFromHub").is_none());
+    assert_eq!(disabled_job["action"]["projectName"], "ProjCrud");
+
+    // 2. POST enabled one-time job scheduled one hour in the future -> 201 with nextRunAt
+    let future_ms = test_now_ms() + 3_600_000;
+    let created_enabled = send_http(
+        addr,
+        "POST",
+        "/api/automations",
+        &[auth, ct],
+        Some(
+            &json!({
+                "name": "Once Future",
+                "enabled": true,
+                "schedule": { "kind": "once", "runAt": future_ms },
+                "action": action_json,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(created_enabled.status, 201);
+    let enabled_job = created_enabled.json();
+    let enabled_id = enabled_job["id"].as_str().unwrap().to_string();
+    assert_eq!(enabled_job["enabled"], true);
+    // `runAts` are normalized to whole-second precision, so `nextRunAt` floors `future_ms`.
+    let expected_next_ms = future_ms.div_euclid(1_000) * 1_000;
+    assert_eq!(enabled_job["nextRunAt"], json!(expected_next_ms));
+
+    // 3. GET /api/automations filters by enabled + project (case-insensitive project match)
+    let list_disabled = send_http(
+        addr,
+        "GET",
+        "/api/automations?enabled=false&project=projcrud",
+        &[auth],
+        None,
+    )
+    .await;
+    assert_eq!(list_disabled.status, 200);
+    let disabled_jobs = list_disabled.json()["jobs"].as_array().unwrap().clone();
+    assert_eq!(disabled_jobs.len(), 1);
+    assert_eq!(disabled_jobs[0]["id"], disabled_id);
+
+    let list_enabled = send_http(
+        addr,
+        "GET",
+        "/api/automations?enabled=true&project=ProjCrud",
+        &[auth],
+        None,
+    )
+    .await;
+    assert_eq!(list_enabled.status, 200);
+    let enabled_jobs = list_enabled.json()["jobs"].as_array().unwrap().clone();
+    assert_eq!(enabled_jobs.len(), 1);
+    assert_eq!(enabled_jobs[0]["id"], enabled_id);
+
+    let list_other_project = send_http(
+        addr,
+        "GET",
+        "/api/automations?project=DoesNotExist",
+        &[auth],
+        None,
+    )
+    .await;
+    assert_eq!(list_other_project.status, 200);
+    assert!(
+        list_other_project.json()["jobs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let bad_enabled = send_http(addr, "GET", "/api/automations?enabled=maybe", &[auth], None).await;
+    assert_eq!(bad_enabled.status, 400);
+
+    // 4. GET /api/automations/{id} returns job + runs
+    let get_one = send_http(
+        addr,
+        "GET",
+        &format!("/api/automations/{disabled_id}"),
+        &[auth],
+        None,
+    )
+    .await;
+    assert_eq!(get_one.status, 200);
+    assert_eq!(get_one.json()["job"]["id"], disabled_id);
+    assert!(get_one.json()["runs"].as_array().unwrap().is_empty());
+
+    let get_missing = send_http(addr, "GET", "/api/automations/aut_missing", &[auth], None).await;
+    assert_eq!(get_missing.status, 404);
+    assert_eq!(get_missing.json()["code"], "automation_not_found");
+
+    // 5. PATCH /api/automations/{id} renames the job
+    let patched = send_http(
+        addr,
+        "PATCH",
+        &format!("/api/automations/{disabled_id}"),
+        &[auth, ct],
+        Some(r#"{"name":"Renamed Disabled"}"#),
+    )
+    .await;
+    assert_eq!(patched.status, 200);
+    assert_eq!(patched.json()["name"], "Renamed Disabled");
+    assert_eq!(patched.json()["enabled"], false);
+
+    // 6. GET /api/automations/runs?jobId=&limit= returns run history (empty so far)
+    let runs = send_http(
+        addr,
+        "GET",
+        &format!("/api/automations/runs?jobId={disabled_id}&limit=10"),
+        &[auth],
+        None,
+    )
+    .await;
+    assert_eq!(runs.status, 200);
+    assert!(runs.json()["runs"].as_array().unwrap().is_empty());
+
+    let bad_limit = send_http(
+        addr,
+        "GET",
+        "/api/automations/runs?limit=abc",
+        &[auth],
+        None,
+    )
+    .await;
+    assert_eq!(bad_limit.status, 400);
+
+    // 7. GET /api/state exposes automationJobs + automationRuns
+    let state = send_http(addr, "GET", "/api/state", &[auth], None).await;
+    assert_eq!(state.status, 200);
+    let state_json = state.json();
+    let state_jobs = state_json["automationJobs"].as_array().unwrap();
+    assert!(
+        state_jobs
+            .iter()
+            .any(|j| j["id"] == disabled_id && j["name"] == "Renamed Disabled")
+    );
+    assert!(
+        state_jobs
+            .iter()
+            .any(|j| j["id"] == enabled_id && j["enabled"] == true)
+    );
+    assert!(state_json["automationRuns"].is_array());
+
+    // 8. DELETE /api/automations/{id} -> 200 {ok:true}; subsequent GET -> 404
+    let deleted = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/automations/{disabled_id}"),
+        &[auth],
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status, 200);
+    assert_eq!(deleted.json()["ok"], true);
+
+    let get_deleted = send_http(
+        addr,
+        "GET",
+        &format!("/api/automations/{disabled_id}"),
+        &[auth],
+        None,
+    )
+    .await;
+    assert_eq!(get_deleted.status, 404);
+
+    let delete_again = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/automations/{disabled_id}"),
+        &[auth],
+        None,
+    )
+    .await;
+    assert_eq!(delete_again.status, 404);
+    assert_eq!(delete_again.json()["code"], "automation_not_found");
+
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn delete_session_blocked_by_active_automation_and_allowed_when_disabled_or_stale_hub_run() {
+    let temp = TempDir::new("automation-session-guard");
+    let proj_dir = temp.path().join("proj-guard");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let paths = WorkspacePaths::from_home(temp.path());
+
+    // Seed read-only hub.db with a project + an idle session.
+    {
+        let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
+        hub_store
+            .set_kv(
+                "project",
+                "p-guard",
+                &json!({
+                    "id": "p-guard",
+                    "name": "ProjGuard",
+                    "path": proj_dir.display().to_string(),
+                    "nodeId": "n1",
+                    "source": "local"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        hub_store
+            .set_kv(
+                "session",
+                "s-guard-1",
+                &json!({
+                    "id": "s-guard-1",
+                    "agentType": "antigravity",
+                    "workspacePath": proj_dir.display().to_string(),
+                    "projectName": "ProjGuard",
+                    "title": "Guarded Session",
+                    "status": "idle",
+                    "updatedAt": test_now_ms()
+                })
+                .to_string(),
+            )
+            .unwrap();
+    }
+
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+    let acp = make_fake_acp("s-guard-acp", "noop");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths.clone(),
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let ct = ("Content-Type", "application/json");
+
+    let future_ms = test_now_ms() + 3_600_000;
+    let created = send_http(
+        addr,
+        "POST",
+        "/api/automations",
+        &[ct],
+        Some(
+            &json!({
+                "name": "Guard Job",
+                "enabled": true,
+                "schedule": { "kind": "once", "runAt": future_ms },
+                "action": {
+                    "kind": "session",
+                    "sessionMode": "existing",
+                    "sessionId": "s-guard-1",
+                    "prompt": "ping the session"
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    let job_id = created.json()["id"].as_str().unwrap().to_string();
+
+    // Enabled automation targeting the session blocks deletion with 409 session_in_automation.
+    let blocked = send_http(addr, "DELETE", "/api/sessions/s-guard-1", &[], None).await;
+    assert_eq!(blocked.status, 409);
+    assert_eq!(blocked.json()["code"], "session_in_automation");
+    assert!(
+        blocked.json()["error"]
+            .as_str()
+            .unwrap()
+            .contains("Guard Job")
+    );
+
+    // Disabling the job releases the guard.
+    let disabled = send_http(
+        addr,
+        "PATCH",
+        &format!("/api/automations/{job_id}"),
+        &[ct],
+        Some(r#"{"enabled":false}"#),
+    )
+    .await;
+    assert_eq!(disabled.status, 200);
+    assert_eq!(disabled.json()["enabled"], false);
+
+    // A stale `dispatching` run left behind in read-only hub.db must NOT block deletion.
+    {
+        let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
+        hub_store
+            .set_kv(
+                "automation_run",
+                "aut-run-stale-1",
+                &json!({
+                    "id": "aut-run-stale-1",
+                    "jobId": job_id,
+                    "jobName": "Guard Job",
+                    "triggerSource": "schedule",
+                    "status": "dispatching",
+                    "actionKind": "session",
+                    "sessionId": "s-guard-1",
+                    "startedAt": test_now_ms()
+                })
+                .to_string(),
+            )
+            .unwrap();
+    }
+
+    // The stale hub run is coerced to failed in API reads.
+    let runs = send_http(
+        addr,
+        "GET",
+        &format!("/api/automations/runs?jobId={job_id}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(runs.status, 200);
+    let stale_run = runs.json()["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "aut-run-stale-1")
+        .cloned()
+        .expect("stale hub run should be listed");
+    assert_eq!(stale_run["status"], "failed");
+
+    let deleted = send_http(addr, "DELETE", "/api/sessions/s-guard-1", &[], None).await;
+    assert_eq!(deleted.status, 200);
+    assert_eq!(deleted.json()["ok"], true);
+
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn run_now_rejects_legacy_non_antigravity_hub_job_with_400_unsupported_agent() {
+    let temp = TempDir::new("automation-legacy-opencode");
+    let proj_dir = temp.path().join("proj-legacy");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let paths = WorkspacePaths::from_home(temp.path());
+
+    // Seed a legacy Go hub.db automation job targeting OpenCode.
+    {
+        let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
+        hub_store
+            .set_kv(
+                "automation_job",
+                "aut-legacy-oc",
+                &json!({
+                    "id": "aut-legacy-oc",
+                    "name": "Legacy OpenCode Job",
+                    "enabled": true,
+                    "autoApprove": false,
+                    "triggerKind": "schedule",
+                    "schedule": { "kind": "daily", "timesOfDay": ["08:00"] },
+                    "action": {
+                        "kind": "session",
+                        "sessionMode": "new",
+                        "workspacePath": proj_dir.display().to_string(),
+                        "projectName": "ProjLegacy",
+                        "agentType": "opencode",
+                        "prompt": "legacy prompt"
+                    },
+                    "createdAt": 1_700_000_000_000_i64,
+                    "updatedAt": 1_700_000_000_000_i64
+                })
+                .to_string(),
+            )
+            .unwrap();
+    }
+
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+    let acp = make_fake_acp("s-legacy-acp", "noop");
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+
+    // Legacy hub.db jobs surface as disabled + importedFromHub.
+    let list = send_http(addr, "GET", "/api/automations", &[], None).await;
+    assert_eq!(list.status, 200);
+    let jobs = list.json()["jobs"].as_array().unwrap().clone();
+    let legacy = jobs
+        .iter()
+        .find(|j| j["id"] == "aut-legacy-oc")
+        .cloned()
+        .expect("legacy hub job should be listed");
+    assert_eq!(legacy["enabled"], false);
+    assert_eq!(legacy["importedFromHub"], true);
+
+    // Run Now is rejected synchronously with 400 unsupported_agent and creates no run.
+    let run_now = send_http(
+        addr,
+        "POST",
+        "/api/automations/aut-legacy-oc/run",
+        &[("Content-Type", "application/json")],
+        None,
+    )
+    .await;
+    assert_eq!(run_now.status, 400);
+    assert_eq!(run_now.json()["code"], "unsupported_agent");
+
+    let runs = send_http(
+        addr,
+        "GET",
+        "/api/automations/runs?jobId=aut-legacy-oc",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(runs.status, 200);
+    assert!(runs.json()["runs"].as_array().unwrap().is_empty());
+
+    // The rejected run must not have materialized the hub job into state.db.
+    let get_job = send_http(addr, "GET", "/api/automations/aut-legacy-oc", &[], None).await;
+    assert_eq!(get_job.status, 200);
+    assert_eq!(get_job.json()["job"]["importedFromHub"], true);
+
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn dynamic_auto_approve_merges_workflow_and_automation_transient_sessions() {
+    let temp = TempDir::new("automation-transient-aa");
+    let proj_dir = temp.path().join("proj-aa");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let paths = WorkspacePaths::from_home(temp.path());
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+    let (acp, harness) = make_controllable_acp("s-aut-aa", "done", false);
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let ct = ("Content-Type", "application/json");
+
+    // Create a real session through the fake ACP and wait until it is idle.
+    let started = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[ct],
+        Some(
+            &json!({
+                "workspacePath": proj_dir.display().to_string(),
+                "prompt": "warm up"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(started.status, 202);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = send_http(addr, "GET", "/api/state", &[], None).await;
+        assert_eq!(state.status, 200);
+        let idle = state.json()["sessions"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|s| s["id"] == "s-aut-aa" && s["status"] == "idle")
+        });
+        if idle {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "session s-aut-aa never became idle"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Existing-session automation job with autoApprove = true (disabled; manual Run Now).
+    let created = send_http(
+        addr,
+        "POST",
+        "/api/automations",
+        &[ct],
+        Some(
+            &json!({
+                "name": "Auto Approve Ping",
+                "enabled": false,
+                "autoApprove": true,
+                "schedule": { "kind": "daily", "timesOfDay": ["09:00"] },
+                "action": {
+                    "kind": "session",
+                    "sessionMode": "existing",
+                    "sessionId": "s-aut-aa",
+                    "prompt": "auto-approved ping"
+                }
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, 201);
+    let job_id = created.json()["id"].as_str().unwrap().to_string();
+
+    // Hold the ACP prompt response so the automation turn stays in-flight.
+    harness.set_held(true);
+    let run_now = send_http(
+        addr,
+        "POST",
+        &format!("/api/automations/{job_id}/run"),
+        &[ct],
+        None,
+    )
+    .await;
+    assert_eq!(run_now.status, 202);
+
+    // Wait until the transient auto-approve session is registered by the engine.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if handle
+            .automation_engine()
+            .transient_auto_approve_sessions()
+            .contains("s-aut-aa")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "transient auto-approve for s-aut-aa never registered"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // effective_config merges the transient session; persisted snapshot stays clean.
+    let effective = handle.auto_approve().effective_config();
+    assert_eq!(effective.sessions.get("s-aut-aa"), Some(&true));
+    assert!(
+        !handle
+            .auto_approve()
+            .snapshot()
+            .sessions
+            .contains_key("s-aut-aa"),
+        "transient automation auto-approve must not persist into AutoApproveConfig.sessions"
+    );
+
+    // Releasing the held prompt lets TurnCompleted fire -> transient auto-approve is revoked.
+    harness.set_held(false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if !handle
+            .automation_engine()
+            .transient_auto_approve_sessions()
+            .contains("s-aut-aa")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "transient auto-approve for s-aut-aa was not revoked after TurnCompleted"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !handle
+            .auto_approve()
+            .effective_config()
+            .sessions
+            .contains_key("s-aut-aa")
+    );
+
     handle.shutdown();
     acp.shutdown();
 }
