@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveScope};
@@ -12,8 +12,8 @@ use agent_desk_core::metadata::{
     normalize_session_hierarchy_and_groups, resolve_root_session_id, session_belongs_to_project,
 };
 use agent_desk_core::models::{
-    AgentType, ChatMessage, Project, Session, SessionBranchOrigin, SessionGroup, SessionLabel,
-    SessionLifecycleState, SessionStatus, SubagentInfo, WorkspaceSnapshot,
+    AgentType, ChatMessage, Project, PromptAttachment, Session, SessionBranchOrigin, SessionGroup,
+    SessionLabel, SessionLifecycleState, SessionStatus, SubagentInfo, WorkspaceSnapshot,
 };
 use agent_desk_core::questions::{
     AskQuestionAnswer, AskQuestionItem, format_ask_question_answers_summary,
@@ -26,6 +26,7 @@ use agent_desk_core::workspace::{
 };
 use agent_desk_server::HOOK_PERM_ID_PREFIX;
 
+use crate::attachment_state::AttachmentUiState;
 use crate::automation_state::{AutomationUiState, automation_action_summary};
 use crate::workflow_state::{WorkflowTab, WorkflowUiState, workflow_run_status_label};
 
@@ -154,6 +155,8 @@ pub struct StreamingTurn {
     pub thinking_text: String,
     pub activity: String,
     pub started_at_ms: i64,
+    /// Prompt attachments carried by this turn (empty for text-only prompts).
+    pub attachments: Vec<PromptAttachment>,
 }
 
 /// Source message snapshot context when drafting a branched Antigravity session.
@@ -185,6 +188,8 @@ pub struct QueuedPrompt {
     pub id: u64,
     pub prompt: String,
     pub model: Option<String>,
+    /// Attachments stay `Draft` until the queued prompt is actually dispatched.
+    pub attachments: Vec<PromptAttachment>,
 }
 
 /// Composer input eligibility derived from draft mode, active session metadata, workflow locks, and local turns.
@@ -255,6 +260,11 @@ pub enum ActiveModal {
     WorkflowAttachEditor,
     AutomationJobEditor,
     AutomationDeleteConfirm,
+    /// Fullscreen image lightbox for prompt/chat attachment thumbnails.
+    ImageLightbox {
+        path: PathBuf,
+        name: String,
+    },
 }
 
 /// Currently open session header popover in Column 3.
@@ -549,6 +559,11 @@ pub struct WorkspaceState {
     pub stopped_subagents: HashMap<String, i64>,
     pub diff_by_session: HashMap<String, SessionDiffState>,
     pub queued_prompts: HashMap<String, VecDeque<QueuedPrompt>>,
+    /// Session ids with a queued prompt currently being dispatched to ACP
+    /// (guards against double-dispatch while resolution is in flight).
+    pub dispatching_queued_sessions: HashSet<String>,
+    /// Composer attachment chips + `@` mention popup state.
+    pub attachments: AttachmentUiState,
     next_queue_id: u64,
     pub available_models: Vec<AgentModelInfo>,
     pub default_model_id: Option<String>,
@@ -626,6 +641,8 @@ impl WorkspaceState {
             stopped_subagents: HashMap::new(),
             diff_by_session: HashMap::new(),
             queued_prompts: HashMap::new(),
+            dispatching_queued_sessions: HashSet::new(),
+            attachments: AttachmentUiState::default(),
             next_queue_id: 1,
             available_models: Vec::new(),
             default_model_id: None,
@@ -2460,6 +2477,8 @@ impl WorkspaceState {
                 workspace_path,
                 project_name,
                 prompt,
+                attachments,
+                ..
             } => {
                 let active_draft = self.new_session_draft.take();
                 let was_draft = active_draft.is_some();
@@ -2567,6 +2586,7 @@ impl WorkspaceState {
                         thinking_text: String::new(),
                         activity: String::new(),
                         started_at_ms: now_ms,
+                        attachments,
                     },
                 );
 
@@ -2594,7 +2614,12 @@ impl WorkspaceState {
                 self.load_error = Some(error);
                 effect.restore_prompt = Some(prompt);
             }
-            AcpEvent::TurnStarted { session_id, prompt } => {
+            AcpEvent::TurnStarted {
+                session_id,
+                prompt,
+                attachments,
+                ..
+            } => {
                 self.session_errors.remove(&session_id);
                 self.update_synthetic_session_status(&session_id, SessionStatus::Running, now_ms);
                 self.streaming_turns.insert(
@@ -2605,6 +2630,7 @@ impl WorkspaceState {
                         thinking_text: String::new(),
                         activity: String::new(),
                         started_at_ms: now_ms,
+                        attachments,
                     },
                 );
                 self.apply_subagent_overlays_to_snapshot(now_ms);
@@ -3296,6 +3322,19 @@ impl WorkspaceState {
         prompt: String,
         model: Option<String>,
     ) -> QueuedPrompt {
+        self.enqueue_prompt_with_attachments(session_id, prompt, model, Vec::new())
+    }
+
+    /// Enqueues a follow-up prompt carrying prompt attachments. Upload
+    /// attachments intentionally stay `Draft` until the queue item is actually
+    /// dispatched to ACP (see `dispatching_queued_sessions`).
+    pub fn enqueue_prompt_with_attachments(
+        &mut self,
+        session_id: &str,
+        prompt: String,
+        model: Option<String>,
+        attachments: Vec<PromptAttachment>,
+    ) -> QueuedPrompt {
         let id = self.next_queue_id;
         self.next_queue_id = self.next_queue_id.saturating_add(1);
         let normalized_model = model
@@ -3305,6 +3344,7 @@ impl WorkspaceState {
             id,
             prompt,
             model: normalized_model,
+            attachments,
         };
         self.queued_prompts
             .entry(session_id.to_string())
@@ -3322,6 +3362,7 @@ impl WorkspaceState {
     }
 
     /// Removes the queued prompt matching `queue_id` from `session_id`, returning `true` if found.
+    #[cfg(test)]
     pub fn remove_queued_prompt(&mut self, session_id: &str, queue_id: u64) -> bool {
         self.take_queued_prompt_by_id(session_id, queue_id)
             .is_some()
@@ -5160,6 +5201,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: 1000,
+                attachments: Vec::new(),
             },
         );
         assert!(state.is_local_turn_active("s-idle"));
@@ -5286,6 +5328,7 @@ mod tests {
                 workspace_path: "/tmp/alpha".into(),
                 project_name: "Alpha".into(),
                 prompt: "\nKiểm tra lỗi biên dịch Rust\nChi tiết dòng 2".into(),
+                attachments: Vec::new(),
             },
             2000,
         );
@@ -5478,6 +5521,7 @@ mod tests {
             AcpEvent::TurnStarted {
                 session_id: "s-live".into(),
                 prompt: "Thử lại".into(),
+                attachments: Vec::new(),
             },
             2500,
         );
@@ -5530,6 +5574,7 @@ mod tests {
             AcpEvent::TurnStarted {
                 session_id: "s-live".into(),
                 prompt: "Chạy tiếp".into(),
+                attachments: Vec::new(),
             },
             2800,
         );
@@ -5619,6 +5664,7 @@ mod tests {
                 workspace_path: "/tmp/alpha".into(),
                 project_name: "Alpha".into(),
                 prompt: "Prompt cần giữ nguyên".into(),
+                attachments: Vec::new(),
             },
             5000,
         );
@@ -7448,8 +7494,9 @@ mod tests {
             assert!(
                 matches!(
                     &ev_start2,
-                    AcpEvent::TurnStarted { session_id, prompt }
-                        if session_id == &sid && prompt == "Lượt 2 đổi model"
+                    AcpEvent::TurnStarted {
+                        session_id, prompt, ..
+                    } if session_id == &sid && prompt == "Lượt 2 đổi model"
                 ),
                 "expected TurnStarted for turn 2, got {ev_start2:?}"
             );
@@ -8005,6 +8052,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: 1000,
+                attachments: Vec::new(),
             },
         );
         assert_eq!(
@@ -8023,6 +8071,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: 1000,
+                attachments: Vec::new(),
             },
         );
         assert_eq!(
@@ -8104,6 +8153,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: 100,
+                attachments: Vec::new(),
             },
         );
         let eff_clean = state.apply_acp_event(
@@ -8303,6 +8353,7 @@ mod tests {
                 workspace_path: "/tmp/ws-alpha".into(),
                 project_name: "Alpha".into(),
                 prompt: "hello".into(),
+                attachments: Vec::new(),
             },
             300,
         );
@@ -8660,6 +8711,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: 2150,
+                attachments: Vec::new(),
             },
         );
         state
@@ -9148,6 +9200,7 @@ mod tests {
                 workspace_path: "/tmp/alpha".into(),
                 project_name: "Alpha".into(),
                 prompt: "Tiêu đề gốc".into(),
+                attachments: Vec::new(),
             },
             5000,
         );
@@ -9748,6 +9801,7 @@ mod tests {
                 workspace_path: "/tmp/alpha".into(),
                 project_name: "Alpha".into(),
                 prompt: "Synthetic Parent".into(),
+                attachments: Vec::new(),
             },
             5000,
         );
@@ -9950,6 +10004,7 @@ mod tests {
                 workspace_path: "/tmp/alpha".into(),
                 project_name: "Alpha".into(),
                 prompt: "Sub prompt".into(),
+                attachments: Vec::new(),
             },
             6000,
         );
@@ -9987,6 +10042,7 @@ mod tests {
                 workspace_path: "/tmp/alpha".into(),
                 project_name: "Alpha".into(),
                 prompt: "Branch prompt".into(),
+                attachments: Vec::new(),
             },
             7000,
         );
@@ -10626,6 +10682,7 @@ mod tests {
             AcpEvent::TurnStarted {
                 session_id: "p1".into(),
                 prompt: "Run checks".into(),
+                attachments: Vec::new(),
             },
             3_100,
         );
@@ -10961,6 +11018,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: BASE_TS + 50,
+                attachments: Vec::new(),
             },
         );
         assert!(state.is_local_turn_active("s1"));
@@ -11058,6 +11116,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: BASE_TS + 420,
+                attachments: Vec::new(),
             },
         );
         assert!(!state.is_session_locked_by_workflow("s1"));

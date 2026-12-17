@@ -36,7 +36,7 @@
 - **TDD** cho toàn bộ state thuần ở `crates/app/src/automation_state.rs`, Spotlight ở `crates/app/src/state.rs`, và helper ở `web/src/lib/automations.ts` (`web/tests/automations.test.ts`).
 
 ### Non-Goals
-- Hỗ trợ coding agent ngoài `Antigravity` (đã thuộc Chặng 2E; lõi vẫn từ chối `unsupported_agent`).
+- Hỗ trợ coding agent ngoài `Antigravity` (đã thuộc Chặng 2F; lõi vẫn từ chối `unsupported_agent`).
 - Kéo-thả (drag-and-drop) sắp xếp follow-up template/step (dùng nút `↑` / `↓`).
 - Nút lịch sử/chạy ngay trực tiếp trong Spotlight row (giữ hành vi gọn: mở tab `Schedules` và focus/mở rộng thẻ).
 - Tách `Error Logs` (Chặng 5) hay chỉnh sửa giao diện `agent-manager`.

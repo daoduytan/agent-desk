@@ -1,12 +1,24 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::AppInfo;
-use agent_desk_core::acp::manager::{SessionCreatedCallback, StartSessionOptions};
-use agent_desk_core::acp::{AcpEvent, AcpManager, PendingPermissionInfo};
+use agent_desk_core::acp::manager::{
+    SessionCreateFailedCallback, SessionCreatedCallback, StartSessionOptions,
+};
+use agent_desk_core::acp::{
+    AcpEvent, AcpManager, PendingPermissionInfo, SendPromptOptions, build_acp_prompt_text,
+};
 use agent_desk_core::antigravity_ls::cancel_cascade_direct;
+use agent_desk_core::attachments::{
+    ATTACHMENT_KIND_UPLOAD, ATTACHMENT_KIND_WORKSPACE, AttachmentError,
+    EMPTY_ATTACHMENT_PROMPT_FALLBACK, MAX_IMAGE_ATTACHMENT_BYTES, MessageAttachmentBinding,
+    ResolvedPromptAttachment, bind_attachments_to_session, delete_draft_attachment,
+    get_attachment_record_with_hub_fallback, record_message_attachment_binding,
+    remove_message_attachment_binding, save_uploaded_attachment,
+};
 use agent_desk_core::auto_approve::{AutoApproveManager, AutoApproveScope, normalize_project_key};
 use agent_desk_core::branch::{
     build_branch_handoff_prompt, filter_messages_up_to_step, strip_nested_handoff_blocks,
@@ -41,14 +53,26 @@ use agent_desk_core::workspace::{
     load_session_messages_with_store, load_subagent_messages_for_parent,
     load_workspace_snapshot_with_meta, read_state_overrides,
 };
+use agent_desk_core::workspace_files::{
+    WorkspaceFileCache, list_workspace_files, resolve_prompt_attachments,
+    resolve_workspace_regular_file, validate_attachment_workspace_root,
+};
 use agent_desk_server::{
     EmbeddedServerHandle, HOOK_PERM_ID_PREFIX, ServerRuntimeStatus, ServerUiEvent,
     StopSubagentOutcome,
 };
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, FontWeight,
-    IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton, Render, Rgba, ScrollHandle,
-    SharedString, Stateful, Subscription, Task, Window, div, list, prelude::*, px, rgb, rgba,
+    AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, ExternalPaths, FocusHandle,
+    FontWeight, Image, ImageFormat, IntoElement, KeyDownEvent, ListAlignment, ListState,
+    MouseButton, ObjectFit, PathPromptOptions, Render, Rgba, ScrollHandle, SharedString, Stateful,
+    Subscription, Task, Window, div, img, list, prelude::*, px, rgb, rgba,
+};
+
+use crate::attachment_state::{
+    AttachmentUiState, ComposerAttachmentItem, ComposerAttachmentStatus, ComposerDraftContext,
+    apply_at_mention_selection, can_submit_composer, extract_active_at_mention_query,
+    format_attachment_size, has_workspace_attachment_for, is_base_query_char,
+    is_valid_preceding_boundary, merge_queued_attachments,
 };
 
 use crate::automation_state::{
@@ -828,6 +852,275 @@ fn attachment_display_name(att: &PromptAttachment) -> &str {
     "attachment"
 }
 
+/// Maps the active composer surface (new-session draft variants or the selected
+/// session) to its [`ComposerDraftContext`] for attachment chip isolation.
+fn composer_draft_context(state: &WorkspaceState) -> Option<ComposerDraftContext<'_>> {
+    if let Some(draft) = &state.new_session_draft {
+        if let Some(src) = draft.branch_source.as_ref() {
+            return Some(ComposerDraftContext::Branch {
+                session_id: &src.session_id,
+                step_index: src.step_index,
+            });
+        }
+        if let Some(parent_id) = draft.parent_session_id.as_deref() {
+            return Some(ComposerDraftContext::SubSession {
+                parent_session_id: parent_id,
+            });
+        }
+        return Some(ComposerDraftContext::New);
+    }
+    state
+        .selected_session_id
+        .as_deref()
+        .map(|session_id| ComposerDraftContext::Session { session_id })
+}
+
+/// Workspace path used to resolve `workspace`-kind attachments for the active
+/// composer surface (draft workspace or the selected session's workspace).
+fn composer_workspace_path(state: &WorkspaceState) -> Option<String> {
+    if let Some(draft) = &state.new_session_draft {
+        let ws = draft.workspace_path.trim();
+        return (!ws.is_empty()).then(|| ws.to_string());
+    }
+    state
+        .selected_session_id
+        .as_deref()
+        .and_then(|sid| find_session_workspace_path(state, sid))
+        .filter(|ws| !ws.is_empty())
+}
+
+/// Draft-attachment storage key for the active composer surface.
+fn current_attachment_draft_key(state: &WorkspaceState) -> Option<String> {
+    composer_draft_context(state).map(|ctx| AttachmentUiState::draft_key_for_context(&ctx))
+}
+
+/// Clones the composer attachment chips for the active draft key.
+fn composer_attachment_items(state: &WorkspaceState) -> Vec<ComposerAttachmentItem> {
+    let Some(key) = current_attachment_draft_key(state) else {
+        return Vec::new();
+    };
+    state.attachments.items_for_key(&key).to_vec()
+}
+
+/// `PromptAttachment`s in `Ready` state, ready for submit/dispatch.
+fn ready_prompt_attachments(items: &[ComposerAttachmentItem]) -> Vec<PromptAttachment> {
+    items
+        .iter()
+        .filter(|item| item.status == ComposerAttachmentStatus::Ready)
+        .filter_map(|item| item.attachment.clone())
+        .collect()
+}
+
+/// Builds a composer chip from an already-resolved [`PromptAttachment`] (used
+/// when merging queued-prompt attachments back into the composer draft).
+fn composer_item_from_prompt_attachment(att: &PromptAttachment) -> ComposerAttachmentItem {
+    ComposerAttachmentItem {
+        client_id: 0,
+        status: ComposerAttachmentStatus::Ready,
+        attachment: Some(att.clone()),
+        local_path: None,
+        error_message: None,
+        name: attachment_display_name(att).to_string(),
+        is_image: att.is_image,
+        size_bytes: att.size_bytes,
+    }
+}
+
+/// `true` when an attachment failure is permanent for the offending prompt —
+/// queued prompts hitting these are dropped instead of requeued forever.
+fn is_permanent_attachment_error(err: &AttachmentError) -> bool {
+    matches!(
+        err,
+        AttachmentError::NotFound { .. }
+            | AttachmentError::Forbidden { .. }
+            | AttachmentError::Invalid { .. }
+            | AttachmentError::TooLarge { .. }
+            | AttachmentError::Conflict { .. }
+    )
+}
+
+/// Upload attachment IDs carried by `removed` that are no longer referenced by
+/// any composer draft chip or remaining queued prompt — safe to delete as Draft.
+fn unreferenced_draft_upload_ids(
+    attachments: &AttachmentUiState,
+    queued_prompts: &HashMap<String, VecDeque<QueuedPrompt>>,
+    removed: &[PromptAttachment],
+) -> Vec<String> {
+    let still_referenced = attachments.collect_protected_upload_ids(
+        queued_prompts
+            .values()
+            .flat_map(|queue| queue.iter())
+            .flat_map(|prompt| prompt.attachments.iter()),
+    );
+    let mut ids: Vec<String> = removed
+        .iter()
+        .filter(|att| att.kind == ATTACHMENT_KIND_UPLOAD)
+        .map(|att| att.id.trim().to_string())
+        .filter(|id| !id.is_empty() && !still_referenced.contains(id))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Resolves a raster-image attachment to a verified local path for thumbnails
+/// and the lightbox. Uploads check `state.db` then the read-only `hub.db`
+/// fallback with attachments-dir containment; workspace files go through the
+/// symlink-safe workspace resolver. Returns `None` for non-images or when the
+/// file cannot be verified.
+fn resolve_local_image_path(
+    store_opt: Option<&SettingsStore>,
+    hub_db: Option<&Path>,
+    workspace_path: Option<&str>,
+    att: &PromptAttachment,
+    allowed_roots: Option<&[PathBuf]>,
+    home_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if !att.is_image {
+        return None;
+    }
+    match att.kind.as_str() {
+        ATTACHMENT_KIND_UPLOAD => {
+            let id = att.id.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let hub = hub_db?;
+            let (rec, attachments_dir) =
+                get_attachment_record_with_hub_fallback(store_opt, hub, id).ok()??;
+            let base = std::fs::canonicalize(&attachments_dir).ok()?;
+            let disk = std::fs::canonicalize(&rec.disk_path).ok()?;
+            if disk == base || !disk.starts_with(&base) {
+                return None;
+            }
+            std::fs::metadata(&disk).ok()?.is_file().then_some(disk)
+        }
+        ATTACHMENT_KIND_WORKSPACE => {
+            let ws = workspace_path?.trim();
+            if ws.is_empty() {
+                return None;
+            }
+            let root = validate_attachment_workspace_root(ws, allowed_roots, home_dir).ok()?;
+            let (_cleaned, _resolved_rel, abs_path, metadata) =
+                resolve_workspace_regular_file(&root, &att.rel_path, home_dir).ok()?;
+            metadata.is_file().then_some(abs_path)
+        }
+        _ => None,
+    }
+}
+
+/// Registers upload attachment IDs as protected against the orphan sweeper for
+/// the duration of an in-flight session creation (mirrors `routes.rs`).
+fn protect_upload_ids_for_create(
+    handle: Option<&EmbeddedServerHandle>,
+    resolved: &[ResolvedPromptAttachment],
+) -> Vec<String> {
+    let ids: Vec<String> = resolved
+        .iter()
+        .filter(|item| item.attachment.kind == ATTACHMENT_KIND_UPLOAD)
+        .map(|item| item.attachment.id.clone())
+        .collect();
+    if ids.is_empty() {
+        return ids;
+    }
+    if let Some(handle) = handle {
+        match handle.protected_attachment_ids().write() {
+            Ok(mut guard) => {
+                for id in &ids {
+                    guard.insert(id.clone());
+                }
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                for id in &ids {
+                    guard.insert(id.clone());
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Removes IDs previously registered by [`protect_upload_ids_for_create`].
+fn unprotect_upload_ids_for_create(handle: Option<&EmbeddedServerHandle>, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    if let Some(handle) = handle {
+        match handle.protected_attachment_ids().write() {
+            Ok(mut guard) => {
+                for id in ids {
+                    guard.remove(id);
+                }
+            }
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                for id in ids {
+                    guard.remove(id);
+                }
+            }
+        }
+    }
+}
+
+/// Wraps `base` (if any) in a [`SessionCreatedCallback`] that binds resolved
+/// upload attachments to the new session and records a
+/// [`MessageAttachmentBinding`] for transcript rehydration — the desktop
+/// counterpart of `routes.rs::with_attachment_session_binding`.
+fn with_attachment_session_binding(
+    base: Option<SessionCreatedCallback>,
+    store: Option<Arc<SettingsStore>>,
+    resolved: Vec<ResolvedPromptAttachment>,
+    clean_content: String,
+    dispatched_content: String,
+    server_handle: Option<Arc<EmbeddedServerHandle>>,
+) -> Option<SessionCreatedCallback> {
+    if resolved.is_empty() {
+        return base;
+    }
+    let Some(store) = store else {
+        return base;
+    };
+    let upload_ids: Vec<String> = resolved
+        .iter()
+        .filter(|item| item.attachment.kind == ATTACHMENT_KIND_UPLOAD)
+        .map(|item| item.attachment.id.clone())
+        .collect();
+    let binding_attachments: Vec<PromptAttachment> = resolved
+        .iter()
+        .map(|item| item.attachment.clone())
+        .collect();
+    Some(Box::new(move |new_sid: &str| {
+        if let Some(base_cb) = base {
+            base_cb(new_sid);
+        }
+        if !upload_ids.is_empty()
+            && let Err(err) = bind_attachments_to_session(&store, new_sid, &upload_ids)
+        {
+            eprintln!(
+                "[agent-desk] warning: failed to bind attachments for session {new_sid}: {err}"
+            );
+        }
+        let binding = MessageAttachmentBinding {
+            session_id: new_sid.to_string(),
+            clean_content: clean_content.clone(),
+            dispatched_content: dispatched_content.clone(),
+            baseline_user_count: 0,
+            attachments: binding_attachments.clone(),
+            created_at_ms: now_epoch_ms(),
+            ..Default::default()
+        };
+        if let Err(err) = record_message_attachment_binding(&store, binding) {
+            eprintln!(
+                "[agent-desk] warning: failed to record attachment binding for session {new_sid}: {err}"
+            );
+        }
+        if let Some(handle) = server_handle.as_ref() {
+            handle.broadcast_resync();
+        }
+    }))
+}
+
 pub(crate) fn header_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -1586,6 +1879,8 @@ pub struct AgentDeskView {
     wf_attach_submit_in_flight: bool,
     pub(crate) workflow_refresh_generation: u64,
     pub(crate) automation_refresh_generation: u64,
+    /// TTL cache shared with the embedded server for `@` mention file listing.
+    workspace_file_cache: Arc<WorkspaceFileCache>,
 }
 
 impl AgentDeskView {
@@ -1633,15 +1928,35 @@ impl AgentDeskView {
 
         let view_weak = cx.entity().downgrade();
         let composer = cx.new(|cx| {
-            ComposerView::new(
+            let submit_weak = view_weak.clone();
+            let mut input = ComposerView::new(
                 composer_placeholder(false, &ComposerEligibility::Enabled),
                 move |prompt, window, cx| {
-                    let _ = view_weak.update(cx, |this, cx| {
+                    let _ = submit_weak.update(cx, |this, cx| {
                         this.submit_prompt(prompt, window, cx);
                     });
                 },
                 cx,
-            )
+            );
+            let paste_weak = view_weak.clone();
+            input.set_on_paste_image(move |image, window, cx| {
+                let _ = paste_weak.update(cx, |this, cx| {
+                    this.handle_composer_paste_image(image, window, cx);
+                });
+            });
+            let confirm_weak = view_weak.clone();
+            input.set_on_popup_confirm(move |window, cx| {
+                let _ = confirm_weak.update(cx, |this, cx| {
+                    this.handle_at_mention_confirm(window, cx);
+                });
+            });
+            let navigate_weak = view_weak.clone();
+            input.set_on_navigate(move |delta, _window, cx| {
+                let _ = navigate_weak.update(cx, |this, cx| {
+                    this.handle_at_mention_navigate(delta, cx);
+                });
+            });
+            input
         });
 
         let wizard_weak = cx.entity().downgrade();
@@ -1960,7 +2275,8 @@ impl AgentDeskView {
                     cx,
                 );
             }),
-            cx.observe(&composer, |this, _input, cx| {
+            cx.observe(&composer, |this, input, cx| {
+                this.handle_composer_content_changed(&input, cx);
                 if this.state.workflows.attach.is_some() {
                     cx.notify();
                 }
@@ -2106,6 +2422,7 @@ impl AgentDeskView {
             wf_attach_submit_in_flight: false,
             workflow_refresh_generation: 0,
             automation_refresh_generation: 0,
+            workspace_file_cache: Arc::new(WorkspaceFileCache::new()),
         };
         view.ensure_active_session_messages();
         view.rebuild_label_index();
@@ -3721,6 +4038,25 @@ impl AgentDeskView {
         let automation_engine = self.server_handle.as_ref().map(|h| h.automation_engine());
         let now_ms = now_epoch_ms();
         let sid = session_id;
+        // Draft-upload attachments referenced only by this session's composer
+        // chips or queued prompts become orphaned on delete — sweep them after
+        // the metadata reload prunes the session state.
+        let session_key = format!("session:{sid}");
+        let removed_attachments: Vec<PromptAttachment> = self
+            .state
+            .attachments
+            .items_for_key(&session_key)
+            .iter()
+            .filter_map(|item| item.attachment.clone())
+            .chain(
+                self.state
+                    .queued_prompts
+                    .get(&sid)
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|prompt| prompt.attachments.iter().cloned()),
+            )
+            .collect();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -3777,6 +4113,9 @@ impl AgentDeskView {
                         view.expanded_perm_args
                             .retain(|id| view.state.pending_permissions.contains_key(id));
                         view.apply_metadata_reload(snapshot, overrides, cx);
+                        view.state.attachments.clear_key(&session_key);
+                        view.cleanup_unreferenced_upload_attachments(&removed_attachments, cx);
+                        view.sync_protected_attachment_ids();
                         view.sync_and_load_active_diff_if_needed(
                             prev_selected_id.as_deref(),
                             Some(&deleted_sid),
@@ -4187,11 +4526,39 @@ impl AgentDeskView {
         }
         let placeholder =
             composer_placeholder(self.state.new_session_draft.is_some(), &eligibility);
-        let allow_empty_submit = self.state.workflows.attach.is_some();
+        if let Some(draft) = &self.state.new_session_draft {
+            let ws = draft.workspace_path.clone();
+            self.state.attachments.sync_new_draft_workspace(&ws);
+        }
+        let attachment_items = composer_attachment_items(&self.state);
+        let allow_empty_submit =
+            can_submit_composer("", &attachment_items, self.state.workflows.attach.is_some());
         self.composer.update(cx, |composer, cx| {
             composer.set_allow_empty_submit(allow_empty_submit);
             composer.set_disabled(disabled, placeholder, cx);
         });
+        self.sync_protected_attachment_ids();
+    }
+
+    /// Pushes the set of upload attachment IDs referenced by composer drafts and
+    /// in-memory queued prompts to the embedded server so the orphan sweeper
+    /// never deletes them.
+    fn sync_protected_attachment_ids(&self) {
+        let Some(handle) = &self.server_handle else {
+            return;
+        };
+        let queued_attachments: Vec<&PromptAttachment> = self
+            .state
+            .queued_prompts
+            .values()
+            .flat_map(|queue| queue.iter())
+            .flat_map(|prompt| prompt.attachments.iter())
+            .collect();
+        let ids = self
+            .state
+            .attachments
+            .collect_protected_upload_ids(queued_attachments);
+        handle.set_protected_attachment_ids(ids);
     }
 
     fn handle_acp_event(&mut self, event: AcpEvent, cx: &mut Context<Self>) {
@@ -4217,7 +4584,16 @@ impl AgentDeskView {
         let now_ms = now_epoch_ms();
         let prev_load_error = self.state.load_error.clone();
         let prev_selected_id_before_event = self.state.selected_session_id.clone();
+        // Chips belonging to the draft that just became a session are consumed
+        // by the create flow (uploads are Bound via the on_created callback).
+        let draft_key_before_create = created_session_id
+            .as_ref()
+            .and_then(|_| current_attachment_draft_key(&self.state));
         let effect = self.state.apply_acp_event(event, now_ms);
+        if let Some(key) = draft_key_before_create {
+            self.state.attachments.clear_key(&key);
+            self.sync_protected_attachment_ids();
+        }
 
         if let Some(created_sid) = created_session_id {
             hydrate_created_session_in(
@@ -4533,7 +4909,23 @@ impl AgentDeskView {
         {
             return;
         }
+        let draft_key = current_attachment_draft_key(&self.state);
+        let removed_attachments: Vec<PromptAttachment> = draft_key
+            .as_ref()
+            .map(|key| {
+                self.state
+                    .attachments
+                    .items_for_key(key)
+                    .iter()
+                    .filter_map(|item| item.attachment.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         self.state.cancel_new_session_draft();
+        if let Some(key) = draft_key {
+            self.state.attachments.clear_key(&key);
+        }
+        self.cleanup_unreferenced_upload_attachments(&removed_attachments, cx);
         self.ensure_active_session_messages();
         self.sync_chat_list_reset();
         self.sync_composer_state(cx);
@@ -4557,8 +4949,12 @@ impl AgentDeskView {
             .update(cx, |composer, cx| composer.take_trimmed_prompt(cx));
         if let Some(prompt) = prompt {
             self.submit_prompt(prompt, window, cx);
-        } else if self.state.workflows.attach.is_some() {
-            self.submit_prompt(String::new(), window, cx);
+        } else {
+            let items = composer_attachment_items(&self.state);
+            if self.state.workflows.attach.is_some() || !ready_prompt_attachments(&items).is_empty()
+            {
+                self.submit_prompt(String::new(), window, cx);
+            }
         }
     }
 
@@ -4672,12 +5068,37 @@ impl AgentDeskView {
     }
 
     fn submit_prompt(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
+        let attachment_items = composer_attachment_items(&self.state);
+        let ready_attachments = ready_prompt_attachments(&attachment_items);
+        let has_error_chip = attachment_items
+            .iter()
+            .any(|item| item.status == ComposerAttachmentStatus::Error);
+
         if self.state.workflows.attach.is_some() {
+            if !attachment_items.is_empty() {
+                self.report_attachment_error(
+                    "Không thể kết hợp tệp đính kèm với ＋ Chain steps. Hãy gỡ bớt tệp hoặc bỏ gắn Workflow.".to_string(),
+                );
+                self.restore_composer_prompt_preserving_draft(&prompt, cx);
+                self.sync_composer_state(cx);
+                cx.notify();
+                return;
+            }
             self.submit_attach_run(prompt, window, cx);
             return;
         }
+        if has_error_chip {
+            self.report_attachment_error(
+                "Một số tệp đính kèm tải lên thất bại. Hãy xóa các chip lỗi trước khi gửi."
+                    .to_string(),
+            );
+            self.restore_composer_prompt_preserving_draft(&prompt, cx);
+            self.sync_composer_state(cx);
+            cx.notify();
+            return;
+        }
         let trimmed = prompt.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && ready_attachments.is_empty() {
             return;
         }
         let prompt = trimmed.to_string();
@@ -4689,243 +5110,18 @@ impl AgentDeskView {
             }
             let model = self.state.effective_model_for_active();
 
-            if let Some(branch_source) = draft.branch_source.clone() {
-                let Some(store) = self.settings_store.clone() else {
-                    self.state.load_error = Some(
-                        "Không thể mở cơ sở dữ liệu state.db để lưu nhánh hội thoại.".to_string(),
-                    );
-                    self.composer.update(cx, |composer, cx| {
-                        composer.restore_text(prompt, cx);
-                    });
-                    self.sync_composer_state(cx);
-                    cx.notify();
-                    return;
-                };
-                let Some(source_sess) = self
-                    .state
-                    .snapshot
-                    .sessions
-                    .iter()
-                    .chain(self.state.synthetic_sessions.values())
-                    .find(|sess| sess.id == branch_source.session_id)
-                    .cloned()
-                else {
-                    self.state.load_error =
-                        Some("Không tìm thấy phiên nguồn để rẽ nhánh.".to_string());
-                    self.composer.update(cx, |composer, cx| {
-                        composer.restore_text(prompt, cx);
-                    });
-                    self.sync_composer_state(cx);
-                    cx.notify();
-                    return;
-                };
-                let effective_parent_id = resolve_root_session_id(
-                    &self.state.snapshot.sessions,
-                    &branch_source.session_id,
-                )
-                .or(draft.parent_session_id.clone())
-                .unwrap_or_else(|| branch_source.session_id.clone());
-
-                self.state.mark_draft_submitting();
-                self.sync_composer_state(cx);
-                cx.notify();
-
-                let paths = self.paths.clone();
-                let acp = Arc::clone(&self.acp);
-                let server_handle = self.server_handle.clone();
-                let workspace_path = draft.workspace_path;
-                let prompt_for_bg = prompt.clone();
-
-                cx.spawn(async move |this, cx| {
-                    let result: Result<(), String> = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let source_msgs = load_session_messages_with_store(
-                                &paths,
-                                &source_sess,
-                                Some(&store),
-                            )
-                            .map_err(|err| format!("Không thể tải lịch sử phiên nguồn: {err}"))?;
-                            let snapshot_msgs =
-                                filter_messages_up_to_step(&source_msgs, branch_source.step_index);
-                            if snapshot_msgs.is_empty() {
-                                return Err(format_metadata_error(&MetadataError::InvalidInput {
-                                    code: "empty_branch_snapshot",
-                                    message: "No source messages found up to step".to_string(),
-                                }));
-                            }
-                            let (dispatched_prompt, has_handoff) = build_branch_handoff_prompt(
-                                AgentType::Antigravity,
-                                &snapshot_msgs,
-                                &prompt_for_bg,
-                            );
-                            let created_at_ms = now_epoch_ms();
-                            let origin = SessionBranchOrigin {
-                                source_session_id: branch_source.session_id,
-                                source_session_title: branch_source.session_title,
-                                source_step_index: branch_source.step_index,
-                                snapshot_count: snapshot_msgs.len(),
-                                created_at_ms,
-                            };
-                            let store_cb = Arc::clone(&store);
-                            let server_cb = server_handle.clone();
-                            acp.start_session_with_options(
-                                workspace_path,
-                                prompt_for_bg,
-                                StartSessionOptions {
-                                    model,
-                                    dispatched_prompt: has_handoff.then_some(dispatched_prompt),
-                                    on_created: Some(Box::new(move |new_sid| {
-                                        if let Err(err) = save_session_branch_and_parent(
-                                            &store_cb,
-                                            new_sid,
-                                            &effective_parent_id,
-                                            origin,
-                                            &snapshot_msgs,
-                                            now_epoch_ms(),
-                                        ) {
-                                            eprintln!(
-                                                "[agent-desk] warning: failed to save branch metadata for session {new_sid}: {err}"
-                                            );
-                                        }
-                                        if let Some(handle) = server_cb {
-                                            handle.broadcast_resync();
-                                        }
-                                    })),
-                                    ..Default::default()
-                                },
-                            )
-                            .map_err(|err| err.to_string())
-                        })
-                        .await;
-
-                    if let Err(err_msg) = result {
-                        let _ = this.update(cx, |view, cx| {
-                            if let Some(active_draft) = &mut view.state.new_session_draft {
-                                active_draft.submitting = false;
-                            }
-                            view.state.load_error = Some(err_msg);
-                            view.composer.update(cx, |composer, cx| {
-                                composer.restore_text(prompt, cx);
-                            });
-                            view.sync_composer_state(cx);
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
+            if !ready_attachments.is_empty() {
+                self.submit_draft_prompt_with_attachments(
+                    prompt,
+                    draft,
+                    model,
+                    ready_attachments,
+                    cx,
+                );
                 return;
             }
 
-            let clean_parent_id = draft
-                .parent_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let clean_group_id = draft
-                .group_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-
-            let on_created = if let Some(parent_id) = clean_parent_id {
-                let Some(store) = self.settings_store.clone() else {
-                    self.state.load_error = Some(
-                        "Không thể mở cơ sở dữ liệu state.db để liên kết phiên con.".to_string(),
-                    );
-                    self.composer.update(cx, |composer, cx| {
-                        composer.restore_text(prompt, cx);
-                    });
-                    self.sync_composer_state(cx);
-                    cx.notify();
-                    return;
-                };
-                let Some(effective_parent_id) =
-                    resolve_root_session_id(&self.state.snapshot.sessions, &parent_id)
-                else {
-                    if let Some(active_draft) = &mut self.state.new_session_draft {
-                        active_draft.submitting = false;
-                    }
-                    self.state.metadata_error = Some(
-                        "Không tìm thấy phiên cha để tạo phiên con (có thể đã bị xóa).".to_string(),
-                    );
-                    self.composer.update(cx, |composer, cx| {
-                        composer.restore_text(prompt, cx);
-                    });
-                    self.sync_composer_state(cx);
-                    cx.notify();
-                    return;
-                };
-                let server_cb = self.server_handle.clone();
-                Some(Box::new(move |new_sid: &str| {
-                    if let Err(err) = link_new_session_parent_raw(
-                        &store,
-                        new_sid,
-                        &effective_parent_id,
-                        now_epoch_ms(),
-                    ) {
-                        eprintln!(
-                            "[agent-desk] warning: failed to link parent for new session {new_sid}: {err}"
-                        );
-                    }
-                    if let Some(handle) = server_cb {
-                        handle.broadcast_resync();
-                    }
-                }) as SessionCreatedCallback)
-            } else if let Some(group_id) = clean_group_id {
-                let Some(store) = self.settings_store.clone() else {
-                    self.state.load_error = Some(
-                        "Không thể mở cơ sở dữ liệu state.db để gán nhóm cho phiên mới."
-                            .to_string(),
-                    );
-                    self.composer.update(cx, |composer, cx| {
-                        composer.restore_text(prompt, cx);
-                    });
-                    self.sync_composer_state(cx);
-                    cx.notify();
-                    return;
-                };
-                let server_cb = self.server_handle.clone();
-                Some(Box::new(move |new_sid: &str| {
-                    if let Err(err) =
-                        link_new_session_group_raw(&store, new_sid, &group_id, now_epoch_ms())
-                    {
-                        eprintln!(
-                            "[agent-desk] warning: failed to link group for new session {new_sid}: {err}"
-                        );
-                    }
-                    if let Some(handle) = server_cb {
-                        handle.broadcast_resync();
-                    }
-                }) as SessionCreatedCallback)
-            } else {
-                None
-            };
-
-            self.state.mark_draft_submitting();
-            self.sync_composer_state(cx);
-            if let Err(err) = self.acp.start_session_with_options(
-                draft.workspace_path,
-                prompt.clone(),
-                StartSessionOptions {
-                    model,
-                    dispatched_prompt: None,
-                    on_created,
-                    ..Default::default()
-                },
-            ) {
-                if let Some(active_draft) = &mut self.state.new_session_draft {
-                    active_draft.submitting = false;
-                }
-                self.state.load_error = Some(err.to_string());
-                self.composer.update(cx, |composer, cx| {
-                    composer.restore_text(prompt, cx);
-                });
-                self.sync_composer_state(cx);
-            }
-            cx.notify();
+            self.dispatch_new_session_draft(prompt, draft, model, Vec::new(), cx);
             return;
         }
 
@@ -4939,7 +5135,20 @@ impl AgentDeskView {
                 return;
             };
             let model = self.state.effective_model_for_active();
-            self.state.enqueue_prompt(&sess.id, prompt, model);
+            if ready_attachments.is_empty() {
+                self.state.enqueue_prompt(&sess.id, prompt, model);
+            } else {
+                self.state.enqueue_prompt_with_attachments(
+                    &sess.id,
+                    prompt,
+                    model,
+                    ready_attachments.clone(),
+                );
+                if let Some(key) = current_attachment_draft_key(&self.state) {
+                    self.state.attachments.clear_key(&key);
+                }
+            }
+            self.sync_protected_attachment_ids();
             self.sync_queued_sessions_to_server();
             cx.notify();
             return;
@@ -4974,6 +5183,7 @@ impl AgentDeskView {
             let engine = handle.workflow_engine();
             let sid = sess.id.clone();
             let sid_bg = sid.clone();
+            let attachments_for_guard = ready_attachments.clone();
             cx.spawn(async move |this, cx| {
                 let locked = cx
                     .background_executor()
@@ -5006,23 +5216,459 @@ impl AgentDeskView {
                     if resolve_manual_prompt_dispatch_target(&view.state, &sid, model.clone())
                         .is_none()
                     {
-                        view.dispatch_manual_prompt_to_acp(sid, prompt, model, cx);
+                        view.dispatch_manual_prompt_to_acp(
+                            sid,
+                            prompt,
+                            model,
+                            attachments_for_guard.clone(),
+                            cx,
+                        );
                         return;
                     }
                     if view.state.is_local_turn_active(&sid) {
-                        view.state.enqueue_prompt(&sid, prompt, model);
+                        if attachments_for_guard.is_empty() {
+                            view.state.enqueue_prompt(&sid, prompt, model);
+                        } else {
+                            view.state.enqueue_prompt_with_attachments(
+                                &sid,
+                                prompt,
+                                model,
+                                attachments_for_guard.clone(),
+                            );
+                            if let Some(key) = current_attachment_draft_key(&view.state) {
+                                view.state.attachments.clear_key(&key);
+                            }
+                            view.sync_protected_attachment_ids();
+                        }
                         view.sync_queued_sessions_to_server();
                         cx.notify();
                         return;
                     }
-                    view.dispatch_manual_prompt_to_acp(sid, prompt, model, cx);
+                    view.dispatch_manual_prompt_to_acp(
+                        sid,
+                        prompt,
+                        model,
+                        attachments_for_guard,
+                        cx,
+                    );
                 });
             })
             .detach();
             return;
         }
 
-        self.dispatch_manual_prompt_to_acp(sess.id, prompt, model, cx);
+        self.dispatch_manual_prompt_to_acp(sess.id, prompt, model, ready_attachments, cx);
+    }
+
+    /// Resolves composer attachments on the background pool, then dispatches
+    /// the new-session draft (New/Sub/Branch) with verified attachments.
+    fn submit_draft_prompt_with_attachments(
+        &mut self,
+        prompt: String,
+        draft: NewSessionDraft,
+        model: Option<String>,
+        attachments: Vec<PromptAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        if draft.submitting {
+            return;
+        }
+        let Some(store) = self.settings_store.clone() else {
+            self.state.load_error =
+                Some("Không thể mở cơ sở dữ liệu state.db để đính kèm tệp.".to_string());
+            self.restore_composer_prompt_preserving_draft(&prompt, cx);
+            self.sync_composer_state(cx);
+            cx.notify();
+            return;
+        };
+        let hub_db = self.paths.hub_db.clone();
+        let workspace_path = draft.workspace_path.clone();
+        self.state.mark_draft_submitting();
+        self.sync_composer_state(cx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn({
+                    let store = Arc::clone(&store);
+                    let hub_db = hub_db.clone();
+                    let workspace_path = workspace_path.clone();
+                    let attachments = attachments.clone();
+                    async move {
+                        resolve_prompt_attachments(
+                            Some(&store),
+                            Some(&hub_db),
+                            Some(&workspace_path),
+                            &attachments,
+                            None,
+                            None,
+                            None,
+                        )
+                        .map_err(|err| (is_permanent_attachment_error(&err), err.to_string()))
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(resolved) => {
+                    view.dispatch_new_session_draft(prompt, draft, model, resolved, cx);
+                }
+                Err((_permanent, err_msg)) => {
+                    if let Some(active_draft) = &mut view.state.new_session_draft {
+                        active_draft.submitting = false;
+                    }
+                    view.state.load_error = Some(err_msg);
+                    view.restore_composer_prompt_preserving_draft(&prompt, cx);
+                    view.sync_composer_state(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Dispatches a new-session draft (New / Sub-session / Branch) to ACP.
+    /// `resolved_attachments` are pre-verified [`ResolvedPromptAttachment`]s
+    /// (empty for text-only prompts).
+    fn dispatch_new_session_draft(
+        &mut self,
+        prompt: String,
+        draft: NewSessionDraft,
+        model: Option<String>,
+        resolved_attachments: Vec<ResolvedPromptAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        if draft.submitting {
+            return;
+        }
+
+        if let Some(branch_source) = draft.branch_source.clone() {
+            let Some(store) = self.settings_store.clone() else {
+                self.state.load_error =
+                    Some("Không thể mở cơ sở dữ liệu state.db để lưu nhánh hội thoại.".to_string());
+                self.composer.update(cx, |composer, cx| {
+                    composer.restore_text(prompt, cx);
+                });
+                self.sync_composer_state(cx);
+                cx.notify();
+                return;
+            };
+            let Some(source_sess) = self
+                .state
+                .snapshot
+                .sessions
+                .iter()
+                .chain(self.state.synthetic_sessions.values())
+                .find(|sess| sess.id == branch_source.session_id)
+                .cloned()
+            else {
+                self.state.load_error = Some("Không tìm thấy phiên nguồn để rẽ nhánh.".to_string());
+                self.composer.update(cx, |composer, cx| {
+                    composer.restore_text(prompt, cx);
+                });
+                self.sync_composer_state(cx);
+                cx.notify();
+                return;
+            };
+            let effective_parent_id =
+                resolve_root_session_id(&self.state.snapshot.sessions, &branch_source.session_id)
+                    .or(draft.parent_session_id.clone())
+                    .unwrap_or_else(|| branch_source.session_id.clone());
+
+            self.state.mark_draft_submitting();
+            self.sync_composer_state(cx);
+            cx.notify();
+
+            let paths = self.paths.clone();
+            let acp = Arc::clone(&self.acp);
+            let server_handle = self.server_handle.clone();
+            let workspace_path = draft.workspace_path;
+            let prompt_for_bg = prompt.clone();
+            let resolved_for_bg = resolved_attachments.clone();
+
+            cx.spawn(async move |this, cx| {
+                let result: Result<(), String> = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let source_msgs = load_session_messages_with_store(
+                            &paths,
+                            &source_sess,
+                            Some(&store),
+                        )
+                        .map_err(|err| format!("Không thể tải lịch sử phiên nguồn: {err}"))?;
+                        let snapshot_msgs =
+                            filter_messages_up_to_step(&source_msgs, branch_source.step_index);
+                        if snapshot_msgs.is_empty() {
+                            return Err(format_metadata_error(&MetadataError::InvalidInput {
+                                code: "empty_branch_snapshot",
+                                message: "No source messages found up to step".to_string(),
+                            }));
+                        }
+                        let handoff_input: &str = if prompt_for_bg.trim().is_empty() {
+                            EMPTY_ATTACHMENT_PROMPT_FALLBACK
+                        } else {
+                            prompt_for_bg.as_str()
+                        };
+                        let (dispatched_prompt, has_handoff) = build_branch_handoff_prompt(
+                            AgentType::Antigravity,
+                            &snapshot_msgs,
+                            handoff_input,
+                        );
+                        // ACP text the agent actually receives — recorded for
+                        // transcript rehydration matching.
+                        let acp_dispatched_text =
+                            build_acp_prompt_text(&dispatched_prompt, &resolved_for_bg);
+                        let created_at_ms = now_epoch_ms();
+                        let origin = SessionBranchOrigin {
+                            source_session_id: branch_source.session_id,
+                            source_session_title: branch_source.session_title,
+                            source_step_index: branch_source.step_index,
+                            snapshot_count: snapshot_msgs.len(),
+                            created_at_ms,
+                        };
+                        let store_cb = Arc::clone(&store);
+                        let server_cb = server_handle.clone();
+                        let base_on_created: SessionCreatedCallback =
+                            Box::new(move |new_sid| {
+                                if let Err(err) = save_session_branch_and_parent(
+                                    &store_cb,
+                                    new_sid,
+                                    &effective_parent_id,
+                                    origin,
+                                    &snapshot_msgs,
+                                    now_epoch_ms(),
+                                ) {
+                                    eprintln!(
+                                        "[agent-desk] warning: failed to save branch metadata for session {new_sid}: {err}"
+                                    );
+                                }
+                                if let Some(handle) = server_cb {
+                                    handle.broadcast_resync();
+                                }
+                            });
+                        let clean_prompt = prompt_for_bg.clone();
+                        let on_created = with_attachment_session_binding(
+                            Some(base_on_created),
+                            Some(Arc::clone(&store)),
+                            resolved_for_bg.clone(),
+                            clean_prompt,
+                            acp_dispatched_text,
+                            server_handle.clone(),
+                        );
+                        let protected_ids = protect_upload_ids_for_create(
+                            server_handle.as_deref(),
+                            &resolved_for_bg,
+                        );
+                        let (on_created, on_create_failed) =
+                            if protected_ids.is_empty() {
+                                (on_created, None)
+                            } else {
+                                let unprotect_handle = server_handle.clone();
+                                let unprotect_ids = protected_ids.clone();
+                                let inner = on_created;
+                                let wrapped: SessionCreatedCallback =
+                                    Box::new(move |new_sid| {
+                                        if let Some(cb) = inner {
+                                            cb(new_sid);
+                                        }
+                                        unprotect_upload_ids_for_create(
+                                            unprotect_handle.as_deref(),
+                                            &unprotect_ids,
+                                        );
+                                    });
+                                let fail_handle = server_handle.clone();
+                                let fail_ids = protected_ids.clone();
+                                let failed =
+                                    Box::new(move |_err: String| {
+                                        unprotect_upload_ids_for_create(
+                                            fail_handle.as_deref(),
+                                            &fail_ids,
+                                        );
+                                    })
+                                        as SessionCreateFailedCallback;
+                                (Some(wrapped), Some(failed))
+                            };
+                        let start_result = acp.start_session_with_options(
+                            workspace_path,
+                            prompt_for_bg,
+                            StartSessionOptions {
+                                model,
+                                dispatched_prompt: has_handoff.then_some(dispatched_prompt),
+                                attachments: resolved_for_bg,
+                                on_created,
+                                on_create_failed,
+                            },
+                        );
+                        if start_result.is_err() {
+                            unprotect_upload_ids_for_create(
+                                server_handle.as_deref(),
+                                &protected_ids,
+                            );
+                        }
+                        start_result.map_err(|err| err.to_string())
+                    })
+                    .await;
+
+                if let Err(err_msg) = result {
+                    let _ = this.update(cx, |view, cx| {
+                        if let Some(active_draft) = &mut view.state.new_session_draft {
+                            active_draft.submitting = false;
+                        }
+                        view.state.load_error = Some(err_msg);
+                        view.composer.update(cx, |composer, cx| {
+                            composer.restore_text(prompt, cx);
+                        });
+                        view.sync_composer_state(cx);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+
+        let clean_parent_id = draft
+            .parent_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let clean_group_id = draft
+            .group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let on_created = if let Some(parent_id) = clean_parent_id {
+            let Some(store) = self.settings_store.clone() else {
+                self.state.load_error =
+                    Some("Không thể mở cơ sở dữ liệu state.db để liên kết phiên con.".to_string());
+                self.composer.update(cx, |composer, cx| {
+                    composer.restore_text(prompt, cx);
+                });
+                self.sync_composer_state(cx);
+                cx.notify();
+                return;
+            };
+            let Some(effective_parent_id) =
+                resolve_root_session_id(&self.state.snapshot.sessions, &parent_id)
+            else {
+                if let Some(active_draft) = &mut self.state.new_session_draft {
+                    active_draft.submitting = false;
+                }
+                self.state.metadata_error = Some(
+                    "Không tìm thấy phiên cha để tạo phiên con (có thể đã bị xóa).".to_string(),
+                );
+                self.composer.update(cx, |composer, cx| {
+                    composer.restore_text(prompt, cx);
+                });
+                self.sync_composer_state(cx);
+                cx.notify();
+                return;
+            };
+            let server_cb = self.server_handle.clone();
+            Some(Box::new(move |new_sid: &str| {
+                if let Err(err) = link_new_session_parent_raw(
+                    &store,
+                    new_sid,
+                    &effective_parent_id,
+                    now_epoch_ms(),
+                ) {
+                    eprintln!(
+                        "[agent-desk] warning: failed to link parent for new session {new_sid}: {err}"
+                    );
+                }
+                if let Some(handle) = server_cb {
+                    handle.broadcast_resync();
+                }
+            }) as SessionCreatedCallback)
+        } else if let Some(group_id) = clean_group_id {
+            let Some(store) = self.settings_store.clone() else {
+                self.state.load_error = Some(
+                    "Không thể mở cơ sở dữ liệu state.db để gán nhóm cho phiên mới.".to_string(),
+                );
+                self.composer.update(cx, |composer, cx| {
+                    composer.restore_text(prompt, cx);
+                });
+                self.sync_composer_state(cx);
+                cx.notify();
+                return;
+            };
+            let server_cb = self.server_handle.clone();
+            Some(Box::new(move |new_sid: &str| {
+                if let Err(err) =
+                    link_new_session_group_raw(&store, new_sid, &group_id, now_epoch_ms())
+                {
+                    eprintln!(
+                        "[agent-desk] warning: failed to link group for new session {new_sid}: {err}"
+                    );
+                }
+                if let Some(handle) = server_cb {
+                    handle.broadcast_resync();
+                }
+            }) as SessionCreatedCallback)
+        } else {
+            None
+        };
+
+        let acp_dispatched_text = build_acp_prompt_text(&prompt, &resolved_attachments);
+        let on_created = with_attachment_session_binding(
+            on_created,
+            self.settings_store.clone(),
+            resolved_attachments.clone(),
+            prompt.clone(),
+            acp_dispatched_text,
+            self.server_handle.clone(),
+        );
+        let protected_ids =
+            protect_upload_ids_for_create(self.server_handle.as_deref(), &resolved_attachments);
+        let (on_created, on_create_failed) = if protected_ids.is_empty() {
+            (on_created, None)
+        } else {
+            let unprotect_handle = self.server_handle.clone();
+            let unprotect_ids = protected_ids.clone();
+            let inner = on_created;
+            let wrapped: SessionCreatedCallback = Box::new(move |new_sid| {
+                if let Some(cb) = inner {
+                    cb(new_sid);
+                }
+                unprotect_upload_ids_for_create(unprotect_handle.as_deref(), &unprotect_ids);
+            });
+            let fail_handle = self.server_handle.clone();
+            let fail_ids = protected_ids.clone();
+            let failed = Box::new(move |_err: String| {
+                unprotect_upload_ids_for_create(fail_handle.as_deref(), &fail_ids);
+            }) as SessionCreateFailedCallback;
+            (Some(wrapped), Some(failed))
+        };
+
+        self.state.mark_draft_submitting();
+        self.sync_composer_state(cx);
+        let start_result = self.acp.start_session_with_options(
+            draft.workspace_path,
+            prompt.clone(),
+            StartSessionOptions {
+                model,
+                dispatched_prompt: None,
+                attachments: resolved_attachments,
+                on_created,
+                on_create_failed,
+            },
+        );
+        if start_result.is_err() {
+            unprotect_upload_ids_for_create(self.server_handle.as_deref(), &protected_ids);
+        }
+        if let Err(err) = start_result {
+            if let Some(active_draft) = &mut self.state.new_session_draft {
+                active_draft.submitting = false;
+            }
+            self.state.load_error = Some(err.to_string());
+            self.composer.update(cx, |composer, cx| {
+                composer.restore_text(prompt, cx);
+            });
+            self.sync_composer_state(cx);
+        }
+        cx.notify();
     }
 
     fn dispatch_manual_prompt_to_acp(
@@ -5030,6 +5676,7 @@ impl AgentDeskView {
         session_id: String,
         prompt: String,
         model: Option<String>,
+        attachments: Vec<PromptAttachment>,
         cx: &mut Context<Self>,
     ) {
         let Some((workspace_path, dispatch_model)) =
@@ -5056,6 +5703,18 @@ impl AgentDeskView {
             cx.notify();
         }
 
+        if !attachments.is_empty() {
+            self.dispatch_manual_prompt_with_attachments(
+                session_id,
+                workspace_path,
+                prompt,
+                dispatch_model,
+                attachments,
+                cx,
+            );
+            return;
+        }
+
         if let Err(err) = self.acp.send_prompt_with_model(
             session_id.clone(),
             workspace_path,
@@ -5076,6 +5735,178 @@ impl AgentDeskView {
         }
     }
 
+    /// Attachment-carrying variant of [`Self::dispatch_manual_prompt_to_acp`]:
+    /// resolves uploads/workspace files on the background pool, records the
+    /// message->attachment binding before dispatch, and rolls it back on
+    /// failure. Mirrors the server route in `routes.rs::send_session_prompt`.
+    fn dispatch_manual_prompt_with_attachments(
+        &mut self,
+        session_id: String,
+        workspace_path: String,
+        prompt: String,
+        dispatch_model: Option<String>,
+        attachments: Vec<PromptAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.settings_store.clone() else {
+            self.state.session_errors.insert(
+                session_id,
+                "Kho lưu trữ đính kèm không khả dụng.".to_string(),
+            );
+            self.restore_composer_prompt_preserving_draft(&prompt, cx);
+            self.sync_composer_state(cx);
+            cx.notify();
+            return;
+        };
+        let hub_db = self.paths.hub_db.clone();
+        let paths = self.paths.clone();
+        let session_for_load = self
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .chain(self.state.synthetic_sessions.values())
+            .find(|sess| sess.id == session_id)
+            .cloned();
+        let draft_key = current_attachment_draft_key(&self.state);
+        cx.spawn(async move |this, cx| {
+            let prepared = cx
+                .background_executor()
+                .spawn({
+                    let store = Arc::clone(&store);
+                    let hub_db = hub_db.clone();
+                    let workspace_path = workspace_path.clone();
+                    let attachments = attachments.clone();
+                    let session_for_load = session_for_load.clone();
+                    let paths = paths.clone();
+                    let session_id_bg = session_id.clone();
+                    let prompt_bg = prompt.clone();
+                    async move {
+                        let resolved = resolve_prompt_attachments(
+                            Some(&store),
+                            Some(&hub_db),
+                            Some(&workspace_path),
+                            &attachments,
+                            None,
+                            None,
+                            Some(&session_id_bg),
+                        )
+                        .map_err(|err| (is_permanent_attachment_error(&err), err.to_string()))?;
+                        let baseline = match session_for_load.as_ref() {
+                            Some(sess) => {
+                                load_session_messages_with_store(&paths, sess, Some(store.as_ref()))
+                                    .map(|msgs| {
+                                        msgs.iter()
+                                            .filter(|m| m.role == "user" && !m.is_branch_context)
+                                            .count()
+                                    })
+                                    .unwrap_or(0)
+                            }
+                            None => 0,
+                        };
+                        let dispatched_content = build_acp_prompt_text(&prompt_bg, &resolved);
+                        let binding = MessageAttachmentBinding {
+                            session_id: session_id_bg.clone(),
+                            clean_content: prompt_bg.clone(),
+                            dispatched_content,
+                            baseline_user_count: baseline,
+                            attachments: resolved
+                                .iter()
+                                .map(|item| item.attachment.clone())
+                                .collect(),
+                            created_at_ms: now_epoch_ms(),
+                            ..Default::default()
+                        };
+                        let binding_id = record_message_attachment_binding(&store, binding)
+                            .map_err(|err| {
+                                (is_permanent_attachment_error(&err), err.to_string())
+                            })?;
+                        Ok::<_, (bool, String)>((resolved, binding_id))
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let (resolved, binding_id) = match prepared {
+                    Ok(pair) => pair,
+                    Err((_permanent, err_msg)) => {
+                        view.restore_composer_prompt_preserving_draft(&prompt, cx);
+                        view.state.session_errors.insert(session_id, err_msg);
+                        view.sync_inbox_list(false);
+                        view.sync_composer_state(cx);
+                        cx.notify();
+                        return;
+                    }
+                };
+                match view.acp.send_prompt_with_options(
+                    session_id.clone(),
+                    workspace_path,
+                    prompt.clone(),
+                    SendPromptOptions {
+                        model: dispatch_model,
+                        dispatched_prompt: None,
+                        attachments: resolved.clone(),
+                    },
+                ) {
+                    Ok(()) => {
+                        view.state.session_errors.remove(&session_id);
+                        if let Some(key) = draft_key.as_deref() {
+                            view.state.attachments.clear_key(key);
+                        }
+                        let store_for_bind = view.settings_store.clone();
+                        let sid_for_bind = session_id.clone();
+                        let upload_ids: Vec<String> = resolved
+                            .iter()
+                            .filter(|item| item.attachment.kind == ATTACHMENT_KIND_UPLOAD)
+                            .map(|item| item.attachment.id.clone())
+                            .collect();
+                        if !upload_ids.is_empty()
+                            && let Some(store) = store_for_bind
+                        {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = bind_attachments_to_session(
+                                        &store,
+                                        &sid_for_bind,
+                                        &upload_ids,
+                                    );
+                                })
+                                .detach();
+                        }
+                        view.sync_inbox_list(false);
+                        view.sync_composer_state(cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        if !binding_id.is_empty() {
+                            let store_for_rollback = view.settings_store.clone();
+                            let sid_for_rollback = session_id.clone();
+                            let bid = binding_id.clone();
+                            if let Some(store) = store_for_rollback {
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let _ = remove_message_attachment_binding(
+                                            &store,
+                                            &sid_for_rollback,
+                                            &bid,
+                                        );
+                                    })
+                                    .detach();
+                            }
+                        }
+                        view.state
+                            .session_errors
+                            .insert(session_id, format!("Không thể gửi tin nhắn: {err}"));
+                        view.restore_composer_prompt_preserving_draft(&prompt, cx);
+                        view.sync_inbox_list(false);
+                        view.sync_composer_state(cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn dispatch_queued_prompt_to_acp(
         &mut self,
         session_id: String,
@@ -5083,6 +5914,15 @@ impl AgentDeskView {
         now_ms: i64,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !queued.attachments.is_empty() {
+            if self.state.dispatching_queued_sessions.contains(&session_id) {
+                self.state.requeue_prompt_front(&session_id, queued);
+                self.sync_queued_sessions_to_server();
+                return false;
+            }
+            self.dispatch_queued_prompt_with_attachments(session_id, queued, now_ms, cx);
+            return false;
+        }
         let Some(workspace_path) = find_session_workspace_path(&self.state, &session_id) else {
             self.state.requeue_prompt_front(&session_id, queued);
             self.sync_queued_sessions_to_server();
@@ -5113,6 +5953,7 @@ impl AgentDeskView {
                         thinking_text: String::new(),
                         activity: String::new(),
                         started_at_ms: now_ms,
+                        attachments: Vec::new(),
                     },
                 );
                 if self.state.new_session_draft.is_none()
@@ -5140,6 +5981,227 @@ impl AgentDeskView {
             }
         }
         chat_was_reset
+    }
+
+    /// Attachment-carrying queued dispatch: resolves + binds on the background
+    /// pool before `send_prompt_with_options`. Permanent resolution failures
+    /// drop the queued item (uploads cleaned up); transient failures requeue.
+    fn dispatch_queued_prompt_with_attachments(
+        &mut self,
+        session_id: String,
+        queued: QueuedPrompt,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace_path) = find_session_workspace_path(&self.state, &session_id) else {
+            self.state.requeue_prompt_front(&session_id, queued);
+            self.sync_queued_sessions_to_server();
+            self.state.session_errors.insert(
+                session_id,
+                "Không thể gửi tin nhắn chờ: không có đường dẫn workspace hợp lệ.".to_string(),
+            );
+            self.sync_inbox_list(false);
+            cx.notify();
+            return;
+        };
+        let Some(store) = self.settings_store.clone() else {
+            self.state.requeue_prompt_front(&session_id, queued);
+            self.sync_queued_sessions_to_server();
+            self.state.session_errors.insert(
+                session_id,
+                "Không thể gửi tin nhắn chờ: kho lưu trữ đính kèm không khả dụng.".to_string(),
+            );
+            self.sync_inbox_list(false);
+            cx.notify();
+            return;
+        };
+        self.state
+            .dispatching_queued_sessions
+            .insert(session_id.clone());
+        let hub_db = self.paths.hub_db.clone();
+        let paths = self.paths.clone();
+        let session_for_load = self
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .chain(self.state.synthetic_sessions.values())
+            .find(|sess| sess.id == session_id)
+            .cloned();
+        let queued_prompt = queued.prompt.clone();
+        let queued_model = queued.model.clone();
+        let queued_attachments = queued.attachments.clone();
+        cx.spawn(async move |this, cx| {
+            let prepared = cx
+                .background_executor()
+                .spawn({
+                    let store = Arc::clone(&store);
+                    let hub_db = hub_db.clone();
+                    let workspace_path = workspace_path.clone();
+                    let session_id_bg = session_id.clone();
+                    let prompt_bg = queued_prompt.clone();
+                    let attachments = queued_attachments.clone();
+                    let session_for_load = session_for_load.clone();
+                    let paths = paths.clone();
+                    async move {
+                        let resolved = resolve_prompt_attachments(
+                            Some(&store),
+                            Some(&hub_db),
+                            Some(&workspace_path),
+                            &attachments,
+                            None,
+                            None,
+                            Some(&session_id_bg),
+                        )
+                        .map_err(|err| (is_permanent_attachment_error(&err), err.to_string()))?;
+                        let baseline = match session_for_load.as_ref() {
+                            Some(sess) => {
+                                load_session_messages_with_store(&paths, sess, Some(store.as_ref()))
+                                    .map(|msgs| {
+                                        msgs.iter()
+                                            .filter(|m| m.role == "user" && !m.is_branch_context)
+                                            .count()
+                                    })
+                                    .unwrap_or(0)
+                            }
+                            None => 0,
+                        };
+                        let dispatched_content = build_acp_prompt_text(&prompt_bg, &resolved);
+                        let binding = MessageAttachmentBinding {
+                            session_id: session_id_bg.clone(),
+                            clean_content: prompt_bg.clone(),
+                            dispatched_content,
+                            baseline_user_count: baseline,
+                            attachments: resolved
+                                .iter()
+                                .map(|item| item.attachment.clone())
+                                .collect(),
+                            created_at_ms: now_epoch_ms(),
+                            ..Default::default()
+                        };
+                        let binding_id = record_message_attachment_binding(&store, binding)
+                            .map_err(|err| {
+                                (is_permanent_attachment_error(&err), err.to_string())
+                            })?;
+                        Ok::<_, (bool, String)>((resolved, binding_id))
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.dispatching_queued_sessions.remove(&session_id);
+                let (resolved, binding_id) = match prepared {
+                    Ok(pair) => pair,
+                    Err((permanent, err_msg)) => {
+                        if permanent {
+                            // Drop the queued item; sweep unreferenced uploads.
+                            view.cleanup_unreferenced_upload_attachments(&queued_attachments, cx);
+                            view.state
+                                .session_errors
+                                .insert(session_id, format!("Đã bỏ qua tin nhắn chờ: {err_msg}"));
+                        } else {
+                            view.state.requeue_prompt_front(&session_id, queued);
+                            view.sync_queued_sessions_to_server();
+                            view.state.session_errors.insert(
+                                session_id,
+                                format!("Không thể gửi tin nhắn chờ: {err_msg}"),
+                            );
+                        }
+                        view.sync_inbox_list(false);
+                        view.sync_composer_state(cx);
+                        cx.notify();
+                        return;
+                    }
+                };
+                match view.acp.send_prompt_with_options(
+                    session_id.clone(),
+                    workspace_path,
+                    queued_prompt.clone(),
+                    SendPromptOptions {
+                        model: queued_model.clone(),
+                        dispatched_prompt: None,
+                        attachments: resolved.clone(),
+                    },
+                ) {
+                    Ok(()) => {
+                        view.state.session_errors.remove(&session_id);
+                        view.state.streaming_turns.insert(
+                            session_id.clone(),
+                            StreamingTurn {
+                                user_prompt: queued_prompt.clone(),
+                                assistant_text: String::new(),
+                                thinking_text: String::new(),
+                                activity: String::new(),
+                                started_at_ms: now_ms,
+                                attachments: resolved
+                                    .iter()
+                                    .map(|item| item.attachment.clone())
+                                    .collect(),
+                            },
+                        );
+                        let store_for_bind = view.settings_store.clone();
+                        let sid_for_bind = session_id.clone();
+                        let upload_ids: Vec<String> = resolved
+                            .iter()
+                            .filter(|item| item.attachment.kind == ATTACHMENT_KIND_UPLOAD)
+                            .map(|item| item.attachment.id.clone())
+                            .collect();
+                        if !upload_ids.is_empty()
+                            && let Some(store) = store_for_bind
+                        {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = bind_attachments_to_session(
+                                        &store,
+                                        &sid_for_bind,
+                                        &upload_ids,
+                                    );
+                                })
+                                .detach();
+                        }
+                        if view.state.new_session_draft.is_none()
+                            && view.state.selected_session_id.as_deref()
+                                == Some(session_id.as_str())
+                        {
+                            if view.state.chat_view_mode == ChatViewMode::Diff {
+                                view.state.set_chat_view_mode(ChatViewMode::Chat);
+                            }
+                            view.sync_chat_list_reset();
+                        }
+                        view.sync_inbox_list(false);
+                        view.sync_composer_state(cx);
+                        view.sync_queued_sessions_to_server();
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        if !binding_id.is_empty() {
+                            let store_for_rollback = view.settings_store.clone();
+                            let sid_for_rollback = session_id.clone();
+                            let bid = binding_id.clone();
+                            if let Some(store) = store_for_rollback {
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let _ = remove_message_attachment_binding(
+                                            &store,
+                                            &sid_for_rollback,
+                                            &bid,
+                                        );
+                                    })
+                                    .detach();
+                            }
+                        }
+                        view.state.requeue_prompt_front(&session_id, queued);
+                        view.sync_queued_sessions_to_server();
+                        view.state
+                            .session_errors
+                            .insert(session_id, format!("Không thể gửi tin nhắn chờ: {err}"));
+                        view.sync_inbox_list(false);
+                        view.sync_composer_state(cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn handle_send_queued_now(
@@ -5220,6 +6282,36 @@ impl AgentDeskView {
             return;
         };
         self.sync_queued_sessions_to_server();
+
+        // Pre-check attachment merge feasibility before touching the composer
+        // so an over-cap merge refuses the edit and restores the queue item.
+        let draft_key = current_attachment_draft_key(&self.state);
+        if !queued.attachments.is_empty()
+            && let Some(key) = draft_key.as_deref()
+        {
+            let existing_atts = ready_prompt_attachments(&composer_attachment_items(&self.state));
+            let merged_atts = match merge_queued_attachments(&existing_atts, &queued.attachments) {
+                Ok(merged) => merged,
+                Err(err) => {
+                    self.state.requeue_prompt_front(&session_id, queued);
+                    self.sync_queued_sessions_to_server();
+                    self.state
+                        .session_errors
+                        .insert(session_id, err.to_string());
+                    self.sync_inbox_list(false);
+                    cx.notify();
+                    return;
+                }
+            };
+            self.state.attachments.clear_key(key);
+            for att in merged_atts {
+                let _ = self
+                    .state
+                    .attachments
+                    .add_ready_item(key, composer_item_from_prompt_attachment(&att));
+            }
+        }
+
         let existing = self.composer.read(cx).content().to_string();
         let merged = WorkspaceState::merge_queued_prompt_into_draft(&existing, &queued.prompt);
         self.composer.update(cx, |composer, cx| {
@@ -5242,16 +6334,495 @@ impl AgentDeskView {
         queue_id: u64,
         cx: &mut Context<Self>,
     ) {
-        if self.state.remove_queued_prompt(&session_id, queue_id) {
+        if let Some(removed) = self.state.take_queued_prompt_by_id(&session_id, queue_id) {
             self.sync_queued_sessions_to_server();
+            self.cleanup_unreferenced_upload_attachments(&removed.attachments, cx);
             cx.notify();
         }
     }
 
     fn handle_clear_queued_prompts(&mut self, session_id: String, cx: &mut Context<Self>) {
+        let removed_attachments: Vec<PromptAttachment> = self
+            .state
+            .queued_prompts
+            .get(&session_id)
+            .map(|queue| {
+                queue
+                    .iter()
+                    .flat_map(|prompt| prompt.attachments.iter().cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
         self.state.clear_queued_prompts(&session_id);
         self.sync_queued_sessions_to_server();
+        self.cleanup_unreferenced_upload_attachments(&removed_attachments, cx);
         cx.notify();
+    }
+
+    // ---------- Prompt attachments & `@` workspace mentions ----------
+
+    /// Surfaces an attachment-related error on the active composer surface
+    /// (session error banner for chat, load error banner for drafts).
+    fn report_attachment_error(&mut self, message: String) {
+        if self.state.new_session_draft.is_none()
+            && let Some(sid) = self.state.selected_session_id.clone()
+        {
+            self.state.session_errors.insert(sid, message);
+            return;
+        }
+        self.state.load_error = Some(message);
+    }
+
+    /// Deletes draft upload attachments that are no longer referenced by any
+    /// composer chip or remaining queued prompt. Best-effort on the bg pool.
+    fn cleanup_unreferenced_upload_attachments(
+        &self,
+        removed: &[PromptAttachment],
+        cx: &mut Context<Self>,
+    ) {
+        let ids = unreferenced_draft_upload_ids(
+            &self.state.attachments,
+            &self.state.queued_prompts,
+            removed,
+        );
+        if ids.is_empty() {
+            return;
+        }
+        let Some(store) = self.settings_store.clone() else {
+            return;
+        };
+        cx.background_executor()
+            .spawn(async move {
+                for id in ids {
+                    let _ = delete_draft_attachment(&store, &id);
+                }
+            })
+            .detach();
+    }
+
+    /// Removes one composer attachment chip; draft uploads are deleted from
+    /// `state.db` when no other chip/queue entry still references them.
+    fn handle_remove_attachment_chip(&mut self, client_id: u64, cx: &mut Context<Self>) {
+        let Some(key) = current_attachment_draft_key(&self.state) else {
+            return;
+        };
+        let Some(item) = self.state.attachments.remove_item(&key, client_id) else {
+            return;
+        };
+        if item.is_upload_attachment()
+            && let Some(att) = item.attachment
+        {
+            let removed = [att];
+            self.cleanup_unreferenced_upload_attachments(&removed, cx);
+        }
+        self.sync_composer_state(cx);
+        cx.notify();
+    }
+
+    /// Queues local files (picker or drop) for upload into `state.db` as Draft
+    /// attachments, then adds Ready/Error chips under the active draft key.
+    fn queue_local_file_uploads(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() || !self.state.composer_eligibility().is_editable() {
+            return;
+        }
+        let Some(key) = current_attachment_draft_key(&self.state) else {
+            return;
+        };
+        let Some(store) = self.settings_store.clone() else {
+            self.report_attachment_error("Kho lưu trữ đính kèm không khả dụng.".to_string());
+            cx.notify();
+            return;
+        };
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
+            let file_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| "attachment".to_string());
+            let store = Arc::clone(&store);
+            let key = key.clone();
+            let chip_name = file_name.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn({
+                        let path = path.clone();
+                        let file_name = file_name.clone();
+                        async move {
+                            let bytes = {
+                                let file = std::fs::File::open(&path).map_err(|err| {
+                                    format!("Không thể đọc tệp {:?}: {err}", path.display())
+                                })?;
+                                let mut buf = Vec::new();
+                                file.take(MAX_IMAGE_ATTACHMENT_BYTES as u64 + 1)
+                                    .read_to_end(&mut buf)
+                                    .map_err(|err| {
+                                        format!("Không thể đọc tệp {:?}: {err}", path.display())
+                                    })?;
+                                buf
+                            };
+                            save_uploaded_attachment(&store, &file_name, &bytes, now_epoch_ms())
+                                .map_err(|err| err.to_string())
+                        }
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    match result {
+                        Ok(rec) => {
+                            let item = ComposerAttachmentItem::ready_upload(
+                                0,
+                                rec.attachment.clone(),
+                                Some(PathBuf::from(&rec.disk_path)),
+                            );
+                            if let Err(err) = view.state.attachments.add_ready_item(&key, item) {
+                                view.report_attachment_error(err.to_string());
+                            }
+                        }
+                        Err(err) => {
+                            let _ = view.state.attachments.add_error_item(
+                                &key,
+                                chip_name.clone(),
+                                err.clone(),
+                                false,
+                                0,
+                            );
+                        }
+                    }
+                    view.sync_composer_state(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// `＋ Tệp` picker: opens the native file dialog and queues selections.
+    fn handle_pick_attachment_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.composer_eligibility().is_editable() {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Chọn tệp đính kèm".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = cx.background_executor().spawn(rx).await;
+            let _ = this.update_in(cx, |view, _window, cx| match picked {
+                Ok(Ok(Some(paths))) => view.queue_local_file_uploads(paths, cx),
+                Ok(Err(err)) => {
+                    view.report_attachment_error(format!("Không thể mở hộp thoại chọn tệp: {err}"));
+                    cx.notify();
+                }
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    /// `@ File` toolbar button: inserts `@` at the composer cursor (with a
+    /// separating space when the preceding char needs a boundary, and a
+    /// trailing space when the next char would block the query scan) so the
+    /// workspace-file mention popup opens immediately.
+    fn handle_insert_at_mention_trigger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.composer_eligibility().is_editable() {
+            return;
+        }
+        let (content, cursor) = {
+            let view = self.composer.read(cx);
+            (view.content().to_string(), view.cursor_offset())
+        };
+        let mut cursor = cursor.min(content.len());
+        while cursor > 0 && !content.is_char_boundary(cursor) {
+            cursor = cursor.saturating_sub(1);
+        }
+        let needs_space_before = !is_valid_preceding_boundary(&content, cursor);
+        let needs_space_after = content[cursor..]
+            .chars()
+            .next()
+            .is_some_and(is_base_query_char);
+        let mut insertion = String::with_capacity(3);
+        if needs_space_before {
+            insertion.push(' ');
+        }
+        insertion.push('@');
+        let new_cursor = cursor.saturating_add(insertion.len());
+        if needs_space_after {
+            insertion.push(' ');
+        }
+        self.composer.update(cx, |composer, cx| {
+            composer.replace_byte_range(cursor..cursor, &insertion, Some(new_cursor), cx);
+        });
+        let focus_handle = self.composer.read(cx).focus_handle().clone();
+        window.focus(&focus_handle);
+    }
+
+    /// Drag-and-drop of files onto Column 3.
+    fn handle_external_file_drop(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        self.queue_local_file_uploads(paths.to_vec(), cx);
+    }
+
+    /// Cmd+V image clipboard -> saved as `clipboard-image.<ext>` upload.
+    fn handle_composer_paste_image(
+        &mut self,
+        image: Image,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file_name = match image.format {
+            ImageFormat::Png => "clipboard-image.png",
+            ImageFormat::Jpeg => "clipboard-image.jpg",
+            ImageFormat::Webp => "clipboard-image.webp",
+            ImageFormat::Gif => "clipboard-image.gif",
+            _ => {
+                self.report_attachment_error(
+                    "Định dạng ảnh trong clipboard không được hỗ trợ (chỉ PNG/JPEG/WebP/GIF)."
+                        .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+        };
+        let Some(key) = current_attachment_draft_key(&self.state) else {
+            return;
+        };
+        let Some(store) = self.settings_store.clone() else {
+            self.report_attachment_error("Kho lưu trữ đính kèm không khả dụng.".to_string());
+            cx.notify();
+            return;
+        };
+        let bytes = image.bytes;
+        let name = file_name.to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn({
+                    let store = Arc::clone(&store);
+                    let name = name.clone();
+                    let bytes = bytes.clone();
+                    async move {
+                        save_uploaded_attachment(&store, &name, &bytes, now_epoch_ms())
+                            .map_err(|err| err.to_string())
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(rec) => {
+                        let item = ComposerAttachmentItem::ready_upload(
+                            0,
+                            rec.attachment.clone(),
+                            Some(PathBuf::from(&rec.disk_path)),
+                        );
+                        if let Err(err) = view.state.attachments.add_ready_item(&key, item) {
+                            view.report_attachment_error(err.to_string());
+                        }
+                    }
+                    Err(err) => {
+                        let _ = view.state.attachments.add_error_item(
+                            &key,
+                            name.clone(),
+                            err.clone(),
+                            true,
+                            bytes.len() as i64,
+                        );
+                    }
+                }
+                view.sync_composer_state(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Composer content/cursor observer: drives the `@` mention popup.
+    fn handle_composer_content_changed(
+        &mut self,
+        composer: &Entity<ComposerView>,
+        cx: &mut Context<Self>,
+    ) {
+        let (content, cursor) = {
+            let view = composer.read(cx);
+            (view.content().to_string(), view.cursor_offset())
+        };
+        let mut fetch_seq: Option<u64> = None;
+        let mut capture = false;
+        {
+            let popup = &mut self.state.attachments.at_mention;
+            match extract_active_at_mention_query(&content, cursor) {
+                Some(query) => {
+                    let query_text = query.query.clone();
+                    let same_query = popup.query.as_ref().map(|prev| prev.query.as_str())
+                        == Some(query_text.as_str());
+                    popup.query = Some(query);
+                    capture = true;
+                    if !(same_query
+                        && (popup.loading || !popup.items.is_empty() || popup.error.is_some()))
+                    {
+                        popup.loading = true;
+                        popup.error = None;
+                        popup.request_seq = popup.request_seq.saturating_add(1);
+                        fetch_seq = Some(popup.request_seq);
+                    }
+                }
+                None => {
+                    if popup.query.is_some() {
+                        popup.dismiss();
+                    }
+                }
+            }
+        }
+        self.composer.update(cx, |composer, _cx| {
+            composer.set_popup_capture(capture);
+        });
+        if let Some(seq) = fetch_seq {
+            self.fetch_at_mention_files(seq, cx);
+        }
+        cx.notify();
+    }
+
+    /// Runs `list_workspace_files` on the background pool for the active `@`
+    /// query; stale responses (newer keystroke or dismissed popup) are dropped.
+    fn fetch_at_mention_files(&mut self, seq: u64, cx: &mut Context<Self>) {
+        let Some(workspace_path) = composer_workspace_path(&self.state) else {
+            let popup = &mut self.state.attachments.at_mention;
+            if popup.request_seq == seq {
+                popup.loading = false;
+                popup.error = Some("Không có workspace hợp lệ để liệt kê tệp.".to_string());
+            }
+            cx.notify();
+            return;
+        };
+        let query_text = self
+            .state
+            .attachments
+            .at_mention
+            .query
+            .as_ref()
+            .map(|q| q.query.clone())
+            .unwrap_or_default();
+        let cache = Arc::clone(&self.workspace_file_cache);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn({
+                    let cache = Arc::clone(&cache);
+                    let workspace_path = workspace_path.clone();
+                    let query_text = query_text.clone();
+                    async move {
+                        list_workspace_files(&cache, &workspace_path, &query_text, 30, None, None)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let popup = &mut view.state.attachments.at_mention;
+                let still_current = popup.request_seq == seq
+                    && popup.query.as_ref().map(|q| q.query.as_str()) == Some(query_text.as_str());
+                if !still_current {
+                    return;
+                }
+                popup.loading = false;
+                match result {
+                    Ok(resp) => {
+                        popup.items = resp.files;
+                        popup.truncated = resp.truncated;
+                        popup.selected_index = 0;
+                        popup.error = None;
+                    }
+                    Err(err) => {
+                        popup.items.clear();
+                        popup.truncated = false;
+                        popup.error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Up/Down inside the `@` popup (routed via composer popup capture).
+    fn handle_at_mention_navigate(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.state.attachments.at_mention.move_selection(delta);
+        cx.notify();
+    }
+
+    /// Enter/Tab/click inside the `@` popup: replaces `@query` with `@relPath `
+    /// and attaches the workspace file as a composer chip.
+    fn handle_at_mention_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = window;
+        let active = self.state.attachments.at_mention.query.clone();
+        let entry = self.state.attachments.at_mention.selected_entry().cloned();
+        let (Some(query), Some(entry)) = (active, entry) else {
+            self.state.attachments.at_mention.dismiss();
+            self.composer.update(cx, |composer, _cx| {
+                composer.set_popup_capture(false);
+            });
+            cx.notify();
+            return;
+        };
+
+        let content = self.composer.read(cx).content().to_string();
+        let (new_text, new_cursor) = apply_at_mention_selection(&content, &query, &entry.rel_path);
+        let old_len = content.len();
+        self.composer.update(cx, |composer, cx| {
+            composer.replace_byte_range(0..old_len, &new_text, Some(new_cursor), cx);
+        });
+
+        if let Some(key) = current_attachment_draft_key(&self.state) {
+            let existing = self.state.attachments.items_for_key(&key).to_vec();
+            if !has_workspace_attachment_for(&existing, &entry.rel_path) {
+                let item = ComposerAttachmentItem::ready_workspace(0, &entry);
+                if self.state.attachments.add_ready_item(&key, item).is_err() {
+                    self.report_attachment_error(format!(
+                        "Tối đa {} tệp đính kèm mỗi tin nhắn",
+                        agent_desk_core::attachments::MAX_PROMPT_ATTACHMENTS
+                    ));
+                }
+            }
+        }
+
+        self.state.attachments.at_mention.dismiss();
+        self.composer.update(cx, |composer, _cx| {
+            composer.set_popup_capture(false);
+        });
+        self.sync_composer_state(cx);
+        cx.notify();
+    }
+
+    /// Opens the fullscreen image lightbox for a resolved local image path.
+    fn open_image_lightbox(
+        &mut self,
+        path: PathBuf,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.capture_previous_focus(window, cx);
+        self.state
+            .open_modal(ActiveModal::ImageLightbox { path, name });
+        cx.notify();
+    }
+
+    /// Resolves the local image path for an attachment chip/message thumbnail
+    /// using the active composer/session workspace.
+    fn local_image_path_for(
+        &self,
+        att: &PromptAttachment,
+        workspace_path: Option<&str>,
+    ) -> Option<PathBuf> {
+        resolve_local_image_path(
+            self.settings_store.as_deref(),
+            Some(&self.paths.hub_db),
+            workspace_path,
+            att,
+            None,
+            None,
+        )
     }
 
     fn handle_toggle_model_picker(&mut self, cx: &mut Context<Self>) {
@@ -7354,7 +8925,7 @@ impl AgentDeskView {
                         div()
                             .w_full()
                             .pb(px(12.0))
-                            .child(view.render_streaming_turn(turn, now_ms))
+                            .child(view.render_streaming_turn(turn, now_ms, &view_entity))
                             .into_any_element()
                     }
                 }
@@ -7509,6 +9080,10 @@ impl AgentDeskView {
                 col = col.child(picker_popover);
             }
 
+            if let Some(popup) = self.render_at_mention_popup(cx) {
+                col = col.child(popup);
+            }
+
             if draft.is_none()
                 && self.state.composer_eligibility() == ComposerEligibility::DisabledWorkflowLocked
                 && let Some(sess) = active_session
@@ -7519,7 +9094,11 @@ impl AgentDeskView {
                 col = col.child(notice);
             }
 
-            col.child(self.render_composer_bar(cx))
+            col.child(self.render_composer_bar(cx)).on_drop(cx.listener(
+                |this, paths: &ExternalPaths, _window, cx| {
+                    this.handle_external_file_drop(paths.paths(), cx);
+                },
+            ))
         }
     }
 
@@ -10583,8 +12162,32 @@ impl AgentDeskView {
         Some(strip)
     }
 
-    fn render_streaming_turn(&self, turn: &StreamingTurn, now_ms: i64) -> Div {
+    fn render_streaming_turn(
+        &self,
+        turn: &StreamingTurn,
+        now_ms: i64,
+        view_entity: &Entity<Self>,
+    ) -> Div {
         let rel_time = format_relative_time(turn.started_at_ms, now_ms);
+
+        let mut user_prompt_area = div()
+            .w_full()
+            .min_w(px(0.0))
+            .text_sm()
+            .text_color(rgb(0xf4f4f5))
+            .child(turn.user_prompt.clone());
+        if !turn.attachments.is_empty() {
+            let ws_path = self
+                .state
+                .selected_session_id
+                .as_deref()
+                .and_then(|sid| find_session_workspace_path(&self.state, sid));
+            user_prompt_area = user_prompt_area.child(self.render_message_attachments(
+                &turn.attachments,
+                ws_path.as_deref(),
+                view_entity,
+            ));
+        }
 
         let user_bubble = div().w_full().flex().justify_end().child(
             div()
@@ -10616,14 +12219,7 @@ impl AgentDeskView {
                             el.child(div().text_xs().text_color(rgb(0x71717a)).child(rel_time))
                         }),
                 )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .text_sm()
-                        .text_color(rgb(0xf4f4f5))
-                        .child(turn.user_prompt.clone()),
-                ),
+                .child(user_prompt_area),
         );
 
         let mut assistant_meta = div()
@@ -11482,6 +13078,20 @@ impl AgentDeskView {
                         .text_color(rgb(0xe4e4e7))
                         .child(preview),
                 );
+
+            if !item.attachments.is_empty() {
+                left = left.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(0x1e293b))
+                        .text_xs()
+                        .text_color(rgb(0x7dd3fc))
+                        .child(format!("📎 {}", item.attachments.len())),
+                );
+            }
 
             if let Some(model_id) = item.model.as_deref() {
                 left = left.child(
@@ -12623,6 +14233,355 @@ impl AgentDeskView {
             )
     }
 
+    // ---------- Prompt attachment rendering ----------
+
+    /// Attachment chips strip above the composer input (48×48 thumbs).
+    fn render_composer_attachment_strip(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let items = composer_attachment_items(&self.state);
+        if items.is_empty() {
+            return None;
+        }
+        let workspace_path = composer_workspace_path(&self.state);
+        let ws = workspace_path.as_deref();
+        let mut wrap = div().w_full().flex().flex_wrap().gap(px(6.0));
+        for item in &items {
+            wrap = wrap.child(self.render_composer_attachment_chip(item, ws, cx));
+        }
+        let mut strip = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .px(px(16.0))
+            .pt(px(8.0))
+            .child(wrap);
+        if self.state.workflows.attach.is_some() {
+            strip = strip.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xfbbf24))
+                    .child("Gỡ bớt tệp đính kèm hoặc bỏ gắn ＋ Chain steps để gửi."),
+            );
+        }
+        Some(strip)
+    }
+
+    /// One composer chip: 48×48 thumbnail (or file icon), name/size or error,
+    /// and a remove button.
+    fn render_composer_attachment_chip(
+        &self,
+        item: &ComposerAttachmentItem,
+        workspace_path: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_error = item.status == ComposerAttachmentStatus::Error;
+        let client_id = item.client_id;
+        let thumb_path = if !is_error && item.is_image {
+            item.attachment
+                .as_ref()
+                .and_then(|att| self.local_image_path_for(att, workspace_path))
+        } else {
+            None
+        };
+        let thumb_name = item.name.clone();
+        let chip_name = item.name.clone();
+        let size_label = format_attachment_size(item.size_bytes);
+        let error_msg = item.error_message.clone();
+
+        let thumb: AnyElement = if let Some(path) = thumb_path {
+            let lightbox_path = path.clone();
+            let lightbox_name = thumb_name.clone();
+            div()
+                .id(SharedString::from(format!(
+                    "composer-att-thumb-{client_id}"
+                )))
+                .w(px(48.0))
+                .h(px(48.0))
+                .flex_shrink_0()
+                .rounded(px(6.0))
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgb(0x3f3f46))
+                .cursor_pointer()
+                .child(
+                    img(path)
+                        .w(px(48.0))
+                        .h(px(48.0))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.open_image_lightbox(
+                        lightbox_path.clone(),
+                        lightbox_name.clone(),
+                        window,
+                        cx,
+                    );
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .w(px(48.0))
+                .h(px(48.0))
+                .flex_shrink_0()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if is_error {
+                    rgb(0x7f1d1d)
+                } else {
+                    rgb(0x3f3f46)
+                })
+                .bg(rgb(0x18181b))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(if is_error {
+                    rgb(0xf87171)
+                } else {
+                    rgb(0xa1a1aa)
+                })
+                .text_size(px(18.0))
+                .child(if item.is_image { "🖼" } else { "📄" })
+                .into_any_element()
+        };
+
+        let mut name_col = div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(1.0));
+        name_col = name_col.child(
+            div()
+                .truncate()
+                .text_xs()
+                .text_color(rgb(0xe4e4e7))
+                .child(chip_name),
+        );
+        if is_error {
+            name_col = name_col.child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(0xf87171))
+                    .child(error_msg.unwrap_or_else(|| "Tải lên thất bại".to_string())),
+            );
+        } else if !size_label.is_empty() {
+            name_col = name_col.child(div().text_xs().text_color(rgb(0x71717a)).child(size_label));
+        }
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .max_w(px(280.0))
+            .px(px(6.0))
+            .py(px(4.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(if is_error {
+                rgb(0x7f1d1d)
+            } else {
+                rgb(0x3f3f46)
+            })
+            .bg(if is_error {
+                rgb(0x1c0a0a)
+            } else {
+                rgb(0x18181b)
+            })
+            .child(thumb)
+            .child(name_col)
+            .child(
+                div()
+                    .id(SharedString::from(format!("attachment-remove-{client_id}")))
+                    .flex_shrink_0()
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .hover(|style| style.bg(rgb(0x3f3f46)).text_color(rgb(0xf4f4f5)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_remove_attachment_chip(client_id, cx);
+                    }))
+                    .child("×"),
+            )
+            .into_any_element()
+    }
+
+    /// `@` mention popup listing workspace files for the active query.
+    fn render_at_mention_popup(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let popup = &self.state.attachments.at_mention;
+        if !popup.should_capture_keys() {
+            return None;
+        }
+        let query = popup.query.as_ref()?;
+        let mut box_el = div()
+            .id("at-mention-popup")
+            .mx(px(16.0))
+            .mb(px(4.0))
+            .max_h(px(220.0))
+            .overflow_y_scroll()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(0x3f3f46))
+            .bg(rgb(0x141417))
+            .flex()
+            .flex_col();
+        if popup.loading {
+            box_el = box_el.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .child("Đang tải tệp…"),
+            );
+        } else if let Some(err) = &popup.error {
+            box_el = box_el.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_xs()
+                    .text_color(rgb(0xf87171))
+                    .child(err.clone()),
+            );
+        } else if popup.items.is_empty() {
+            box_el = box_el.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .child(format!("Không có tệp phù hợp với \"@{}\"", query.query)),
+            );
+        } else {
+            for (ix, entry) in popup.items.iter().enumerate() {
+                let selected = ix == popup.selected_index;
+                let name = entry.name.clone();
+                let rel_path = entry.rel_path.clone();
+                box_el = box_el.child(
+                    div()
+                        .id(SharedString::from(format!("at-mention-item-{ix}")))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .bg(if selected {
+                            rgb_alpha(0x2563eb, 0x33)
+                        } else {
+                            rgb(0x141417)
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.state.attachments.at_mention.selected_index = ix;
+                            this.handle_at_mention_confirm(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_xs()
+                                .text_color(if selected {
+                                    rgb(0xbfdbfe)
+                                } else {
+                                    rgb(0xe4e4e7)
+                                })
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(260.0))
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(0x71717a))
+                                .child(rel_path),
+                        ),
+                );
+            }
+            if popup.truncated {
+                box_el = box_el.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .text_xs()
+                        .text_color(rgb(0x71717a))
+                        .child("Kết quả bị cắt bớt — gõ thêm để lọc."),
+                );
+            }
+        }
+        Some(box_el)
+    }
+
+    /// Message/streaming attachment row: 96×96 image thumbnails that open the
+    /// lightbox, or `[file] name` chips for non-images.
+    fn render_message_attachments(
+        &self,
+        attachments: &[PromptAttachment],
+        workspace_path: Option<&str>,
+        view_entity: &Entity<Self>,
+    ) -> Div {
+        let mut wrap = div().flex().flex_wrap().gap(px(6.0));
+        for (ix, att) in attachments.iter().enumerate() {
+            wrap = wrap.child(self.render_message_attachment(ix, att, workspace_path, view_entity));
+        }
+        wrap
+    }
+
+    fn render_message_attachment(
+        &self,
+        ix: usize,
+        att: &PromptAttachment,
+        workspace_path: Option<&str>,
+        view_entity: &Entity<Self>,
+    ) -> AnyElement {
+        let name = attachment_display_name(att).to_string();
+        if att.is_image
+            && let Some(path) = self.local_image_path_for(att, workspace_path)
+        {
+            let lightbox_path = path.clone();
+            let lightbox_name = name.clone();
+            let entity = view_entity.clone();
+            return div()
+                .id(SharedString::from(format!("msg-att-thumb-{ix}")))
+                .w(px(96.0))
+                .h(px(96.0))
+                .flex_shrink_0()
+                .rounded(px(8.0))
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgb(0x3f3f46))
+                .cursor_pointer()
+                .child(
+                    img(path)
+                        .w(px(96.0))
+                        .h(px(96.0))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .on_click(move |_event, window, cx| {
+                    let path = lightbox_path.clone();
+                    let name = lightbox_name.clone();
+                    let entity = entity.clone();
+                    entity.update(cx, |this, cx| {
+                        this.open_image_lightbox(path, name, window, cx);
+                    });
+                })
+                .into_any_element();
+        }
+        div()
+            .px(px(7.0))
+            .py(px(2.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(rgb(0x3f3f46))
+            .bg(rgb(0x27272a))
+            .text_xs()
+            .text_color(rgb(0xd4d4d8))
+            .child(format!("[file] {name}"))
+            .into_any_element()
+    }
+
     fn render_composer_bar(&self, cx: &mut Context<Self>) -> Div {
         let eligibility = self.state.composer_eligibility();
         let editable = eligibility.is_editable();
@@ -12824,6 +14783,106 @@ impl AgentDeskView {
                 }));
         }
 
+        let file_btn: AnyElement = if editable {
+            let file_disabled = has_attach;
+            let mut btn = div()
+                .id("composer-attach-file-btn")
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .border_1()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .child("＋ Tệp");
+            if file_disabled {
+                btn = btn
+                    .border_color(rgb(0x27272a))
+                    .bg(rgb(0x141417))
+                    .text_color(rgb(0x52525b));
+            } else {
+                btn = btn
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x18181b))
+                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .cursor_pointer()
+                    .text_color(rgb(0xd4d4d8))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.handle_pick_attachment_files(window, cx);
+                    }));
+            }
+            btn.into_any_element()
+        } else {
+            div()
+                .id("composer-attach-file-btn-disabled")
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(0x27272a))
+                .bg(rgb(0x141417))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(0x52525b))
+                .child("＋ Tệp")
+                .into_any_element()
+        };
+
+        let mention_disabled = !editable || has_attach;
+        let mention_btn: AnyElement = if mention_disabled {
+            let mut btn = div()
+                .id("composer-at-mention-btn-disabled")
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(0x27272a))
+                .bg(rgb(0x141417))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(0x52525b))
+                .child("@ File");
+            if has_attach {
+                btn = btn.tooltip(|_window, cx| {
+                    cx.new(|_| ComposerToolbarTooltip {
+                        text:
+                            "Chưa hỗ trợ đính kèm tệp khi đang gắn chuỗi bước (sẽ có ở nhịp 2E-2)."
+                                .into(),
+                    })
+                    .into()
+                });
+            }
+            btn.into_any_element()
+        } else {
+            div()
+                .id("composer-at-mention-btn")
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(0x3f3f46))
+                .bg(rgb(0x18181b))
+                .hover(|style| style.bg(rgb(0x27272a)))
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(0xd4d4d8))
+                .tooltip(|_window, cx| {
+                    cx.new(|_| ComposerToolbarTooltip {
+                        text: "Chèn @ để tìm tệp workspace".into(),
+                    })
+                    .into()
+                })
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.handle_insert_at_mention_trigger(window, cx);
+                }))
+                .child("@ File")
+                .into_any_element()
+        };
+
         let toolbar_row = div()
             .w_full()
             .flex()
@@ -12831,6 +14890,8 @@ impl AgentDeskView {
             .gap(px(8.0))
             .child(model_chip)
             .child(skill_btn)
+            .child(file_btn)
+            .child(mention_btn)
             .child(attach_btn);
 
         let attach_send_enabled = composer_attach_send_enabled(
@@ -13069,6 +15130,9 @@ impl AgentDeskView {
         }
 
         bar = bar.child(toolbar_row);
+        if let Some(strip) = self.render_composer_attachment_strip(cx) {
+            bar = bar.child(strip);
+        }
         if self.state.workflows.attach.is_some() {
             bar = bar.child(self.render_composer_attach_chip(attach_disabled, cx));
         }
@@ -13190,7 +15254,7 @@ impl AgentDeskView {
                 meta_right.child(div().text_xs().text_color(rgb(0x71717a)).child(rel_time));
         }
         if can_branch_workspace && snapshot_count > 0 {
-            let branch_sid = source_session_id;
+            let branch_sid = source_session_id.clone();
             let branch_step = msg.step_index;
             let branch_preview = branch_preview_snippet(msg);
             let branch_entity = view_entity.clone();
@@ -13252,22 +15316,12 @@ impl AgentDeskView {
             .child(meta_row);
 
         if !msg.attachments.is_empty() {
-            let mut chips = div().flex().flex_wrap().gap(px(6.0));
-            for att in &msg.attachments {
-                chips = chips.child(
-                    div()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(rgb(0x3f3f46))
-                        .bg(rgb(0x27272a))
-                        .text_xs()
-                        .text_color(rgb(0xd4d4d8))
-                        .child(format!("[file] {}", attachment_display_name(att))),
-                );
-            }
-            bubble = bubble.child(chips);
+            let ws_path = find_session_workspace_path(&self.state, &source_session_id);
+            bubble = bubble.child(self.render_message_attachments(
+                &msg.attachments,
+                ws_path.as_deref(),
+                &view_entity,
+            ));
         }
 
         if !msg.thinking.trim().is_empty() {
@@ -13480,6 +15534,10 @@ impl AgentDeskView {
                 "automation-delete-confirm-backdrop",
                 self.render_automation_delete_confirm_modal(cx),
             ),
+            ActiveModal::ImageLightbox { path, name } => (
+                "image-lightbox-backdrop",
+                self.render_image_lightbox_modal(path, name, cx),
+            ),
         };
 
         Some(
@@ -13505,6 +15563,89 @@ impl AgentDeskView {
                         }),
                 ),
         )
+    }
+
+    /// Fullscreen-ish image lightbox (max 1100×760, `ObjectFit::Contain`).
+    fn render_image_lightbox_modal(
+        &self,
+        path: &Path,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let path_buf = path.to_path_buf();
+        let name_string = name.to_string();
+        div()
+            .id("image-lightbox-dialog")
+            .w(px(1100.0))
+            .max_w(px(1100.0))
+            .h(px(760.0))
+            .max_h(px(760.0))
+            .rounded(px(12.0))
+            .bg(rgb(0x09090b))
+            .border_1()
+            .border_color(rgb(0x3f3f46))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .border_b_1()
+                    .border_color(rgb(0x27272a))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xf4f4f5))
+                            .child(SharedString::from(name_string)),
+                    )
+                    .child(
+                        div()
+                            .id("image-lightbox-close-btn")
+                            .flex_shrink_0()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(rgb(0x3f3f46))
+                            .bg(rgb(0x18181b))
+                            .hover(|style| style.bg(rgb(0x27272a)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(0xa1a1aa))
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.close_active_modal(window, cx);
+                            }))
+                            .child("Đóng"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("image-lightbox-image-area")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(12.0))
+                    .child(
+                        img(path_buf)
+                            .w_full()
+                            .h_full()
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            )
     }
 
     fn render_spotlight_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -15367,6 +17508,26 @@ impl AgentDeskView {
     }
 }
 
+/// Minimal hover tooltip label for composer toolbar buttons.
+struct ComposerToolbarTooltip {
+    text: SharedString,
+}
+
+impl Render for ComposerToolbarTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(rgb(0x3f3f46))
+            .bg(rgb(0x1f1f23))
+            .text_xs()
+            .text_color(rgb(0xe4e4e7))
+            .child(self.text.clone())
+    }
+}
+
 impl Render for AgentDeskView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now_ms = now_epoch_ms();
@@ -15873,6 +18034,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: 1,
+                attachments: Vec::new(),
             },
         );
         assert_eq!(
@@ -16938,6 +19100,7 @@ mod tests {
                 workspace_path: dir.0.to_string_lossy().into_owned(),
                 project_name: "Repo".into(),
                 prompt: "Thử hướng khác".into(),
+                attachments: Vec::new(),
             },
             5_001,
         );
@@ -17577,6 +19740,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: 1_000,
+                attachments: Vec::new(),
             },
         );
         assert_eq!(
@@ -17852,6 +20016,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: 1_700_000_000_000,
+                attachments: Vec::new(),
             },
         );
         state
@@ -17887,5 +20052,271 @@ mod tests {
             }),
             ("Workflow", 0x0ea5e9)
         );
+    }
+
+    fn test_upload_attachment(id: &str) -> PromptAttachment {
+        PromptAttachment {
+            id: id.to_string(),
+            kind: ATTACHMENT_KIND_UPLOAD.to_string(),
+            name: format!("{id}.png"),
+            mime_type: "image/png".to_string(),
+            size_bytes: 128,
+            is_image: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn queue_cleanup_deletes_only_unreferenced_draft_uploads() {
+        let mut attachments = AttachmentUiState::default();
+        attachments
+            .add_ready_item(
+                "session:s1",
+                ComposerAttachmentItem::ready_upload(0, test_upload_attachment("att-draft"), None),
+            )
+            .expect("add draft chip");
+
+        // Remaining queue for s1 only references att-shared (the removed
+        // prompt's att-q1/att-gone are no longer queued anywhere).
+        let mut queues: HashMap<String, VecDeque<QueuedPrompt>> = HashMap::new();
+        queues.insert(
+            "s1".to_string(),
+            VecDeque::from([QueuedPrompt {
+                id: 2,
+                prompt: "keep".to_string(),
+                model: None,
+                attachments: vec![test_upload_attachment("att-shared")],
+            }]),
+        );
+
+        let removed = vec![
+            test_upload_attachment("att-q1"),
+            test_upload_attachment("att-gone"),
+            test_upload_attachment("att-draft"), // still on composer chip -> keep
+            test_upload_attachment("att-shared"), // still queued -> keep
+            PromptAttachment {
+                kind: ATTACHMENT_KIND_WORKSPACE.to_string(),
+                rel_path: "src/lib.rs".to_string(),
+                ..Default::default()
+            }, // workspace refs are never deleted
+        ];
+
+        let ids = unreferenced_draft_upload_ids(&attachments, &queues, &removed);
+        assert_eq!(ids, vec!["att-gone".to_string(), "att-q1".to_string()]);
+    }
+
+    #[test]
+    fn dispatch_queued_error_classifies_permanent_attachment_failures() {
+        fn err() -> AttachmentError {
+            AttachmentError::Invalid {
+                code: "invalid_attachment",
+                message: "bad".to_string(),
+            }
+        }
+        assert!(is_permanent_attachment_error(&AttachmentError::NotFound {
+            code: "attachment_not_found",
+            message: String::new(),
+        }));
+        assert!(is_permanent_attachment_error(&AttachmentError::Forbidden {
+            code: "attachment_forbidden",
+            message: String::new(),
+        }));
+        assert!(is_permanent_attachment_error(&err()));
+        assert!(is_permanent_attachment_error(&AttachmentError::TooLarge {
+            code: "attachment_too_large",
+            message: String::new(),
+        }));
+        assert!(is_permanent_attachment_error(&AttachmentError::Conflict {
+            code: "attachment_bound",
+            message: String::new(),
+        }));
+        assert!(!is_permanent_attachment_error(&AttachmentError::Storage(
+            agent_desk_core::models::CoreError::Parse("io".to_string())
+        )));
+    }
+
+    #[test]
+    fn resolve_local_image_path_checks_state_then_hub_fallback_and_workspace_containment() {
+        struct TempDir(std::path::PathBuf);
+        impl TempDir {
+            fn new(tag: &str) -> Self {
+                let dir = std::env::temp_dir().join(format!(
+                    "agent-desk-view-att-{tag}-{}-{}",
+                    std::process::id(),
+                    now_epoch_ms()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                Self(dir)
+            }
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\nrest-of-payload";
+
+        // --- state.db leg: upload record resolves to its managed file path ---
+        let dir = TempDir::new("state");
+        let store = SettingsStore::open(dir.path().join("state.db")).unwrap();
+        let hub_db = dir.path().join("hub.db"); // absent -> no fallback records
+        let rec = save_uploaded_attachment(&store, "shot.png", PNG_MAGIC, 1_700_000_000_000)
+            .expect("save upload");
+        let att = rec.attachment.clone();
+        assert!(att.is_image && att.kind == ATTACHMENT_KIND_UPLOAD);
+
+        let resolved =
+            resolve_local_image_path(Some(&store), Some(&hub_db), None, &att, None, None)
+                .expect("state.db upload resolves");
+        assert_eq!(resolved, std::fs::canonicalize(&rec.disk_path).unwrap());
+
+        // Non-image attachments never resolve to a thumbnail path.
+        let text_att = PromptAttachment {
+            id: att.id.clone(),
+            is_image: false,
+            ..att.clone()
+        };
+        assert!(
+            resolve_local_image_path(Some(&store), Some(&hub_db), None, &text_att, None, None)
+                .is_none()
+        );
+
+        // Unknown id -> None (no record in state.db or hub.db).
+        let missing = PromptAttachment {
+            id: "att-missing".to_string(),
+            is_image: true,
+            ..att.clone()
+        };
+        assert!(
+            resolve_local_image_path(Some(&store), Some(&hub_db), None, &missing, None, None)
+                .is_none()
+        );
+
+        // --- hub.db fallback leg: record only present in legacy hub.db ---
+        let hub_dir = TempDir::new("hub");
+        let hub_db_path = hub_dir.path().join("hub.db");
+        let hub_att_dir = hub_dir.path().join("attachments").join("att-hub1");
+        std::fs::create_dir_all(&hub_att_dir).unwrap();
+        let hub_disk = hub_att_dir.join("legacy.png");
+        std::fs::write(&hub_disk, PNG_MAGIC).unwrap();
+        // Minimal AttachmentRecord JSON (camelCase, defaults fill the rest).
+        let payload = format!(
+            "{{\"attachment\":{{\"id\":\"att-hub1\",\"kind\":\"upload\",\"name\":\"legacy.png\",\"mimeType\":\"image/png\",\"sizeBytes\":{},\"isImage\":true}},\"diskPath\":\"{}\",\"status\":\"draft\"}}",
+            PNG_MAGIC.len(),
+            hub_disk.display()
+        );
+        let sql = format!(
+            "CREATE TABLE kv_records (bucket TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (bucket, id));\
+             INSERT INTO kv_records (bucket, id, payload, updated_at) VALUES ('attachment', 'att-hub1', '{}', '2026-12-01T10:00:00Z');",
+            payload.replace('\'', "''")
+        );
+        let mut child = std::process::Command::new("sqlite3")
+            .arg(&hub_db_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("sqlite3 should spawn");
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(sql.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "sqlite3 failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // No state.db record -> hub.db fallback resolves the legacy upload.
+        let hub_att = PromptAttachment {
+            id: "att-hub1".to_string(),
+            kind: ATTACHMENT_KIND_UPLOAD.to_string(),
+            name: "legacy.png".to_string(),
+            rel_path: String::new(),
+            mime_type: "image/png".to_string(),
+            size_bytes: PNG_MAGIC.len() as i64,
+            is_image: true,
+        };
+        let hub_resolved =
+            resolve_local_image_path(None, Some(&hub_db_path), None, &hub_att, None, None)
+                .expect("hub.db fallback resolves");
+        assert_eq!(hub_resolved, std::fs::canonicalize(&hub_disk).unwrap());
+
+        // --- workspace leg: containment inside the workspace root ---
+        let ws_dir = TempDir::new("ws");
+        let ws_root = ws_dir.path().join("project");
+        std::fs::create_dir_all(ws_root.join("assets")).unwrap();
+        let ws_img = ws_root.join("assets").join("pic.png");
+        std::fs::write(&ws_img, PNG_MAGIC).unwrap();
+        let ws_path = ws_root.to_string_lossy().to_string();
+        let ws_att = PromptAttachment {
+            kind: ATTACHMENT_KIND_WORKSPACE.to_string(),
+            rel_path: "assets/pic.png".to_string(),
+            name: "pic.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: PNG_MAGIC.len() as i64,
+            is_image: true,
+            ..Default::default()
+        };
+        let ws_resolved = resolve_local_image_path(
+            None,
+            Some(&hub_db),
+            Some(&ws_path),
+            &ws_att,
+            None,
+            Some(dir.path()),
+        )
+        .expect("workspace image resolves");
+        assert_eq!(ws_resolved, std::fs::canonicalize(&ws_img).unwrap());
+
+        // Traversal outside the workspace root is rejected.
+        let escape_att = PromptAttachment {
+            rel_path: "../outside.png".to_string(),
+            ..ws_att.clone()
+        };
+        assert!(
+            resolve_local_image_path(
+                None,
+                Some(&hub_db),
+                Some(&ws_path),
+                &escape_att,
+                None,
+                Some(dir.path()),
+            )
+            .is_none()
+        );
+
+        // A symlink escaping the workspace root is rejected too.
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.png");
+            std::fs::write(&outside, PNG_MAGIC).unwrap();
+            let link = ws_root.join("link.png");
+            let _ = std::os::unix::fs::symlink(&outside, &link);
+            let link_att = PromptAttachment {
+                rel_path: "link.png".to_string(),
+                ..ws_att.clone()
+            };
+            assert!(
+                resolve_local_image_path(
+                    None,
+                    Some(&hub_db),
+                    Some(&ws_path),
+                    &link_att,
+                    None,
+                    Some(dir.path()),
+                )
+                .is_none()
+            );
+        }
     }
 }

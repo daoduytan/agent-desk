@@ -1,3 +1,4 @@
+mod attachments;
 pub mod auth;
 mod automation_bridge;
 pub mod hook_bridge;

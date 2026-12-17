@@ -53,7 +53,7 @@ Sau **Chặng 4C-1 & 4C-2**, `agent-desk` đã có thể chạy chuỗi **Workfl
   - UI trình soạn chuỗi **Follow-up Workflow Templates** và **Follow-up Custom Steps** lồng trong modal tạo/sửa job.
   - Nút tắt **"Lập lịch..."** trực tiếp trên thẻ Workflow Template và tìm nhanh Automation Jobs trong **Spotlight (`Cmd+K`)**.
 - **Các chặng khác theo lộ trình:**
-  - **Chặng 2E (Đa Coding Agent):** Chạy automation trên `opencode` / `codex` / `cline` / `cursor` / `devin` (ở 4D-1 từ chối rõ với code `unsupported_agent` khi tạo/sửa/chạy job chỉ định agent khác `Antigravity`, trong khi vẫn decode bình thường job cũ từ `hub.db`).
+  - **Chặng 2F (Đa Coding Agent):** Chạy automation trên `opencode` / `codex` / `cline` / `cursor` / `devin` (ở 4D-1 từ chối rõ với code `unsupported_agent` khi tạo/sửa/chạy job chỉ định agent khác `Antigravity`, trong khi vẫn decode bình thường job cũ từ `hub.db`).
   - **Chặng 5 (Error Logs):** Ghi `errors.jsonl` khi automation thất bại (hiện ghi `eprintln!` và đẩy Web Push + lưu `lastRunMessage` trên run/job).
 
 ### Anti-Goals

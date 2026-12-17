@@ -434,6 +434,7 @@ export function App() {
             [sessionId]: {
               sessionId,
               userPrompt: prompt,
+              attachments: event.data.attachments,
               assistantText: "",
               thoughtText: "",
               startedAt: now,
@@ -478,12 +479,13 @@ export function App() {
         }
 
         case "turnStarted": {
-          const { sessionId, prompt } = event.data;
+          const { sessionId, prompt, attachments } = event.data;
           const nextTurns = {
             ...streamingTurnsRef.current,
             [sessionId]: {
               sessionId,
               userPrompt: prompt,
+              attachments,
               assistantText: "",
               thoughtText: "",
               startedAt: now,
