@@ -2746,6 +2746,19 @@ impl AgentDeskView {
         let body: AnyElement = match ui.tab {
             WorkflowTab::Runs => self.render_workflow_runs_tab(cx).into_any_element(),
             WorkflowTab::Templates => self.render_workflow_templates_tab(cx).into_any_element(),
+            // Placeholder until `automation_view.rs` lands (Task 7).
+            WorkflowTab::Schedules => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0xa1a1aa))
+                        .child("Lịch tự động"),
+                )
+                .into_any_element(),
         };
 
         col.child(div().flex_1().min_h(px(0.0)).w_full().flex().child(body))

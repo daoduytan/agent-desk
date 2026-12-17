@@ -26,6 +26,7 @@ pub enum WorkflowTab {
     #[default]
     Runs,
     Templates,
+    Schedules,
 }
 
 /// Filter applied to the workflow runs list on the Runs tab.

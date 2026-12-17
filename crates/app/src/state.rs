@@ -25,6 +25,7 @@ use agent_desk_core::workspace::{
 };
 use agent_desk_server::HOOK_PERM_ID_PREFIX;
 
+use crate::automation_state::AutomationUiState;
 use crate::workflow_state::{WorkflowTab, WorkflowUiState, workflow_run_status_label};
 
 /// Default number of most recent messages displayed per session before pagination.
@@ -555,6 +556,7 @@ pub struct WorkspaceState {
     pub label_form: LabelFormState,
     pub group_form: GroupFormState,
     pub workflows: WorkflowUiState,
+    pub automations: AutomationUiState,
     pub metadata_error: Option<String>,
     pub metadata_pending: bool,
     synthetic_base_titles: HashMap<String, String>,
@@ -631,6 +633,7 @@ impl WorkspaceState {
             label_form: LabelFormState::default(),
             group_form: GroupFormState::default(),
             workflows: WorkflowUiState::default(),
+            automations: AutomationUiState::default(),
             metadata_error: None,
             metadata_pending: false,
             synthetic_base_titles: HashMap::new(),

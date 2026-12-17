@@ -1,3 +1,4 @@
+mod automation_state;
 mod composer;
 mod state;
 mod view;
