@@ -331,6 +331,19 @@ export interface PromptAttachment {
   isImage: boolean;
 }
 
+export interface WorkspaceFileEntry {
+  relPath: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  isImage: boolean;
+}
+
+export interface WorkspaceFilesResponse {
+  files: WorkspaceFileEntry[];
+  truncated?: boolean;
+}
+
 export interface Session {
   id: string;
   nodeId: string;
@@ -413,6 +426,7 @@ export interface AgentModelInfo {
 export interface ServerStreamingTurn {
   sessionId: string;
   userPrompt: string;
+  attachments?: PromptAttachment[];
   assistantText: string;
   thoughtText: string;
   startedAt: number;
@@ -513,6 +527,7 @@ export type AcpEvent =
         workspacePath: string;
         projectName: string;
         prompt: string;
+        attachments?: PromptAttachment[];
       };
     }
   | {
@@ -528,6 +543,7 @@ export type AcpEvent =
       data: {
         sessionId: string;
         prompt: string;
+        attachments?: PromptAttachment[];
       };
     }
   | {
