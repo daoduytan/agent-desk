@@ -16938,6 +16938,7 @@ mod tests {
                 workspace_path: dir.0.to_string_lossy().into_owned(),
                 project_name: "Repo".into(),
                 prompt: "Thử hướng khác".into(),
+                attachments: Vec::new(),
             },
             5_001,
         );

@@ -2460,6 +2460,7 @@ impl WorkspaceState {
                 workspace_path,
                 project_name,
                 prompt,
+                ..
             } => {
                 let active_draft = self.new_session_draft.take();
                 let was_draft = active_draft.is_some();
@@ -2594,7 +2595,9 @@ impl WorkspaceState {
                 self.load_error = Some(error);
                 effect.restore_prompt = Some(prompt);
             }
-            AcpEvent::TurnStarted { session_id, prompt } => {
+            AcpEvent::TurnStarted {
+                session_id, prompt, ..
+            } => {
                 self.session_errors.remove(&session_id);
                 self.update_synthetic_session_status(&session_id, SessionStatus::Running, now_ms);
                 self.streaming_turns.insert(
@@ -5286,6 +5289,7 @@ mod tests {
                 workspace_path: "/tmp/alpha".into(),
                 project_name: "Alpha".into(),
                 prompt: "\nKiểm tra lỗi biên dịch Rust\nChi tiết dòng 2".into(),
+                attachments: Vec::new(),
             },
             2000,
         );
@@ -5478,6 +5482,7 @@ mod tests {
             AcpEvent::TurnStarted {
                 session_id: "s-live".into(),
                 prompt: "Thử lại".into(),
+                attachments: Vec::new(),
             },
             2500,
         );
@@ -5530,6 +5535,7 @@ mod tests {
             AcpEvent::TurnStarted {
                 session_id: "s-live".into(),
                 prompt: "Chạy tiếp".into(),
+                attachments: Vec::new(),
             },
             2800,
         );
@@ -5619,6 +5625,7 @@ mod tests {
                 workspace_path: "/tmp/alpha".into(),
                 project_name: "Alpha".into(),
                 prompt: "Prompt cần giữ nguyên".into(),
+                attachments: Vec::new(),
             },
             5000,
         );
@@ -7448,8 +7455,9 @@ mod tests {
             assert!(
                 matches!(
                     &ev_start2,
-                    AcpEvent::TurnStarted { session_id, prompt }
-                        if session_id == &sid && prompt == "Lượt 2 đổi model"
+                    AcpEvent::TurnStarted {
+                        session_id, prompt, ..
+                    } if session_id == &sid && prompt == "Lượt 2 đổi model"
                 ),
                 "expected TurnStarted for turn 2, got {ev_start2:?}"
             );
@@ -8303,6 +8311,7 @@ mod tests {
                 workspace_path: "/tmp/ws-alpha".into(),
                 project_name: "Alpha".into(),
                 prompt: "hello".into(),
+                attachments: Vec::new(),
             },
             300,
         );
@@ -9148,6 +9157,7 @@ mod tests {
                 workspace_path: "/tmp/alpha".into(),
                 project_name: "Alpha".into(),
                 prompt: "Tiêu đề gốc".into(),
+                attachments: Vec::new(),
             },
             5000,
         );
@@ -9748,6 +9758,7 @@ mod tests {
                 workspace_path: "/tmp/alpha".into(),
                 project_name: "Alpha".into(),
                 prompt: "Synthetic Parent".into(),
+                attachments: Vec::new(),
             },
             5000,
         );
@@ -9950,6 +9961,7 @@ mod tests {
                 workspace_path: "/tmp/alpha".into(),
                 project_name: "Alpha".into(),
                 prompt: "Sub prompt".into(),
+                attachments: Vec::new(),
             },
             6000,
         );
@@ -9987,6 +9999,7 @@ mod tests {
                 workspace_path: "/tmp/alpha".into(),
                 project_name: "Alpha".into(),
                 prompt: "Branch prompt".into(),
+                attachments: Vec::new(),
             },
             7000,
         );
@@ -10626,6 +10639,7 @@ mod tests {
             AcpEvent::TurnStarted {
                 session_id: "p1".into(),
                 prompt: "Run checks".into(),
+                attachments: Vec::new(),
             },
             3_100,
         );

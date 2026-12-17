@@ -1,10 +1,21 @@
 use std::collections::HashSet;
 use std::fmt;
+use std::fs;
+use std::io::Read;
 use std::path::Path;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::antigravity::strip_handoff_context;
+use crate::attachments::{
+    ATTACHMENT_KIND_UPLOAD, ATTACHMENT_KIND_WORKSPACE, EMPTY_ATTACHMENT_PROMPT_FALLBACK,
+    MAX_IMAGE_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES, ResolvedPromptAttachment,
+    detect_raster_image_mime, is_supported_raster_image_mime, normalize_mime_base,
+};
+use crate::models::CoreError;
 use crate::questions::{AskQuestionItem, is_ask_tool, parse_ask_question_items};
 
 /// JSON-RPC 2.0 protocol version tag required on all ACP messages.
@@ -303,6 +314,181 @@ pub fn build_session_prompt_params(session_id: &str, prompt: &str) -> Value {
             "type": "text",
             "text": prompt,
         }],
+    })
+}
+
+/// Builds the `text` block content for an ACP `session/prompt` turn.
+///
+/// Applies [`EMPTY_ATTACHMENT_PROMPT_FALLBACK`] when the prompt is blank but
+/// attachments are present, then appends `Attached workspace file(s):` path
+/// references for workspace text files not already mentioned in the visible
+/// prompt (handoff context blocks are stripped before the dedupe check so a
+/// file named only inside branch context still gets referenced).
+pub fn build_acp_prompt_text(prompt: &str, attachments: &[ResolvedPromptAttachment]) -> String {
+    let text = if prompt.trim().is_empty() && !attachments.is_empty() {
+        EMPTY_ATTACHMENT_PROMPT_FALLBACK
+    } else {
+        prompt
+    };
+    if attachments.is_empty() {
+        return text.to_string();
+    }
+
+    let visible_prompt = strip_handoff_context(text);
+    let mut missing_refs: Vec<&str> = Vec::new();
+    for item in attachments {
+        let att = &item.attachment;
+        if att.kind != ATTACHMENT_KIND_WORKSPACE || att.is_image {
+            continue;
+        }
+        let trimmed_rel = att.rel_path.trim();
+        let rel = if trimmed_rel.is_empty() {
+            att.name.trim()
+        } else {
+            trimmed_rel
+        };
+        if rel.is_empty() || missing_refs.contains(&rel) || visible_prompt.contains(rel) {
+            continue;
+        }
+        missing_refs.push(rel);
+    }
+    if missing_refs.is_empty() {
+        return text.to_string();
+    }
+
+    let mut out = String::with_capacity(text.len() + missing_refs.len() * 48 + 32);
+    out.push_str(text.trim_end_matches([' ', '\t', '\r', '\n']));
+    out.push_str("\n\nAttached workspace file(s):");
+    for rel in missing_refs {
+        out.push_str("\n- ");
+        out.push_str(rel);
+    }
+    out
+}
+
+/// Reads at most `max_bytes` from a regular file, failing when the file is
+/// missing, not a regular file, unreadable, or larger than the bound.
+fn read_attachment_bytes_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, CoreError> {
+    let file = fs::File::open(path).map_err(|err| {
+        CoreError::Acp(format!(
+            "failed to read attachment {}: {err}",
+            path.display()
+        ))
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        CoreError::Acp(format!(
+            "failed to stat attachment {}: {err}",
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(CoreError::Acp(format!(
+            "attachment {} is not a regular file",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            CoreError::Acp(format!(
+                "failed to read attachment {}: {err}",
+                path.display()
+            ))
+        })?;
+    if buf.len() > max_bytes {
+        return Err(CoreError::Acp(format!(
+            "attachment {} exceeds {max_bytes} byte limit",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
+/// Builds the full ACP `session/prompt` content block array: a leading `text`
+/// block followed by `image` (base64 raster uploads) and `resource` (UTF-8
+/// text uploads) blocks. Workspace files are referenced by path in the text
+/// block only — the agent reads them directly, so no `resource` block is
+/// emitted for them.
+pub fn build_acp_prompt_blocks(
+    prompt: &str,
+    attachments: &[ResolvedPromptAttachment],
+) -> Result<Vec<Value>, CoreError> {
+    let text = build_acp_prompt_text(prompt, attachments);
+    let mut blocks = Vec::with_capacity(attachments.len() + 1);
+    blocks.push(json!({
+        "type": "text",
+        "text": text,
+    }));
+
+    for item in attachments {
+        let att = &item.attachment;
+        if att.is_image {
+            let bytes = read_attachment_bytes_bounded(&item.abs_path, MAX_IMAGE_ATTACHMENT_BYTES)?;
+            let detected = detect_raster_image_mime(&bytes).ok_or_else(|| {
+                CoreError::Acp(format!(
+                    "attachment {:?} is not a supported raster image",
+                    att.name
+                ))
+            })?;
+            let declared = normalize_mime_base(&att.mime_type);
+            let mime_type = if is_supported_raster_image_mime(&declared) {
+                declared
+            } else {
+                detected.to_string()
+            };
+            blocks.push(json!({
+                "type": "image",
+                "data": BASE64_STANDARD.encode(&bytes),
+                "mimeType": mime_type,
+            }));
+            continue;
+        }
+
+        match att.kind.as_str() {
+            ATTACHMENT_KIND_UPLOAD => {
+                let bytes =
+                    read_attachment_bytes_bounded(&item.abs_path, MAX_TEXT_ATTACHMENT_BYTES)?;
+                if bytes.contains(&0x00) {
+                    return Err(CoreError::Acp(format!(
+                        "uploaded attachment {:?} contains NUL bytes",
+                        att.name
+                    )));
+                }
+                let content = std::str::from_utf8(&bytes).map_err(|_| {
+                    CoreError::Acp(format!(
+                        "uploaded attachment {:?} is not valid UTF-8 text",
+                        att.name
+                    ))
+                })?;
+                blocks.push(json!({
+                    "type": "resource",
+                    "resource": {
+                        "uri": format!("file://{}", item.abs_path.display()),
+                        "mimeType": "text/plain; charset=utf-8",
+                        "text": content,
+                    },
+                }));
+            }
+            ATTACHMENT_KIND_WORKSPACE => {
+                // Referenced by path in the text block; no `resource` block.
+            }
+            other => {
+                return Err(CoreError::Acp(format!(
+                    "unsupported attachment kind {other:?}"
+                )));
+            }
+        }
+    }
+
+    Ok(blocks)
+}
+
+/// Builds `session/prompt` params from a pre-built content block array.
+pub fn build_session_prompt_params_with_blocks(session_id: &str, blocks: Vec<Value>) -> Value {
+    json!({
+        "sessionId": session_id,
+        "prompt": blocks,
     })
 }
 
@@ -1512,5 +1698,167 @@ mod tests {
             ..subagent_perm
         };
         assert_eq!(blank_parent.effective_session_id(), "sub");
+    }
+
+    fn resolved_test_attachment(
+        kind: &str,
+        name: &str,
+        rel_path: &str,
+        is_image: bool,
+        abs_path: &Path,
+    ) -> ResolvedPromptAttachment {
+        ResolvedPromptAttachment {
+            attachment: crate::models::PromptAttachment {
+                id: format!("att-{name}"),
+                kind: kind.to_string(),
+                name: name.to_string(),
+                rel_path: rel_path.to_string(),
+                mime_type: "text/plain; charset=utf-8".to_string(),
+                size_bytes: 0,
+                is_image,
+            },
+            abs_path: abs_path.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn build_acp_prompt_text_strips_handoff_before_deduping_workspace_refs() {
+        use crate::antigravity::{HANDOFF_END_MARKER, HANDOFF_START_MARKER};
+
+        let ws_att = resolved_test_attachment(
+            ATTACHMENT_KIND_WORKSPACE,
+            "main.rs",
+            "src/main.rs",
+            false,
+            Path::new("/ws/src/main.rs"),
+        );
+
+        // Handoff context mentions src/main.rs but the visible prompt does not:
+        // the workspace ref must still be appended.
+        let dispatched = format!(
+            "{HANDOFF_START_MARKER}\nEarlier context heavily edited src/main.rs\n{HANDOFF_END_MARKER}\n\nPlease continue the refactor"
+        );
+        let text = build_acp_prompt_text(&dispatched, std::slice::from_ref(&ws_att));
+        assert!(
+            text.contains("\n\nAttached workspace file(s):\n- src/main.rs"),
+            "expected workspace ref appended, got: {text:?}"
+        );
+        assert!(text.contains("Please continue the refactor"));
+        // The handoff block itself is preserved in the dispatched text.
+        assert!(text.contains(HANDOFF_START_MARKER));
+
+        // Visible prompt already references the file -> no duplicate ref line.
+        let mentioned = build_acp_prompt_text(
+            "Please review src/main.rs now",
+            std::slice::from_ref(&ws_att),
+        );
+        assert!(!mentioned.contains("Attached workspace file(s):"));
+
+        // Duplicate workspace attachments collapse to a single ref.
+        let dup = resolved_test_attachment(
+            ATTACHMENT_KIND_WORKSPACE,
+            "main.rs",
+            "src/main.rs",
+            false,
+            Path::new("/ws/src/main.rs"),
+        );
+        let deduped = build_acp_prompt_text("go", &[ws_att.clone(), dup]);
+        assert_eq!(deduped.matches("- src/main.rs").count(), 1);
+
+        // Empty prompt with attachments falls back to the placeholder text.
+        let fallback = build_acp_prompt_text("   \n ", std::slice::from_ref(&ws_att));
+        assert!(fallback.starts_with(EMPTY_ATTACHMENT_PROMPT_FALLBACK));
+        assert!(fallback.contains("- src/main.rs"));
+
+        // No attachments -> prompt returned verbatim.
+        assert_eq!(build_acp_prompt_text("  raw  ", &[]), "  raw  ");
+    }
+
+    #[test]
+    fn build_acp_prompt_blocks_encodes_image_upload_resource_and_workspace_text_without_duplication()
+     {
+        let dir = std::env::temp_dir().join(format!(
+            "agent_desk_wire_blocks_{}_{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let png_path = dir.join("pixel.png");
+        let png_bytes: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02, 0x03,
+        ];
+        fs::write(&png_path, png_bytes).expect("write png");
+        let txt_path = dir.join("notes.txt");
+        fs::write(&txt_path, "hello notes\n").expect("write txt");
+
+        let image_att = ResolvedPromptAttachment {
+            attachment: crate::models::PromptAttachment {
+                mime_type: "image/png".to_string(),
+                is_image: true,
+                ..resolved_test_attachment(ATTACHMENT_KIND_UPLOAD, "pixel.png", "", true, &png_path)
+                    .attachment
+            },
+            abs_path: png_path.clone(),
+        };
+        let text_att =
+            resolved_test_attachment(ATTACHMENT_KIND_UPLOAD, "notes.txt", "", false, &txt_path);
+        let ws_att = resolved_test_attachment(
+            ATTACHMENT_KIND_WORKSPACE,
+            "main.rs",
+            "src/main.rs",
+            false,
+            Path::new("/ws/src/main.rs"),
+        );
+
+        let attachments = vec![image_att, text_att, ws_att];
+        let blocks =
+            build_acp_prompt_blocks("check these", &attachments).expect("blocks should build");
+
+        // text + image + resource; workspace file contributes no extra block.
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0]["type"], "text");
+        let text = blocks[0]["text"].as_str().expect("text block");
+        assert!(text.contains("check these"));
+        assert!(text.contains("\n- src/main.rs"));
+
+        assert_eq!(
+            blocks[1],
+            json!({
+                "type": "image",
+                "data": BASE64_STANDARD.encode(png_bytes),
+                "mimeType": "image/png",
+            })
+        );
+        assert_eq!(
+            blocks[2],
+            json!({
+                "type": "resource",
+                "resource": {
+                    "uri": format!("file://{}", txt_path.display()),
+                    "mimeType": "text/plain; charset=utf-8",
+                    "text": "hello notes\n",
+                },
+            })
+        );
+
+        // Missing file fails fast with Err.
+        let missing = resolved_test_attachment(
+            ATTACHMENT_KIND_UPLOAD,
+            "gone.txt",
+            "",
+            false,
+            &dir.join("does-not-exist.txt"),
+        );
+        assert!(build_acp_prompt_blocks("hi", &[missing]).is_err());
+
+        // params wrapper embeds the blocks array.
+        let params = build_session_prompt_params_with_blocks("sess-1", blocks);
+        assert_eq!(params["sessionId"], "sess-1");
+        assert_eq!(params["prompt"].as_array().map(Vec::len), Some(3));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

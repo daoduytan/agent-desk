@@ -522,6 +522,7 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
                 StartSessionOptions {
                     model: normalized_model,
                     dispatched_prompt,
+                    attachments: Vec::new(),
                     on_created: Some(on_created),
                     on_create_failed: Some(on_create_failed),
                 },
@@ -606,6 +607,7 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
                 SendPromptOptions {
                     model: normalized_model,
                     dispatched_prompt,
+                    attachments: Vec::new(),
                 },
             )
             .map_err(|err| {
@@ -775,6 +777,7 @@ mod tests {
                 &AcpEvent::TurnStarted {
                     session_id: sid.to_string(),
                     prompt: "hi".to_string(),
+                    attachments: Vec::new(),
                 },
                 1_000,
             );
@@ -855,6 +858,7 @@ mod tests {
             &AcpEvent::TurnStarted {
                 session_id: "s-ext".to_string(),
                 prompt: "go".to_string(),
+                attachments: Vec::new(),
             },
             1_700_000_000_100,
         );

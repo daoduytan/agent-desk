@@ -1420,6 +1420,7 @@ mod tests {
             AcpEvent::TurnStarted {
                 session_id: "s-bridge".to_string(),
                 prompt: "First".to_string(),
+                attachments: Vec::new(),
             },
             now_ms + 10,
         );
