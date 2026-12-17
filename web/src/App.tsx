@@ -1246,12 +1246,14 @@ export function App() {
           projects={projects}
           pendingPermissions={activeSessionPermissions}
           streamingTurn={streamingTurns[activeSession.id] ?? null}
+          streamingTurns={streamingTurns}
           availableModels={availableModels}
           defaultModelId={defaultModelId}
           sessionError={sessionErrors[activeSession.id] ?? null}
           refreshSignal={sessionRefreshMap[activeSession.id] ?? 0}
           autoApprove={autoApprove}
           workflowRuns={workflowRuns}
+          workflowTemplates={workflowTemplates}
           pendingCreateError={pendingCreateError}
           onClearPendingCreateError={() => setPendingCreateError(null)}
           onMarkBranchSubmitting={handleMarkBranchSubmitting}
@@ -1292,6 +1294,10 @@ export function App() {
           templates={workflowTemplates}
           runs={workflowRuns}
           sessions={sessions}
+          projects={projects}
+          availableModels={availableModels}
+          defaultModelId={defaultModelId}
+          streamingTurns={streamingTurns}
           loading={loadingState}
           onBackToInbox={handleBackToInbox}
           onChangeTab={(nextTab) =>

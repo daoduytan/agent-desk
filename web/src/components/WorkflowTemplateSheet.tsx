@@ -21,11 +21,13 @@ import {
   workflowSessionModeLabel,
   workflowStepDisplayTitle,
   workflowStepKindLabel,
+  type WorkflowTargetSession,
 } from "../lib/workflows";
 import {
   countUnicodeChars,
   MAX_WORKFLOW_NAME_CHARS,
   normalizeProjectKey,
+  sessionDisplayTitle,
   type AgentModelInfo,
   type Project,
   type Session,
@@ -37,6 +39,7 @@ import {
 
 export interface WorkflowStepEditorProps {
   steps: WorkflowStepSpec[];
+  lockedSteps?: WorkflowStepSpec[];
   activeStepIndex: number;
   onSelectStep: (idx: number) => void;
   onChangeSteps: (next: WorkflowStepSpec[], nextActiveIdx?: number) => void;
@@ -44,12 +47,21 @@ export interface WorkflowStepEditorProps {
   defaultModelId: string | null;
   disabled: boolean;
   idPrefix: string;
+  allowExistingSession?: boolean;
+  targetSessions?: WorkflowTargetSession[];
 }
 
 const EDITABLE_SESSION_MODES: readonly WorkflowSessionMode[] = [
   "continue",
   "new",
   "new_sub",
+];
+
+const EXISTING_SESSION_MODES: readonly WorkflowSessionMode[] = [
+  "continue",
+  "new",
+  "new_sub",
+  "existing",
 ];
 
 function guardImeEnterKeyDown(e: KeyboardEvent<HTMLInputElement>): void {
@@ -60,6 +72,7 @@ function guardImeEnterKeyDown(e: KeyboardEvent<HTMLInputElement>): void {
 
 export function WorkflowStepEditor({
   steps,
+  lockedSteps = [],
   activeStepIndex,
   onSelectStep,
   onChangeSteps,
@@ -67,7 +80,11 @@ export function WorkflowStepEditor({
   defaultModelId,
   disabled,
   idPrefix,
+  allowExistingSession = false,
+  targetSessions = [],
 }: WorkflowStepEditorProps) {
+  const lockedCount = lockedSteps.length;
+  const minSteps = lockedCount > 0 ? 0 : 1;
   const safeActiveIdx =
     activeStepIndex >= 0 && activeStepIndex < steps.length ? activeStepIndex : 0;
   const activeStep = steps[safeActiveIdx];
@@ -79,10 +96,12 @@ export function WorkflowStepEditor({
   };
 
   const removeStep = (idx: number) => {
-    if (steps.length <= 1 || idx < 0 || idx >= steps.length) return;
+    if (steps.length <= minSteps || idx < 0 || idx >= steps.length) return;
     const next = steps.filter((_, i) => i !== idx);
     let nextActive = safeActiveIdx;
-    if (nextActive >= next.length) {
+    if (next.length === 0) {
+      nextActive = 0;
+    } else if (nextActive >= next.length) {
       nextActive = next.length - 1;
     } else if (nextActive > idx) {
       nextActive -= 1;
@@ -124,8 +143,37 @@ export function WorkflowStepEditor({
 
   return (
     <div className="wf-step-editor">
+      {lockedCount > 0 && (
+        <div className="wf-locked-steps">
+          <div className="wf-locked-steps-head">
+            <span className="field-label">Locked steps ({lockedCount})</span>
+            <span className="wf-locked-steps-note">Đã khóa</span>
+          </div>
+          <div className="wf-locked-steps-list" role="list">
+            {lockedSteps.map((step, idx) => (
+              <div
+                key={`${idPrefix}-locked-${idx}-${step.id ?? "locked"}`}
+                className="wf-locked-step-row"
+                role="listitem"
+              >
+                <span className="wf-locked-step-title">
+                  {workflowStepDisplayTitle(step, idx)}
+                </span>
+                <span className="wf-step-kind-chip">
+                  {workflowStepKindLabel(step)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div className="wf-step-editor-head">
-        <span className="field-label">Danh sách bước ({steps.length})</span>
+        <span className="field-label">
+          {lockedCount > 0
+            ? `Bước có thể sửa (${steps.length})`
+            : `Danh sách bước (${steps.length})`}
+        </span>
         <div className="wf-step-add-row">
           <button
             type="button"
@@ -146,66 +194,73 @@ export function WorkflowStepEditor({
         </div>
       </div>
 
-      <div className="wf-step-list" role="list">
-        {steps.map((step, idx) => {
-          const isSelected = idx === safeActiveIdx;
-          return (
-            <div
-              key={`${idPrefix}-step-${idx}-${step.id ?? "draft"}`}
-              className={`wf-step-row ${isSelected ? "wf-step-row--active" : ""}`}
-              role="listitem"
-            >
-              <button
-                type="button"
-                className="wf-step-row-select"
-                onClick={() => onSelectStep(idx)}
+      {steps.length === 0 ? (
+        <div className="wf-step-empty">
+          Chưa có bước đuôi nào. Thêm bước ở trên hoặc lưu để chỉ cập nhật dự án.
+        </div>
+      ) : (
+        <div className="wf-step-list" role="list">
+          {steps.map((step, idx) => {
+            const isSelected = idx === safeActiveIdx;
+            const displayIdx = lockedCount + idx;
+            return (
+              <div
+                key={`${idPrefix}-step-${idx}-${step.id ?? "draft"}`}
+                className={`wf-step-row ${isSelected ? "wf-step-row--active" : ""}`}
+                role="listitem"
               >
-                <span className="wf-step-row-title">
-                  {workflowStepDisplayTitle(step, idx)}
-                </span>
-                <span className="wf-step-kind-chip">
-                  {workflowStepKindLabel(step)}
-                </span>
-              </button>
+                <button
+                  type="button"
+                  className="wf-step-row-select"
+                  onClick={() => onSelectStep(idx)}
+                >
+                  <span className="wf-step-row-title">
+                    {workflowStepDisplayTitle(step, displayIdx)}
+                  </span>
+                  <span className="wf-step-kind-chip">
+                    {workflowStepKindLabel(step)}
+                  </span>
+                </button>
 
-              <div className="wf-step-row-controls">
-                <button
-                  type="button"
-                  className="wf-step-mini-btn"
-                  aria-label={`Di chuyển bước ${idx + 1} lên`}
-                  disabled={disabled || idx === 0}
-                  onClick={() => moveStep(idx, -1)}
-                >
-                  ↑
-                </button>
-                <button
-                  type="button"
-                  className="wf-step-mini-btn"
-                  aria-label={`Di chuyển bước ${idx + 1} xuống`}
-                  disabled={disabled || idx >= steps.length - 1}
-                  onClick={() => moveStep(idx, 1)}
-                >
-                  ↓
-                </button>
-                <button
-                  type="button"
-                  className="wf-step-mini-btn wf-step-mini-btn--danger"
-                  aria-label={`Xóa bước ${idx + 1}`}
-                  disabled={disabled || steps.length <= 1}
-                  onClick={() => removeStep(idx)}
-                >
-                  ✕
-                </button>
+                <div className="wf-step-row-controls">
+                  <button
+                    type="button"
+                    className="wf-step-mini-btn"
+                    aria-label={`Di chuyển bước ${displayIdx + 1} lên`}
+                    disabled={disabled || idx === 0}
+                    onClick={() => moveStep(idx, -1)}
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    className="wf-step-mini-btn"
+                    aria-label={`Di chuyển bước ${displayIdx + 1} xuống`}
+                    disabled={disabled || idx >= steps.length - 1}
+                    onClick={() => moveStep(idx, 1)}
+                  >
+                    ↓
+                  </button>
+                  <button
+                    type="button"
+                    className="wf-step-mini-btn wf-step-mini-btn--danger"
+                    aria-label={`Xóa bước ${displayIdx + 1}`}
+                    disabled={disabled || steps.length <= minSteps}
+                    onClick={() => removeStep(idx)}
+                  >
+                    ✕
+                  </button>
+                </div>
               </div>
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      )}
 
       {activeStep && (
         <div className="wf-step-inspector">
           <div className="wf-step-inspector-title">
-            Chi tiết Bước {safeActiveIdx + 1}
+            Chi tiết Bước {lockedCount + safeActiveIdx + 1}
           </div>
 
           <div className="field-group">
@@ -236,7 +291,10 @@ export function WorkflowStepEditor({
               <div className="field-group">
                 <span className="field-label">Chế độ phiên</span>
                 <div className="wf-mode-segmented" role="group" aria-label="Chế độ phiên">
-                  {EDITABLE_SESSION_MODES.map((mode) => {
+                  {(allowExistingSession
+                    ? EXISTING_SESSION_MODES
+                    : EDITABLE_SESSION_MODES
+                  ).map((mode) => {
                     const selected =
                       (activeStep.sessionMode ?? "continue") === mode;
                     return (
@@ -257,7 +315,64 @@ export function WorkflowStepEditor({
                 </div>
               </div>
 
-              {(availableModels.length > 0 || hasUnknownModel) && (
+              {allowExistingSession &&
+                (activeStep.sessionMode ?? "continue") === "existing" && (
+                  <div className="field-group">
+                    <label
+                      className="field-label"
+                      htmlFor={`${idPrefix}-step-target-session`}
+                    >
+                      Phiên đích *
+                    </label>
+                    <select
+                      id={`${idPrefix}-step-target-session`}
+                      className="select-input"
+                      value={activeStep.targetSessionId ?? ""}
+                      disabled={disabled}
+                      onChange={(e) =>
+                        patchActiveStep({ targetSessionId: e.target.value })
+                      }
+                    >
+                      <option value="">-- Chọn phiên đích --</option>
+                      {targetSessions.map((item) => {
+                        const label = sessionDisplayTitle(item.session);
+                        const hint = item.disabledReason
+                          ? ` (${item.disabledReason})`
+                          : ` (${item.statusHint})`;
+                        return (
+                          <option
+                            key={item.session.id}
+                            value={item.session.id}
+                            disabled={Boolean(item.disabledReason)}
+                          >
+                            {label}
+                            {hint}
+                          </option>
+                        );
+                      })}
+                      {Boolean(activeStep.targetSessionId?.trim()) &&
+                        !targetSessions.some(
+                          (item) =>
+                            item.session.id ===
+                            activeStep.targetSessionId?.trim()
+                        ) && (
+                          <option value={activeStep.targetSessionId?.trim()}>
+                            {activeStep.targetSessionId?.trim()} (Không rõ
+                            trạng thái)
+                          </option>
+                        )}
+                    </select>
+                    {targetSessions.length === 0 && (
+                      <p className="setting-hint">
+                        Chưa có phiên Antigravity hợp lệ để chuyển tiếp.
+                      </p>
+                    )}
+                  </div>
+                )}
+
+              {(!allowExistingSession ||
+                (activeStep.sessionMode ?? "continue") !== "existing") &&
+                (availableModels.length > 0 || hasUnknownModel) && (
                 <div className="field-group">
                   <label
                     className="field-label"
@@ -338,6 +453,8 @@ export function WorkflowStepEditor({
 export interface WorkflowTemplateSheetProps {
   open: boolean;
   initialTemplate: WorkflowTemplate | null;
+  initialSteps?: WorkflowStepSpec[] | null;
+  initialName?: string;
   projects: Project[];
   sessions: Session[];
   availableModels: AgentModelInfo[];
@@ -349,6 +466,8 @@ export interface WorkflowTemplateSheetProps {
 export function WorkflowTemplateSheet({
   open,
   initialTemplate,
+  initialSteps = null,
+  initialName = "",
   projects,
   sessions,
   availableModels,
@@ -390,15 +509,19 @@ export function WorkflowTemplateSheet({
         setSteps(sanitizeStepsForTemplate(initialTemplate.steps));
         setActiveStepIndex(0);
       } else {
-        setName("");
+        setName(initialName);
         setDescription("");
         setDefaultProjectName("");
         setAutoApprove(false);
-        setSteps([makeDefaultStepSpec("agent_prompt")]);
+        setSteps(
+          initialSteps && initialSteps.length > 0
+            ? sanitizeStepsForTemplate(initialSteps)
+            : [makeDefaultStepSpec("agent_prompt")]
+        );
         setActiveStepIndex(0);
       }
     }
-  }, [open, initialTemplate]);
+  }, [open, initialTemplate, initialSteps, initialName]);
 
   if (!open) return null;
 

@@ -3,9 +3,10 @@ use std::collections::HashMap;
 use agent_desk_core::models::{AgentType, Session, WorkspaceSnapshot};
 use agent_desk_core::workflow::{
     CancelRunInput, CheckpointDecisionAction, CheckpointDecisionInput,
-    MAX_FINISHED_WORKFLOW_RUNS_IN_STATE, ResumeRunAction, ResumeRunInput, WorkflowEngine,
-    WorkflowError, WorkflowRetrySessionMode, WorkflowRun, WorkflowRunStatus, WorkflowSessionMode,
-    WorkflowStepKind, WorkflowStepStatus, WorkflowTemplate,
+    MAX_FINISHED_WORKFLOW_RUNS_IN_STATE, ResumeRunAction, ResumeRunInput, StartRunInput,
+    UpdateRunProjectInput, WorkflowEngine, WorkflowError, WorkflowRetrySessionMode, WorkflowRun,
+    WorkflowRunStatus, WorkflowSessionMode, WorkflowStepKind, WorkflowStepSpec, WorkflowStepStatus,
+    WorkflowTemplate,
 };
 use gpui::{
     AnyElement, Context, Div, ElementId, FontWeight, SharedString, Stateful, Window, div,
@@ -20,10 +21,11 @@ use crate::view::{
     normalize_project_path_for_compare, now_epoch_ms, rgb_alpha, truncate_chars,
 };
 use crate::workflow_state::{
-    WORKFLOW_TEMPLATE_VARIABLES, WorkflowRunFilter, WorkflowRunLauncherDraft,
-    WorkflowRunLauncherMode, WorkflowStepDraft, WorkflowTab, WorkflowTemplateEditorDraft,
-    WorkflowUiState, step_display_title, workflow_run_status_label, workflow_session_mode_label,
-    workflow_step_status_label,
+    RunEditorSaveOp, WORKFLOW_TEMPLATE_VARIABLES, WorkflowAttachCombineMode, WorkflowAttachDraft,
+    WorkflowRunFilter, WorkflowRunLauncherDraft, WorkflowRunLauncherMode,
+    WorkflowRunStepsEditorDraft, WorkflowStepDraft, WorkflowTab, WorkflowTemplateEditorDraft,
+    WorkflowUiState, run_editor_save_plan, step_display_title, workflow_run_status_label,
+    workflow_session_mode_label, workflow_step_status_label,
 };
 
 /// Offline notice shown when the embedded local server / `WorkflowEngine` failed to start.
@@ -150,20 +152,24 @@ pub(crate) struct WorkflowAttachSessionOption {
     pub disabled_reason: Option<&'static str>,
 }
 
-/// Collects Antigravity sessions eligible or listed for workflow attachment, prioritizing `workspace_filter`.
+/// Collects Antigravity sessions eligible or listed for workflow attachment, prioritizing `workspace_filter`
+/// and optionally excluding `exclude_session_id` (e.g. the currently selected session in Composer Attach).
 pub(crate) fn collect_workflow_attachable_sessions(
     state: &WorkspaceState,
     workspace_filter: Option<&str>,
+    exclude_session_id: Option<&str>,
 ) -> Vec<WorkflowAttachSessionOption> {
     let target_norm = workspace_filter
         .map(normalize_project_path_for_compare)
         .filter(|s| !s.is_empty());
+    let excluded = exclude_session_id.map(str::trim).filter(|s| !s.is_empty());
 
     let mut items: Vec<(bool, i64, WorkflowAttachSessionOption)> = state
         .snapshot
         .sessions
         .iter()
         .chain(state.synthetic_sessions.values())
+        .filter(|sess| excluded.is_none_or(|ex| sess.id.trim() != ex))
         .filter(|sess| sess.agent_type == AgentType::Antigravity && !sess.is_multi_agent)
         .filter(|sess| !sess.workspace_path.trim().is_empty())
         .map(|sess| {
@@ -441,6 +447,91 @@ impl WorkflowRunDetailActions {
 pub(crate) enum WorkflowStepEditorTarget {
     Template,
     CustomRun,
+    Attach,
+    RunEditor,
+}
+
+const TEMPLATE_ALLOWED_SESSION_MODES: [WorkflowSessionMode; 3] = [
+    WorkflowSessionMode::Continue,
+    WorkflowSessionMode::New,
+    WorkflowSessionMode::NewSub,
+];
+
+const ATTACH_ALLOWED_SESSION_MODES: [WorkflowSessionMode; 4] = [
+    WorkflowSessionMode::Continue,
+    WorkflowSessionMode::New,
+    WorkflowSessionMode::NewSub,
+    WorkflowSessionMode::Existing,
+];
+
+/// Returns the allowed session modes for a step editor (`Existing` is hidden in Template editor).
+pub(crate) fn allowed_session_modes_for_step_editor(
+    target: WorkflowStepEditorTarget,
+) -> &'static [WorkflowSessionMode] {
+    match target {
+        WorkflowStepEditorTarget::Template | WorkflowStepEditorTarget::CustomRun => {
+            &TEMPLATE_ALLOWED_SESSION_MODES
+        }
+        WorkflowStepEditorTarget::Attach | WorkflowStepEditorTarget::RunEditor => {
+            &ATTACH_ALLOWED_SESSION_MODES
+        }
+    }
+}
+
+/// Returns the active session ID to exclude from Composer Attach handoff/existing targets when
+/// not drafting a new session.
+pub(crate) fn composer_attach_exclude_session_id(state: &WorkspaceState) -> Option<&str> {
+    if state.new_session_draft.is_none() {
+        state.selected_session_id.as_deref()
+    } else {
+        None
+    }
+}
+
+/// Clears any Composer attach draft/popover when the active non-draft session gains an active
+/// workflow, returning `(cleared_attach_or_popover, should_close_attach_modal)`.
+pub(crate) fn reconcile_composer_attach_on_workflow_refresh(
+    state: &mut WorkspaceState,
+) -> (bool, bool) {
+    let has_active_wf = state.new_session_draft.is_none()
+        && state
+            .selected_session_id
+            .as_deref()
+            .is_some_and(|sid| state.has_active_workflow_for_session(sid));
+    if !has_active_wf {
+        return (false, false);
+    }
+    let had_attach_or_popover =
+        state.workflows.attach.is_some() || state.workflows.attach_popover_open;
+    let should_close_attach_modal = matches!(state.active_modal, ActiveModal::WorkflowAttachEditor);
+    state.workflows.set_attach(None);
+    state.workflows.attach_popover_open = false;
+    (had_attach_or_popover, should_close_attach_modal)
+}
+
+/// Returns `true` when the Composer `+ Chain steps` trigger must be disabled.
+pub(crate) fn is_workflow_attach_disabled(state: &WorkspaceState) -> bool {
+    if !state.composer_eligibility().is_editable() || state.workflows.offline_unavailable {
+        return true;
+    }
+    state.new_session_draft.is_none()
+        && state
+            .selected_session_id
+            .as_deref()
+            .is_some_and(|sid| state.has_active_workflow_for_session(sid))
+}
+
+/// Returns the workspace path used to prioritize attachable/target sessions in Composer attach UI.
+pub(crate) fn active_attach_workspace_filter(state: &WorkspaceState) -> Option<&str> {
+    if let Some(draft) = state.new_session_draft.as_ref() {
+        let ws = draft.workspace_path.trim();
+        (!ws.is_empty()).then_some(ws)
+    } else {
+        state
+            .active_session()
+            .map(|sess| sess.workspace_path.trim())
+            .filter(|ws| !ws.is_empty())
+    }
 }
 
 fn workflow_badge(label: impl Into<SharedString>, color_rgb: u32) -> Div {
@@ -500,7 +591,155 @@ where
     Ok((templates, runs))
 }
 
+/// Starts a workflow run on `engine` and reloads the updated template and run lists.
+pub(crate) fn execute_start_run_blocking(
+    engine: &WorkflowEngine,
+    input: StartRunInput,
+    now_ms: i64,
+) -> Result<(String, Vec<WorkflowTemplate>, Vec<WorkflowRun>), WorkflowError> {
+    let started = engine.start_run(input, now_ms)?;
+    let templates = engine.list_templates()?;
+    let runs = engine.list_runs_for_state(MAX_FINISHED_WORKFLOW_RUNS_IN_STATE)?;
+    Ok((started.id, templates, runs))
+}
+
+/// Outcome of executing [`run_editor_save_plan`] against [`WorkflowEngine`].
+#[derive(Debug)]
+pub(crate) enum RunEditorSaveOutcome {
+    Saved {
+        run_id: String,
+        templates: Vec<WorkflowTemplate>,
+        runs: Vec<WorkflowRun>,
+    },
+    StepsFailed {
+        error: WorkflowError,
+    },
+    ProjectFailedAfterStepsSaved {
+        error: WorkflowError,
+        saved_run: Option<Box<WorkflowRun>>,
+        templates: Option<Vec<WorkflowTemplate>>,
+        runs: Option<Vec<WorkflowRun>>,
+    },
+}
+
+/// Executes `save_plan` sequentially on `engine` (`Steps` before `Project`), aborting immediately if
+/// `update_run_steps` fails and preserving saved run/list state if `update_run_project` fails.
+pub(crate) fn execute_run_editor_save_blocking(
+    engine: &WorkflowEngine,
+    run_id: &str,
+    steps: Vec<WorkflowStepSpec>,
+    save_plan: &[RunEditorSaveOp],
+    project_input: Option<UpdateRunProjectInput>,
+    now_ms: i64,
+) -> RunEditorSaveOutcome {
+    let mut saved_run: Option<WorkflowRun> = None;
+    let mut steps_saved = false;
+
+    for op in save_plan {
+        match op {
+            RunEditorSaveOp::Steps => {
+                match engine.update_run_steps(run_id, steps.clone(), now_ms) {
+                    Ok(updated) => {
+                        saved_run = Some(updated);
+                        steps_saved = true;
+                    }
+                    Err(err) => return RunEditorSaveOutcome::StepsFailed { error: err },
+                }
+            }
+            RunEditorSaveOp::Project => {
+                let Some(input) = project_input.clone() else {
+                    continue;
+                };
+                if let Err(err) = engine.update_run_project(run_id, input, now_ms) {
+                    if steps_saved {
+                        let templates = engine.list_templates().ok();
+                        let runs = engine
+                            .list_runs_for_state(MAX_FINISHED_WORKFLOW_RUNS_IN_STATE)
+                            .ok();
+                        return RunEditorSaveOutcome::ProjectFailedAfterStepsSaved {
+                            error: err,
+                            saved_run: saved_run.map(Box::new),
+                            templates,
+                            runs,
+                        };
+                    }
+                    return RunEditorSaveOutcome::StepsFailed { error: err };
+                }
+            }
+        }
+    }
+
+    match (
+        engine.list_templates(),
+        engine.list_runs_for_state(MAX_FINISHED_WORKFLOW_RUNS_IN_STATE),
+    ) {
+        (Ok(templates), Ok(runs)) => RunEditorSaveOutcome::Saved {
+            run_id: run_id.to_string(),
+            templates,
+            runs,
+        },
+        (Err(err), _) | (_, Err(err)) => {
+            if steps_saved {
+                RunEditorSaveOutcome::ProjectFailedAfterStepsSaved {
+                    error: err,
+                    saved_run: saved_run.map(Box::new),
+                    templates: None,
+                    runs: None,
+                }
+            } else {
+                RunEditorSaveOutcome::StepsFailed { error: err }
+            }
+        }
+    }
+}
+
 impl AgentDeskView {
+    /// Replaces cached templates and runs while reconciling any open `run_editor` step inputs.
+    pub(crate) fn apply_replaced_workflows(
+        &mut self,
+        templates: Vec<WorkflowTemplate>,
+        runs: Vec<WorkflowRun>,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_run_editor_step = self.state.workflows.run_editor.as_ref().map(|ed| {
+            (
+                ed.run_id.clone(),
+                ed.active_step_index,
+                ed.steps.get(ed.active_step_index).cloned(),
+            )
+        });
+        self.state.replace_workflows(templates, runs);
+        if let Some((prev_run_id, prev_idx, prev_step)) = prev_run_editor_step {
+            if self.state.workflows.run_editor.is_none() {
+                self.wf_run_editor_workspace_input
+                    .update(cx, |input, cx| input.restore_text(String::new(), cx));
+                if self.state.active_modal == ActiveModal::None {
+                    self.wf_step_title_input
+                        .update(cx, |input, cx| input.restore_text(String::new(), cx));
+                    self.wf_step_prompt_input
+                        .update(cx, |input, cx| input.restore_text(String::new(), cx));
+                }
+            } else if let Some(ed) = self.state.workflows.run_editor.as_ref()
+                && self.active_step_editor_target() == Some(WorkflowStepEditorTarget::RunEditor)
+            {
+                let curr_step = ed.steps.get(ed.active_step_index);
+                if ed.run_id != prev_run_id
+                    || ed.active_step_index != prev_idx
+                    || curr_step != prev_step.as_ref()
+                {
+                    self.sync_workflow_step_inputs_to_active_step(cx);
+                }
+            }
+        }
+        let (had_attach_or_popover, should_close_attach_modal) =
+            reconcile_composer_attach_on_workflow_refresh(&mut self.state);
+        if should_close_attach_modal {
+            self.close_active_modal_without_focus(cx);
+        } else if had_attach_or_popover {
+            self.sync_composer_state(cx);
+        }
+    }
+
     /// Refreshes workflow templates and runs from the shared [`WorkflowEngine`] on the background executor.
     pub(crate) fn refresh_workflows_from_engine(&mut self, cx: &mut Context<Self>) {
         self.workflow_refresh_generation = self.workflow_refresh_generation.saturating_add(1);
@@ -529,7 +768,7 @@ impl AgentDeskView {
                 }
                 match result {
                     Ok((templates, runs)) => {
-                        view.state.replace_workflows(templates, runs);
+                        view.apply_replaced_workflows(templates, runs, cx);
                         view.sync_workflow_checkpoint_note_input(cx);
                         view.sync_composer_state(cx);
                     }
@@ -616,6 +855,7 @@ impl AgentDeskView {
             &self.wf_run_input_desc_input,
             &self.wf_step_title_input,
             &self.wf_step_prompt_input,
+            &self.wf_run_editor_workspace_input,
         ] {
             input.update(cx, |view, cx| view.restore_text(String::new(), cx));
         }
@@ -646,7 +886,7 @@ impl AgentDeskView {
             .update(cx, |input, cx| input.restore_text(input_desc, cx));
     }
 
-    fn active_step_editor_target(&self) -> Option<WorkflowStepEditorTarget> {
+    pub(crate) fn active_step_editor_target(&self) -> Option<WorkflowStepEditorTarget> {
         match &self.state.active_modal {
             ActiveModal::WorkflowTemplateEditor { .. } => Some(WorkflowStepEditorTarget::Template),
             ActiveModal::WorkflowRunLauncher { .. }
@@ -654,8 +894,30 @@ impl AgentDeskView {
             {
                 Some(WorkflowStepEditorTarget::CustomRun)
             }
+            ActiveModal::WorkflowAttachEditor => Some(WorkflowStepEditorTarget::Attach),
+            ActiveModal::None
+                if self.state.chat_view_mode == ChatViewMode::Workflows
+                    && self.state.workflows.tab == WorkflowTab::Runs
+                    && self.state.workflows.run_editor.as_ref().is_some_and(|ed| {
+                        self.state.workflows.selected_run_id.as_deref() == Some(ed.run_id.as_str())
+                    }) =>
+            {
+                Some(WorkflowStepEditorTarget::RunEditor)
+            }
             _ => None,
         }
+    }
+
+    fn resolve_project_name_for_workspace(&self, workspace_path: &str) -> String {
+        let norm = normalize_project_path_for_compare(workspace_path);
+        if norm.is_empty() {
+            return String::new();
+        }
+        collect_workflow_project_options(&self.state.snapshot, &self.state.synthetic_sessions)
+            .into_iter()
+            .find(|opt| normalize_project_path_for_compare(&opt.workspace_path) == norm)
+            .map(|opt| opt.project_name)
+            .unwrap_or_default()
     }
 
     fn sync_workflow_step_inputs_to_active_step(&mut self, cx: &mut Context<Self>) {
@@ -675,6 +937,32 @@ impl AgentDeskView {
             WorkflowStepEditorTarget::CustomRun => {
                 let d = &self.state.workflows.run_launcher;
                 let step = d.custom_steps.get(d.active_custom_step_index);
+                (
+                    step.map(|s| s.title.clone()).unwrap_or_default(),
+                    step.map(|s| s.prompt.clone()).unwrap_or_default(),
+                    step.is_some_and(|s| s.kind == WorkflowStepKind::AgentPrompt),
+                )
+            }
+            WorkflowStepEditorTarget::Attach => {
+                let step = self
+                    .state
+                    .workflows
+                    .attach
+                    .as_ref()
+                    .and_then(|d| d.steps.get(d.active_step_index));
+                (
+                    step.map(|s| s.title.clone()).unwrap_or_default(),
+                    step.map(|s| s.prompt.clone()).unwrap_or_default(),
+                    step.is_some_and(|s| s.kind == WorkflowStepKind::AgentPrompt),
+                )
+            }
+            WorkflowStepEditorTarget::RunEditor => {
+                let step = self
+                    .state
+                    .workflows
+                    .run_editor
+                    .as_ref()
+                    .and_then(|d| d.steps.get(d.active_step_index));
                 (
                     step.map(|s| s.title.clone()).unwrap_or_default(),
                     step.map(|s| s.prompt.clone()).unwrap_or_default(),
@@ -737,6 +1025,42 @@ impl AgentDeskView {
                     step.title = step_title;
                     if step.kind == WorkflowStepKind::AgentPrompt {
                         step.prompt = step_prompt;
+                    }
+                }
+            }
+            ActiveModal::WorkflowAttachEditor => {
+                let step_title = self.wf_step_title_input.read(cx).content().to_string();
+                let step_prompt = self.wf_step_prompt_input.read(cx).content().to_string();
+                if let Some(draft) = &mut self.state.workflows.attach
+                    && let Some(step) = draft.steps.get_mut(draft.active_step_index)
+                {
+                    step.title = step_title;
+                    if step.kind == WorkflowStepKind::AgentPrompt {
+                        step.prompt = step_prompt;
+                    }
+                }
+            }
+            ActiveModal::None
+                if self.active_step_editor_target()
+                    == Some(WorkflowStepEditorTarget::RunEditor) =>
+            {
+                let workspace = self
+                    .wf_run_editor_workspace_input
+                    .read(cx)
+                    .content()
+                    .to_string();
+                let step_title = self.wf_step_title_input.read(cx).content().to_string();
+                let step_prompt = self.wf_step_prompt_input.read(cx).content().to_string();
+                let matched_project = self.resolve_project_name_for_workspace(&workspace);
+                if let Some(draft) = &mut self.state.workflows.run_editor {
+                    if workspace.trim() != draft.workspace_path.trim() {
+                        draft.set_workspace(workspace, matched_project);
+                    }
+                    if let Some(step) = draft.steps.get_mut(draft.active_step_index) {
+                        step.title = step_title;
+                        if step.kind == WorkflowStepKind::AgentPrompt {
+                            step.prompt = step_prompt;
+                        }
                     }
                 }
             }
@@ -865,6 +1189,34 @@ impl AgentDeskView {
                         }
                     })
             }
+            WorkflowStepEditorTarget::Attach => {
+                self.state.workflows.attach.as_mut().is_some_and(|d| {
+                    d.steps.get_mut(d.active_step_index).is_some_and(|step| {
+                        if step.title != text {
+                            step.title = text;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                })
+            }
+            WorkflowStepEditorTarget::RunEditor => {
+                self.state.workflows.run_editor.as_mut().is_some_and(|d| {
+                    if d.submitting {
+                        return false;
+                    }
+                    d.steps.get_mut(d.active_step_index).is_some_and(|step| {
+                        if step.title != text {
+                            step.title = text;
+                            d.error = None;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                })
+            }
         };
         if changed {
             cx.notify();
@@ -902,14 +1254,44 @@ impl AgentDeskView {
                         }
                     })
             }
+            WorkflowStepEditorTarget::Attach => {
+                self.state.workflows.attach.as_mut().is_some_and(|d| {
+                    d.steps.get_mut(d.active_step_index).is_some_and(|step| {
+                        if step.kind == WorkflowStepKind::AgentPrompt && step.prompt != text {
+                            step.prompt = text;
+                            d.error = None;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                })
+            }
+            WorkflowStepEditorTarget::RunEditor => {
+                self.state.workflows.run_editor.as_mut().is_some_and(|d| {
+                    if d.submitting {
+                        return false;
+                    }
+                    d.steps.get_mut(d.active_step_index).is_some_and(|step| {
+                        if step.kind == WorkflowStepKind::AgentPrompt && step.prompt != text {
+                            step.prompt = text;
+                            d.error = None;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                })
+            }
         };
         if changed {
             cx.notify();
         }
     }
 
-    pub(crate) fn open_workflow_template_modal(
+    fn open_workflow_template_modal_with_draft(
         &mut self,
+        draft: WorkflowTemplateEditorDraft,
         template_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -921,11 +1303,6 @@ impl AgentDeskView {
             return;
         }
         self.capture_previous_focus(window, cx);
-        let draft = template_id
-            .as_deref()
-            .and_then(|id| self.state.workflows.templates.iter().find(|t| t.id == id))
-            .map(WorkflowTemplateEditorDraft::from_template)
-            .unwrap_or_else(WorkflowTemplateEditorDraft::new_blank);
         self.state.workflows.template_editor = draft;
         self.state
             .open_modal(ActiveModal::WorkflowTemplateEditor { template_id });
@@ -936,6 +1313,80 @@ impl AgentDeskView {
         let focus_handle = self.wf_tpl_name_input.read(cx).focus_handle().clone();
         window.focus(&focus_handle);
         cx.notify();
+    }
+
+    pub(crate) fn open_workflow_template_modal(
+        &mut self,
+        template_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = template_id
+            .as_deref()
+            .and_then(|id| self.state.workflows.templates.iter().find(|t| t.id == id))
+            .map(WorkflowTemplateEditorDraft::from_template)
+            .unwrap_or_else(WorkflowTemplateEditorDraft::new_blank);
+        self.open_workflow_template_modal_with_draft(draft, template_id, window, cx);
+    }
+
+    pub(crate) fn open_workflow_template_modal_from_attach(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(attach) = self.state.workflows.attach.as_ref() else {
+            return;
+        };
+        let draft = WorkflowTemplateEditorDraft::from_steps(&attach.title_label(), &attach.steps);
+        self.open_workflow_template_modal_with_draft(draft, None, window, cx);
+    }
+
+    pub(crate) fn open_workflow_attach_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_workflow_attach_modal_with_draft(None, window, cx);
+    }
+
+    pub(crate) fn open_workflow_attach_modal_with_draft(
+        &mut self,
+        replacement: Option<WorkflowAttachDraft>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.workflows.begin_attach_editor(replacement) {
+            return;
+        }
+        let is_agent = self
+            .state
+            .workflows
+            .attach
+            .as_ref()
+            .and_then(|attach| attach.steps.get(attach.active_step_index))
+            .is_some_and(|step| step.kind == WorkflowStepKind::AgentPrompt);
+        self.capture_previous_focus(window, cx);
+        self.state.open_modal(ActiveModal::WorkflowAttachEditor);
+        self.sync_workflow_step_inputs_to_active_step(cx);
+        self.sync_composer_state(cx);
+        self.wf_modal_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        let focus_handle = if is_agent {
+            self.wf_step_prompt_input.read(cx).focus_handle().clone()
+        } else {
+            self.wf_step_title_input.read(cx).focus_handle().clone()
+        };
+        window.focus(&focus_handle);
+        cx.notify();
+    }
+
+    fn save_workflow_attach_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_workflow_modal_inputs_to_draft(cx);
+        if self.state.workflows.commit_attach_editor().is_err() {
+            cx.notify();
+            return;
+        }
+        self.close_active_modal(window, cx);
     }
 
     pub(crate) fn open_workflow_run_modal(
@@ -973,12 +1424,346 @@ impl AgentDeskView {
         cx.notify();
     }
 
+    pub(crate) fn handle_wf_escape_or_close_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.active_modal != ActiveModal::None {
+            self.close_active_modal(window, cx);
+        } else if self.active_step_editor_target() == Some(WorkflowStepEditorTarget::RunEditor) {
+            self.handle_wf_run_editor_cancel(window, cx);
+        }
+    }
+
+    pub(crate) fn handle_wf_run_editor_open(
+        &mut self,
+        run: &WorkflowRun,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.server_handle.is_none() || self.state.workflows.offline_unavailable {
+            self.state.workflows.set_offline_unavailable(true);
+            self.state.workflows.action_error = Some(workflow_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        }
+        if self.state.workflows.action_pending {
+            return;
+        }
+        if self
+            .state
+            .workflows
+            .run_editor
+            .as_ref()
+            .is_none_or(|ed| ed.run_id != run.id)
+        {
+            if !self.state.workflows.open_run_editor(run) {
+                return;
+            }
+            let ws = self
+                .state
+                .workflows
+                .run_editor
+                .as_ref()
+                .map(|ed| ed.workspace_path.clone())
+                .unwrap_or_default();
+            self.wf_run_editor_workspace_input
+                .update(cx, |input, cx| input.restore_text(ws, cx));
+            self.sync_workflow_step_inputs_to_active_step(cx);
+        }
+
+        let focus_handle = match self.state.workflows.run_editor.as_ref() {
+            Some(ed) => match ed.steps.get(ed.active_step_index) {
+                Some(step) if step.kind == WorkflowStepKind::AgentPrompt => {
+                    self.wf_step_prompt_input.read(cx).focus_handle().clone()
+                }
+                Some(_) => self.wf_step_title_input.read(cx).focus_handle().clone(),
+                None => self
+                    .wf_run_editor_workspace_input
+                    .read(cx)
+                    .focus_handle()
+                    .clone(),
+            },
+            None => self.focus_handle.clone(),
+        };
+        window.focus(&focus_handle);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_wf_run_editor_cancel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .state
+            .workflows
+            .run_editor
+            .as_ref()
+            .is_some_and(|ed| ed.submitting)
+        {
+            return;
+        }
+        if self.state.workflows.run_editor.is_none() {
+            return;
+        }
+        self.state.workflows.close_run_editor();
+        self.wf_run_editor_workspace_input
+            .update(cx, |input, cx| input.restore_text(String::new(), cx));
+        if self.state.active_modal == ActiveModal::None {
+            self.wf_step_title_input
+                .update(cx, |input, cx| input.restore_text(String::new(), cx));
+            self.wf_step_prompt_input
+                .update(cx, |input, cx| input.restore_text(String::new(), cx));
+        }
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_wf_run_editor_workspace_changed(
+        &mut self,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_step_editor_target() != Some(WorkflowStepEditorTarget::RunEditor) {
+            return;
+        }
+        if self
+            .state
+            .workflows
+            .run_editor
+            .as_ref()
+            .is_none_or(|ed| ed.submitting || ed.workspace_path.trim() == text.trim())
+        {
+            return;
+        }
+        let matched_project = self.resolve_project_name_for_workspace(&text);
+        if let Some(ed) = self.state.workflows.run_editor.as_mut() {
+            ed.set_workspace(text, matched_project);
+            cx.notify();
+        }
+    }
+
+    fn handle_wf_run_editor_select_project(
+        &mut self,
+        project_name: String,
+        workspace_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.workflows.action_pending
+            || self
+                .state
+                .workflows
+                .run_editor
+                .as_ref()
+                .is_none_or(|ed| ed.submitting)
+        {
+            return;
+        }
+        if let Some(ed) = self.state.workflows.run_editor.as_mut() {
+            ed.set_workspace(workspace_path.clone(), project_name);
+        }
+        self.wf_run_editor_workspace_input
+            .update(cx, |input, cx| input.restore_text(workspace_path, cx));
+        cx.notify();
+    }
+
+    fn handle_wf_run_editor_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.workflows.offline_unavailable || self.state.workflows.action_pending {
+            return;
+        }
+        if self
+            .state
+            .workflows
+            .run_editor
+            .as_ref()
+            .is_none_or(|ed| ed.submitting)
+        {
+            return;
+        }
+        self.flush_workflow_modal_inputs_to_draft(cx);
+
+        let Some(editor) = self.state.workflows.run_editor.as_ref() else {
+            return;
+        };
+        let run_id = editor.run_id.clone();
+        let Some(run) = self
+            .state
+            .workflows
+            .runs
+            .iter()
+            .find(|r| r.id == run_id)
+            .cloned()
+        else {
+            self.state.workflows.close_run_editor();
+            self.wf_run_editor_workspace_input
+                .update(cx, |input, cx| input.restore_text(String::new(), cx));
+            window.focus(&self.focus_handle);
+            cx.notify();
+            return;
+        };
+
+        let steps = match editor.build_steps() {
+            Ok(steps) => steps,
+            Err(err_msg) => {
+                if let Some(ed) = self.state.workflows.run_editor.as_mut() {
+                    ed.error = Some(err_msg);
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        let workspace_changed = editor.is_workspace_dirty(&run);
+        let save_plan = run_editor_save_plan(workspace_changed);
+        let project_input = if workspace_changed {
+            let ws = editor.workspace_path.trim().to_string();
+            if ws.is_empty() {
+                if let Some(ed) = self.state.workflows.run_editor.as_mut() {
+                    ed.error = Some(
+                        "Vui lòng chọn hoặc nhập đường dẫn thư mục dự án (workspace).".to_string(),
+                    );
+                }
+                cx.notify();
+                return;
+            }
+            Some(UpdateRunProjectInput {
+                workspace_path: ws,
+                project_name: editor.project_name.trim().to_string(),
+                node_id: run.node_id.clone(),
+            })
+        } else {
+            None
+        };
+
+        let Some(engine) = self.server_handle.as_ref().map(|h| h.workflow_engine()) else {
+            apply_workflow_engine_availability(&mut self.state.workflows, false);
+            if let Some(ed) = self.state.workflows.run_editor.as_mut() {
+                ed.error = Some(workflow_offline_banner_text().to_string());
+            }
+            cx.notify();
+            return;
+        };
+
+        if let Some(ed) = self.state.workflows.run_editor.as_mut() {
+            ed.submitting = true;
+            ed.error = None;
+        }
+        self.state.workflows.action_pending = true;
+        self.workflow_refresh_generation = self.workflow_refresh_generation.saturating_add(1);
+        cx.notify();
+
+        let now_ms = now_epoch_ms();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    execute_run_editor_save_blocking(
+                        &engine,
+                        &run_id,
+                        steps,
+                        &save_plan,
+                        project_input,
+                        now_ms,
+                    )
+                })
+                .await;
+
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.state.workflows.action_pending = false;
+                if let Some(ed) = view.state.workflows.run_editor.as_mut() {
+                    ed.submitting = false;
+                }
+                match outcome {
+                    RunEditorSaveOutcome::Saved {
+                        run_id,
+                        templates,
+                        runs,
+                    } => {
+                        view.workflow_refresh_generation =
+                            view.workflow_refresh_generation.saturating_add(1);
+                        view.apply_replaced_workflows(templates, runs, cx);
+                        view.state.workflows.close_run_editor();
+                        view.state.workflows.select_run(Some(run_id));
+                        view.wf_run_editor_workspace_input
+                            .update(cx, |input, cx| input.restore_text(String::new(), cx));
+                        if view.state.active_modal == ActiveModal::None {
+                            view.wf_step_title_input
+                                .update(cx, |input, cx| input.restore_text(String::new(), cx));
+                            view.wf_step_prompt_input
+                                .update(cx, |input, cx| input.restore_text(String::new(), cx));
+                        }
+                        view.sync_workflow_checkpoint_note_input(cx);
+                        view.sync_composer_state(cx);
+                        if view.state.active_modal == ActiveModal::None {
+                            window.focus(&view.focus_handle);
+                        }
+                    }
+                    RunEditorSaveOutcome::StepsFailed { error } => {
+                        let msg = format_workflow_error(&error);
+                        let should_refresh = should_refresh_workflows_on_error(&error);
+                        if let Some(ed) = view.state.workflows.run_editor.as_mut() {
+                            ed.error = Some(msg);
+                        } else {
+                            view.state.workflows.action_error = Some(msg);
+                        }
+                        if should_refresh {
+                            view.refresh_workflows_from_engine(cx);
+                        }
+                    }
+                    RunEditorSaveOutcome::ProjectFailedAfterStepsSaved {
+                        error,
+                        saved_run,
+                        templates,
+                        runs,
+                    } => {
+                        let msg = format_workflow_error(&error);
+                        let should_refresh = should_refresh_workflows_on_error(&error);
+                        if let Some(saved) = saved_run.as_deref()
+                            && let Some(ed) = view.state.workflows.run_editor.as_mut()
+                        {
+                            ed.sync_steps_from_saved_run(saved);
+                        }
+                        if let (Some(templates), Some(runs)) = (templates, runs) {
+                            view.workflow_refresh_generation =
+                                view.workflow_refresh_generation.saturating_add(1);
+                            view.apply_replaced_workflows(templates, runs, cx);
+                            view.sync_workflow_checkpoint_note_input(cx);
+                            view.sync_composer_state(cx);
+                        } else if should_refresh {
+                            view.refresh_workflows_from_engine(cx);
+                        }
+                        if let Some(ed) = view.state.workflows.run_editor.as_mut() {
+                            ed.error = Some(msg);
+                            view.sync_workflow_step_inputs_to_active_step(cx);
+                        } else {
+                            view.state.workflows.action_error = Some(msg);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn handle_wf_step_select(
         &mut self,
         target: WorkflowStepEditorTarget,
         idx: usize,
         cx: &mut Context<Self>,
     ) {
+        if target == WorkflowStepEditorTarget::RunEditor
+            && self
+                .state
+                .workflows
+                .run_editor
+                .as_ref()
+                .is_some_and(|ed| ed.submitting)
+        {
+            return;
+        }
         self.flush_workflow_modal_inputs_to_draft(cx);
         match target {
             WorkflowStepEditorTarget::Template => {
@@ -989,6 +1774,20 @@ impl AgentDeskView {
             WorkflowStepEditorTarget::CustomRun => {
                 if idx < self.state.workflows.run_launcher.custom_steps.len() {
                     self.state.workflows.run_launcher.active_custom_step_index = idx;
+                }
+            }
+            WorkflowStepEditorTarget::Attach => {
+                if let Some(attach) = &mut self.state.workflows.attach
+                    && idx < attach.steps.len()
+                {
+                    attach.active_step_index = idx;
+                }
+            }
+            WorkflowStepEditorTarget::RunEditor => {
+                if let Some(ed) = &mut self.state.workflows.run_editor
+                    && idx < ed.steps.len()
+                {
+                    ed.active_step_index = idx;
                 }
             }
         }
@@ -1002,6 +1801,16 @@ impl AgentDeskView {
         kind: WorkflowStepKind,
         cx: &mut Context<Self>,
     ) {
+        if target == WorkflowStepEditorTarget::RunEditor
+            && self
+                .state
+                .workflows
+                .run_editor
+                .as_ref()
+                .is_some_and(|ed| ed.submitting)
+        {
+            return;
+        }
         self.flush_workflow_modal_inputs_to_draft(cx);
         match target {
             WorkflowStepEditorTarget::Template => {
@@ -1009,6 +1818,16 @@ impl AgentDeskView {
             }
             WorkflowStepEditorTarget::CustomRun => {
                 self.state.workflows.run_launcher.add_custom_step(kind);
+            }
+            WorkflowStepEditorTarget::Attach => {
+                if let Some(attach) = &mut self.state.workflows.attach {
+                    attach.add_step(kind);
+                }
+            }
+            WorkflowStepEditorTarget::RunEditor => {
+                if let Some(ed) = &mut self.state.workflows.run_editor {
+                    ed.add_step(kind);
+                }
             }
         }
         self.sync_workflow_step_inputs_to_active_step(cx);
@@ -1021,6 +1840,16 @@ impl AgentDeskView {
         idx: usize,
         cx: &mut Context<Self>,
     ) {
+        if target == WorkflowStepEditorTarget::RunEditor
+            && self
+                .state
+                .workflows
+                .run_editor
+                .as_ref()
+                .is_some_and(|ed| ed.submitting)
+        {
+            return;
+        }
         self.flush_workflow_modal_inputs_to_draft(cx);
         let removed = match target {
             WorkflowStepEditorTarget::Template => {
@@ -1029,6 +1858,18 @@ impl AgentDeskView {
             WorkflowStepEditorTarget::CustomRun => {
                 self.state.workflows.run_launcher.remove_custom_step(idx)
             }
+            WorkflowStepEditorTarget::Attach => self
+                .state
+                .workflows
+                .attach
+                .as_mut()
+                .is_some_and(|attach| attach.remove_step(idx)),
+            WorkflowStepEditorTarget::RunEditor => self
+                .state
+                .workflows
+                .run_editor
+                .as_mut()
+                .is_some_and(|ed| ed.remove_step(idx)),
         };
         if removed {
             self.sync_workflow_step_inputs_to_active_step(cx);
@@ -1043,6 +1884,16 @@ impl AgentDeskView {
         up: bool,
         cx: &mut Context<Self>,
     ) {
+        if target == WorkflowStepEditorTarget::RunEditor
+            && self
+                .state
+                .workflows
+                .run_editor
+                .as_ref()
+                .is_some_and(|ed| ed.submitting)
+        {
+            return;
+        }
         self.flush_workflow_modal_inputs_to_draft(cx);
         let moved = match (target, up) {
             (WorkflowStepEditorTarget::Template, true) => {
@@ -1057,6 +1908,30 @@ impl AgentDeskView {
             (WorkflowStepEditorTarget::CustomRun, false) => {
                 self.state.workflows.run_launcher.move_custom_step_down(idx)
             }
+            (WorkflowStepEditorTarget::Attach, true) => self
+                .state
+                .workflows
+                .attach
+                .as_mut()
+                .is_some_and(|attach| attach.move_step_up(idx)),
+            (WorkflowStepEditorTarget::Attach, false) => self
+                .state
+                .workflows
+                .attach
+                .as_mut()
+                .is_some_and(|attach| attach.move_step_down(idx)),
+            (WorkflowStepEditorTarget::RunEditor, true) => self
+                .state
+                .workflows
+                .run_editor
+                .as_mut()
+                .is_some_and(|ed| ed.move_step_up(idx)),
+            (WorkflowStepEditorTarget::RunEditor, false) => self
+                .state
+                .workflows
+                .run_editor
+                .as_mut()
+                .is_some_and(|ed| ed.move_step_down(idx)),
         };
         if moved {
             self.sync_workflow_step_inputs_to_active_step(cx);
@@ -1072,6 +1947,16 @@ impl AgentDeskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if target == WorkflowStepEditorTarget::RunEditor
+            && self
+                .state
+                .workflows
+                .run_editor
+                .as_ref()
+                .is_some_and(|ed| ed.submitting)
+        {
+            return;
+        }
         self.flush_workflow_modal_inputs_to_draft(cx);
         let updated = match target {
             WorkflowStepEditorTarget::Template => self
@@ -1084,6 +1969,18 @@ impl AgentDeskView {
                 .workflows
                 .run_launcher
                 .insert_custom_variable(step_idx, token),
+            WorkflowStepEditorTarget::Attach => self
+                .state
+                .workflows
+                .attach
+                .as_mut()
+                .is_some_and(|attach| attach.insert_variable(step_idx, token)),
+            WorkflowStepEditorTarget::RunEditor => self
+                .state
+                .workflows
+                .run_editor
+                .as_mut()
+                .is_some_and(|ed| ed.insert_variable(step_idx, token)),
         };
         if updated {
             self.sync_workflow_step_inputs_to_active_step(cx);
@@ -1100,21 +1997,96 @@ impl AgentDeskView {
         mode: WorkflowSessionMode,
         cx: &mut Context<Self>,
     ) {
-        let step = match target {
-            WorkflowStepEditorTarget::Template => {
-                self.state.workflows.template_editor.steps.get_mut(step_idx)
-            }
+        if target == WorkflowStepEditorTarget::RunEditor
+            && self
+                .state
+                .workflows
+                .run_editor
+                .as_ref()
+                .is_some_and(|ed| ed.submitting)
+        {
+            return;
+        }
+        let updated = match target {
+            WorkflowStepEditorTarget::Template => self
+                .state
+                .workflows
+                .template_editor
+                .steps
+                .get_mut(step_idx)
+                .is_some_and(|step| {
+                    if step.kind == WorkflowStepKind::AgentPrompt {
+                        step.session_mode = mode;
+                        true
+                    } else {
+                        false
+                    }
+                }),
             WorkflowStepEditorTarget::CustomRun => self
                 .state
                 .workflows
                 .run_launcher
                 .custom_steps
-                .get_mut(step_idx),
+                .get_mut(step_idx)
+                .is_some_and(|step| {
+                    if step.kind == WorkflowStepKind::AgentPrompt {
+                        step.session_mode = mode;
+                        true
+                    } else {
+                        false
+                    }
+                }),
+            WorkflowStepEditorTarget::Attach => self
+                .state
+                .workflows
+                .attach
+                .as_mut()
+                .is_some_and(|attach| attach.set_step_mode(step_idx, mode)),
+            WorkflowStepEditorTarget::RunEditor => self
+                .state
+                .workflows
+                .run_editor
+                .as_mut()
+                .is_some_and(|ed| ed.set_step_mode(step_idx, mode)),
         };
-        if let Some(step) = step
-            && step.kind == WorkflowStepKind::AgentPrompt
+        if updated {
+            cx.notify();
+        }
+    }
+
+    fn handle_wf_step_set_target_session(
+        &mut self,
+        target: WorkflowStepEditorTarget,
+        step_idx: usize,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if target == WorkflowStepEditorTarget::RunEditor
+            && self
+                .state
+                .workflows
+                .run_editor
+                .as_ref()
+                .is_some_and(|ed| ed.submitting)
         {
-            step.session_mode = mode;
+            return;
+        }
+        let updated = match target {
+            WorkflowStepEditorTarget::Attach => self
+                .state
+                .workflows
+                .attach
+                .as_mut()
+                .is_some_and(|attach| attach.set_target_session(step_idx, &session_id)),
+            WorkflowStepEditorTarget::RunEditor => self
+                .state
+                .workflows
+                .run_editor
+                .as_mut()
+                .is_some_and(|ed| ed.set_target_session(step_idx, &session_id)),
+            WorkflowStepEditorTarget::Template | WorkflowStepEditorTarget::CustomRun => false,
+        };
+        if updated {
             cx.notify();
         }
     }
@@ -1126,6 +2098,16 @@ impl AgentDeskView {
         model: String,
         cx: &mut Context<Self>,
     ) {
+        if target == WorkflowStepEditorTarget::RunEditor
+            && self
+                .state
+                .workflows
+                .run_editor
+                .as_ref()
+                .is_some_and(|ed| ed.submitting)
+        {
+            return;
+        }
         let step = match target {
             WorkflowStepEditorTarget::Template => {
                 self.state.workflows.template_editor.steps.get_mut(step_idx)
@@ -1136,6 +2118,22 @@ impl AgentDeskView {
                 .run_launcher
                 .custom_steps
                 .get_mut(step_idx),
+            WorkflowStepEditorTarget::Attach => {
+                if let Some(attach) = &mut self.state.workflows.attach {
+                    attach.error = None;
+                    attach.steps.get_mut(step_idx)
+                } else {
+                    None
+                }
+            }
+            WorkflowStepEditorTarget::RunEditor => {
+                if let Some(ed) = &mut self.state.workflows.run_editor {
+                    ed.error = None;
+                    ed.steps.get_mut(step_idx)
+                } else {
+                    None
+                }
+            }
         };
         if let Some(step) = step
             && step.kind == WorkflowStepKind::AgentPrompt
@@ -1183,7 +2181,7 @@ impl AgentDeskView {
                     Ok((templates, runs)) => {
                         view.workflow_refresh_generation =
                             view.workflow_refresh_generation.saturating_add(1);
-                        view.state.replace_workflows(templates, runs);
+                        view.apply_replaced_workflows(templates, runs, cx);
                         view.sync_workflow_checkpoint_note_input(cx);
                         view.sync_composer_state(cx);
                         on_success(view, cx);
@@ -1258,7 +2256,7 @@ impl AgentDeskView {
                     Ok((saved_id, templates, runs)) => {
                         view.workflow_refresh_generation =
                             view.workflow_refresh_generation.saturating_add(1);
-                        view.state.replace_workflows(templates, runs);
+                        view.apply_replaced_workflows(templates, runs, cx);
                         view.state.workflows.select_template(Some(saved_id));
                         view.sync_composer_state(cx);
                         if should_close_workflow_modal_on_submit(&view.state.active_modal, true) {
@@ -1315,12 +2313,7 @@ impl AgentDeskView {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let started = engine.start_run(input, now_ms)?;
-                    let templates = engine.list_templates()?;
-                    let runs = engine.list_runs_for_state(MAX_FINISHED_WORKFLOW_RUNS_IN_STATE)?;
-                    Ok::<_, WorkflowError>((started.id, templates, runs))
-                })
+                .spawn(async move { execute_start_run_blocking(&engine, input, now_ms) })
                 .await;
 
             let _ = this.update_in(cx, |view, window, cx| {
@@ -1330,7 +2323,7 @@ impl AgentDeskView {
                     Ok((run_id, templates, runs)) => {
                         view.workflow_refresh_generation =
                             view.workflow_refresh_generation.saturating_add(1);
-                        view.state.replace_workflows(templates, runs);
+                        view.apply_replaced_workflows(templates, runs, cx);
                         if should_close_workflow_modal_on_submit(&view.state.active_modal, false) {
                             view.state.open_workflows(WorkflowTab::Runs, Some(run_id));
                             view.sync_workflow_checkpoint_note_input(cx);
@@ -2247,6 +3240,26 @@ impl AgentDeskView {
             }
         }
 
+        if WorkflowRunStepsEditorDraft::from_run(run).is_some() {
+            let is_editing = ui.run_editor.as_ref().is_some_and(|ed| ed.run_id == run.id);
+            let edit_run = run.clone();
+            controls_row = controls_row.child(
+                workflow_action_button(
+                    "wf-detail-edit-steps",
+                    "Sửa bước",
+                    if is_editing { 0x2563eb } else { 0x27272a },
+                    if is_editing { 0x1d4ed8 } else { 0x3f3f46 },
+                    if is_editing { 0xffffff } else { 0xe4e4e7 },
+                    disabled,
+                )
+                .when(!disabled, |btn| {
+                    btn.on_click(cx.listener(move |this, _event, window, cx| {
+                        this.handle_wf_run_editor_open(&edit_run, window, cx);
+                    }))
+                }),
+            );
+        }
+
         let mut header_card = div()
             .w_full()
             .p(px(14.0))
@@ -2322,6 +3335,12 @@ impl AgentDeskView {
             .flex_col()
             .gap(px(12.0))
             .child(header_card);
+
+        if self.state.active_modal == ActiveModal::None
+            && ui.run_editor.as_ref().is_some_and(|ed| ed.run_id == run.id)
+        {
+            detail = detail.child(self.render_workflow_run_editor_section(run, cx));
+        }
 
         if run.status == WorkflowRunStatus::WaitingCheckpoint {
             detail = detail.child(self.render_workflow_checkpoint_card(run, false, cx));
@@ -3449,6 +4468,7 @@ impl AgentDeskView {
         let attachable = collect_workflow_attachable_sessions(
             &self.state,
             (!draft.workspace_path.trim().is_empty()).then_some(draft.workspace_path.as_str()),
+            None,
         );
         let uses_vars = draft.uses_template_variables(templates);
 
@@ -3838,28 +4858,451 @@ impl AgentDeskView {
             .child(footer)
     }
 
+    /// Renders the `WorkflowAttachEditor` modal dialog for editing chained Composer steps.
+    pub(crate) fn render_workflow_attach_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let title_label = self
+            .state
+            .workflows
+            .attach
+            .as_ref()
+            .map(|attach| attach.title_label())
+            .unwrap_or_else(|| "Chuỗi bước".to_string());
+        let combine_hint =
+            self.state
+                .workflows
+                .attach
+                .as_ref()
+                .map(|attach| match attach.combine_mode {
+                    WorkflowAttachCombineMode::Append => {
+                        "Chế độ ghép: Nối sau prompt (yêu cầu trong Composer sẽ chạy ở Bước 1)"
+                    }
+                    WorkflowAttachCombineMode::TemplateVars => {
+                        "Chế độ ghép: Dùng prompt làm biến ({{title}} / {{description}})"
+                    }
+                });
+
+        let header = div()
+            .px(px(14.0))
+            .py(px(10.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xf4f4f5))
+                    .child(format!("Chỉnh sửa chuỗi bước — {title_label}")),
+            )
+            .child(
+                div()
+                    .id("wf-attach-modal-close")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.close_active_modal(window, cx);
+                    }))
+                    .child("✕"),
+            );
+
+        let mut body = div()
+            .id("wf-attach-modal-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.wf_modal_scroll)
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0));
+
+        if let Some(err) = self
+            .state
+            .workflows
+            .attach
+            .as_ref()
+            .and_then(|attach| attach.error.as_deref())
+        {
+            body = body.child(metadata_error_banner(err));
+        }
+        if let Some(hint) = combine_hint {
+            body = body.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb(0x27272a))
+                    .bg(rgb(0x0d0d10))
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .child(hint),
+            );
+        }
+        if self.state.workflows.attach.is_some() {
+            body = body.child(self.render_workflow_step_editor_section(
+                WorkflowStepEditorTarget::Attach,
+                false,
+                cx,
+            ));
+        }
+
+        let footer = div()
+            .px(px(14.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x0d0d10))
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                workflow_action_button(
+                    "wf-attach-cancel-btn",
+                    "Huỷ",
+                    0x27272a,
+                    0x3f3f46,
+                    0xe4e4e7,
+                    false,
+                )
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.close_active_modal(window, cx);
+                })),
+            )
+            .child(
+                workflow_action_button(
+                    "wf-attach-editor-save",
+                    "Lưu",
+                    0x2563eb,
+                    0x1d4ed8,
+                    0xffffff,
+                    false,
+                )
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.save_workflow_attach_editor(window, cx);
+                })),
+            );
+
+        div()
+            .id("workflow-attach-editor-modal")
+            .w(px(760.0))
+            .max_w_full()
+            .max_h(px(720.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(rgb(0x3f3f46))
+            .bg(rgb(0x111113))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header)
+            .child(body)
+            .child(footer)
+    }
+
+    fn render_workflow_run_editor_section(&self, run: &WorkflowRun, cx: &mut Context<Self>) -> Div {
+        let ui = &self.state.workflows;
+        let Some(editor) = ui.run_editor.as_ref().filter(|ed| ed.run_id == run.id) else {
+            return div();
+        };
+        let submitting = editor.submitting || ui.action_pending;
+        let save_disabled = submitting || ui.offline_unavailable;
+
+        let projects =
+            collect_workflow_project_options(&self.state.snapshot, &self.state.synthetic_sessions);
+        let selected_ws_norm = normalize_project_path_for_compare(&editor.workspace_path);
+
+        let mut proj_chips = div().flex().flex_wrap().items_center().gap(px(6.0));
+        for (idx, opt) in projects.iter().enumerate() {
+            let picked =
+                normalize_project_path_for_compare(&opt.workspace_path) == selected_ws_norm;
+            let proj_name = opt.project_name.clone();
+            let ws_path = opt.workspace_path.clone();
+            let chip_id = SharedString::from(format!("wf-run-editor-workspace-{idx}"));
+            proj_chips = proj_chips.child(
+                header_button(chip_id, opt.project_name.clone(), picked).when(!submitting, |btn| {
+                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_wf_run_editor_select_project(
+                            proj_name.clone(),
+                            ws_path.clone(),
+                            cx,
+                        );
+                    }))
+                }),
+            );
+        }
+
+        let start = WorkflowEngine::find_editable_step_start_index(run).min(run.steps.len());
+        let locked_run_steps = &run.steps[..start];
+        let mut locked_list = div().flex().flex_col().gap(px(4.0));
+        if editor.locked_steps.is_empty() {
+            locked_list = locked_list.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x71717a))
+                    .child("Chưa có bước nào bị khoá."),
+            );
+        } else {
+            for (idx, locked) in editor.locked_steps.iter().enumerate() {
+                let status = locked_run_steps
+                    .get(idx)
+                    .map(|step| step.status)
+                    .unwrap_or(WorkflowStepStatus::Completed);
+                let title = step_display_title(&locked.to_spec(), idx);
+                locked_list = locked_list.child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(rgb(0x27272a))
+                        .bg(rgb(0x141417))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(rgb(0x71717a))
+                                        .child(format!("#{}", idx.saturating_add(1))),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(rgb(0xd4d4d8))
+                                        .child(title),
+                                ),
+                        )
+                        .child(workflow_badge(
+                            workflow_step_status_label(status),
+                            workflow_step_status_color(status),
+                        )),
+                );
+            }
+        }
+
+        let mut card = div()
+            .w_full()
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(rgb(0x3b82f6))
+            .bg(rgb(0x111113))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xf4f4f5))
+                            .child("Sửa bước & Dự án thực thi"),
+                    )
+                    .child(
+                        workflow_action_button(
+                            "wf-run-editor-close",
+                            "✕",
+                            0x18181b,
+                            0x27272a,
+                            0xa1a1aa,
+                            submitting,
+                        )
+                        .when(!submitting, |btn| {
+                            btn.on_click(cx.listener(|this, _event, window, cx| {
+                                this.handle_wf_run_editor_cancel(window, cx);
+                            }))
+                        }),
+                    ),
+            );
+
+        if let Some(err) = editor.error.as_deref() {
+            card = card.child(metadata_error_banner(err));
+        }
+
+        let mut project_block = div().flex().flex_col().gap(px(6.0)).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xd4d4d8))
+                        .child("Execution project"),
+                )
+                .when(editor.is_workspace_dirty(run), |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x93c5fd))
+                            .child("Sẽ cập nhật sau khi lưu bước"),
+                    )
+                }),
+        );
+        if !projects.is_empty() {
+            project_block = project_block.child(proj_chips);
+        }
+        project_block = project_block.child(self.wf_run_editor_workspace_input.clone());
+
+        let locked_block = div()
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x0d0d10))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xa1a1aa))
+                    .child(format!("Locked steps ({})", editor.locked_steps.len())),
+            )
+            .child(locked_list);
+
+        let footer = div()
+            .pt(px(4.0))
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                workflow_action_button(
+                    "wf-run-editor-cancel",
+                    "Huỷ",
+                    0x27272a,
+                    0x3f3f46,
+                    0xe4e4e7,
+                    submitting,
+                )
+                .when(!submitting, |btn| {
+                    btn.on_click(cx.listener(|this, _event, window, cx| {
+                        this.handle_wf_run_editor_cancel(window, cx);
+                    }))
+                }),
+            )
+            .child(
+                workflow_action_button(
+                    "wf-run-editor-save",
+                    if submitting {
+                        "Đang lưu..."
+                    } else {
+                        "Lưu thay đổi"
+                    },
+                    0x2563eb,
+                    0x1d4ed8,
+                    0xffffff,
+                    save_disabled,
+                )
+                .when(!save_disabled, |btn| {
+                    btn.on_click(cx.listener(|this, _event, window, cx| {
+                        this.handle_wf_run_editor_save(window, cx);
+                    }))
+                }),
+            );
+
+        card.child(project_block)
+            .child(locked_block)
+            .child(self.render_workflow_step_editor_section(
+                WorkflowStepEditorTarget::RunEditor,
+                submitting,
+                cx,
+            ))
+            .child(footer)
+    }
+
     fn render_workflow_step_editor_section(
         &self,
         target: WorkflowStepEditorTarget,
         submitting: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let (steps, active_idx): (&[WorkflowStepDraft], usize) = match target {
-            WorkflowStepEditorTarget::Template => (
-                &self.state.workflows.template_editor.steps,
-                self.state.workflows.template_editor.active_step_index,
-            ),
-            WorkflowStepEditorTarget::CustomRun => (
-                &self.state.workflows.run_launcher.custom_steps,
-                self.state.workflows.run_launcher.active_custom_step_index,
-            ),
-        };
-        let can_remove = steps.len() > 1;
+        let (steps, active_idx, step_number_offset): (&[WorkflowStepDraft], usize, usize) =
+            match target {
+                WorkflowStepEditorTarget::Template => (
+                    &self.state.workflows.template_editor.steps,
+                    self.state.workflows.template_editor.active_step_index,
+                    0,
+                ),
+                WorkflowStepEditorTarget::CustomRun => (
+                    &self.state.workflows.run_launcher.custom_steps,
+                    self.state.workflows.run_launcher.active_custom_step_index,
+                    0,
+                ),
+                WorkflowStepEditorTarget::Attach => match self.state.workflows.attach.as_ref() {
+                    Some(attach) => (&attach.steps, attach.active_step_index, 0),
+                    None => (&[], 0, 0),
+                },
+                WorkflowStepEditorTarget::RunEditor => {
+                    match self.state.workflows.run_editor.as_ref() {
+                        Some(editor) => (
+                            &editor.steps,
+                            editor.active_step_index,
+                            editor.locked_steps.len(),
+                        ),
+                        None => (&[], 0, 0),
+                    }
+                }
+            };
+        let can_remove = steps.len() > 1
+            || (target == WorkflowStepEditorTarget::RunEditor
+                && step_number_offset > 0
+                && !steps.is_empty());
 
         let mut step_list = div().flex().flex_col().gap(px(6.0));
+        if steps.is_empty() {
+            step_list = step_list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb(0x27272a))
+                    .bg(rgb(0x141417))
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .child(
+                        "Chưa có bước phía sau — nhấn \"+ Bước Agent\" hoặc \"+ Checkpoint\" để thêm bước mới.",
+                    ),
+            );
+        }
         for (idx, step) in steps.iter().enumerate() {
             let is_active = idx == active_idx;
-            let title = step_display_title(&step.to_spec(), idx);
+            let title = step_display_title(&step.to_spec(), step_number_offset.saturating_add(idx));
             let kind_badge = match step.kind {
                 WorkflowStepKind::AgentPrompt => workflow_session_mode_label(step.session_mode),
                 WorkflowStepKind::Checkpoint => "Checkpoint",
@@ -4053,7 +5496,12 @@ impl AgentDeskView {
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(0x93c5fd))
-                        .child(format!("Chi tiết Bước {}", active_idx.saturating_add(1))),
+                        .child(format!(
+                            "Chi tiết Bước {}",
+                            step_number_offset
+                                .saturating_add(active_idx)
+                                .saturating_add(1)
+                        )),
                 )
                 .child(
                     div()
@@ -4070,13 +5518,9 @@ impl AgentDeskView {
                 );
 
             if active_step.kind == WorkflowStepKind::AgentPrompt {
-                let modes = [
-                    WorkflowSessionMode::Continue,
-                    WorkflowSessionMode::New,
-                    WorkflowSessionMode::NewSub,
-                ];
+                let modes = allowed_session_modes_for_step_editor(target);
                 let mut mode_chips = div().flex().flex_wrap().items_center().gap(px(6.0));
-                for (m_idx, mode) in modes.into_iter().enumerate() {
+                for (m_idx, mode) in modes.iter().copied().enumerate() {
                     let picked = active_step.session_mode == mode;
                     mode_chips = mode_chips.child(
                         header_button(
@@ -4084,13 +5528,209 @@ impl AgentDeskView {
                             workflow_session_mode_label(mode),
                             picked,
                         )
-                        .on_click(cx.listener(
-                            move |this, _event, _window, cx| {
+                        .when(!submitting, |btn| {
+                            btn.on_click(cx.listener(move |this, _event, _window, cx| {
                                 this.handle_wf_step_set_mode(target, active_idx, mode, cx);
-                            },
-                        )),
+                            }))
+                        }),
                     );
                 }
+
+                let existing_session_section: Option<Div> = if matches!(
+                    target,
+                    WorkflowStepEditorTarget::Attach | WorkflowStepEditorTarget::RunEditor
+                ) && active_step.session_mode
+                    == WorkflowSessionMode::Existing
+                {
+                    let workspace_filter = match target {
+                        WorkflowStepEditorTarget::Attach => {
+                            active_attach_workspace_filter(&self.state)
+                        }
+                        WorkflowStepEditorTarget::RunEditor => self
+                            .state
+                            .workflows
+                            .run_editor
+                            .as_ref()
+                            .map(|ed| ed.workspace_path.trim())
+                            .filter(|ws| !ws.is_empty()),
+                        _ => None,
+                    };
+                    let exclude_session_id = if target == WorkflowStepEditorTarget::Attach {
+                        composer_attach_exclude_session_id(&self.state)
+                    } else {
+                        None
+                    };
+                    let attachable = collect_workflow_attachable_sessions(
+                        &self.state,
+                        workspace_filter,
+                        exclude_session_id,
+                    );
+                    let list_id = if target == WorkflowStepEditorTarget::RunEditor {
+                        "wf-run-editor-target-session"
+                    } else {
+                        "wf-step-target-sessions-scroll"
+                    };
+                    let mut list = div()
+                        .id(list_id)
+                        .w_full()
+                        .max_h(px(164.0))
+                        .overflow_y_scroll()
+                        .overflow_x_hidden()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0));
+                    if attachable.is_empty() {
+                        list = list.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .text_xs()
+                                .text_color(rgb(0xa1a1aa))
+                                .child("Không có phiên Antigravity đơn có workspace phù hợp."),
+                        );
+                    } else {
+                        for (s_idx, sess_opt) in attachable.iter().enumerate() {
+                            let picked = active_step.target_session_id.trim() == sess_opt.id;
+                            let blocked = sess_opt.disabled_reason.is_some();
+                            let row_disabled = submitting || blocked;
+                            let sid = sess_opt.id.clone();
+                            let status_text: SharedString = match sess_opt.disabled_reason {
+                                Some(reason) if reason != sess_opt.status_hint => {
+                                    format!("{} · {reason}", sess_opt.status_hint).into()
+                                }
+                                _ => sess_opt.status_hint.into(),
+                            };
+
+                            let mut left = div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if row_disabled {
+                                            rgb(0x71717a)
+                                        } else if picked {
+                                            rgb(0xffffff)
+                                        } else {
+                                            rgb(0xe4e4e7)
+                                        })
+                                        .child(truncate_chars(&sess_opt.title, 34)),
+                                );
+                            if !sess_opt.project_name.trim().is_empty() {
+                                left = left.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(rgb(0x71717a))
+                                        .child(format!("· {}", sess_opt.project_name.trim())),
+                                );
+                            }
+
+                            let row_id = if target == WorkflowStepEditorTarget::RunEditor {
+                                ("wf-run-editor-target-session-item", s_idx)
+                            } else {
+                                ("wf-step-target-session", s_idx)
+                            };
+                            let mut row = div()
+                                .id(row_id)
+                                .w_full()
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(if picked { rgb(0x3b82f6) } else { rgb(0x27272a) })
+                                .bg(if picked {
+                                    rgb_alpha(0x2563eb, 0x26)
+                                } else if row_disabled {
+                                    rgb(0x141417)
+                                } else {
+                                    rgb(0x18181b)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(left)
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if blocked {
+                                                    rgb(0xfca5a5)
+                                                } else if picked {
+                                                    rgb(0x93c5fd)
+                                                } else {
+                                                    rgb(0xa1a1aa)
+                                                })
+                                                .child(status_text),
+                                        )
+                                        .when(picked, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0x93c5fd))
+                                                    .child("✓"),
+                                            )
+                                        }),
+                                );
+
+                            if !row_disabled {
+                                row = row
+                                    .hover(move |style| {
+                                        style.bg(if picked {
+                                            rgb_alpha(0x2563eb, 0x36)
+                                        } else {
+                                            rgb(0x27272a)
+                                        })
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.handle_wf_step_set_target_session(
+                                            target,
+                                            active_idx,
+                                            sid.clone(),
+                                            cx,
+                                        );
+                                    }));
+                            }
+                            list = list.child(row);
+                        }
+                    }
+
+                    let mut box_div = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xa1a1aa))
+                                .child("Chọn phiên đích *"),
+                        )
+                        .child(list);
+                    if active_step.target_session_id.trim().is_empty() {
+                        box_div = box_div.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xfcd34d))
+                                .child("Vui lòng chọn một phiên đích cho bước Phiên chỉ định."),
+                        );
+                    }
+                    Some(box_div)
+                } else {
+                    None
+                };
 
                 let mut var_chips = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
                     div()
@@ -4136,16 +5776,16 @@ impl AgentDeskView {
                             "Mặc định",
                             active_step.model.trim().is_empty(),
                         )
-                        .on_click(cx.listener(
-                            move |this, _event, _window, cx| {
+                        .when(!submitting, |btn| {
+                            btn.on_click(cx.listener(move |this, _event, _window, cx| {
                                 this.handle_wf_step_set_model(
                                     target,
                                     active_idx,
                                     String::new(),
                                     cx,
                                 );
-                            },
-                        )),
+                            }))
+                        }),
                     );
                 for (m_idx, info) in self.state.available_models.iter().enumerate() {
                     let mid = info.id.clone();
@@ -4156,10 +5796,18 @@ impl AgentDeskView {
                     };
                     let picked = active_step.model.trim() == mid.trim();
                     model_chips = model_chips.child(
-                        header_button(("wf-step-model", m_idx), label, picked).on_click(
-                            cx.listener(move |this, _event, _window, cx| {
-                                this.handle_wf_step_set_model(target, active_idx, mid.clone(), cx);
-                            }),
+                        header_button(("wf-step-model", m_idx), label, picked).when(
+                            !submitting,
+                            |btn| {
+                                btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                                    this.handle_wf_step_set_model(
+                                        target,
+                                        active_idx,
+                                        mid.clone(),
+                                        cx,
+                                    );
+                                }))
+                            },
                         ),
                     );
                 }
@@ -4173,15 +5821,18 @@ impl AgentDeskView {
                 {
                     let preserved = custom_model.to_string();
                     model_chips = model_chips.child(
-                        header_button("wf-step-model-custom", preserved.clone(), true).on_click(
-                            cx.listener(move |this, _event, _window, cx| {
-                                this.handle_wf_step_set_model(
-                                    target,
-                                    active_idx,
-                                    preserved.clone(),
-                                    cx,
-                                );
-                            }),
+                        header_button("wf-step-model-custom", preserved.clone(), true).when(
+                            !submitting,
+                            |btn| {
+                                btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                                    this.handle_wf_step_set_model(
+                                        target,
+                                        active_idx,
+                                        preserved.clone(),
+                                        cx,
+                                    );
+                                }))
+                            },
                         ),
                     );
                 }
@@ -4200,7 +5851,15 @@ impl AgentDeskView {
                             )
                             .child(mode_chips),
                     )
-                    .child(model_chips)
+                    .when_some(existing_session_section, |el, sec| el.child(sec))
+                    .child(if active_step.session_mode == WorkflowSessionMode::Existing {
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x71717a))
+                            .child("Bước Phiên chỉ định sẽ tiếp tục dùng model hiện có của phiên đích.")
+                    } else {
+                        model_chips
+                    })
                     .child(var_chips)
                     .child(
                         div()
@@ -4363,7 +6022,7 @@ mod tests {
 
         let ws_state = WorkspaceState::new(snap);
         let attachable =
-            super::collect_workflow_attachable_sessions(&ws_state, Some("/tmp/proj-b"));
+            super::collect_workflow_attachable_sessions(&ws_state, Some("/tmp/proj-b"), None);
         assert_eq!(attachable[0].id, "s2");
     }
 
@@ -4618,5 +6277,542 @@ mod tests {
 
         run.status = WorkflowRunStatus::Running;
         assert!(super::WorkflowRunDetailActions::for_run(&run).is_none());
+    }
+
+    #[test]
+    fn attach_step_editor_enables_existing_mode_while_template_hides_it() {
+        use agent_desk_core::workflow::WorkflowSessionMode;
+
+        let tpl_modes =
+            super::allowed_session_modes_for_step_editor(super::WorkflowStepEditorTarget::Template);
+        assert!(!tpl_modes.contains(&WorkflowSessionMode::Existing));
+        assert_eq!(
+            tpl_modes,
+            &[
+                WorkflowSessionMode::Continue,
+                WorkflowSessionMode::New,
+                WorkflowSessionMode::NewSub,
+            ]
+        );
+
+        let custom_modes = super::allowed_session_modes_for_step_editor(
+            super::WorkflowStepEditorTarget::CustomRun,
+        );
+        assert!(!custom_modes.contains(&WorkflowSessionMode::Existing));
+
+        let attach_modes =
+            super::allowed_session_modes_for_step_editor(super::WorkflowStepEditorTarget::Attach);
+        assert!(attach_modes.contains(&WorkflowSessionMode::Existing));
+        assert_eq!(
+            attach_modes,
+            &[
+                WorkflowSessionMode::Continue,
+                WorkflowSessionMode::New,
+                WorkflowSessionMode::NewSub,
+                WorkflowSessionMode::Existing,
+            ]
+        );
+
+        let run_editor_modes = super::allowed_session_modes_for_step_editor(
+            super::WorkflowStepEditorTarget::RunEditor,
+        );
+        assert!(run_editor_modes.contains(&WorkflowSessionMode::Existing));
+        assert_eq!(
+            run_editor_modes,
+            &[
+                WorkflowSessionMode::Continue,
+                WorkflowSessionMode::New,
+                WorkflowSessionMode::NewSub,
+                WorkflowSessionMode::Existing,
+            ]
+        );
+    }
+
+    #[test]
+    fn run_editor_save_blocking_executes_steps_before_project_and_aborts_on_steps_error() {
+        use std::sync::{Arc, Mutex};
+
+        use agent_desk_core::models::SessionStatus;
+        use agent_desk_core::settings_store::SettingsStore;
+        use agent_desk_core::workflow::{
+            StartRunInput, UpdateRunProjectInput, WorkflowEngine, WorkflowEngineConfig,
+            WorkflowSessionMode, WorkflowSessionRef, WorkflowSessionRunner, WorkflowStepKind,
+        };
+        use agent_desk_core::workspace::WorkspacePaths;
+
+        use crate::workflow_state::{WorkflowRunStepsEditorDraft, run_editor_save_plan};
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "agent-desk-run-editor-save-{}-{}",
+            std::process::id(),
+            crate::view::now_epoch_ms()
+        )));
+        let ws_a = dir.0.join("proj-a");
+        let ws_b = dir.0.join("proj-b");
+        std::fs::create_dir_all(&ws_a).expect("ws_a");
+        std::fs::create_dir_all(&ws_b).expect("ws_b");
+        let ws_a_str = ws_a.to_string_lossy().to_string();
+        let ws_b_str = ws_b.to_string_lossy().to_string();
+
+        struct MockRunner {
+            ws_a: String,
+            ws_b: String,
+            validated_paths: Mutex<Vec<String>>,
+        }
+        impl WorkflowSessionRunner for MockRunner {
+            fn validate_workspace_path(
+                &self,
+                raw_path: &str,
+            ) -> Result<(String, String), WorkflowError> {
+                let clean = raw_path.trim().to_string();
+                self.validated_paths
+                    .lock()
+                    .expect("lock")
+                    .push(clean.clone());
+                if clean == self.ws_a {
+                    Ok((clean, "proj-a".into()))
+                } else if clean == self.ws_b {
+                    Ok((clean, "proj-b".into()))
+                } else {
+                    Err(WorkflowError::InvalidInput {
+                        code: "invalid_workspace",
+                        message: format!("Invalid workspace: {clean}"),
+                    })
+                }
+            }
+
+            fn get_session(&self, session_id: &str) -> Option<WorkflowSessionRef> {
+                match session_id {
+                    "sess-busy" => Some(WorkflowSessionRef {
+                        id: session_id.to_string(),
+                        workspace_path: self.ws_a.clone(),
+                        project_name: "proj-a".into(),
+                        title: "Session".into(),
+                        agent_type: AgentType::Antigravity,
+                        status: SessionStatus::Running,
+                        is_local_busy: true,
+                        ..Default::default()
+                    }),
+                    "sess-external" => Some(WorkflowSessionRef {
+                        id: session_id.to_string(),
+                        workspace_path: self.ws_a.clone(),
+                        project_name: "proj-a".into(),
+                        title: "External Session".into(),
+                        agent_type: AgentType::Antigravity,
+                        status: SessionStatus::Running,
+                        is_local_busy: false,
+                        is_external_busy: true,
+                        ..Default::default()
+                    }),
+                    _ => None,
+                }
+            }
+
+            fn is_session_busy(&self, _session_id: &str) -> bool {
+                true
+            }
+
+            fn extract_session_output(&self, _session_id: &str) -> String {
+                String::new()
+            }
+
+            fn start_new_session(
+                &self,
+                _agent_type: AgentType,
+                _workspace_path: &str,
+                _prompt: String,
+                _model: Option<String>,
+                _hidden_context: Option<String>,
+                _session_title: Option<String>,
+                _parent_session_id: Option<String>,
+                _group_id: Option<String>,
+            ) -> Result<String, WorkflowError> {
+                Ok("sess-new".into())
+            }
+
+            fn send_prompt(
+                &self,
+                _session_id: &str,
+                _workspace_path: &str,
+                _prompt: String,
+                _model: Option<String>,
+                _hidden_context: Option<String>,
+            ) -> Result<(), WorkflowError> {
+                Ok(())
+            }
+
+            fn stop_session(&self, _session_id: &str) -> bool {
+                false
+            }
+        }
+
+        let store = Arc::new(SettingsStore::open(dir.0.join("state.db")).expect("state db"));
+        let runner = Arc::new(MockRunner {
+            ws_a: ws_a_str.clone(),
+            ws_b: ws_b_str.clone(),
+            validated_paths: Mutex::new(Vec::new()),
+        });
+        let engine = WorkflowEngine::new(WorkflowEngineConfig {
+            paths: WorkspacePaths::from_home(&dir.0),
+            settings_store: Some(store),
+            runner: Some(runner.clone()),
+            notifier: None,
+            node_id: "local".into(),
+        });
+
+        let started = engine
+            .start_run(
+                StartRunInput {
+                    name: "Live Edit".into(),
+                    workspace_path: ws_a_str.clone(),
+                    project_name: "proj-a".into(),
+                    attach_session_id: "sess-busy".into(),
+                    default_agent: Some(AgentType::Antigravity),
+                    steps: vec![WorkflowStepSpec {
+                        id: "st-1".into(),
+                        title: "Initial".into(),
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "Do initial".into(),
+                        session_mode: Some(WorkflowSessionMode::Continue),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                1_700_000_000_000,
+            )
+            .expect("start_run");
+        assert!(started.waiting_current_turn);
+        runner.validated_paths.lock().expect("lock").clear();
+
+        // 1. If update_run_steps fails (e.g., Existing target session busy in external IDE),
+        //    update_run_project MUST NOT execute and workspace_path stays ws_a_str.
+        let mut bad_steps_draft =
+            WorkflowRunStepsEditorDraft::from_run(&started).expect("editable run");
+        bad_steps_draft.set_workspace(ws_b_str.clone(), "proj-b".into());
+        assert!(bad_steps_draft.set_step_mode(0, WorkflowSessionMode::Existing));
+        assert!(bad_steps_draft.set_target_session(0, "sess-external"));
+        let bad_steps = bad_steps_draft.build_steps().expect("draft builds");
+        let plan = run_editor_save_plan(bad_steps_draft.is_workspace_dirty(&started));
+        let fail_steps = super::execute_run_editor_save_blocking(
+            &engine,
+            &started.id,
+            bad_steps,
+            &plan,
+            Some(UpdateRunProjectInput {
+                workspace_path: ws_b_str.clone(),
+                project_name: "proj-b".into(),
+                node_id: started.node_id.clone(),
+            }),
+            1_700_000_001_000,
+        );
+        assert!(matches!(
+            fail_steps,
+            super::RunEditorSaveOutcome::StepsFailed { .. }
+        ));
+        assert!(
+            runner.validated_paths.lock().expect("lock").is_empty(),
+            "update_run_project must not run when update_run_steps fails"
+        );
+        let after_fail_steps = engine.get_run(&started.id).expect("get_run");
+        assert_eq!(after_fail_steps.workspace_path, ws_a_str);
+
+        // 2. When update_run_steps succeeds and update_run_project fails, steps ARE persisted in
+        //    saved_run while workspace_path stays ws_a_str so user can retry project.
+        let mut bad_proj_draft =
+            WorkflowRunStepsEditorDraft::from_run(&after_fail_steps).expect("editable run");
+        bad_proj_draft.steps[0].prompt = "Updated step prompt".into();
+        bad_proj_draft.add_step(WorkflowStepKind::Checkpoint);
+        bad_proj_draft.set_workspace("/tmp/does-not-exist-4c2".into(), "bad".into());
+        let valid_steps = bad_proj_draft.build_steps().expect("valid steps");
+        let plan = run_editor_save_plan(bad_proj_draft.is_workspace_dirty(&after_fail_steps));
+        let fail_proj = super::execute_run_editor_save_blocking(
+            &engine,
+            &started.id,
+            valid_steps,
+            &plan,
+            Some(UpdateRunProjectInput {
+                workspace_path: "/tmp/does-not-exist-4c2".into(),
+                project_name: "bad".into(),
+                node_id: started.node_id.clone(),
+            }),
+            1_700_000_002_000,
+        );
+        let saved_run = match fail_proj {
+            super::RunEditorSaveOutcome::ProjectFailedAfterStepsSaved {
+                error,
+                saved_run: Some(run),
+                runs: Some(runs),
+                ..
+            } => {
+                assert_eq!(error.code(), Some("invalid_workspace"));
+                assert!(!runs.is_empty());
+                *run
+            }
+            other => panic!("expected ProjectFailedAfterStepsSaved, got {other:?}"),
+        };
+        assert_eq!(saved_run.steps.len(), 2);
+        assert_eq!(saved_run.steps[0].spec.prompt, "Updated step prompt");
+        assert_eq!(saved_run.steps[1].spec.kind, WorkflowStepKind::Checkpoint);
+        assert_eq!(saved_run.workspace_path, ws_a_str);
+
+        // 3. Retry with valid workspace saves both steps and project cleanly.
+        bad_proj_draft.sync_steps_from_saved_run(&saved_run);
+        bad_proj_draft.set_workspace(ws_b_str.clone(), "proj-b".into());
+        let retry_steps = bad_proj_draft.build_steps().expect("retry steps");
+        let plan = run_editor_save_plan(bad_proj_draft.is_workspace_dirty(&saved_run));
+        let saved = super::execute_run_editor_save_blocking(
+            &engine,
+            &started.id,
+            retry_steps,
+            &plan,
+            Some(UpdateRunProjectInput {
+                workspace_path: ws_b_str.clone(),
+                project_name: "proj-b".into(),
+                node_id: started.node_id.clone(),
+            }),
+            1_700_000_003_000,
+        );
+        assert!(matches!(saved, super::RunEditorSaveOutcome::Saved { .. }));
+        let final_run = engine.get_run(&started.id).expect("get final run");
+        assert_eq!(final_run.workspace_path, ws_b_str);
+        assert_eq!(final_run.project_name, "proj-b");
+        assert_eq!(final_run.steps.len(), 2);
+        assert_eq!(final_run.steps[0].spec.prompt, "Updated step prompt");
+    }
+
+    #[test]
+    fn workflow_attach_trigger_disable_and_workspace_filter_respect_session_and_draft() {
+        let s1 = Session {
+            id: "s1".into(),
+            title: "Session 1".into(),
+            agent_type: AgentType::Antigravity,
+            workspace_path: "/tmp/proj-a".into(),
+            project_name: "proj-a".into(),
+            status: SessionStatus::Idle,
+            ..Default::default()
+        };
+        let s_non_agy = Session {
+            id: "s2".into(),
+            title: "OpenCode".into(),
+            agent_type: AgentType::OpenCode,
+            workspace_path: "/tmp/proj-b".into(),
+            project_name: "proj-b".into(),
+            status: SessionStatus::Idle,
+            ..Default::default()
+        };
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![
+                Project {
+                    id: "pa".into(),
+                    name: "proj-a".into(),
+                    path: "/tmp/proj-a".into(),
+                    ..Default::default()
+                },
+                Project {
+                    id: "pb".into(),
+                    name: "proj-b".into(),
+                    path: "/tmp/proj-b".into(),
+                    ..Default::default()
+                },
+            ],
+            sessions: vec![s1, s_non_agy],
+            ..WorkspaceSnapshot::default()
+        });
+
+        state.select_session("s1".into());
+        assert!(!super::is_workflow_attach_disabled(&state));
+        assert_eq!(
+            super::active_attach_workspace_filter(&state),
+            Some("/tmp/proj-a")
+        );
+
+        // Offline disables attach trigger.
+        state.workflows.set_offline_unavailable(true);
+        assert!(super::is_workflow_attach_disabled(&state));
+        state.workflows.set_offline_unavailable(false);
+
+        // Active workflow on selected session disables attach trigger.
+        state.replace_workflows(
+            Vec::new(),
+            vec![WorkflowRun {
+                id: "wfr-active".into(),
+                status: WorkflowRunStatus::Running,
+                attached_session_id: "s1".into(),
+                ..Default::default()
+            }],
+        );
+        assert!(super::is_workflow_attach_disabled(&state));
+
+        // New session draft ignores the previously selected session's active workflow and uses
+        // the draft's workspace path as filter.
+        state.select_project(Some("proj-b".into()));
+        assert!(state.begin_new_session_draft().is_ok());
+        assert!(!super::is_workflow_attach_disabled(&state));
+        assert_eq!(
+            super::active_attach_workspace_filter(&state),
+            Some("/tmp/proj-b")
+        );
+
+        // Non-Antigravity session disables Composer and attach trigger.
+        state.cancel_new_session_draft();
+        state.select_session("s2".into());
+        assert!(super::is_workflow_attach_disabled(&state));
+    }
+
+    #[test]
+    fn collect_workflow_attachable_sessions_excludes_current_session_for_composer_attach() {
+        use crate::workflow_state::WorkflowAttachDraft;
+        use agent_desk_core::models::WorkspaceSnapshot;
+        use agent_desk_core::workflow::{WorkflowRun, WorkflowRunStatus};
+
+        let s_current = Session {
+            id: "s-current".into(),
+            title: "Current Idle".into(),
+            agent_type: AgentType::Antigravity,
+            workspace_path: "/tmp/proj-a".into(),
+            project_name: "proj-a".into(),
+            status: SessionStatus::Idle,
+            updated_at_ms: 9_999,
+            ..Default::default()
+        };
+        let s_other = Session {
+            id: "s-other".into(),
+            title: "Other Idle".into(),
+            agent_type: AgentType::Antigravity,
+            workspace_path: "/tmp/proj-a".into(),
+            project_name: "proj-a".into(),
+            status: SessionStatus::Idle,
+            updated_at_ms: 500,
+            ..Default::default()
+        };
+        let s_busy = Session {
+            id: "s-busy".into(),
+            title: "Busy External".into(),
+            agent_type: AgentType::Antigravity,
+            workspace_path: "/tmp/proj-a".into(),
+            project_name: "proj-a".into(),
+            status: SessionStatus::Running,
+            updated_at_ms: 8_000,
+            ..Default::default()
+        };
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![Project {
+                id: "pa".into(),
+                name: "proj-a".into(),
+                path: "/tmp/proj-a".into(),
+                ..Default::default()
+            }],
+            sessions: vec![s_current.clone(), s_other, s_busy.clone()],
+            ..WorkspaceSnapshot::default()
+        });
+        state.select_session("s-current".into());
+        assert_eq!(
+            super::composer_attach_exclude_session_id(&state),
+            Some("s-current")
+        );
+
+        let composer_opts = super::collect_workflow_attachable_sessions(
+            &state,
+            Some("/tmp/proj-a"),
+            super::composer_attach_exclude_session_id(&state),
+        );
+        assert_eq!(
+            composer_opts
+                .iter()
+                .map(|opt| opt.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s-other", "s-busy"]
+        );
+        let handoff = composer_opts
+            .iter()
+            .find(|opt| opt.disabled_reason.is_none());
+        assert_eq!(handoff.map(|opt| opt.id.as_str()), Some("s-other"));
+
+        // RunEditor (exclude = None) retains all Antigravity sessions.
+        let run_editor_opts =
+            super::collect_workflow_attachable_sessions(&state, Some("/tmp/proj-a"), None);
+        assert_eq!(run_editor_opts[0].id, "s-current");
+
+        // When only current session and an external running session exist, handoff_opt is None.
+        let mut only_current_state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s_current, s_busy],
+            ..WorkspaceSnapshot::default()
+        });
+        only_current_state.select_session("s-current".into());
+        let no_handoff_opts = super::collect_workflow_attachable_sessions(
+            &only_current_state,
+            Some("/tmp/proj-a"),
+            super::composer_attach_exclude_session_id(&only_current_state),
+        );
+        assert_eq!(no_handoff_opts.len(), 1);
+        assert_eq!(no_handoff_opts[0].id, "s-busy");
+        assert!(
+            no_handoff_opts
+                .iter()
+                .all(|opt| opt.disabled_reason.is_some())
+        );
+
+        // In new_session_draft mode, no existing session is excluded.
+        only_current_state.select_project(Some("proj-a".into()));
+        let _ = only_current_state.begin_new_session_draft();
+        assert_eq!(
+            super::composer_attach_exclude_session_id(&only_current_state),
+            None
+        );
+
+        // Stale attach clearing when selected non-draft session gains an active workflow.
+        state
+            .workflows
+            .set_attach(Some(WorkflowAttachDraft::from_custom()));
+        state.workflows.attach_popover_open = true;
+        state.replace_workflows(
+            Vec::new(),
+            vec![WorkflowRun {
+                id: "wfr-paused".into(),
+                status: WorkflowRunStatus::Paused,
+                attached_session_id: "s-current".into(),
+                ..Default::default()
+            }],
+        );
+        let (cleared, close_modal) =
+            super::reconcile_composer_attach_on_workflow_refresh(&mut state);
+        assert!(cleared);
+        assert!(!close_modal);
+        assert_eq!(state.workflows.attach, None);
+        assert!(!state.workflows.attach_popover_open);
+        assert!(super::is_workflow_attach_disabled(&state));
+
+        // If WorkflowAttachEditor was open, reconciliation clears backup and requests modal close.
+        state.replace_workflows(Vec::new(), Vec::new());
+        assert!(
+            state
+                .workflows
+                .begin_attach_editor(Some(WorkflowAttachDraft::from_custom()))
+        );
+        state.open_modal(ActiveModal::WorkflowAttachEditor);
+        state.replace_workflows(
+            Vec::new(),
+            vec![WorkflowRun {
+                id: "wfr-cp".into(),
+                status: WorkflowRunStatus::WaitingCheckpoint,
+                attached_session_id: "s-current".into(),
+                ..Default::default()
+            }],
+        );
+        let (cleared_modal, should_close) =
+            super::reconcile_composer_attach_on_workflow_refresh(&mut state);
+        assert!(cleared_modal);
+        assert!(should_close);
+        assert_eq!(state.workflows.attach, None);
+        assert_eq!(state.workflows.attach_editor_backup, None);
+        state.close_modal();
+        assert_eq!(state.workflows.attach, None);
     }
 }

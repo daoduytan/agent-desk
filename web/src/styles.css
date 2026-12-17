@@ -1339,6 +1339,12 @@ button:disabled {
   max-width: 220px;
 }
 
+.composer-pill--active {
+  border-color: var(--accent-primary-border);
+  background: var(--accent-primary-surface);
+  color: #dbeafe;
+}
+
 .composer-pill span {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1350,8 +1356,13 @@ button:disabled {
   gap: 8px;
 }
 
+.composer-row .btn {
+  flex-shrink: 0;
+}
+
 .composer-textarea {
   flex: 1;
+  min-width: 0;
   min-height: 44px;
   max-height: 140px;
   background: var(--bg-card);
@@ -3722,4 +3733,399 @@ button:disabled {
 .wf-vars-box--highlight {
   border-color: var(--accent-primary-border);
   background: rgba(96, 165, 250, 0.06);
+}
+
+/* Composer Workflow Attach Bar, Popover & Chip */
+.wf-attach-root {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wf-attach-standalone-trigger {
+  display: flex;
+  align-items: center;
+}
+
+.wf-attach-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 39;
+  background: transparent;
+}
+
+.wf-attach-popover {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 40;
+  max-height: 56dvh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+  display: flex;
+  flex-direction: column;
+}
+
+.wf-attach-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.wf-attach-popover-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.wf-attach-popover-close {
+  min-width: 34px;
+  min-height: 34px;
+}
+
+.wf-attach-popover-section {
+  padding: 8px;
+  border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wf-attach-popover-templates {
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wf-attach-popover-label {
+  padding: 0 4px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.wf-attach-template-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wf-attach-menu-item,
+.wf-attach-template-item {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  transition: background 120ms var(--ease-out), border-color 120ms var(--ease-out);
+}
+
+.wf-attach-menu-item:active,
+.wf-attach-template-item:active {
+  background: var(--bg-raised);
+}
+
+.wf-attach-template-item--active {
+  border-color: var(--accent-primary-border);
+  background: var(--accent-primary-surface);
+}
+
+.wf-attach-menu-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wf-attach-menu-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wf-attach-menu-desc {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wf-attach-menu-arrow {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-primary);
+  flex-shrink: 0;
+}
+
+.wf-attach-empty {
+  padding: 8px 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.wf-attach-chip {
+  padding: 9px 11px;
+  border-radius: 12px;
+  background: rgba(30, 58, 138, 0.16);
+  border: 1px solid var(--accent-primary-border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.wf-attach-chip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wf-attach-chip-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.wf-attach-badge {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--accent-primary-surface);
+  border: 1px solid var(--accent-primary-border);
+  color: #93c5fd;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.wf-attach-chip-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.wf-attach-chip-count {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.wf-attach-chip-remove {
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 8px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  font-size: 15px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.wf-attach-chip-remove:active {
+  background: var(--status-negative-surface);
+  border-color: var(--status-negative-border);
+  color: var(--status-negative-ink);
+}
+
+.wf-attach-chip-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--status-negative-surface);
+  border: 1px solid var(--status-negative-border);
+  color: var(--status-negative-ink);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.wf-attach-chip-preview {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wf-attach-chip-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.wf-attach-mode-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.wf-mode-pill {
+  min-height: 32px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.wf-mode-pill--active {
+  background: var(--btn-primary-bg);
+  border-color: transparent;
+  color: var(--btn-primary-ink);
+}
+
+.wf-attach-chip-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+@media (pointer: coarse) {
+  .wf-mode-pill,
+  .wf-attach-chip-remove {
+    min-height: 36px;
+  }
+}
+
+/* Locked Steps & Inline Workflow Run Tail Editor */
+.wf-locked-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 12px;
+  background: var(--bg-deep);
+  border: 1px dashed var(--border-strong);
+}
+
+.wf-locked-steps-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wf-locked-steps-note {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.wf-locked-steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wf-locked-step-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  opacity: 0.85;
+}
+
+.wf-locked-step-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.wf-step-empty {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px dashed var(--border-hairline);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.wf-run-editor {
+  width: 100%;
+  background: var(--bg-surface);
+  border: 1px solid var(--accent-primary-border);
+  border-radius: 16px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.wf-run-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wf-run-editor-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.wf-run-editor-project {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wf-run-editor-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
 }
