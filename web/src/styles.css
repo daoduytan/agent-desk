@@ -4129,3 +4129,157 @@ button:disabled {
   justify-content: flex-end;
   gap: 8px;
 }
+
+/* Automation Schedules tab */
+.auto-schedules {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+}
+
+.auto-keep-awake-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.auto-job-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.auto-job-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.auto-job-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.auto-job-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.auto-job-name {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.auto-job-schedule {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.auto-job-meta {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.auto-job-action {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.auto-job-project {
+  color: var(--text-muted);
+}
+
+.auto-job-status {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+}
+
+.auto-job-next {
+  color: var(--text-secondary);
+}
+
+.auto-job-last {
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.auto-job-links,
+.auto-run-links {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.auto-job-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.auto-history-list {
+  list-style: none;
+  margin: 0;
+  padding: 8px 0 0;
+  border-top: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.auto-run-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+}
+
+.auto-run-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.auto-run-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.auto-run-note {
+  font-size: 12.5px;
+  color: var(--status-negative-ink, #f87171);
+  overflow-wrap: anywhere;
+}
+
+.auto-run-note--muted {
+  color: var(--text-muted);
+}
+
+.auto-run-job-id {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-family: monospace;
+}

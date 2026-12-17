@@ -8,11 +8,13 @@ import {
   logoutAuth,
   reportPushPresence,
   sendTestPush,
+  setKeepAwake as setKeepAwakeApi,
   setRemoteIntercept as setRemoteInterceptApi,
   subscribePush,
   unsubscribePush,
   verifyAuth,
 } from "./api";
+import { AutomationJobSheet } from "./components/AutomationJobSheet";
 import { NewSessionSheet } from "./components/NewSessionSheet";
 import { PinGate } from "./components/PinGate";
 import { SessionDetail } from "./components/SessionDetail";
@@ -46,6 +48,8 @@ import {
   type AgentModelInfo,
   type AppInfo,
   type AutoApproveConfig,
+  type AutomationJob,
+  type AutomationRun,
   type PendingPermissionInfo,
   type Project,
   type ServerStreamingTurn,
@@ -144,6 +148,8 @@ export function App() {
     WorkflowTemplate[]
   >([]);
   const [workflowRuns, setWorkflowRuns] = useState<WorkflowRun[]>([]);
+  const [automationJobs, setAutomationJobs] = useState<AutomationJob[]>([]);
+  const [automationRuns, setAutomationRuns] = useState<AutomationRun[]>([]);
   const [pendingPermissions, setPendingPermissions] = useState<
     PendingPermissionInfo[]
   >([]);
@@ -202,6 +208,10 @@ export function App() {
     templateId: string | null;
     attachSessionId: string | null;
   }>({ open: false, templateId: null, attachSessionId: null });
+  const [automationJobSheet, setAutomationJobSheet] = useState<{
+    open: boolean;
+    job: AutomationJob | null;
+  }>({ open: false, job: null });
 
   const awaitingCreateKindRef = useRef<"new" | "branch" | null>(null);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
@@ -240,6 +250,8 @@ export function App() {
       setGroups(state.groups ?? []);
       setWorkflowTemplates(state.workflowTemplates ?? []);
       setWorkflowRuns(state.workflowRuns ?? []);
+      setAutomationJobs(state.automationJobs ?? []);
+      setAutomationRuns(state.automationRuns ?? []);
       setPendingPermissions(state.pendingPermissions);
       setStreamingTurns(nextTurns);
       setAvailableModels(state.availableModels);
@@ -1043,6 +1055,19 @@ export function App() {
     setRemoteIntercept(res.remoteIntercept);
   };
 
+  const handleEnableKeepAwake = async () => {
+    try {
+      const res = await setKeepAwakeApi(true);
+      setKeepAwake(res.keepAwake);
+    } catch (err) {
+      setGlobalError(
+        err instanceof ApiError
+          ? err.message
+          : "Không thể bật Keep-Awake lúc này."
+      );
+    }
+  };
+
   const handleTogglePush = async () => {
     if (pushBusy) return;
 
@@ -1298,6 +1323,9 @@ export function App() {
           availableModels={availableModels}
           defaultModelId={defaultModelId}
           streamingTurns={streamingTurns}
+          automationJobs={automationJobs}
+          automationRuns={automationRuns}
+          keepAwake={keepAwake}
           loading={loadingState}
           onBackToInbox={handleBackToInbox}
           onChangeTab={(nextTab) =>
@@ -1320,6 +1348,10 @@ export function App() {
               attachSessionId: null,
             })
           }
+          onOpenAutomationJob={(job) =>
+            setAutomationJobSheet({ open: true, job })
+          }
+          onEnableKeepAwake={() => void handleEnableKeepAwake()}
           onRefresh={handleMetadataUpdated}
         />
       ) : (
@@ -1409,6 +1441,21 @@ export function App() {
         }}
         onClose={() =>
           setWorkflowTemplateSheet({ open: false, template: null })
+        }
+      />
+
+      <AutomationJobSheet
+        open={automationJobSheet.open}
+        job={automationJobSheet.job}
+        projects={projects}
+        sessions={sessions}
+        groups={groups}
+        workflowTemplates={workflowTemplates}
+        onSaved={async () => {
+          await loadState();
+        }}
+        onClose={() =>
+          setAutomationJobSheet({ open: false, job: null })
         }
       />
 
