@@ -568,6 +568,8 @@ pub fn load_session_messages(
 
 /// Lazily loads chat history for a single session, prioritizing `state.db` branch snapshots
 /// over `hub.db` and returning Antigravity branch snapshots even before `transcript.jsonl` exists.
+/// Applies stored `session_msg_attachments` bindings so prompt attachment chips/thumbnails
+/// are rehydrated onto matching user messages.
 pub fn load_session_messages_with_store(
     paths: &WorkspacePaths,
     session: &Session,
@@ -577,6 +579,19 @@ pub fn load_session_messages_with_store(
     if sid.is_empty() {
         return Ok(Vec::new());
     }
+
+    let mut messages = load_session_messages_raw(paths, session, store)?;
+    let bindings = crate::attachments::load_message_attachment_bindings(store, &paths.hub_db, sid)?;
+    crate::attachments::rehydrate_message_attachments(&mut messages, &bindings);
+    Ok(messages)
+}
+
+fn load_session_messages_raw(
+    paths: &WorkspacePaths,
+    session: &Session,
+    store: Option<&SettingsStore>,
+) -> Result<Vec<ChatMessage>, CoreError> {
+    let sid = session.id.trim();
 
     if session.is_multi_agent {
         return load_hub_messages(&paths.hub_db, sid);
@@ -2394,6 +2409,82 @@ mod tests {
         // load_session_messages delegates cleanly with store = None.
         let via_legacy = load_session_messages(&paths, &hub_sess).unwrap();
         assert_eq!(via_legacy, hub_msgs);
+    }
+
+    #[test]
+    fn load_session_messages_with_store_rehydrates_message_attachment_bindings() {
+        use crate::attachments::{self, MessageAttachmentBinding};
+        use crate::models::{AgentType, PromptAttachment};
+
+        let home = TempHome::new("msg-attachment-rehydrate");
+        let paths = WorkspacePaths::from_home(home.path());
+        let store = SettingsStore::open(home.path().join(".agent-desk").join("state.db")).unwrap();
+
+        {
+            let conn = create_hub_db(&paths.hub_db);
+            insert_kv(
+                &conn,
+                "message",
+                "s-att:0",
+                r#"{"id":"m0","sessionId":"s-att","stepIndex":0,"role":"user","content":"dup prompt"}"#,
+            );
+            insert_kv(
+                &conn,
+                "message",
+                "s-att:1",
+                r#"{"id":"m1","sessionId":"s-att","stepIndex":1,"role":"assistant","content":"reply"}"#,
+            );
+            insert_kv(
+                &conn,
+                "message",
+                "s-att:2",
+                "{\"id\":\"m2\",\"sessionId\":\"s-att\",\"stepIndex\":2,\"role\":\"user\",\"content\":\"dup prompt\\n\\nAttached workspace file(s):\\n- src/main.rs\"}",
+            );
+        }
+
+        // Binding lives only in state.db; baseline skips the first identical prompt.
+        attachments::record_message_attachment_binding(
+            &store,
+            MessageAttachmentBinding {
+                id: "mb-1".to_string(),
+                session_id: "s-att".to_string(),
+                clean_content: "dup prompt".to_string(),
+                dispatched_content: "dup prompt\n\nAttached workspace file(s):\n- src/main.rs"
+                    .to_string(),
+                normalized_match_keys: Vec::new(),
+                baseline_user_count: 1,
+                attachments: vec![PromptAttachment {
+                    id: "att-1".to_string(),
+                    kind: attachments::ATTACHMENT_KIND_UPLOAD.to_string(),
+                    name: "spec.png".to_string(),
+                    mime_type: "image/png".to_string(),
+                    size_bytes: 12,
+                    is_image: true,
+                    ..Default::default()
+                }],
+                created_at_ms: 1_800_000_000_000,
+            },
+        )
+        .unwrap();
+
+        let sess = Session {
+            id: "s-att".to_string(),
+            agent_type: AgentType::OpenCode,
+            ..Default::default()
+        };
+        let msgs = load_session_messages_with_store(&paths, &sess, Some(&store)).unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert!(msgs[0].attachments.is_empty());
+        assert_eq!(msgs[0].content, "dup prompt");
+        assert!(msgs[1].attachments.is_empty());
+        assert_eq!(msgs[2].attachments.len(), 1);
+        assert_eq!(msgs[2].attachments[0].id, "att-1");
+        // Dispatched workspace-refs suffix restored to the clean prompt.
+        assert_eq!(msgs[2].content, "dup prompt");
+
+        // Without a store, hub.db has no binding -> no rehydration.
+        let msgs_no_store = load_session_messages_with_store(&paths, &sess, None).unwrap();
+        assert!(msgs_no_store.iter().all(|m| m.attachments.is_empty()));
     }
 
     #[test]

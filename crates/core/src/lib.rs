@@ -1,6 +1,7 @@
 pub mod acp;
 pub mod antigravity;
 pub mod antigravity_ls;
+pub mod attachments;
 pub mod auto_approve;
 pub mod automation;
 pub mod branch;
