@@ -2,16 +2,17 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, GlobalElementId, InspectorElementId, IntoElement,
-    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels, Point, Render,
-    ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill,
-    point, prelude::*, px, relative, rgb, rgba, size,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, Element, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, FocusHandle, GlobalElementId, Image, InspectorElementId,
+    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels, Point,
+    Render, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, div,
+    fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 
 type SubmitCallback = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
 type EscapeCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 type NavigateCallback = Rc<dyn Fn(i32, &mut Window, &mut App) + 'static>;
+type PasteImageCallback = Rc<dyn Fn(Image, &mut Window, &mut App) + 'static>;
 
 fn clamp_char_boundary(text: &str, offset: usize) -> usize {
     let mut idx = offset.min(text.len());
@@ -103,6 +104,12 @@ impl ComposerState {
         self.selected_range.clone()
     }
 
+    #[allow(dead_code)] // wired by view.rs in Task 6
+    /// UTF-8 byte offset of the cursor (end of the selection), clamped to a char boundary.
+    pub fn cursor_offset(&self) -> usize {
+        clamp_char_boundary(&self.content, self.selected_range.end)
+    }
+
     pub fn marked_range(&self) -> Option<Range<usize>> {
         self.marked_range.clone()
     }
@@ -186,6 +193,25 @@ impl ComposerState {
         self.content.replace_range(start..end, new_text);
         let cursor = start.saturating_add(new_text.len());
         self.selected_range = cursor..cursor;
+        self.marked_range = None;
+    }
+
+    #[allow(dead_code)] // wired by view.rs in Task 6
+    /// Replaces the UTF-8 byte `range` with `replacement`, then places the cursor
+    /// at `new_cursor` (or right after the inserted text) and clears any IME
+    /// marked range. Used by `@` mention selection without resetting scroll/focus.
+    pub fn replace_byte_range(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        new_cursor: Option<usize>,
+    ) {
+        let start = clamp_char_boundary(&self.content, range.start);
+        let end = clamp_char_boundary(&self.content, range.end.max(start));
+        self.content.replace_range(start..end, replacement);
+        let cursor = new_cursor.unwrap_or_else(|| start.saturating_add(replacement.len()));
+        let clamped = clamp_char_boundary(&self.content, cursor);
+        self.selected_range = clamped..clamped;
         self.marked_range = None;
     }
 
@@ -422,9 +448,16 @@ pub enum ComposerKeyAction {
     Submit,
     Escape,
     Navigate(i32),
+    /// Confirm the highlighted `@` mention popup item (Enter/Tab while captured).
+    PopupConfirm,
 }
 
-/// Pure, GPU-free key routing helper that enforces IME composition guards and single-line newline rules.
+/// Pure, GPU-free key routing helper that enforces IME composition guards,
+/// single-line newline rules, and optional `@` mention popup capture.
+///
+/// When `popup_capture` is set (and not composing IME), Up/Down route to
+/// `on_navigate`, Escape to `on_escape`, and Enter/Tab confirm the popup item
+/// via `PopupConfirm` instead of submitting the prompt.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_composer_key_action(
     key: &str,
@@ -436,9 +469,23 @@ pub fn resolve_composer_key_action(
     is_composing_ime: bool,
     has_on_escape: bool,
     has_on_navigate: bool,
+    popup_capture: bool,
+    has_on_popup_confirm: bool,
 ) -> ComposerKeyAction {
     if is_composing_ime || platform || control || alt {
         return ComposerKeyAction::Ignore;
+    }
+
+    if popup_capture {
+        match key {
+            "up" if !shift && has_on_navigate => return ComposerKeyAction::Navigate(-1),
+            "down" if !shift && has_on_navigate => return ComposerKeyAction::Navigate(1),
+            "escape" if !shift && has_on_escape => return ComposerKeyAction::Escape,
+            "enter" | "tab" if !shift && has_on_popup_confirm => {
+                return ComposerKeyAction::PopupConfirm;
+            }
+            _ => {}
+        }
     }
 
     match key {
@@ -476,6 +523,9 @@ pub struct ComposerView {
     on_submit: SubmitCallback,
     on_escape: Option<EscapeCallback>,
     on_navigate: Option<NavigateCallback>,
+    on_popup_confirm: Option<EscapeCallback>,
+    on_paste_image: Option<PasteImageCallback>,
+    popup_capture: bool,
     last_lines: Vec<LayoutLine>,
     last_bounds: Option<Bounds<Pixels>>,
     last_line_height: Option<Pixels>,
@@ -498,6 +548,9 @@ impl ComposerView {
             on_submit: Rc::new(on_submit),
             on_escape: None,
             on_navigate: None,
+            on_popup_confirm: None,
+            on_paste_image: None,
+            popup_capture: false,
             last_lines: Vec::new(),
             last_bounds: None,
             last_line_height: None,
@@ -518,6 +571,25 @@ impl ComposerView {
 
     pub fn set_on_navigate(&mut self, cb: impl Fn(i32, &mut Window, &mut App) + 'static) {
         self.on_navigate = Some(Rc::new(cb));
+    }
+
+    #[allow(dead_code)] // wired by view.rs in Task 6
+    /// Registers the `@` mention popup confirm callback (Enter/Tab while captured).
+    pub fn set_on_popup_confirm(&mut self, cb: impl Fn(&mut Window, &mut App) + 'static) {
+        self.on_popup_confirm = Some(Rc::new(cb));
+    }
+
+    #[allow(dead_code)] // wired by view.rs in Task 6
+    /// Enables/disables `@` mention popup key capture (Up/Down/Esc/Enter/Tab).
+    pub fn set_popup_capture(&mut self, active: bool) {
+        self.popup_capture = active;
+    }
+
+    #[allow(dead_code)] // wired by view.rs in Task 6
+    /// Registers the clipboard-image paste callback fired on `Cmd+V` when the
+    /// clipboard carries no text but does carry an image.
+    pub fn set_on_paste_image(&mut self, cb: impl Fn(Image, &mut Window, &mut App) + 'static) {
+        self.on_paste_image = Some(Rc::new(cb));
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
@@ -567,6 +639,27 @@ impl ComposerView {
 
     pub fn content(&self) -> &str {
         self.state.content()
+    }
+
+    #[allow(dead_code)] // wired by view.rs in Task 6
+    /// UTF-8 byte offset of the composer cursor.
+    pub fn cursor_offset(&self) -> usize {
+        self.state.cursor_offset()
+    }
+
+    #[allow(dead_code)] // wired by view.rs in Task 6
+    /// Replaces a UTF-8 byte range (e.g. an `@query` mention) and repositions the
+    /// cursor without clearing scroll position or focus.
+    pub fn replace_byte_range(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        new_cursor: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .replace_byte_range(range, replacement, new_cursor);
+        cx.notify();
     }
 
     pub fn insert_skill_command(&mut self, skill_name: &str, cx: &mut Context<Self>) {
@@ -662,6 +755,8 @@ impl ComposerView {
             !not_composing,
             self.on_escape.is_some(),
             self.on_navigate.is_some(),
+            self.popup_capture,
+            self.on_popup_confirm.is_some(),
         ) {
             ComposerKeyAction::ConsumeNoOp => {
                 cx.stop_propagation();
@@ -708,6 +803,15 @@ impl ComposerView {
                 if let Some(on_navigate) = self.on_navigate.clone() {
                     window.defer(cx, move |window, cx| {
                         on_navigate(delta, window, cx);
+                    });
+                }
+                cx.stop_propagation();
+                return;
+            }
+            ComposerKeyAction::PopupConfirm => {
+                if let Some(on_popup_confirm) = self.on_popup_confirm.clone() {
+                    window.defer(cx, move |window, cx| {
+                        on_popup_confirm(window, cx);
                     });
                 }
                 cx.stop_propagation();
@@ -777,10 +881,24 @@ impl ComposerView {
                 cx.stop_propagation();
             }
             "v" | "V" if cmd_only => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let clipboard = cx.read_from_clipboard();
+                if let Some(text) = clipboard.as_ref().and_then(|item| item.text()) {
                     let normalized = self.normalize_inserted_text(&text);
                     self.state.insert_text(&normalized);
                     cx.notify();
+                } else if let Some(image) = clipboard.and_then(|item| {
+                    item.into_entries().find_map(|entry| match entry {
+                        ClipboardEntry::Image(image) => Some(image),
+                        ClipboardEntry::String(_) => None,
+                    })
+                }) {
+                    // Clipboard carries an image (e.g. screenshot) but no text:
+                    // hand it to the attachment pipeline instead of inserting nothing.
+                    if let Some(on_paste_image) = self.on_paste_image.clone() {
+                        window.defer(cx, move |window, cx| {
+                            on_paste_image(image, window, cx);
+                        });
+                    }
                 }
                 cx.stop_propagation();
             }
@@ -1624,7 +1742,7 @@ mod tests {
         ] {
             assert_eq!(
                 resolve_composer_key_action(
-                    key, false, shift, false, false, true, true, true, true
+                    key, false, shift, false, false, true, true, true, true, false, false
                 ),
                 ComposerKeyAction::Ignore,
                 "expected {key} (shift={shift}) to be no-op during IME composition"
@@ -1634,19 +1752,19 @@ mod tests {
         // Outside IME composition: single_line blocks Shift+Enter newline; multi-line inserts newline.
         assert_eq!(
             resolve_composer_key_action(
-                "enter", false, true, false, false, true, false, true, true
+                "enter", false, true, false, false, true, false, true, true, false, false
             ),
             ComposerKeyAction::ConsumeNoOp
         );
         assert_eq!(
             resolve_composer_key_action(
-                "enter", false, true, false, false, false, false, true, true
+                "enter", false, true, false, false, false, false, true, true, false, false
             ),
             ComposerKeyAction::InsertNewline
         );
         assert_eq!(
             resolve_composer_key_action(
-                "enter", false, false, false, false, true, false, true, true
+                "enter", false, false, false, false, true, false, true, true, false, false
             ),
             ComposerKeyAction::Submit
         );
@@ -1654,29 +1772,31 @@ mod tests {
         // Esc / Up / Down only trigger when callbacks exist and not composing IME.
         assert_eq!(
             resolve_composer_key_action(
-                "escape", false, false, false, false, true, false, true, false
+                "escape", false, false, false, false, true, false, true, false, false, false
             ),
             ComposerKeyAction::Escape
         );
         assert_eq!(
             resolve_composer_key_action(
-                "escape", false, false, false, false, true, false, false, false
+                "escape", false, false, false, false, true, false, false, false, false, false
             ),
             ComposerKeyAction::Ignore
         );
         assert_eq!(
-            resolve_composer_key_action("up", false, false, false, false, true, false, false, true),
+            resolve_composer_key_action(
+                "up", false, false, false, false, true, false, false, true, false, false
+            ),
             ComposerKeyAction::Navigate(-1)
         );
         assert_eq!(
             resolve_composer_key_action(
-                "down", false, false, false, false, true, false, false, true
+                "down", false, false, false, false, true, false, false, true, false, false
             ),
             ComposerKeyAction::Navigate(1)
         );
         assert_eq!(
             resolve_composer_key_action(
-                "up", false, false, false, false, true, false, false, false
+                "up", false, false, false, false, true, false, false, false, false, false
             ),
             ComposerKeyAction::Ignore
         );
@@ -1687,5 +1807,112 @@ mod tests {
         state.select_all();
         assert_eq!(state.selected_text(), "Phiên làm việc 1");
         assert_eq!(state.selected_range(), 0.."Phiên làm việc 1".len());
+    }
+
+    #[test]
+    fn composer_popup_capture_routes_nav_confirm_and_escape_without_submitting() {
+        // popup_capture = true, all callbacks present, not composing IME.
+        for (key, shift, expected) in [
+            ("up", false, ComposerKeyAction::Navigate(-1)),
+            ("down", false, ComposerKeyAction::Navigate(1)),
+            ("escape", false, ComposerKeyAction::Escape),
+            ("enter", false, ComposerKeyAction::PopupConfirm),
+            ("tab", false, ComposerKeyAction::PopupConfirm),
+        ] {
+            assert_eq!(
+                resolve_composer_key_action(
+                    key, false, shift, false, false, false, false, true, true, true, true
+                ),
+                expected,
+                "popup capture mismatch for {key}"
+            );
+        }
+
+        // Enter must NOT submit while the popup captures keys.
+        assert_ne!(
+            resolve_composer_key_action(
+                "enter", false, false, false, false, false, false, true, true, true, true
+            ),
+            ComposerKeyAction::Submit
+        );
+
+        // popup_capture = false -> classic behavior preserved.
+        assert_eq!(
+            resolve_composer_key_action(
+                "enter", false, false, false, false, false, false, true, true, false, true
+            ),
+            ComposerKeyAction::Submit
+        );
+        assert_eq!(
+            resolve_composer_key_action(
+                "tab", false, false, false, false, false, false, true, true, false, true
+            ),
+            ComposerKeyAction::Ignore
+        );
+
+        // IME composition always wins: popup keys are ignored while composing.
+        for key in ["up", "down", "enter", "tab", "escape"] {
+            assert_eq!(
+                resolve_composer_key_action(
+                    key, false, false, false, false, false, true, true, true, true, true
+                ),
+                ComposerKeyAction::Ignore,
+                "expected {key} ignored during IME composition"
+            );
+        }
+
+        // Popup capture without a confirm callback falls back to normal routing.
+        assert_eq!(
+            resolve_composer_key_action(
+                "enter", false, false, false, false, false, false, true, true, true, false
+            ),
+            ComposerKeyAction::Submit
+        );
+        // Shift+Enter still inserts a newline even while the popup is open.
+        assert_eq!(
+            resolve_composer_key_action(
+                "enter", false, true, false, false, false, false, true, true, true, true
+            ),
+            ComposerKeyAction::InsertNewline
+        );
+    }
+
+    #[test]
+    fn replace_byte_range_replaces_utf8_range_and_clears_marked_range() {
+        let mut state = ComposerState::new();
+        state.set_text("Xin chào @ma");
+        // Simulate an active IME marked range.
+        state.replace_and_mark_text_in_range_utf16(None, "x", Some(1..1));
+        assert!(state.is_composing_ime());
+
+        // The IME mark appended "x" at the end, so "@ma" became "@max".
+        assert_eq!(state.content(), "Xin chào @max");
+        let start = state.content().find('@').expect("@ present");
+        let end = state.content().len();
+        state.replace_byte_range(start..end, "@src/main.rs ", None);
+        assert_eq!(state.content(), "Xin chào @src/main.rs ");
+        assert!(!state.is_composing_ime());
+        assert_eq!(state.marked_range(), None);
+        // Cursor defaults to just after the inserted replacement.
+        assert_eq!(state.cursor_offset(), "Xin chào @src/main.rs ".len());
+
+        // Explicit new_cursor is honored and clamped to a char boundary.
+        state.set_text("Đọc @tài");
+        let start = state.content().find('@').expect("@ present");
+        let cursor_target = start + "@docs/cấu-hình.md ".len();
+        state.replace_byte_range(
+            start..state.content().len(),
+            "@docs/cấu-hình.md ",
+            Some(cursor_target),
+        );
+        assert_eq!(state.content(), "Đọc @docs/cấu-hình.md ");
+        assert_eq!(state.cursor_offset(), cursor_target);
+        assert!(state.content().is_char_boundary(state.cursor_offset()));
+
+        // Out-of-range / mid-char offsets clamp safely without panic.
+        state.set_text("abc");
+        state.replace_byte_range(1..2, "X", Some(99));
+        assert_eq!(state.content(), "aXc");
+        assert_eq!(state.cursor_offset(), 3);
     }
 }

@@ -5113,6 +5113,7 @@ impl AgentDeskView {
                         thinking_text: String::new(),
                         activity: String::new(),
                         started_at_ms: now_ms,
+                        attachments: Vec::new(),
                     },
                 );
                 if self.state.new_session_draft.is_none()
@@ -13480,6 +13481,10 @@ impl AgentDeskView {
                 "automation-delete-confirm-backdrop",
                 self.render_automation_delete_confirm_modal(cx),
             ),
+            ActiveModal::ImageLightbox { path, name } => (
+                "image-lightbox-backdrop",
+                self.render_image_lightbox_modal(path, name, cx),
+            ),
         };
 
         Some(
@@ -13505,6 +13510,38 @@ impl AgentDeskView {
                         }),
                 ),
         )
+    }
+
+    /// Minimal placeholder lightbox dialog; full thumbnail/lightbox UI lands in Task 6.
+    fn render_image_lightbox_modal(
+        &self,
+        path: &Path,
+        name: &str,
+        _cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id("image-lightbox-dialog")
+            .w(px(320.0))
+            .rounded(px(12.0))
+            .bg(rgb(0x18181b))
+            .border_1()
+            .border_color(rgb(0x3f3f46))
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0xf4f4f5))
+                    .child(SharedString::from(name.to_string())),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x71717a))
+                    .child(SharedString::from(path.display().to_string())),
+            )
     }
 
     fn render_spotlight_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -15873,6 +15910,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: 1,
+                attachments: Vec::new(),
             },
         );
         assert_eq!(
@@ -17578,6 +17616,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: 1_000,
+                attachments: Vec::new(),
             },
         );
         assert_eq!(
@@ -17853,6 +17892,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: 1_700_000_000_000,
+                attachments: Vec::new(),
             },
         );
         state
