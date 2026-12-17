@@ -8,10 +8,10 @@ use std::collections::HashSet;
 
 use agent_desk_core::automation::{
     AutomationAction, AutomationActionKind, AutomationJob, AutomationJobInput, AutomationJobPatch,
-    AutomationRun, AutomationSchedule, AutomationScheduleKind, AutomationSessionMode,
-    AutomationTriggerKind, LocalCalendar, MAX_AUTOMATION_INTERVAL_MINUTES,
-    MAX_AUTOMATION_NAME_CHARS, next_occurrence, normalize_automation_action,
-    normalize_automation_schedule, parse_skip_date, parse_time_of_day,
+    AutomationRun, AutomationRunStatus, AutomationSchedule, AutomationScheduleKind,
+    AutomationSessionMode, AutomationTriggerKind, AutomationTriggerSource, LocalCalendar,
+    MAX_AUTOMATION_INTERVAL_MINUTES, MAX_AUTOMATION_NAME_CHARS, next_occurrence,
+    normalize_automation_action, normalize_automation_schedule, parse_skip_date, parse_time_of_day,
 };
 use agent_desk_core::models::{AgentType, Project, Session, SessionGroup};
 use agent_desk_core::workflow::{WorkflowStepSpec, WorkflowTemplate};
@@ -89,6 +89,11 @@ pub struct AutomationJobEditorState {
 
     /// Currently focused editor field for keyboard/IME routing.
     pub focused_field: Option<AutomationEditorField>,
+
+    /// `true` while a create/update submit is in flight on the background executor.
+    pub submitting: bool,
+    /// Last validation or engine error surfaced inside the editor modal.
+    pub error: Option<String>,
 
     // -- Picker options populated by the view layer ------------------------
     pub projects: Vec<Project>,
@@ -452,6 +457,8 @@ impl AutomationJobEditorState {
             preserved_follow_up_steps: Vec::new(),
             original_schedule_kind: None,
             focused_field: None,
+            submitting: false,
+            error: None,
             projects: Vec::new(),
             templates: Vec::new(),
             groups: Vec::new(),
@@ -471,6 +478,8 @@ pub struct AutomationUiState {
     pub expanded_history_ids: HashSet<String>,
     pub toggling_job_id: Option<String>,
     pub running_job_id: Option<String>,
+    /// Job id with a delete request in flight (drives the confirm modal spinner).
+    pub deleting_job_id: Option<String>,
     pub editor: Option<AutomationJobEditorState>,
     /// `(job_id, job_name)` pending inline delete confirmation.
     pub confirm_delete_job: Option<(String, String)>,
@@ -503,6 +512,109 @@ impl AutomationUiState {
         }
         if !self.expanded_history_ids.remove(key) {
             self.expanded_history_ids.insert(key.to_string());
+        }
+    }
+
+    /// Jobs sorted for display: enabled first, then name ascending (case-insensitive).
+    pub fn sorted_jobs(&self) -> Vec<&AutomationJob> {
+        let mut jobs: Vec<&AutomationJob> = self.jobs.iter().collect();
+        jobs.sort_by(|a, b| {
+            b.enabled
+                .cmp(&a.enabled)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        jobs
+    }
+}
+
+/// Maximum number of run-history rows rendered per job card.
+pub const AUTOMATION_HISTORY_PREVIEW_LIMIT: usize = 10;
+
+/// Synchronizes [`AutomationUiState::engine_available`] with embedded server availability.
+///
+/// Mirrors `apply_workflow_engine_availability`: when the engine disappears, any open
+/// editor modal, delete confirmation, and in-flight job markers are cleared so stale
+/// state cannot submit against a dead engine.
+pub fn apply_automation_engine_availability(ui: &mut AutomationUiState, has_engine: bool) {
+    ui.engine_available = has_engine;
+    if !has_engine {
+        ui.editor = None;
+        ui.confirm_delete_job = None;
+        ui.toggling_job_id = None;
+        ui.running_job_id = None;
+        ui.deleting_job_id = None;
+    }
+}
+
+/// Formats a clear Vietnamese error listing the enabled automation jobs that block
+/// deleting `session_id` (mirrors the server's `session_in_automation` 409).
+pub fn automation_session_delete_guard_message(job_names: &[String]) -> String {
+    let names: Vec<&str> = job_names
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .collect();
+    if names.is_empty() {
+        return "Phiên đang gắn với lịch tự động đang bật — hãy tắt hoặc xóa lịch trước."
+            .to_string();
+    }
+    format!(
+        "Phiên đang gắn với {} lịch tự động đang bật ({}). Hãy tắt hoặc xóa các lịch này trước khi xóa phiên.",
+        names.len(),
+        names.join(", ")
+    )
+}
+
+/// Vietnamese label for an [`AutomationRunStatus`] pill.
+pub fn automation_run_status_label(status: AutomationRunStatus) -> &'static str {
+    match status {
+        AutomationRunStatus::Dispatching => "Đang xử lý",
+        AutomationRunStatus::Triggered => "Đã chạy",
+        AutomationRunStatus::Skipped => "Đã bỏ qua",
+        AutomationRunStatus::Failed => "Thất bại",
+    }
+}
+
+/// Vietnamese label for an [`AutomationTriggerSource`] (schedule vs manual Run Now).
+pub fn automation_trigger_source_label(source: AutomationTriggerSource) -> &'static str {
+    match source {
+        AutomationTriggerSource::Schedule => "Định kỳ",
+        AutomationTriggerSource::Manual => "Thủ công",
+    }
+}
+
+/// "Chạy tới DD/MM HH:MM" label for an enabled job card, or a paused/empty-state label.
+pub fn automation_next_run_label(job: &AutomationJob, calendar: &dyn LocalCalendar) -> String {
+    if !job.enabled {
+        return "Đã tắt — lịch tạm dừng.".to_string();
+    }
+    if let Some(ms) = job.next_run_at_ms.filter(|ms| *ms > 0) {
+        return format!("Chạy tới {}", format_local_datetime_short(ms, calendar));
+    }
+    "Không có lịch chạy".to_string()
+}
+
+/// One-line action target summary for a job card, e.g. `"Phiên mới"`,
+/// `"Phiên có sẵn"`, or `"Workflow: <template name>"`.
+pub fn automation_action_summary(job: &AutomationJob) -> String {
+    let act = &job.action;
+    match act.kind {
+        AutomationActionKind::Workflow => {
+            let name = act.template_name.trim();
+            let id = act.template_id.trim();
+            if !name.is_empty() {
+                format!("Workflow: {name}")
+            } else if !id.is_empty() {
+                format!("Workflow: {id}")
+            } else {
+                "Workflow".to_string()
+            }
+        }
+        AutomationActionKind::Session => {
+            match act.session_mode.unwrap_or(AutomationSessionMode::New) {
+                AutomationSessionMode::Existing => "Phiên có sẵn".to_string(),
+                AutomationSessionMode::New => "Phiên mới".to_string(),
+            }
         }
     }
 }
@@ -722,8 +834,9 @@ pub fn format_automation_schedule_summary(
 mod tests {
     use super::*;
     use agent_desk_core::automation::{
-        AutomationAction, AutomationActionKind, AutomationJob, AutomationRun, AutomationSchedule,
-        AutomationScheduleKind, AutomationSessionMode, FixedOffsetCalendar,
+        AutomationAction, AutomationActionKind, AutomationJob, AutomationRun, AutomationRunStatus,
+        AutomationSchedule, AutomationScheduleKind, AutomationSessionMode, AutomationTriggerSource,
+        FixedOffsetCalendar,
     };
     use agent_desk_core::workflow::{WorkflowStepKind, WorkflowStepSpec};
 
@@ -988,5 +1101,121 @@ mod tests {
         assert!(ui.expanded_history_ids.contains("aut-1"));
         ui.toggle_history("aut-1");
         assert!(!ui.expanded_history_ids.contains("aut-1"));
+    }
+
+    #[test]
+    fn apply_automation_engine_availability_marks_offline_and_closes_modals() {
+        let mut ui = AutomationUiState {
+            engine_available: true,
+            editor: Some(AutomationJobEditorState::new_create(
+                &[],
+                &[],
+                0,
+                &FixedOffsetCalendar::new(0),
+            )),
+            confirm_delete_job: Some(("aut-1".to_string(), "Job".to_string())),
+            toggling_job_id: Some("aut-1".to_string()),
+            running_job_id: Some("aut-2".to_string()),
+            ..Default::default()
+        };
+
+        apply_automation_engine_availability(&mut ui, false);
+        assert!(!ui.engine_available);
+        assert!(ui.editor.is_none());
+        assert!(ui.confirm_delete_job.is_none());
+        assert!(ui.toggling_job_id.is_none());
+        assert!(ui.running_job_id.is_none());
+
+        apply_automation_engine_availability(&mut ui, true);
+        assert!(ui.engine_available);
+    }
+
+    #[test]
+    fn automation_session_delete_guard_message_lists_blocking_jobs() {
+        let msg = automation_session_delete_guard_message(&[
+            "Báo cáo sáng".to_string(),
+            "  ".to_string(),
+            "Tổng kết tuần".to_string(),
+        ]);
+        assert!(msg.contains("Báo cáo sáng"), "unexpected message: {msg}");
+        assert!(msg.contains("Tổng kết tuần"), "unexpected message: {msg}");
+        assert!(msg.contains("2"), "unexpected message: {msg}");
+
+        let fallback = automation_session_delete_guard_message(&[]);
+        assert!(fallback.contains("lịch tự động"), "{fallback}");
+    }
+
+    #[test]
+    fn automation_labels_and_card_summaries() {
+        let cal = test_calendar();
+        let first_ms = local_ms(&cal, 2026, 12, 25, 9, 30);
+
+        assert_eq!(
+            automation_run_status_label(AutomationRunStatus::Dispatching),
+            "Đang xử lý"
+        );
+        assert_eq!(
+            automation_run_status_label(AutomationRunStatus::Triggered),
+            "Đã chạy"
+        );
+        assert_eq!(
+            automation_run_status_label(AutomationRunStatus::Skipped),
+            "Đã bỏ qua"
+        );
+        assert_eq!(
+            automation_run_status_label(AutomationRunStatus::Failed),
+            "Thất bại"
+        );
+        assert_eq!(
+            automation_trigger_source_label(AutomationTriggerSource::Manual),
+            "Thủ công"
+        );
+        assert_eq!(
+            automation_trigger_source_label(AutomationTriggerSource::Schedule),
+            "Định kỳ"
+        );
+
+        let job = AutomationJob {
+            name: "Daily".to_string(),
+            enabled: true,
+            next_run_at_ms: Some(first_ms),
+            action: AutomationAction {
+                kind: AutomationActionKind::Workflow,
+                template_id: "wft-1".to_string(),
+                template_name: "Review".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let next = automation_next_run_label(&job, &cal);
+        assert!(next.contains("25/12"), "unexpected next label: {next}");
+        assert_eq!(automation_action_summary(&job), "Workflow: Review");
+
+        let mut disabled = job.clone();
+        disabled.enabled = false;
+        assert_eq!(
+            automation_next_run_label(&disabled, &cal),
+            "Đã tắt — lịch tạm dừng."
+        );
+
+        // sorted_jobs: enabled first, then name ascending.
+        let mut ui = AutomationUiState::default();
+        ui.jobs.push(AutomationJob {
+            name: "Zulu".to_string(),
+            enabled: false,
+            ..Default::default()
+        });
+        ui.jobs.push(AutomationJob {
+            name: "Beta".to_string(),
+            enabled: true,
+            ..Default::default()
+        });
+        ui.jobs.push(AutomationJob {
+            name: "Alpha".to_string(),
+            enabled: true,
+            ..Default::default()
+        });
+        let sorted: Vec<&str> = ui.sorted_jobs().iter().map(|j| j.name.as_str()).collect();
+        assert_eq!(sorted, vec!["Alpha", "Beta", "Zulu"]);
     }
 }

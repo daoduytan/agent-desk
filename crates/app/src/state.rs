@@ -252,6 +252,8 @@ pub enum ActiveModal {
         attach_session_id: Option<String>,
     },
     WorkflowAttachEditor,
+    AutomationJobEditor,
+    AutomationDeleteConfirm,
 }
 
 /// Currently open session header popover in Column 3.
@@ -3510,6 +3512,12 @@ impl WorkspaceState {
         if matches!(self.active_modal, ActiveModal::GroupManager { .. }) {
             self.group_form.reset();
         }
+        if !matches!(self.active_modal, ActiveModal::AutomationJobEditor) {
+            self.automations.editor = None;
+        }
+        if !matches!(self.active_modal, ActiveModal::AutomationDeleteConfirm) {
+            self.automations.confirm_delete_job = None;
+        }
     }
 
     /// Closes the active modal dialog and clears transient modal form/error state.
@@ -3524,6 +3532,8 @@ impl WorkspaceState {
         self.metadata_error = None;
         self.metadata_pending = false;
         self.workflows.close_run_editor();
+        self.automations.editor = None;
+        self.automations.confirm_delete_job = None;
     }
 
     /// Toggles a header popover (`Lifecycle` or `Labels`), closing overlapping composer pickers and inline rename.
