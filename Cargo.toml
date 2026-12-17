@@ -16,6 +16,7 @@ axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 gpui = "0.2.2"
 hkdf = "0.12"
+libc = "0.2"
 mime_guess = "2"
 p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
 rand = "0.8"

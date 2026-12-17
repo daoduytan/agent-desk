@@ -4,6 +4,13 @@ import {
   type AskQuestionAnswer,
   type AutoApproveResponse,
   type AutoApproveScope,
+  type AutomationJob,
+  type AutomationJobDetailResponse,
+  type AutomationJobInput,
+  type AutomationJobPatch,
+  type AutomationRun,
+  type AutomationRunsResponse,
+  type AutomationsResponse,
   type CancelWorkflowRunInput,
   type CheckpointDecisionInput,
   type DeleteSessionResponse,
@@ -810,6 +817,82 @@ export function setWorkflowRunAutoApprove(
       body: JSON.stringify({ enabled }),
     }
   );
+}
+
+export function listAutomations(params?: {
+  enabled?: boolean;
+  project?: string;
+}): Promise<AutomationJob[]> {
+  const qs = new URLSearchParams();
+  if (params?.enabled !== undefined) {
+    qs.set("enabled", params.enabled ? "true" : "false");
+  }
+  if (params?.project?.trim()) {
+    qs.set("project", params.project.trim());
+  }
+  const query = qs.toString();
+  return requestJson<AutomationsResponse>(
+    query ? `/api/automations?${query}` : "/api/automations"
+  ).then((res) => res.jobs ?? []);
+}
+
+export function getAutomation(id: string): Promise<AutomationJobDetailResponse> {
+  return requestJson<AutomationJobDetailResponse>(
+    `/api/automations/${encodeURIComponent(id)}`
+  );
+}
+
+export function createAutomation(
+  input: AutomationJobInput
+): Promise<AutomationJob> {
+  return requestJson<AutomationJob>("/api/automations", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateAutomation(
+  id: string,
+  patch: AutomationJobPatch
+): Promise<AutomationJob> {
+  return requestJson<AutomationJob>(
+    `/api/automations/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }
+  );
+}
+
+export function deleteAutomation(id: string): Promise<OkResponse> {
+  return requestJson<OkResponse>(
+    `/api/automations/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function runAutomationNow(id: string): Promise<AutomationRun> {
+  return requestJson<AutomationRun>(
+    `/api/automations/${encodeURIComponent(id)}/run`,
+    { method: "POST" }
+  );
+}
+
+export function listAutomationRuns(params?: {
+  jobId?: string;
+  limit?: number;
+}): Promise<AutomationRun[]> {
+  const qs = new URLSearchParams();
+  if (params?.jobId?.trim()) {
+    qs.set("jobId", params.jobId.trim());
+  }
+  if (params?.limit !== undefined) {
+    qs.set("limit", String(params.limit));
+  }
+  const query = qs.toString();
+  return requestJson<AutomationRunsResponse>(
+    query ? `/api/automations/runs?${query}` : "/api/automations/runs"
+  ).then((res) => res.runs ?? []);
 }
 
 export interface WsConnectionHandle {

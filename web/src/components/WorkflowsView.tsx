@@ -33,9 +33,12 @@ import {
   type WorkflowRunFilter,
   type WorkflowTab,
 } from "../lib/workflows";
+import { countEnabledAutomations } from "../lib/automations";
 import {
   normalizePathForCompare,
   type AgentModelInfo,
+  type AutomationJob,
+  type AutomationRun,
   type Project,
   type ServerStreamingTurn,
   type Session,
@@ -43,6 +46,7 @@ import {
   type WorkflowStepSpec,
   type WorkflowTemplate,
 } from "../types";
+import { AutomationSchedulesTab } from "./AutomationSchedulesTab";
 import { WorkflowCheckpointCard } from "./WorkflowCheckpointCard";
 import { WorkflowStepEditor } from "./WorkflowTemplateSheet";
 
@@ -56,6 +60,9 @@ export interface WorkflowsViewProps {
   availableModels?: AgentModelInfo[];
   defaultModelId?: string | null;
   streamingTurns?: Record<string, ServerStreamingTurn>;
+  automationJobs?: AutomationJob[];
+  automationRuns?: AutomationRun[];
+  keepAwake?: boolean;
   loading: boolean;
   onBackToInbox: () => void;
   onChangeTab: (tab: WorkflowTab) => void;
@@ -64,6 +71,8 @@ export interface WorkflowsViewProps {
   onOpenCreateTemplate: () => void;
   onOpenEditTemplate: (template: WorkflowTemplate) => void;
   onOpenStartRun: (templateId?: string) => void;
+  onOpenAutomationJob?: (job: AutomationJob | null) => void;
+  onEnableKeepAwake?: () => void;
   onRefresh: () => Promise<void>;
 }
 
@@ -82,6 +91,9 @@ export function WorkflowsView({
   availableModels = [],
   defaultModelId = null,
   streamingTurns,
+  automationJobs = [],
+  automationRuns = [],
+  keepAwake = false,
   loading,
   onBackToInbox,
   onChangeTab,
@@ -90,6 +102,8 @@ export function WorkflowsView({
   onOpenCreateTemplate,
   onOpenEditTemplate,
   onOpenStartRun,
+  onOpenAutomationJob,
+  onEnableKeepAwake,
   onRefresh,
 }: WorkflowsViewProps) {
   const [runFilter, setRunFilter] = useState<WorkflowRunFilter>("active");
@@ -905,6 +919,18 @@ export function WorkflowsView({
             >
               Templates ({templates.length})
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "schedules"}
+              className={`segmented-btn ${
+                tab === "schedules" ? "segmented-btn--active" : ""
+              }`}
+              onClick={() => onChangeTab("schedules")}
+            >
+              Lịch ({countEnabledAutomations(automationJobs)}/
+              {automationJobs.length})
+            </button>
           </div>
         </div>
       </header>
@@ -955,7 +981,19 @@ export function WorkflowsView({
       )}
 
       <main className="scroll-area">
-        {tab === "runs" ? (
+        {tab === "schedules" ? (
+          <AutomationSchedulesTab
+            jobs={automationJobs}
+            runs={automationRuns}
+            keepAwake={keepAwake}
+            onEnableKeepAwake={() => onEnableKeepAwake?.()}
+            onRefresh={onRefresh}
+            onOpenSession={onOpenSession}
+            onOpenWorkflowRun={(runId) => onSelectRun(runId)}
+            onCreateJob={() => onOpenAutomationJob?.(null)}
+            onEditJob={(job) => onOpenAutomationJob?.(job)}
+          />
+        ) : tab === "runs" ? (
           selectedRunId !== null ? (
             selectedRun ? (
               renderRunDetail(selectedRun)

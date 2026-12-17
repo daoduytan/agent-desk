@@ -13,6 +13,10 @@ use agent_desk_core::auto_approve::{
     AutoApproveConfig, AutoApproveManager, AutoApproveScope, AutoApproveVerdict,
     evaluate_auto_approve,
 };
+use agent_desk_core::automation::{
+    AutomationEngine, AutomationError, AutomationJob, AutomationJobInput, AutomationJobPatch,
+    AutomationRun, MAX_AUTOMATION_RUNS_IN_STATE,
+};
 use agent_desk_core::branch::{build_branch_handoff_prompt, filter_messages_up_to_step};
 use agent_desk_core::gitdiff::{
     collect_session_diff_scope, compute_workspace_diff_summary, compute_workspace_file_diff,
@@ -111,6 +115,7 @@ pub struct AppServerState {
     pub auto_approve: Arc<AutoApproveManager>,
     pub queued_sessions: Arc<RwLock<HashSet<String>>>,
     pub workflow_engine: Option<Arc<WorkflowEngine>>,
+    pub automation_engine: Option<Arc<AutomationEngine>>,
 }
 
 impl AppServerState {
@@ -134,6 +139,21 @@ pub(crate) fn emit_ui_event_to(
 /// Builds the complete Axum router with public and PIN-protected REST/WebSocket routes.
 pub fn build_router(state: Arc<AppServerState>) -> Router {
     let workflow_routes = Router::new()
+        .route(
+            "/api/automations",
+            get(list_automations_handler).post(create_automation_handler),
+        )
+        .route("/api/automations/runs", get(list_automation_runs_handler))
+        .route(
+            "/api/automations/{id}",
+            get(get_automation_handler)
+                .patch(update_automation_handler)
+                .delete(delete_automation_handler),
+        )
+        .route(
+            "/api/automations/{id}/run",
+            post(run_automation_now_handler),
+        )
         .route(
             "/api/workflows/templates",
             get(list_workflow_templates_handler).post(create_workflow_template_handler),
@@ -812,6 +832,8 @@ struct StateResponse {
     access_urls: Vec<AccessEndpoint>,
     workflow_templates: Vec<WorkflowTemplate>,
     workflow_runs: Vec<WorkflowRun>,
+    automation_jobs: Vec<AutomationJob>,
+    automation_runs: Vec<AutomationRun>,
 }
 
 async fn get_state(
@@ -912,6 +934,21 @@ async fn get_state(
             (Vec::new(), Vec::new())
         };
 
+    let (automation_jobs, automation_runs) =
+        if let (Some(engine), Some(_store)) = (&state.automation_engine, &state.settings_store) {
+            let engine = Arc::clone(engine);
+            tokio::task::spawn_blocking(move || {
+                let jobs = engine.list_jobs()?;
+                let runs = engine.list_runs(None, Some(MAX_AUTOMATION_RUNS_IN_STATE))?;
+                Ok::<_, AutomationError>((jobs, runs))
+            })
+            .await
+            .map_err(|err| ApiError::internal(format!("automation state task failed: {err}")))?
+            .map_err(map_automation_error)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
     Ok(Json(StateResponse {
         app: state.app_info.clone(),
         sessions,
@@ -931,6 +968,8 @@ async fn get_state(
         access_urls,
         workflow_templates,
         workflow_runs,
+        automation_jobs,
+        automation_runs,
     }))
 }
 
@@ -1425,6 +1464,7 @@ async fn delete_session_handler(
     let store = require_settings_store(&state)?;
     let (_snapshot, session) = resolve_session_with_snapshot(&state, &session_id, true).await?;
     ensure_session_not_in_workflow(&state, &session.id).await?;
+    ensure_session_not_in_automation(&state, &session.id).await?;
     let is_active = is_session_active(&state, &session);
     let sid = session.id;
     let sid_for_write = sid.clone();
@@ -3862,6 +3902,241 @@ async fn ensure_session_not_in_workflow(
         ));
     }
     Ok(())
+}
+
+fn require_automation_engine(state: &AppServerState) -> Result<Arc<AutomationEngine>, ApiError> {
+    let _ = require_settings_store(state)?;
+    state
+        .automation_engine
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| ApiError::service_unavailable("automation engine is unavailable"))
+}
+
+fn map_automation_error(err: AutomationError) -> ApiError {
+    match err {
+        AutomationError::NotFound { code, message } => {
+            ApiError::with_code(StatusCode::NOT_FOUND, code, message)
+        }
+        AutomationError::InvalidInput { code, message } => {
+            ApiError::with_code(StatusCode::BAD_REQUEST, code, message)
+        }
+        AutomationError::Conflict { code, message } => {
+            ApiError::with_code(StatusCode::CONFLICT, code, message)
+        }
+        AutomationError::RunnerUnavailable(message) => ApiError::service_unavailable(message),
+        AutomationError::Storage(core_err) => ApiError::internal(core_err.to_string()),
+    }
+}
+
+async fn ensure_session_not_in_automation(
+    state: &AppServerState,
+    session_id: &str,
+) -> Result<(), ApiError> {
+    let Some(engine) = state.automation_engine.clone() else {
+        return Ok(());
+    };
+    let sid = session_id.to_string();
+    let (active, job_names) =
+        tokio::task::spawn_blocking(move || engine.has_active_automation_for_session(&sid))
+            .await
+            .map_err(|err| ApiError::internal(format!("automation active check failed: {err}")))?;
+    if active {
+        return Err(ApiError::with_code(
+            StatusCode::CONFLICT,
+            "session_in_automation",
+            format!(
+                "Cannot delete a session referenced by active automation job(s): {}",
+                job_names.join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListAutomationsQuery {
+    enabled: Option<String>,
+    project: Option<String>,
+}
+
+async fn list_automations_handler(
+    State(state): State<Arc<AppServerState>>,
+    query: Result<Query<ListAutomationsQuery>, QueryRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Query(raw) = query.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let enabled_filter = match raw
+        .enabled
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        Some(_) => {
+            return Err(ApiError::bad_request("enabled must be 'true' or 'false'"));
+        }
+        None => None,
+    };
+    let project_filter = raw
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+
+    let engine = require_automation_engine(&state)?;
+    let jobs = tokio::task::spawn_blocking(move || engine.list_jobs())
+        .await
+        .map_err(|err| ApiError::internal(format!("list automations task failed: {err}")))?
+        .map_err(map_automation_error)?;
+    let filtered: Vec<AutomationJob> = jobs
+        .into_iter()
+        .filter(|job| enabled_filter.is_none_or(|enabled| job.enabled == enabled))
+        .filter(|job| {
+            project_filter
+                .as_ref()
+                .is_none_or(|project| job.action.project_name.trim().eq_ignore_ascii_case(project))
+        })
+        .collect();
+    Ok(Json(json!({ "jobs": filtered })))
+}
+
+async fn create_automation_handler(
+    State(state): State<Arc<AppServerState>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<(StatusCode, Json<AutomationJob>), ApiError> {
+    let engine = require_automation_engine(&state)?;
+    let input: AutomationJobInput = parse_workflow_json(body)?;
+    let job = tokio::task::spawn_blocking(move || engine.create_job(input))
+        .await
+        .map_err(|err| ApiError::internal(format!("create automation task failed: {err}")))?
+        .map_err(map_automation_error)?;
+    Ok((StatusCode::CREATED, Json(job)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListAutomationRunsQuery {
+    job_id: Option<String>,
+    limit: Option<String>,
+}
+
+const MAX_AUTOMATION_RUNS_LIMIT: usize = 200;
+const DEFAULT_AUTOMATION_RUNS_LIMIT: usize = 100;
+
+fn parse_automation_runs_limit(raw: Option<&str>) -> Result<usize, ApiError> {
+    let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(DEFAULT_AUTOMATION_RUNS_LIMIT);
+    };
+    let limit = value
+        .parse::<usize>()
+        .map_err(|_| ApiError::bad_request("limit must be an integer between 1 and 200"))?;
+    if !(1..=MAX_AUTOMATION_RUNS_LIMIT).contains(&limit) {
+        return Err(ApiError::bad_request(
+            "limit must be an integer between 1 and 200",
+        ));
+    }
+    Ok(limit)
+}
+
+async fn list_automation_runs_handler(
+    State(state): State<Arc<AppServerState>>,
+    query: Result<Query<ListAutomationRunsQuery>, QueryRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Query(raw) = query.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let limit = parse_automation_runs_limit(raw.limit.as_deref())?;
+    let job_id = raw
+        .job_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+
+    let engine = require_automation_engine(&state)?;
+    let runs =
+        tokio::task::spawn_blocking(move || engine.list_runs(job_id.as_deref(), Some(limit)))
+            .await
+            .map_err(|err| ApiError::internal(format!("list automation runs task failed: {err}")))?
+            .map_err(map_automation_error)?;
+    Ok(Json(json!({ "runs": runs })))
+}
+
+async fn get_automation_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let engine = require_automation_engine(&state)?;
+    let job_id = id.trim().to_string();
+    let (job, runs) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let job = engine
+            .get_job(&job_id)
+            .map_err(map_automation_error)?
+            .ok_or_else(|| {
+                ApiError::with_code(
+                    StatusCode::NOT_FOUND,
+                    "automation_not_found",
+                    format!("automation job {job_id} not found"),
+                )
+            })?;
+        let runs = engine
+            .list_runs(Some(job_id.trim()), Some(MAX_AUTOMATION_RUNS_IN_STATE))
+            .map_err(map_automation_error)?;
+        Ok::<_, ApiError>((job, runs))
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("get automation task failed: {err}")))??;
+    Ok(Json(json!({ "job": job, "runs": runs })))
+}
+
+async fn update_automation_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<AutomationJob>, ApiError> {
+    let engine = require_automation_engine(&state)?;
+    let patch: AutomationJobPatch = parse_workflow_json(body)?;
+    let job_id = id.trim().to_string();
+    let job = tokio::task::spawn_blocking(move || engine.update_job(&job_id, patch))
+        .await
+        .map_err(|err| ApiError::internal(format!("update automation task failed: {err}")))?
+        .map_err(map_automation_error)?;
+    Ok(Json(job))
+}
+
+async fn delete_automation_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let engine = require_automation_engine(&state)?;
+    let job_id = id.trim().to_string();
+    let job_id_for_delete = job_id.clone();
+    let deleted = tokio::task::spawn_blocking(move || engine.delete_job(&job_id_for_delete))
+        .await
+        .map_err(|err| ApiError::internal(format!("delete automation task failed: {err}")))?
+        .map_err(map_automation_error)?;
+    if !deleted {
+        return Err(ApiError::with_code(
+            StatusCode::NOT_FOUND,
+            "automation_not_found",
+            format!("automation job {job_id} not found"),
+        ));
+    }
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn run_automation_now_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<(StatusCode, Json<AutomationRun>), ApiError> {
+    let engine = require_automation_engine(&state)?;
+    let job_id = id.trim().to_string();
+    let run = tokio::task::spawn_blocking(move || engine.run_now(&job_id))
+        .await
+        .map_err(|err| ApiError::internal(format!("run automation task failed: {err}")))?
+        .map_err(map_automation_error)?;
+    Ok((StatusCode::ACCEPTED, Json(run)))
 }
 
 #[derive(Serialize)]

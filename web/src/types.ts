@@ -630,6 +630,8 @@ export interface StateResponse {
   accessUrls: AccessEndpoint[];
   workflowTemplates: WorkflowTemplate[];
   workflowRuns: WorkflowRun[];
+  automationJobs?: AutomationJob[];
+  automationRuns?: AutomationRun[];
 }
 
 export type WorkflowStepKind =
@@ -783,6 +785,136 @@ export interface UpdateWorkflowRunProjectInput {
   workspacePath: string;
   projectName?: string;
   nodeId?: string;
+}
+
+export type AutomationTriggerKind = "schedule";
+
+export type AutomationScheduleKind =
+  | "once"
+  | "daily"
+  | "weekly"
+  | "monthly"
+  | "interval";
+
+export type AutomationActionKind = "session" | "workflow";
+
+export type AutomationSessionMode = "new" | "existing";
+
+export type AutomationRunStatus =
+  | "dispatching"
+  | "triggered"
+  | "skipped"
+  | "failed";
+
+export type AutomationTriggerSource = "schedule" | "manual";
+
+export const MAX_AUTOMATION_NAME_CHARS = 120;
+export const MAX_AUTOMATION_INTERVAL_MINUTES = 43200;
+export const MAX_AUTOMATION_RUN_ATS = 20;
+export const MAX_AUTOMATION_SKIP_DATES = 365;
+export const MAX_AUTOMATION_TIMES_OF_DAY = 24;
+
+export interface AutomationSchedule {
+  kind: AutomationScheduleKind;
+  runAt?: number;
+  runAts?: number[];
+  timeOfDay?: string;
+  timesOfDay?: string[];
+  weekdays?: number[];
+  daysOfMonth?: number[];
+  intervalMinutes?: number;
+  skipWeekdays?: number[];
+  skipDates?: string[];
+}
+
+export interface AutomationAction {
+  kind: AutomationActionKind;
+  workspacePath?: string;
+  projectName?: string;
+  nodeId?: string;
+  agentType?: AgentType | null;
+  sessionMode?: AutomationSessionMode;
+  sessionId?: string;
+  prompt?: string;
+  templateId?: string;
+  templateName?: string;
+  inputTitle?: string;
+  inputDescription?: string;
+  groupId?: string;
+  groupName?: string;
+  followUpTemplateIds?: string[];
+  followUpTemplateNames?: string[];
+  followUpSteps?: WorkflowStepSpec[];
+}
+
+export interface AutomationJob {
+  id: string;
+  name: string;
+  enabled: boolean;
+  autoApprove: boolean;
+  titleTimestamp?: boolean;
+  triggerKind: AutomationTriggerKind;
+  schedule: AutomationSchedule;
+  action: AutomationAction;
+  nextRunAt?: number;
+  lastRunAt?: number;
+  lastRunId?: string;
+  lastRunStatus?: AutomationRunStatus;
+  lastRunMessage?: string;
+  lastSessionId?: string;
+  lastWorkflowRunId?: string;
+  createdAt: number;
+  updatedAt: number;
+  importedFromHub?: boolean;
+}
+
+export interface AutomationRun {
+  id: string;
+  jobId: string;
+  jobName: string;
+  triggerSource: AutomationTriggerSource;
+  scheduledFor?: number;
+  status: AutomationRunStatus;
+  skipReason?: string;
+  message?: string;
+  actionKind: AutomationActionKind;
+  projectName?: string;
+  sessionId?: string;
+  workflowRunId?: string;
+  startedAt: number;
+  finishedAt?: number;
+}
+
+export interface AutomationJobInput {
+  name: string;
+  enabled: boolean;
+  autoApprove?: boolean;
+  titleTimestamp?: boolean;
+  triggerKind?: AutomationTriggerKind;
+  schedule: AutomationSchedule;
+  action: AutomationAction;
+}
+
+export interface AutomationJobPatch {
+  name?: string;
+  enabled?: boolean;
+  autoApprove?: boolean;
+  titleTimestamp?: boolean;
+  schedule?: AutomationSchedule;
+  action?: AutomationAction;
+}
+
+export interface AutomationsResponse {
+  jobs: AutomationJob[];
+}
+
+export interface AutomationRunsResponse {
+  runs: AutomationRun[];
+}
+
+export interface AutomationJobDetailResponse {
+  job: AutomationJob;
+  runs: AutomationRun[];
 }
 
 export interface WorkflowTemplatesResponse {

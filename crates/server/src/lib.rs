@@ -1,4 +1,5 @@
 pub mod auth;
+mod automation_bridge;
 pub mod hook_bridge;
 pub mod live;
 pub mod push;

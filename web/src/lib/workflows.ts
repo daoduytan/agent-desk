@@ -21,7 +21,7 @@ import {
   type WorkflowTemplateInput,
 } from "../types.ts";
 
-export type WorkflowTab = "runs" | "templates";
+export type WorkflowTab = "runs" | "templates" | "schedules";
 export type WorkflowRunFilter = "active" | "all";
 
 export interface ParsedWorkflowRoute {
@@ -65,7 +65,12 @@ export function parseWorkflowRouteFromHash(hash: string): ParsedWorkflowRoute {
 
   const params = new URLSearchParams(rawQuery);
   const rawTab = (params.get("tab") ?? "").trim().toLowerCase();
-  const tab: WorkflowTab = rawTab === "templates" ? "templates" : "runs";
+  const tab: WorkflowTab =
+    rawTab === "templates"
+      ? "templates"
+      : rawTab === "schedules"
+        ? "schedules"
+        : "runs";
   const rawRun = (params.get("run") ?? "").trim();
   const runId = rawRun.length > 0 ? rawRun : null;
 
@@ -76,7 +81,10 @@ export function hashForWorkflows(opts?: {
   tab?: WorkflowTab;
   runId?: string | null;
 }): string {
-  const tab: WorkflowTab = opts?.tab === "templates" ? "templates" : "runs";
+  const tab: WorkflowTab =
+    opts?.tab === "templates" || opts?.tab === "schedules"
+      ? opts.tab
+      : "runs";
   const runId = opts?.runId?.trim() ?? "";
 
   if (runId.length > 0) {
@@ -87,6 +95,9 @@ export function hashForWorkflows(opts?: {
   }
   if (tab === "templates") {
     return "#/workflows?tab=templates";
+  }
+  if (tab === "schedules") {
+    return "#/workflows?tab=schedules";
   }
   return "#/workflows";
 }

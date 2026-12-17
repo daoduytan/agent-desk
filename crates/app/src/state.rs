@@ -25,6 +25,7 @@ use agent_desk_core::workspace::{
 };
 use agent_desk_server::HOOK_PERM_ID_PREFIX;
 
+use crate::automation_state::AutomationUiState;
 use crate::workflow_state::{WorkflowTab, WorkflowUiState, workflow_run_status_label};
 
 /// Default number of most recent messages displayed per session before pagination.
@@ -251,6 +252,8 @@ pub enum ActiveModal {
         attach_session_id: Option<String>,
     },
     WorkflowAttachEditor,
+    AutomationJobEditor,
+    AutomationDeleteConfirm,
 }
 
 /// Currently open session header popover in Column 3.
@@ -555,6 +558,7 @@ pub struct WorkspaceState {
     pub label_form: LabelFormState,
     pub group_form: GroupFormState,
     pub workflows: WorkflowUiState,
+    pub automations: AutomationUiState,
     pub metadata_error: Option<String>,
     pub metadata_pending: bool,
     synthetic_base_titles: HashMap<String, String>,
@@ -631,6 +635,7 @@ impl WorkspaceState {
             label_form: LabelFormState::default(),
             group_form: GroupFormState::default(),
             workflows: WorkflowUiState::default(),
+            automations: AutomationUiState::default(),
             metadata_error: None,
             metadata_pending: false,
             synthetic_base_titles: HashMap::new(),
@@ -3507,6 +3512,12 @@ impl WorkspaceState {
         if matches!(self.active_modal, ActiveModal::GroupManager { .. }) {
             self.group_form.reset();
         }
+        if !matches!(self.active_modal, ActiveModal::AutomationJobEditor) {
+            self.automations.editor = None;
+        }
+        if !matches!(self.active_modal, ActiveModal::AutomationDeleteConfirm) {
+            self.automations.confirm_delete_job = None;
+        }
     }
 
     /// Closes the active modal dialog and clears transient modal form/error state.
@@ -3521,6 +3532,8 @@ impl WorkspaceState {
         self.metadata_error = None;
         self.metadata_pending = false;
         self.workflows.close_run_editor();
+        self.automations.editor = None;
+        self.automations.confirm_delete_job = None;
     }
 
     /// Toggles a header popover (`Lifecycle` or `Labels`), closing overlapping composer pickers and inline rename.
