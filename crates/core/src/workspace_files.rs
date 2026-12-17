@@ -387,8 +387,29 @@ fn normalize_workspace_rel_path(raw_rel: &str) -> Result<String, AttachmentError
     }
 }
 
+/// Component-boundary containment check: `candidate` must be strictly inside
+/// `root` (equal paths and sibling prefixes like `project-backup` are rejected).
 fn is_within_root(root: &Path, candidate: &Path) -> bool {
-    candidate != root && candidate.starts_with(root)
+    match candidate.strip_prefix(root) {
+        Ok(rel) => !rel.as_os_str().is_empty(),
+        Err(_) => false,
+    }
+}
+
+/// Maps filesystem stat/open failures during workspace resolution: missing
+/// targets -> `NotFound`, non-directory parents (ENOTDIR) -> `Invalid`,
+/// everything else -> `Forbidden`.
+fn workspace_file_stat_error(err: std::io::Error, cleaned_rel: &str) -> AttachmentError {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => {
+            not_found(format!("workspace file {cleaned_rel:?} not found"))
+        }
+        std::io::ErrorKind::NotADirectory => invalid(
+            "invalid_attachment",
+            format!("invalid parent directory in {cleaned_rel:?}"),
+        ),
+        _ => io_forbidden(err),
+    }
 }
 
 fn is_sensitive_home_path(abs_path: &Path, home_dir: Option<&Path>) -> bool {
@@ -429,21 +450,14 @@ pub fn resolve_workspace_regular_file(
         return Err(forbidden("path escapes workspace root"));
     }
 
-    fs::symlink_metadata(&joined).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            not_found(format!("workspace file {cleaned_rel:?} not found"))
-        } else {
-            io_forbidden(err)
-        }
-    })?;
+    fs::symlink_metadata(&joined).map_err(|err| workspace_file_stat_error(err, &cleaned_rel))?;
 
-    let resolved_abs = fs::canonicalize(&joined).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            not_found(format!("workspace file {cleaned_rel:?} not found"))
-        } else {
-            io_forbidden(err)
-        }
-    })?;
+    // Unlike the Go reference (which walks up to the nearest existing ancestor
+    // to distinguish broken symlinks from missing files), we fail fast: any
+    // canonicalize NotFound is reported as NotFound. This is intentionally
+    // stricter — dangling symlinks and missing targets are both rejected.
+    let resolved_abs =
+        fs::canonicalize(&joined).map_err(|err| workspace_file_stat_error(err, &cleaned_rel))?;
     if !is_within_root(resolved_root, &resolved_abs) {
         return Err(forbidden("resolved path escapes workspace root"));
     }
@@ -463,13 +477,8 @@ pub fn resolve_workspace_regular_file(
         )));
     }
 
-    let metadata = fs::metadata(&resolved_abs).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            not_found(format!("workspace file {cleaned_rel:?} not found"))
-        } else {
-            io_forbidden(err)
-        }
-    })?;
+    let metadata =
+        fs::metadata(&resolved_abs).map_err(|err| workspace_file_stat_error(err, &cleaned_rel))?;
     if !metadata.is_file() {
         return Err(invalid_msg(format!(
             "{cleaned_rel:?} is not a regular file"
@@ -1614,6 +1623,39 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, AttachmentError::Invalid { .. }));
+    }
+
+    #[test]
+    fn is_within_root_rejects_prefix_false_positive() {
+        let root = Path::new("/home/user/project");
+        assert!(is_within_root(
+            root,
+            Path::new("/home/user/project/src/main.rs")
+        ));
+        assert!(!is_within_root(
+            root,
+            Path::new("/home/user/project-backup/file.txt")
+        ));
+        assert!(!is_within_root(root, root));
+        assert!(!is_within_root(
+            root,
+            Path::new("/home/user/other/file.txt")
+        ));
+    }
+
+    #[test]
+    fn resolve_rejects_parent_path_that_is_not_a_directory() {
+        let dir = TempDir::new("entdir");
+        let ws = dir.path().join("ws");
+        write_file(&ws, "src/main.rs", b"fn main() {}\n");
+        let root = validate_attachment_workspace_root(&ws.to_string_lossy(), None, None).unwrap();
+
+        // "src/main.rs" is a regular file, so "src/main.rs/child" hits ENOTDIR.
+        let err = resolve_workspace_regular_file(&root, "src/main.rs/child.rs", None).unwrap_err();
+        assert!(
+            matches!(err, AttachmentError::Invalid { .. }),
+            "expected Invalid for ENOTDIR, got {err:?}"
+        );
     }
 
     #[test]
