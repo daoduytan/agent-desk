@@ -104,7 +104,6 @@ impl ComposerState {
         self.selected_range.clone()
     }
 
-    #[allow(dead_code)] // wired by view.rs in Task 6
     /// UTF-8 byte offset of the cursor (end of the selection), clamped to a char boundary.
     pub fn cursor_offset(&self) -> usize {
         clamp_char_boundary(&self.content, self.selected_range.end)
@@ -196,7 +195,6 @@ impl ComposerState {
         self.marked_range = None;
     }
 
-    #[allow(dead_code)] // wired by view.rs in Task 6
     /// Replaces the UTF-8 byte `range` with `replacement`, then places the cursor
     /// at `new_cursor` (or right after the inserted text) and clears any IME
     /// marked range. Used by `@` mention selection without resetting scroll/focus.
@@ -573,19 +571,16 @@ impl ComposerView {
         self.on_navigate = Some(Rc::new(cb));
     }
 
-    #[allow(dead_code)] // wired by view.rs in Task 6
     /// Registers the `@` mention popup confirm callback (Enter/Tab while captured).
     pub fn set_on_popup_confirm(&mut self, cb: impl Fn(&mut Window, &mut App) + 'static) {
         self.on_popup_confirm = Some(Rc::new(cb));
     }
 
-    #[allow(dead_code)] // wired by view.rs in Task 6
     /// Enables/disables `@` mention popup key capture (Up/Down/Esc/Enter/Tab).
     pub fn set_popup_capture(&mut self, active: bool) {
         self.popup_capture = active;
     }
 
-    #[allow(dead_code)] // wired by view.rs in Task 6
     /// Registers the clipboard-image paste callback fired on `Cmd+V` when the
     /// clipboard carries no text but does carry an image.
     pub fn set_on_paste_image(&mut self, cb: impl Fn(Image, &mut Window, &mut App) + 'static) {
@@ -641,13 +636,11 @@ impl ComposerView {
         self.state.content()
     }
 
-    #[allow(dead_code)] // wired by view.rs in Task 6
     /// UTF-8 byte offset of the composer cursor.
     pub fn cursor_offset(&self) -> usize {
         self.state.cursor_offset()
     }
 
-    #[allow(dead_code)] // wired by view.rs in Task 6
     /// Replaces a UTF-8 byte range (e.g. an `@query` mention) and repositions the
     /// cursor without clearing scroll position or focus.
     pub fn replace_byte_range(

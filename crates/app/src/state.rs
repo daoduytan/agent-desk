@@ -156,7 +156,6 @@ pub struct StreamingTurn {
     pub activity: String,
     pub started_at_ms: i64,
     /// Prompt attachments carried by this turn (empty for text-only prompts).
-    #[allow(dead_code)] // rendered by view.rs in Task 6
     pub attachments: Vec<PromptAttachment>,
 }
 
@@ -190,7 +189,6 @@ pub struct QueuedPrompt {
     pub prompt: String,
     pub model: Option<String>,
     /// Attachments stay `Draft` until the queued prompt is actually dispatched.
-    #[allow(dead_code)] // consumed by queue dispatch wiring in Task 6
     pub attachments: Vec<PromptAttachment>,
 }
 
@@ -263,7 +261,6 @@ pub enum ActiveModal {
     AutomationJobEditor,
     AutomationDeleteConfirm,
     /// Fullscreen image lightbox for prompt/chat attachment thumbnails.
-    #[allow(dead_code)] // opened by view.rs thumbnail clicks in Task 6
     ImageLightbox {
         path: PathBuf,
         name: String,
@@ -564,10 +561,8 @@ pub struct WorkspaceState {
     pub queued_prompts: HashMap<String, VecDeque<QueuedPrompt>>,
     /// Session ids with a queued prompt currently being dispatched to ACP
     /// (guards against double-dispatch while resolution is in flight).
-    #[allow(dead_code)] // mutated by queue dispatch wiring in Task 6
     pub dispatching_queued_sessions: HashSet<String>,
     /// Composer attachment chips + `@` mention popup state.
-    #[allow(dead_code)] // driven by view.rs composer wiring in Task 6
     pub attachments: AttachmentUiState,
     next_queue_id: u64,
     pub available_models: Vec<AgentModelInfo>,
@@ -3367,6 +3362,7 @@ impl WorkspaceState {
     }
 
     /// Removes the queued prompt matching `queue_id` from `session_id`, returning `true` if found.
+    #[cfg(test)]
     pub fn remove_queued_prompt(&mut self, session_id: &str, queue_id: u64) -> bool {
         self.take_queued_prompt_by_id(session_id, queue_id)
             .is_some()
