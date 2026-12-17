@@ -1,6 +1,8 @@
 pub mod models;
+pub mod schedule;
 
 pub use models::*;
+pub use schedule::*;
 
 use std::fmt;
 
