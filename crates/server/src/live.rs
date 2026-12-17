@@ -4,7 +4,9 @@ use std::path::Path;
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
 use agent_desk_core::auto_approve::AutoApproveConfig;
-use agent_desk_core::models::{AgentType, Session, SessionLifecycleState, SessionStatus};
+use agent_desk_core::models::{
+    AgentType, PromptAttachment, Session, SessionLifecycleState, SessionStatus,
+};
 use agent_desk_core::workflow::{MAX_PREV_OUTPUT_CHARS, is_tool_only_message_content, tail_chars};
 use agent_desk_core::workspace::SUBAGENT_STOP_GUARD_MS;
 use serde::Serialize;
@@ -17,6 +19,8 @@ const SYNTHETIC_TITLE_MAX_CHARS: usize = 60;
 pub struct ServerStreamingTurn {
     pub session_id: String,
     pub user_prompt: String,
+    #[serde(default)]
+    pub attachments: Vec<PromptAttachment>,
     pub assistant_text: String,
     pub thought_text: String,
     #[serde(rename = "startedAt")]
@@ -79,6 +83,7 @@ impl ServerLiveState {
                 workspace_path,
                 project_name,
                 prompt,
+                attachments,
                 ..
             } => {
                 let resolved_project = {
@@ -94,7 +99,7 @@ impl ServerLiveState {
                     agent_type: AgentType::Antigravity,
                     workspace_path: workspace_path.clone(),
                     project_name: resolved_project,
-                    title: title_from_prompt(prompt),
+                    title: title_from_prompt_or_attachments(prompt, attachments),
                     status: SessionStatus::Running,
                     lifecycle_state: SessionLifecycleState::Active,
                     is_multi_agent: false,
@@ -110,6 +115,7 @@ impl ServerLiveState {
                     ServerStreamingTurn {
                         session_id: session_id.clone(),
                         user_prompt: prompt.clone(),
+                        attachments: attachments.clone(),
                         assistant_text: String::new(),
                         thought_text: String::new(),
                         started_at_ms: now_ms,
@@ -120,7 +126,10 @@ impl ServerLiveState {
                 // No session_id to attach; event is still broadcast over `/ws`.
             }
             AcpEvent::TurnStarted {
-                session_id, prompt, ..
+                session_id,
+                prompt,
+                attachments,
+                ..
             } => {
                 self.session_errors.remove(session_id);
                 self.last_completed_outputs.remove(session_id);
@@ -129,6 +138,7 @@ impl ServerLiveState {
                     ServerStreamingTurn {
                         session_id: session_id.clone(),
                         user_prompt: prompt.clone(),
+                        attachments: attachments.clone(),
                         assistant_text: String::new(),
                         thought_text: String::new(),
                         started_at_ms: now_ms,
@@ -363,6 +373,7 @@ impl ServerLiveState {
             .or_insert_with(|| ServerStreamingTurn {
                 session_id: session_id.to_string(),
                 user_prompt: String::new(),
+                attachments: Vec::new(),
                 assistant_text: String::new(),
                 thought_text: String::new(),
                 started_at_ms: now_ms,
@@ -397,6 +408,35 @@ fn title_from_prompt(prompt: &str) -> String {
         out.push('…');
     }
     out
+}
+
+/// Derives the synthetic session title: the first non-empty prompt line wins;
+/// when the prompt is blank but attachments are present, the first attachment
+/// name is used (`name (+N)` for multiple).
+fn title_from_prompt_or_attachments(prompt: &str, attachments: &[PromptAttachment]) -> String {
+    let from_prompt = title_from_prompt(prompt);
+    if from_prompt != "Phiên mới" || attachments.is_empty() {
+        return from_prompt;
+    }
+    let first_name = attachments
+        .first()
+        .map(|att| att.name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("attachment");
+    let mut title = if attachments.len() > 1 {
+        format!("{first_name} (+{})", attachments.len() - 1)
+    } else {
+        first_name.to_string()
+    };
+    if title.chars().count() > SYNTHETIC_TITLE_MAX_CHARS {
+        let mut chars = title.chars();
+        let mut out: String = chars.by_ref().take(SYNTHETIC_TITLE_MAX_CHARS).collect();
+        if chars.next().is_some() {
+            out.push('…');
+        }
+        title = out;
+    }
+    title
 }
 
 fn project_name_from_path(path: &str) -> String {
@@ -797,6 +837,7 @@ mod tests {
             ServerStreamingTurn {
                 session_id: "s-wait".to_string(),
                 user_prompt: "hi".to_string(),
+                attachments: Vec::new(),
                 assistant_text: String::new(),
                 thought_text: String::new(),
                 started_at_ms: 400,
@@ -815,6 +856,7 @@ mod tests {
             ServerStreamingTurn {
                 session_id: "s-run".to_string(),
                 user_prompt: "go".to_string(),
+                attachments: Vec::new(),
                 assistant_text: String::new(),
                 thought_text: String::new(),
                 started_at_ms: 350,
@@ -898,6 +940,7 @@ mod tests {
             ServerStreamingTurn {
                 session_id: "s-1".to_string(),
                 user_prompt: "hello".to_string(),
+                attachments: Vec::new(),
                 assistant_text: "hi".to_string(),
                 thought_text: "thinking".to_string(),
                 started_at_ms: 12345,
@@ -1011,6 +1054,7 @@ mod tests {
             ServerStreamingTurn {
                 session_id: "parent-1".to_string(),
                 user_prompt: "run".to_string(),
+                attachments: Vec::new(),
                 assistant_text: String::new(),
                 thought_text: String::new(),
                 started_at_ms: 18_500,
