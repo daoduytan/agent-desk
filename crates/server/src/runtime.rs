@@ -7,12 +7,16 @@ use std::thread::{self, JoinHandle};
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpEvent, AcpManager, PendingPermissionInfo, ResolvedSubagentParent};
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveManager};
+use agent_desk_core::automation::{AutomationEngine, AutomationEngineConfig};
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::metadata::ensure_default_labels_seeded;
 use agent_desk_core::network::{AccessEndpoint, AccessUrlKind, discover_access_endpoints};
 use agent_desk_core::questions::AskQuestionAnswer;
 use agent_desk_core::settings_store::SettingsStore;
-use agent_desk_core::workflow::{DEFAULT_WORKFLOW_NODE_ID, WorkflowEngine, WorkflowEngineConfig};
+use agent_desk_core::workflow::{
+    DEFAULT_WORKFLOW_NODE_ID, WorkflowEngine, WorkflowEngineConfig, WorkflowNotifier,
+    WorkflowSessionRunner,
+};
 use agent_desk_core::workspace::{
     WorkspacePaths, resolve_subagent_parent_with_name, subagent_transcript_path,
 };
@@ -50,6 +54,7 @@ pub struct EmbeddedServerHandle {
     paths: WorkspacePaths,
     settings_store: Option<Arc<SettingsStore>>,
     workflow_engine: Arc<WorkflowEngine>,
+    automation_engine: Arc<AutomationEngine>,
     bridge_sync: Arc<AcpBridgeSync>,
     http_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -109,6 +114,11 @@ impl EmbeddedServerHandle {
     /// Returns the shared [`WorkflowEngine`] owned by this embedded server instance.
     pub fn workflow_engine(&self) -> Arc<WorkflowEngine> {
         Arc::clone(&self.workflow_engine)
+    }
+
+    /// Returns the shared [`AutomationEngine`] owned by this embedded server instance.
+    pub fn automation_engine(&self) -> Arc<AutomationEngine> {
+        Arc::clone(&self.automation_engine)
     }
 
     /// Resolves a pending hook permission from the desktop UI with optional reason and answers.
@@ -286,6 +296,7 @@ impl EmbeddedServerHandle {
         .map_err(|err| err.to_string())?;
         self.workflow_engine
             .handle_session_stopped(sid, now_epoch_ms());
+        self.automation_engine.handle_session_turn_finished(sid);
         Ok(())
     }
 
@@ -295,6 +306,7 @@ impl EmbeddedServerHandle {
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         self.bridge_sync.mark_closed();
+        self.automation_engine.close();
         self.workflow_engine.shutdown();
         {
             let mut guard = match self.ui_event_tx.lock() {
@@ -458,7 +470,7 @@ fn start_inner(
     let handle_settings_store = settings_store.clone();
     let bridge_sync = Arc::new(AcpBridgeSync::new());
 
-    let wf_runner = ServerWorkflowRunner {
+    let session_runner = Arc::new(ServerWorkflowRunner {
         paths: paths.clone(),
         allowed_roots: config.allowed_roots.clone(),
         settings_store: settings_store.clone(),
@@ -470,8 +482,8 @@ fn start_inner(
         ui_event_tx: Arc::clone(&ui_event_tx),
         shutdown_rx: shutdown_rx.clone(),
         bridge_sync: Arc::clone(&bridge_sync),
-    };
-    let wf_notifier = ServerWorkflowNotifier {
+    });
+    let engine_notifier = Arc::new(ServerWorkflowNotifier {
         paths: paths.clone(),
         settings_store: settings_store.clone(),
         acp: Arc::clone(&acp),
@@ -481,19 +493,32 @@ fn start_inner(
         ws_tx: ws_tx.clone(),
         ui_event_tx: Arc::clone(&ui_event_tx),
         push_tx: push_tx.clone(),
-    };
+    });
+    let wf_session_runner: Arc<dyn WorkflowSessionRunner> = session_runner.clone();
+    let wf_notifier: Arc<dyn WorkflowNotifier> = engine_notifier.clone();
     let workflow_engine = Arc::new(WorkflowEngine::new(WorkflowEngineConfig {
         paths: paths.clone(),
         settings_store: settings_store.clone(),
-        runner: Some(Arc::new(wf_runner)),
-        notifier: Some(Arc::new(wf_notifier)),
+        runner: Some(wf_session_runner),
+        notifier: Some(wf_notifier),
         node_id: DEFAULT_WORKFLOW_NODE_ID.to_string(),
     }));
+    let mut automation_cfg = AutomationEngineConfig::new(paths.clone());
+    automation_cfg.settings_store = settings_store.clone();
+    automation_cfg.runner = Some(session_runner);
+    automation_cfg.workflow = Some(workflow_engine.clone());
+    automation_cfg.notifier = Some(engine_notifier);
+    let automation_engine = Arc::new(AutomationEngine::new(automation_cfg));
     let engine_for_provider = Arc::clone(&workflow_engine);
+    let automation_for_provider = Arc::clone(&automation_engine);
     auto_approve.set_dynamic_session_provider(Arc::new(move || {
-        engine_for_provider.auto_approve_session_snapshot()
+        let mut sessions = engine_for_provider.auto_approve_session_snapshot();
+        sessions.extend(automation_for_provider.transient_auto_approve_sessions());
+        sessions
     }));
     workflow_engine.reconcile_on_startup();
+    automation_engine.reconcile_on_startup();
+    automation_engine.start();
 
     let state = Arc::new(AppServerState {
         config,
@@ -513,6 +538,7 @@ fn start_inner(
         auto_approve,
         queued_sessions: Arc::clone(&queued_sessions),
         workflow_engine: Some(Arc::clone(&workflow_engine)),
+        automation_engine: Some(Arc::clone(&automation_engine)),
     });
 
     let bridge_live = Arc::clone(&live);
@@ -521,6 +547,7 @@ fn start_inner(
     let bridge_shutdown_rx = shutdown_rx.clone();
     let bridge_push_tx = push_tx;
     let bridge_workflow_engine = Arc::clone(&workflow_engine);
+    let bridge_automation_engine = Arc::clone(&automation_engine);
     let bridge_sync_thread = Arc::clone(&bridge_sync);
     thread::Builder::new()
         .name("agent-desk-acp-bridge".to_string())
@@ -535,6 +562,7 @@ fn start_inner(
                     &bridge_ui_event_tx,
                     bridge_push_tx.as_ref(),
                     Some(&bridge_workflow_engine),
+                    Some(&bridge_automation_engine),
                     Some(&bridge_sync_thread),
                     event,
                     now_epoch_ms(),
@@ -617,6 +645,7 @@ fn start_inner(
         Err(err) => {
             let _ = shutdown_tx.send(true);
             bridge_sync.mark_closed();
+            automation_engine.close();
             workflow_engine.shutdown();
             return Err(format!("failed to spawn agent-desk-http thread: {err}"));
         }
@@ -662,6 +691,7 @@ fn start_inner(
                 paths: handle_paths,
                 settings_store: handle_settings_store,
                 workflow_engine,
+                automation_engine,
                 bridge_sync,
                 http_thread: Mutex::new(Some(http_thread)),
             })
@@ -669,6 +699,7 @@ fn start_inner(
         Ok(Err(err)) => {
             let _ = shutdown_tx.send(true);
             bridge_sync.mark_closed();
+            automation_engine.close();
             workflow_engine.shutdown();
             let _ = http_thread.join();
             Err(err)
@@ -676,6 +707,7 @@ fn start_inner(
         Err(_) => {
             let _ = shutdown_tx.send(true);
             bridge_sync.mark_closed();
+            automation_engine.close();
             workflow_engine.shutdown();
             let _ = http_thread.join();
             Err("embedded HTTP server thread exited before becoming ready".to_string())
@@ -714,6 +746,7 @@ fn handle_acp_bridge_event(
     ui_event_tx: &Mutex<Vec<mpsc::Sender<ServerUiEvent>>>,
     push_tx: Option<&tokio_mpsc::UnboundedSender<PushPayload>>,
     workflow_engine: Option<&WorkflowEngine>,
+    automation_engine: Option<&AutomationEngine>,
     bridge_sync: Option<&AcpBridgeSync>,
     event: AcpEvent,
     now_ms: i64,
@@ -755,6 +788,10 @@ fn handle_acp_bridge_event(
 
     if subagent_perm_cleared {
         emit_metadata_resync_parts(ws_tx, ui_event_tx);
+    }
+
+    if let (Some(engine), Some((sid, _, _))) = (automation_engine, completed_info.as_ref()) {
+        engine.handle_session_turn_finished(sid);
     }
 
     let workflow_consumed =
@@ -1017,6 +1054,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             AcpEvent::PermissionRequested(PendingPermissionInfo {
                 id: "acp-direct-1".to_string(),
                 session_id: "parent-1".to_string(),
@@ -1043,6 +1081,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             AcpEvent::PermissionResolved {
                 perm_id: "acp-direct-1".to_string(),
                 session_id: "parent-1".to_string(),
@@ -1066,6 +1105,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             AcpEvent::PermissionRequested(PendingPermissionInfo {
                 id: "acp-sub-1".to_string(),
                 session_id: "sub-1".to_string(),
@@ -1085,6 +1125,7 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
+            None,
             None,
             None,
             None,
@@ -1115,6 +1156,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             AcpEvent::PermissionRequested(PendingPermissionInfo {
                 id: format!("{HOOK_PERM_ID_PREFIX}sub-only"),
                 session_id: "sub-2".to_string(),
@@ -1133,6 +1175,7 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
+            None,
             None,
             None,
             None,
@@ -1159,6 +1202,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             AcpEvent::PermissionRequested(PendingPermissionInfo {
                 id: "acp-sub-orphan".to_string(),
                 session_id: "sub-orphan".to_string(),
@@ -1177,6 +1221,7 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
+            None,
             None,
             None,
             None,
@@ -1371,6 +1416,7 @@ mod tests {
             Some(&push_tx),
             Some(&engine),
             None,
+            None,
             AcpEvent::TurnStarted {
                 session_id: "s-bridge".to_string(),
                 prompt: "First".to_string(),
@@ -1383,6 +1429,7 @@ mod tests {
             &ui_event_tx,
             Some(&push_tx),
             Some(&engine),
+            None,
             None,
             AcpEvent::Update {
                 session_id: "s-bridge".to_string(),
@@ -1397,6 +1444,7 @@ mod tests {
             &ui_event_tx,
             Some(&push_tx),
             Some(&engine),
+            None,
             None,
             AcpEvent::TurnCompleted {
                 session_id: "s-bridge".to_string(),
@@ -1428,6 +1476,7 @@ mod tests {
             Some(&push_tx),
             Some(&engine),
             None,
+            None,
             AcpEvent::TurnCompleted {
                 session_id: "s-unrelated".to_string(),
                 cancelled: false,
@@ -1448,6 +1497,7 @@ mod tests {
             &ui_event_tx,
             Some(&push_tx),
             Some(&engine),
+            None,
             Some(&sync),
             AcpEvent::TurnCompleted {
                 session_id: "s-early-new".to_string(),
@@ -1465,6 +1515,7 @@ mod tests {
             &ui_event_tx,
             Some(&push_tx),
             Some(&engine),
+            None,
             Some(&sync),
             AcpEvent::TurnCompleted {
                 session_id: "s-early-new".to_string(),
