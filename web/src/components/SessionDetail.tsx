@@ -7,9 +7,11 @@ import {
   type KeyboardEvent,
 } from "react";
 import {
+  buildAttachmentContentUrl,
   createLabel,
   createSession,
   decidePermission,
+  deleteAttachment,
   deleteSession,
   formatApiError,
   getSessionMessages,
@@ -28,7 +30,16 @@ import {
   startWorkflowRun,
   stopSession,
   stopSubagent,
+  uploadAttachment,
 } from "../api";
+import {
+  COMPOSER_FILE_ACCEPT,
+  extractClipboardFiles,
+  hasTransferFiles,
+  type ComposerAttachmentItem,
+} from "../lib/attachments";
+import { useComposerAttachments } from "../lib/useComposerAttachments";
+import { useFileMentionPicker } from "../lib/useFileMentionPicker";
 import { formatJsonPretty, formatTime, mergeMessages } from "../lib/format";
 import {
   extractQuestionsFromPermission,
@@ -76,6 +87,7 @@ import {
   type LabelColor,
   type PendingPermissionInfo,
   type Project,
+  type PromptAttachment,
   type ServerStreamingTurn,
   type Session,
   type SessionGroup,
@@ -86,8 +98,11 @@ import {
   type WorkflowRun,
   type WorkflowTemplate,
 } from "../types";
+import { AttachmentStrip } from "./AttachmentStrip";
 import { CollapsibleBlock } from "./CollapsibleBlock";
 import { DiffPanel } from "./DiffPanel";
+import { FileMentionPicker } from "./FileMentionPicker";
+import { ImageLightboxModal } from "./ImageLightboxModal";
 import { LabelColorPicker } from "./LabelColorPicker";
 import { PermissionCard } from "./PermissionCard";
 import { QuestionWizardCard } from "./QuestionWizardCard";
@@ -152,6 +167,84 @@ function branchPreviewSnippet(msg: ChatMessage): string {
   const chars = Array.from(collapsed);
   if (chars.length <= 120) return collapsed;
   return `${chars.slice(0, 120).join("")}…`;
+}
+
+function MsgAttachmentThumb({
+  src,
+  name,
+  onPreview,
+}: {
+  src: string;
+  name: string;
+  onPreview: (image: { src: string; name: string }) => void;
+}) {
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return (
+      <button
+        type="button"
+        className="msg-attachment-chip"
+        onClick={() => onPreview({ src, name })}
+        title={name}
+      >
+        🖼 {name}
+      </button>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className="msg-attachment-thumb"
+      onClick={() => onPreview({ src, name })}
+      title={name}
+      aria-label={`Xem trước ${name}`}
+    >
+      <img
+        src={src}
+        alt={name}
+        loading="lazy"
+        onError={() => setFailed(true)}
+      />
+    </button>
+  );
+}
+
+function MessageAttachments({
+  attachments,
+  sessionId,
+  workspacePath,
+  onPreview,
+}: {
+  attachments: PromptAttachment[];
+  sessionId: string;
+  workspacePath: string;
+  onPreview: (image: { src: string; name: string }) => void;
+}) {
+  if (!attachments || attachments.length === 0) return null;
+  return (
+    <div className="msg-attachments">
+      {attachments.map((att, idx) => {
+        const name = att.name || att.relPath || "tệp đính kèm";
+        const url = buildAttachmentContentUrl(att, { sessionId, workspacePath });
+        const key = `${att.id || att.kind}-${att.relPath || att.name}-${idx}`;
+        if (att.isImage && url) {
+          return (
+            <MsgAttachmentThumb
+              key={key}
+              src={url}
+              name={name}
+              onPreview={onPreview}
+            />
+          );
+        }
+        return (
+          <span key={key} className="msg-attachment-chip" title={att.relPath || name}>
+            {att.isImage ? "🖼" : "📄"} {name}
+          </span>
+        );
+      })}
+    </div>
+  );
 }
 
 function SubagentsCard({
@@ -374,6 +467,14 @@ export function SessionDetail({
     null
   );
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
+  const [composerAttItems, setComposerAttItems] = useState<
+    ComposerAttachmentItem[]
+  >([]);
+  const [lightboxImage, setLightboxImage] = useState<{
+    src: string;
+    name: string;
+  } | null>(null);
+  const [branchAttItems, setBranchAttItems] = useState<ComposerAttachmentItem[]>([]);
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -415,6 +516,9 @@ export function SessionDetail({
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const branchTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerFileInputRef = useRef<HTMLInputElement | null>(null);
+  const branchFileInputRef = useRef<HTMLInputElement | null>(null);
   const loadGenRef = useRef(0);
   const renameComposingRef = useRef(false);
   const quickLabelComposingRef = useRef(false);
@@ -432,6 +536,46 @@ export function SessionDetail({
     session.workspacePath.trim().length > 0;
 
   const isRunning = Boolean(streamingTurn) || session.status === "running";
+
+  const composerAtt = useComposerAttachments({
+    items: composerAttItems,
+    onChange: setComposerAttItems,
+    uploadAttachment,
+    deleteAttachment,
+    onError: (msg) => setLocalError(msg),
+  });
+  const branchAtt = useComposerAttachments({
+    items: branchAttItems,
+    onChange: setBranchAttItems,
+    uploadAttachment,
+    deleteAttachment,
+    onError: (msg) => setBranchError(msg),
+  });
+
+  const composerMention = useFileMentionPicker({
+    sessionId: session.id,
+    enabled: attachDraft === null && canSendPrompt,
+    onError: (msg) => setLocalError(msg),
+  });
+  const branchMention = useFileMentionPicker({
+    sessionId: session.id,
+    enabled: branchTargetMsg !== null,
+    onError: (msg) => setBranchError(msg),
+  });
+
+  // Reset attachment drafts when switching sessions (best-effort draft cleanup).
+  const prevSessionIdRef = useRef(session.id);
+  useEffect(() => {
+    if (prevSessionIdRef.current === session.id) return;
+    prevSessionIdRef.current = session.id;
+    composerAtt.clearAttachments({ deleteDrafts: true });
+    branchAtt.clearAttachments({ deleteDrafts: true });
+    setComposerAttItems([]);
+    setBranchAttItems([]);
+    setDraft("");
+    setBranchPrompt("");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.id]);
 
   const loadLatestMessages = useCallback(async () => {
     const gen = ++loadGenRef.current;
@@ -706,6 +850,9 @@ export function SessionDetail({
     setBranchPrompt("");
     setBranchError(null);
     setBranchSubmitting(false);
+    branchAtt.clearAttachments({ deleteDrafts: true });
+    setBranchAttItems([]);
+    branchMention.dismiss();
     onClearPendingCreateError();
     branchComposingRef.current = false;
   };
@@ -714,14 +861,22 @@ export function SessionDetail({
     if (branchSubmitting) return;
     onMarkBranchSubmitting(false);
     onClearPendingCreateError();
+    branchAtt.clearAttachments({ deleteDrafts: true });
+    setBranchAttItems([]);
+    branchMention.dismiss();
     setBranchTargetMsg(null);
   };
 
   const handleSubmitBranch = async () => {
     if (!branchTargetMsg || branchSubmitting) return;
     const trimmedPrompt = branchPrompt.trim();
-    if (!trimmedPrompt) {
-      setBranchError("Vui lòng nhập yêu cầu cho nhánh mới.");
+    const readyBranchAttachments = branchAtt.readyAttachments;
+    if (!trimmedPrompt && readyBranchAttachments.length === 0) {
+      setBranchError("Vui lòng nhập yêu cầu hoặc đính kèm tệp cho nhánh mới.");
+      return;
+    }
+    if (branchAttItems.some((i) => i.status !== "ready")) {
+      setBranchError("Vui lòng đợi tải lên xong hoặc xóa các tệp bị lỗi.");
       return;
     }
 
@@ -741,7 +896,12 @@ export function SessionDetail({
         model: effectiveBranchModel,
         branchFromSessionId: session.id,
         branchFromStepIndex: branchTargetMsg.stepIndex,
+        attachments:
+          readyBranchAttachments.length > 0 ? readyBranchAttachments : undefined,
       });
+      // Bound server-side — clear chips without deleting drafts.
+      branchAtt.clearAttachments();
+      setBranchAttItems([]);
     } catch (err) {
       setBranchSubmitting(false);
       onMarkBranchSubmitting(false);
@@ -1067,9 +1227,191 @@ export function SessionDetail({
     }
   };
 
+  const syncComposerMention = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    composerMention.syncCursor(draft, el.selectionStart ?? draft.length);
+  }, [composerMention, draft]);
+
+  const syncBranchMention = useCallback(() => {
+    const el = branchTextareaRef.current;
+    if (!el) return;
+    branchMention.syncCursor(branchPrompt, el.selectionStart ?? branchPrompt.length);
+  }, [branchMention, branchPrompt]);
+
+  const handleComposerFilesPicked = useCallback(
+    async (fileList: FileList | null) => {
+      if (!fileList || fileList.length === 0) return;
+      if (attachDraft !== null) return;
+      await composerAtt.addDeviceFiles(fileList);
+    },
+    [attachDraft, composerAtt]
+  );
+
+  const handleBranchFilesPicked = useCallback(
+    async (fileList: FileList | null) => {
+      if (!fileList || fileList.length === 0) return;
+      await branchAtt.addDeviceFiles(fileList);
+    },
+    [branchAtt]
+  );
+
+  const handleComposerPaste = useCallback(
+    (e: React.ClipboardEvent) => {
+      if (attachDraft !== null) return;
+      const files = extractClipboardFiles(e.clipboardData);
+      if (files.length === 0) return;
+      e.preventDefault();
+      void composerAtt.addDeviceFiles(files);
+    },
+    [attachDraft, composerAtt]
+  );
+
+  const handleBranchPaste = useCallback(
+    (e: React.ClipboardEvent) => {
+      const files = extractClipboardFiles(e.clipboardData);
+      if (files.length === 0) return;
+      e.preventDefault();
+      void branchAtt.addDeviceFiles(files);
+    },
+    [branchAtt]
+  );
+
+  const handleComposerDragOver = useCallback(
+    (e: React.DragEvent) => {
+      if (attachDraft !== null || !canSendPrompt) return;
+      if (hasTransferFiles(e.dataTransfer)) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+      }
+    },
+    [attachDraft, canSendPrompt]
+  );
+
+  const handleComposerDrop = useCallback(
+    (e: React.DragEvent) => {
+      if (attachDraft !== null || !canSendPrompt) return;
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      if (files.length === 0) return;
+      e.preventDefault();
+      void composerAtt.addDeviceFiles(files);
+    },
+    [attachDraft, canSendPrompt, composerAtt]
+  );
+
+  const handleBranchDragOver = useCallback((e: React.DragEvent) => {
+    if (hasTransferFiles(e.dataTransfer)) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+    }
+  }, []);
+
+  const handleBranchDrop = useCallback(
+    (e: React.DragEvent) => {
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      if (files.length === 0) return;
+      e.preventDefault();
+      void branchAtt.addDeviceFiles(files);
+    },
+    [branchAtt]
+  );
+
+  const handleComposerKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (composerMention.handleKeyDown(e.key)) {
+        e.preventDefault();
+        if (e.key === "Enter" || e.key === "Tab") {
+          const selection = composerMention.confirmSelection(draft);
+          if (selection) {
+            composerMention.dismiss();
+            composerAtt.addWorkspaceFile(selection.entry);
+            setDraft(selection.text);
+            window.requestAnimationFrame(() => {
+              const el = textareaRef.current;
+              if (el) {
+                el.focus();
+                el.setSelectionRange(selection.cursor, selection.cursor);
+              }
+            });
+          }
+        }
+        return;
+      }
+    },
+    [composerMention, draft, composerAtt]
+  );
+
+  const handleBranchKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      handleBranchPromptKeyDown(e);
+      if (e.defaultPrevented) return;
+      if (branchMention.handleKeyDown(e.key)) {
+        e.preventDefault();
+        if (e.key === "Enter" || e.key === "Tab") {
+          const selection = branchMention.confirmSelection(branchPrompt);
+          if (selection) {
+            branchMention.dismiss();
+            branchAtt.addWorkspaceFile(selection.entry);
+            setBranchPrompt(selection.text);
+            window.requestAnimationFrame(() => {
+              const el = branchTextareaRef.current;
+              if (el) {
+                el.focus();
+                el.setSelectionRange(selection.cursor, selection.cursor);
+              }
+            });
+          }
+        }
+      }
+    },
+    [branchMention, branchPrompt, branchAtt, handleBranchPromptKeyDown]
+  );
+
+  const insertComposerAtTrigger = useCallback(() => {
+    const el = textareaRef.current;
+    const pos = el?.selectionStart ?? draft.length;
+    const nextText = `${draft.slice(0, pos)}@${draft.slice(pos)}`;
+    setDraft(nextText);
+    window.requestAnimationFrame(() => {
+      const ta = textareaRef.current;
+      if (ta) {
+        ta.focus();
+        ta.setSelectionRange(pos + 1, pos + 1);
+        composerMention.syncCursor(nextText, pos + 1);
+      }
+    });
+  }, [draft, composerMention]);
+
+  const insertBranchAtTrigger = useCallback(() => {
+    const el = branchTextareaRef.current;
+    const pos = el?.selectionStart ?? branchPrompt.length;
+    const nextText = `${branchPrompt.slice(0, pos)}@${branchPrompt.slice(pos)}`;
+    setBranchPrompt(nextText);
+    window.requestAnimationFrame(() => {
+      const ta = branchTextareaRef.current;
+      if (ta) {
+        ta.focus();
+        ta.setSelectionRange(pos + 1, pos + 1);
+        branchMention.syncCursor(nextText, pos + 1);
+      }
+    });
+  }, [branchPrompt, branchMention]);
+
+  const openPreviewForAttachment = useCallback(
+    (image: { src: string; name: string }) => {
+      setLightboxImage(image);
+    },
+    []
+  );
+
   const handleSend = async () => {
     if (
-      !canSubmitComposer({ prompt: draft, attachDraft, sending }) ||
+      !canSubmitComposer({
+        prompt: draft,
+        attachDraft,
+        sending,
+        attachments: composerAttItems,
+      }) ||
       !canSendPrompt ||
       workflowLocked
     ) {
@@ -1120,7 +1462,8 @@ export function SessionDetail({
     }
 
     const prompt = draft.trim();
-    if (!prompt) return;
+    const readyAttachments = composerAtt.readyAttachments;
+    if (!prompt && readyAttachments.length === 0) return;
     setSending(true);
     setLocalError(null);
     onClearSessionError();
@@ -1128,8 +1471,11 @@ export function SessionDetail({
       await sendSessionPrompt(session.id, {
         prompt,
         model: selectedModel || undefined,
+        attachments: readyAttachments.length > 0 ? readyAttachments : undefined,
       });
       setDraft("");
+      // Attachments are now bound server-side — clear chips without deleting drafts.
+      composerAtt.clearAttachments();
     } catch (err) {
       setLocalError(formatApiError(err, "Gửi prompt thất bại."));
     } finally {
@@ -1692,15 +2038,12 @@ export function SessionDetail({
                         <div>{msg.content}</div>
                       )}
 
-                      {msg.attachments.length > 0 && (
-                        <div className="msg-meta" style={{ marginTop: 6, padding: 0 }}>
-                          {msg.attachments.map((att) => (
-                            <span key={att.id || att.name} className="project-tag">
-                              📎 {att.name}
-                            </span>
-                          ))}
-                        </div>
-                      )}
+                      <MessageAttachments
+                        attachments={msg.attachments}
+                        sessionId={session.id}
+                        workspacePath={session.workspacePath}
+                        onPreview={openPreviewForAttachment}
+                      />
                     </div>
 
                     <div className="msg-meta">
@@ -1731,6 +2074,12 @@ export function SessionDetail({
                   <div className="msg-row msg-row--user">
                     <div className="msg-bubble msg-bubble--user">
                       {streamingTurn.userPrompt}
+                      <MessageAttachments
+                        attachments={streamingTurn.attachments ?? []}
+                        sessionId={session.id}
+                        workspacePath={session.workspacePath}
+                        onPreview={openPreviewForAttachment}
+                      />
                     </div>
                   </div>
                 )}
@@ -1828,7 +2177,11 @@ export function SessionDetail({
             <div ref={chatEndRef} />
           </div>
 
-          <div className="composer">
+          <div
+            className="composer"
+            onDragOver={handleComposerDragOver}
+            onDrop={handleComposerDrop}
+          >
             {!canSendPrompt ? (
               <div className="composer-hint">{disabledHint}</div>
             ) : workflowLocked && activeWorkflow ? (
@@ -1880,9 +2233,53 @@ export function SessionDetail({
                       sending ||
                       workflowLocked ||
                       !canSendPrompt ||
-                      hasActiveWorkflow
+                      hasActiveWorkflow ||
+                      composerAttItems.length > 0
+                    }
+                    title={
+                      composerAttItems.length > 0
+                        ? "Gỡ các tệp đính kèm để dùng chuỗi workflow (tính năng gắn tệp vào bước workflow sẽ có ở giai đoạn sau)"
+                        : undefined
                     }
                     onClick={() => setAttachMenuOpen((prev) => !prev)}
+                  />
+                  <button
+                    type="button"
+                    className="composer-pill"
+                    disabled={sending || attachDraft !== null}
+                    title={
+                      attachDraft !== null
+                        ? "Gỡ chuỗi workflow để đính kèm tệp"
+                        : "Đính kèm ảnh hoặc tệp"
+                    }
+                    onClick={() => composerFileInputRef.current?.click()}
+                  >
+                    <span>📎 Ảnh/Tệp</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="composer-pill"
+                    disabled={sending || attachDraft !== null}
+                    title={
+                      attachDraft !== null
+                        ? "Gỡ chuỗi workflow để dùng @ mention tệp"
+                        : "Chèn tham chiếu tệp workspace (@)"
+                    }
+                    onClick={insertComposerAtTrigger}
+                  >
+                    <span>@ File</span>
+                  </button>
+                  <input
+                    ref={composerFileInputRef}
+                    type="file"
+                    accept={COMPOSER_FILE_ACCEPT}
+                    multiple
+                    hidden
+                    onChange={(e) => {
+                      const files = e.target.files;
+                      e.target.value = "";
+                      void handleComposerFilesPicked(files);
+                    }}
                   />
                 </div>
 
@@ -1911,6 +2308,42 @@ export function SessionDetail({
                   onMenuOpenChange={setAttachMenuOpen}
                 />
 
+                <AttachmentStrip
+                  items={composerAttItems}
+                  sessionId={session.id}
+                  workspacePath={session.workspacePath}
+                  disabled={sending}
+                  onRemove={composerAtt.removeAttachment}
+                  onRetry={(clientId) => void composerAtt.retryAttachment(clientId)}
+                  onPreviewImage={openPreviewForAttachment}
+                />
+
+                {composerMention.isOpen && (
+                  <FileMentionPicker
+                    files={composerMention.files}
+                    loading={composerMention.loading}
+                    error={composerMention.error}
+                    truncated={composerMention.truncated}
+                    selectedIndex={composerMention.selectedIndex}
+                    query={composerMention.query?.query}
+                    onSelect={() => {
+                      const selection = composerMention.confirmSelection(draft);
+                      composerMention.dismiss();
+                      if (selection) {
+                        composerAtt.addWorkspaceFile(selection.entry);
+                        setDraft(selection.text);
+                        window.requestAnimationFrame(() => {
+                          const el = textareaRef.current;
+                          if (el) {
+                            el.focus();
+                            el.setSelectionRange(selection.cursor, selection.cursor);
+                          }
+                        });
+                      }
+                    }}
+                  />
+                )}
+
                 <div className="composer-row">
                   <textarea
                     ref={textareaRef}
@@ -1918,7 +2351,16 @@ export function SessionDetail({
                     className="composer-textarea"
                     placeholder="Nhập yêu cầu cho agent..."
                     value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setDraft(next);
+                      composerMention.syncCursor(next, e.target.selectionStart ?? next.length);
+                    }}
+                    onSelect={syncComposerMention}
+                    onKeyUp={syncComposerMention}
+                    onClick={syncComposerMention}
+                    onKeyDown={handleComposerKeyDown}
+                    onPaste={handleComposerPaste}
                     disabled={sending}
                   />
 
@@ -1937,6 +2379,7 @@ export function SessionDetail({
                           prompt: draft,
                           attachDraft,
                           sending,
+                          attachments: composerAttItems,
                         })
                       }
                       onClick={() => void handleSend()}
@@ -2830,12 +3273,83 @@ export function SessionDetail({
                 </div>
               )}
 
-              <div className="field-group">
+              <div
+                className="field-group"
+                onDragOver={handleBranchDragOver}
+                onDrop={handleBranchDrop}
+              >
                 <label className="field-label" htmlFor="branch-prompt-input">
                   Prompt cho nhánh mới
                 </label>
+                <AttachmentStrip
+                  items={branchAttItems}
+                  sessionId={session.id}
+                  workspacePath={session.workspacePath}
+                  disabled={branchSubmitting}
+                  onRemove={branchAtt.removeAttachment}
+                  onRetry={(clientId) => void branchAtt.retryAttachment(clientId)}
+                  onPreviewImage={openPreviewForAttachment}
+                />
+                {branchMention.isOpen && (
+                  <FileMentionPicker
+                    files={branchMention.files}
+                    loading={branchMention.loading}
+                    error={branchMention.error}
+                    truncated={branchMention.truncated}
+                    selectedIndex={branchMention.selectedIndex}
+                    query={branchMention.query?.query}
+                    onSelect={() => {
+                      const selection = branchMention.confirmSelection(branchPrompt);
+                      branchMention.dismiss();
+                      if (selection) {
+                        branchAtt.addWorkspaceFile(selection.entry);
+                        setBranchPrompt(selection.text);
+                        window.requestAnimationFrame(() => {
+                          const el = branchTextareaRef.current;
+                          if (el) {
+                            el.focus();
+                            el.setSelectionRange(selection.cursor, selection.cursor);
+                          }
+                        });
+                      }
+                    }}
+                  />
+                )}
+                <div className="composer-toolbar" style={{ marginBottom: 6 }}>
+                  <button
+                    type="button"
+                    className="composer-pill"
+                    disabled={branchSubmitting}
+                    title="Đính kèm ảnh hoặc tệp"
+                    onClick={() => branchFileInputRef.current?.click()}
+                  >
+                    <span>📎 Ảnh/Tệp</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="composer-pill"
+                    disabled={branchSubmitting}
+                    title="Chèn tham chiếu tệp workspace (@)"
+                    onClick={insertBranchAtTrigger}
+                  >
+                    <span>@ File</span>
+                  </button>
+                  <input
+                    ref={branchFileInputRef}
+                    type="file"
+                    accept={COMPOSER_FILE_ACCEPT}
+                    multiple
+                    hidden
+                    onChange={(e) => {
+                      const files = e.target.files;
+                      e.target.value = "";
+                      void handleBranchFilesPicked(files);
+                    }}
+                  />
+                </div>
                 <textarea
                   id="branch-prompt-input"
+                  ref={branchTextareaRef}
                   className="text-area"
                   rows={4}
                   placeholder="Mô tả hướng thử nghiệm mới từ bước này..."
@@ -2850,8 +3364,16 @@ export function SessionDetail({
                   onBlur={() => {
                     branchComposingRef.current = false;
                   }}
-                  onKeyDown={handleBranchPromptKeyDown}
-                  onChange={(e) => setBranchPrompt(e.target.value)}
+                  onKeyDown={handleBranchKeyDown}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setBranchPrompt(next);
+                    branchMention.syncCursor(next, e.target.selectionStart ?? next.length);
+                  }}
+                  onSelect={syncBranchMention}
+                  onKeyUp={syncBranchMention}
+                  onClick={syncBranchMention}
+                  onPaste={handleBranchPaste}
                 />
               </div>
 
@@ -2868,7 +3390,10 @@ export function SessionDetail({
                   type="button"
                   className="btn btn--primary"
                   disabled={
-                    branchSubmitting || branchPrompt.trim().length === 0
+                    branchSubmitting ||
+                    (branchPrompt.trim().length === 0 &&
+                      branchAtt.readyAttachments.length === 0) ||
+                    branchAttItems.some((i) => i.status !== "ready")
                   }
                   onClick={() => void handleSubmitBranch()}
                 >
@@ -2879,6 +3404,11 @@ export function SessionDetail({
           </div>
         </div>
       )}
+
+      <ImageLightboxModal
+        image={lightboxImage}
+        onClose={() => setLightboxImage(null)}
+      />
     </>
   );
 }

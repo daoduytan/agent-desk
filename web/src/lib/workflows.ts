@@ -20,6 +20,7 @@ import {
   type WorkflowTemplate,
   type WorkflowTemplateInput,
 } from "../types.ts";
+import type { ComposerAttachmentItem } from "./attachments.ts";
 
 export type WorkflowTab = "runs" | "templates" | "schedules";
 export type WorkflowRunFilter = "active" | "all";
@@ -901,13 +902,27 @@ export function canSubmitComposer({
   prompt,
   attachDraft,
   sending,
+  attachments,
 }: {
   prompt: string;
   attachDraft: WorkflowAttachDraft | null;
   sending: boolean;
+  attachments?: readonly ComposerAttachmentItem[];
 }): boolean {
   if (sending) return false;
-  return prompt.trim().length > 0 || attachDraft !== null;
+  const items = attachments ?? [];
+  // Any chip still uploading or in error blocks submission until resolved/removed.
+  if (items.some((item) => item.status === "uploading" || item.status === "error")) {
+    return false;
+  }
+  // Workflow chain-step attach and composer file attachments are mutually exclusive (2E-2).
+  if (attachDraft !== null && items.length > 0) {
+    return false;
+  }
+  const hasReadyAttachment = items.some(
+    (item) => item.status === "ready" && Boolean(item.attachment)
+  );
+  return prompt.trim().length > 0 || hasReadyAttachment || attachDraft !== null;
 }
 
 export function shouldShowComposerSendButton({
