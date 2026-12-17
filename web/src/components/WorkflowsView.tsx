@@ -72,6 +72,7 @@ export interface WorkflowsViewProps {
   onOpenEditTemplate: (template: WorkflowTemplate) => void;
   onOpenStartRun: (templateId?: string) => void;
   onOpenAutomationJob?: (job: AutomationJob | null) => void;
+  onScheduleTemplate?: (template: WorkflowTemplate) => void;
   onEnableKeepAwake?: () => void;
   onRefresh: () => Promise<void>;
 }
@@ -103,6 +104,7 @@ export function WorkflowsView({
   onOpenEditTemplate,
   onOpenStartRun,
   onOpenAutomationJob,
+  onScheduleTemplate,
   onEnableKeepAwake,
   onRefresh,
 }: WorkflowsViewProps) {
@@ -1150,6 +1152,16 @@ export function WorkflowsView({
                 >
                   ▶ Chạy ngay
                 </button>
+                {onScheduleTemplate && (
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    disabled={actionBusy}
+                    onClick={() => onScheduleTemplate(tpl)}
+                  >
+                    Lập lịch
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn--sm"

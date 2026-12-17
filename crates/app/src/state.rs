@@ -5,6 +5,7 @@ use std::path::Path;
 
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveScope};
+use agent_desk_core::automation::AutomationJob;
 use agent_desk_core::gitdiff::{DiffFileSummary, SessionDiffSummary, SessionFileDiff};
 use agent_desk_core::metadata::{
     StateOverrides, apply_state_overrides_to_session, is_deleted_in_state_overrides,
@@ -25,7 +26,7 @@ use agent_desk_core::workspace::{
 };
 use agent_desk_server::HOOK_PERM_ID_PREFIX;
 
-use crate::automation_state::AutomationUiState;
+use crate::automation_state::{AutomationUiState, automation_action_summary};
 use crate::workflow_state::{WorkflowTab, WorkflowUiState, workflow_run_status_label};
 
 /// Default number of most recent messages displayed per session before pagination.
@@ -310,6 +311,10 @@ pub enum SpotlightItemKind {
         status: WorkflowRunStatus,
         template_name: String,
     },
+    AutomationJob {
+        job_id: String,
+        enabled: bool,
+    },
 }
 
 /// Selectable entry displayed in the Spotlight result list.
@@ -336,6 +341,7 @@ impl SpotlightItem {
                 format!("workflow-template:{template_id}")
             }
             SpotlightItemKind::WorkflowRun { run_id, .. } => format!("workflow-run:{run_id}"),
+            SpotlightItemKind::AutomationJob { job_id, .. } => format!("automation-job:{job_id}"),
         }
     }
 }
@@ -4090,6 +4096,38 @@ fn build_search_spotlight_rows(
         }
     }
 
+    for job in &state.automations.jobs {
+        let title = if job.name.trim().is_empty() {
+            job.id.clone()
+        } else {
+            job.name.trim().to_string()
+        };
+        let action_summary = automation_action_summary(job);
+        let status_label = if job.enabled {
+            "đang bật"
+        } else {
+            "đang tắt"
+        };
+        let mut secondaries: Vec<&str> = Vec::new();
+        let proj = job.action.project_name.trim();
+        if !proj.is_empty() {
+            secondaries.push(proj);
+        }
+        let tpl = job.action.template_name.trim();
+        if !tpl.is_empty() {
+            secondaries.push(tpl);
+        }
+        secondaries.push(&action_summary);
+        secondaries.push(status_label);
+        if let Some(score) = score_spotlight_match(query, &title, &secondaries) {
+            scored.push((
+                make_automation_job_spotlight_item(job, score),
+                u8::from(job.enabled),
+                job.updated_at_ms,
+            ));
+        }
+    }
+
     for (action, title, subtitle, secondaries) in
         spotlight_quick_actions(state.sidebar_collapsed, keep_awake, global_auto_approve)
     {
@@ -4238,6 +4276,35 @@ fn make_workflow_run_spotlight_item(run: &WorkflowRun, score: u32) -> SpotlightI
             template_name: run.template_name.clone(),
         },
         title: workflow_run_display_title(run),
+        subtitle,
+        score,
+    }
+}
+
+fn make_automation_job_spotlight_item(job: &AutomationJob, score: u32) -> SpotlightItem {
+    let status = if job.enabled {
+        "Đang bật"
+    } else {
+        "Đang tắt"
+    };
+    let action = automation_action_summary(job);
+    let project = job.action.project_name.trim();
+    let subtitle = if project.is_empty() {
+        format!("{status} · {action}")
+    } else {
+        format!("{status} · {action} · {project}")
+    };
+    let title = if job.name.trim().is_empty() {
+        job.id.clone()
+    } else {
+        job.name.trim().to_string()
+    };
+    SpotlightItem {
+        kind: SpotlightItemKind::AutomationJob {
+            job_id: job.id.clone(),
+            enabled: job.enabled,
+        },
+        title,
         subtitle,
         score,
     }
@@ -11655,5 +11722,55 @@ mod tests {
         assert!(keys_first.contains(&"workflow-template:wft-1".to_string()));
         assert!(keys_first.contains(&"workflow-run:wfr-1".to_string()));
         assert_ne!("workflow-template:wft-1", "workflow-run:wfr-1");
+    }
+
+    #[test]
+    fn spotlight_search_includes_enabled_and_disabled_automation_jobs() {
+        use agent_desk_core::automation::{AutomationAction, AutomationActionKind, AutomationJob};
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.automations.jobs = vec![
+            AutomationJob {
+                id: "aut-off".into(),
+                name: "Báo cáo sáng".into(),
+                enabled: false,
+                updated_at_ms: 200,
+                action: AutomationAction {
+                    kind: AutomationActionKind::Session,
+                    project_name: "agent-desk".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            AutomationJob {
+                id: "aut-on".into(),
+                name: "Báo cáo sáng".into(),
+                enabled: true,
+                updated_at_ms: 100,
+                action: AutomationAction {
+                    kind: AutomationActionKind::Workflow,
+                    template_name: "Daily Sync".into(),
+                    project_name: "agent-desk".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+
+        // Accent-insensitive Vietnamese query matches both, enabled job ranked higher on tie.
+        let rows = build_spotlight_rows(&state, false, false, "bao cao sang");
+        let keys: Vec<String> = rows
+            .iter()
+            .filter_map(SpotlightRow::as_item)
+            .filter(|item| matches!(item.kind, SpotlightItemKind::AutomationJob { .. }))
+            .map(SpotlightItem::identity_key)
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                "automation-job:aut-on".to_string(),
+                "automation-job:aut-off".to_string()
+            ]
+        );
     }
 }

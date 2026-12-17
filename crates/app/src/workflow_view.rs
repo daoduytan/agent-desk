@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use agent_desk_core::automation::MAX_AUTOMATION_FOLLOW_UP_STEPS;
 use agent_desk_core::models::{AgentType, Session, WorkspaceSnapshot};
 use agent_desk_core::workflow::{
     CancelRunInput, CheckpointDecisionAction, CheckpointDecisionInput,
@@ -449,6 +450,7 @@ pub(crate) enum WorkflowStepEditorTarget {
     CustomRun,
     Attach,
     RunEditor,
+    AutomationFollowUp,
 }
 
 const TEMPLATE_ALLOWED_SESSION_MODES: [WorkflowSessionMode; 3] = [
@@ -472,9 +474,9 @@ pub(crate) fn allowed_session_modes_for_step_editor(
         WorkflowStepEditorTarget::Template | WorkflowStepEditorTarget::CustomRun => {
             &TEMPLATE_ALLOWED_SESSION_MODES
         }
-        WorkflowStepEditorTarget::Attach | WorkflowStepEditorTarget::RunEditor => {
-            &ATTACH_ALLOWED_SESSION_MODES
-        }
+        WorkflowStepEditorTarget::Attach
+        | WorkflowStepEditorTarget::RunEditor
+        | WorkflowStepEditorTarget::AutomationFollowUp => &ATTACH_ALLOWED_SESSION_MODES,
     }
 }
 
@@ -895,6 +897,9 @@ impl AgentDeskView {
                 Some(WorkflowStepEditorTarget::CustomRun)
             }
             ActiveModal::WorkflowAttachEditor => Some(WorkflowStepEditorTarget::Attach),
+            ActiveModal::AutomationJobEditor if self.state.automations.editor.is_some() => {
+                Some(WorkflowStepEditorTarget::AutomationFollowUp)
+            }
             ActiveModal::None
                 if self.state.chat_view_mode == ChatViewMode::Workflows
                     && self.state.workflows.tab == WorkflowTab::Runs
@@ -920,7 +925,7 @@ impl AgentDeskView {
             .unwrap_or_default()
     }
 
-    fn sync_workflow_step_inputs_to_active_step(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_workflow_step_inputs_to_active_step(&mut self, cx: &mut Context<Self>) {
         let Some(target) = self.active_step_editor_target() else {
             return;
         };
@@ -969,6 +974,19 @@ impl AgentDeskView {
                     step.is_some_and(|s| s.kind == WorkflowStepKind::AgentPrompt),
                 )
             }
+            WorkflowStepEditorTarget::AutomationFollowUp => {
+                let step = self
+                    .state
+                    .automations
+                    .editor
+                    .as_ref()
+                    .and_then(|d| d.follow_up_steps.get(d.active_follow_up_step_index));
+                (
+                    step.map(|s| s.title.clone()).unwrap_or_default(),
+                    step.map(|s| s.prompt.clone()).unwrap_or_default(),
+                    step.is_some_and(|s| s.kind == WorkflowStepKind::AgentPrompt),
+                )
+            }
         };
 
         if self.wf_step_title_input.read(cx).content() != title {
@@ -984,7 +1002,7 @@ impl AgentDeskView {
         }
     }
 
-    fn flush_workflow_modal_inputs_to_draft(&mut self, cx: &Context<Self>) {
+    pub(crate) fn flush_workflow_modal_inputs_to_draft(&mut self, cx: &Context<Self>) {
         match &self.state.active_modal {
             ActiveModal::WorkflowTemplateEditor { .. } => {
                 let name = self.wf_tpl_name_input.read(cx).content().to_string();
@@ -1033,6 +1051,20 @@ impl AgentDeskView {
                 let step_prompt = self.wf_step_prompt_input.read(cx).content().to_string();
                 if let Some(draft) = &mut self.state.workflows.attach
                     && let Some(step) = draft.steps.get_mut(draft.active_step_index)
+                {
+                    step.title = step_title;
+                    if step.kind == WorkflowStepKind::AgentPrompt {
+                        step.prompt = step_prompt;
+                    }
+                }
+            }
+            ActiveModal::AutomationJobEditor => {
+                let step_title = self.wf_step_title_input.read(cx).content().to_string();
+                let step_prompt = self.wf_step_prompt_input.read(cx).content().to_string();
+                if let Some(draft) = &mut self.state.automations.editor
+                    && let Some(step) = draft
+                        .follow_up_steps
+                        .get_mut(draft.active_follow_up_step_index)
                 {
                     step.title = step_title;
                     if step.kind == WorkflowStepKind::AgentPrompt {
@@ -1217,6 +1249,24 @@ impl AgentDeskView {
                     })
                 })
             }
+            WorkflowStepEditorTarget::AutomationFollowUp => {
+                self.state.automations.editor.as_mut().is_some_and(|d| {
+                    if d.submitting {
+                        return false;
+                    }
+                    d.follow_up_steps
+                        .get_mut(d.active_follow_up_step_index)
+                        .is_some_and(|step| {
+                            if step.title != text {
+                                step.title = text;
+                                d.error = None;
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                })
+            }
         };
         if changed {
             cx.notify();
@@ -1281,6 +1331,24 @@ impl AgentDeskView {
                             false
                         }
                     })
+                })
+            }
+            WorkflowStepEditorTarget::AutomationFollowUp => {
+                self.state.automations.editor.as_mut().is_some_and(|d| {
+                    if d.submitting {
+                        return false;
+                    }
+                    d.follow_up_steps
+                        .get_mut(d.active_follow_up_step_index)
+                        .is_some_and(|step| {
+                            if step.kind == WorkflowStepKind::AgentPrompt && step.prompt != text {
+                                step.prompt = text;
+                                d.error = None;
+                                true
+                            } else {
+                                false
+                            }
+                        })
                 })
             }
         };
@@ -1790,6 +1858,11 @@ impl AgentDeskView {
                     ed.active_step_index = idx;
                 }
             }
+            WorkflowStepEditorTarget::AutomationFollowUp => {
+                if let Some(ed) = &mut self.state.automations.editor {
+                    ed.select_follow_up_step(idx);
+                }
+            }
         }
         self.sync_workflow_step_inputs_to_active_step(cx);
         cx.notify();
@@ -1827,6 +1900,11 @@ impl AgentDeskView {
             WorkflowStepEditorTarget::RunEditor => {
                 if let Some(ed) = &mut self.state.workflows.run_editor {
                     ed.add_step(kind);
+                }
+            }
+            WorkflowStepEditorTarget::AutomationFollowUp => {
+                if let Some(ed) = &mut self.state.automations.editor {
+                    ed.add_follow_up_step(kind);
                 }
             }
         }
@@ -1870,6 +1948,12 @@ impl AgentDeskView {
                 .run_editor
                 .as_mut()
                 .is_some_and(|ed| ed.remove_step(idx)),
+            WorkflowStepEditorTarget::AutomationFollowUp => self
+                .state
+                .automations
+                .editor
+                .as_mut()
+                .is_some_and(|ed| ed.remove_follow_up_step(idx)),
         };
         if removed {
             self.sync_workflow_step_inputs_to_active_step(cx);
@@ -1932,6 +2016,12 @@ impl AgentDeskView {
                 .run_editor
                 .as_mut()
                 .is_some_and(|ed| ed.move_step_down(idx)),
+            (WorkflowStepEditorTarget::AutomationFollowUp, dir) => self
+                .state
+                .automations
+                .editor
+                .as_mut()
+                .is_some_and(|ed| ed.move_follow_up_step(idx, dir)),
         };
         if moved {
             self.sync_workflow_step_inputs_to_active_step(cx);
@@ -1981,6 +2071,12 @@ impl AgentDeskView {
                 .run_editor
                 .as_mut()
                 .is_some_and(|ed| ed.insert_variable(step_idx, token)),
+            WorkflowStepEditorTarget::AutomationFollowUp => self
+                .state
+                .automations
+                .editor
+                .as_mut()
+                .is_some_and(|ed| ed.insert_follow_up_step_variable(step_idx, token)),
         };
         if updated {
             self.sync_workflow_step_inputs_to_active_step(cx);
@@ -2048,6 +2144,12 @@ impl AgentDeskView {
                 .run_editor
                 .as_mut()
                 .is_some_and(|ed| ed.set_step_mode(step_idx, mode)),
+            WorkflowStepEditorTarget::AutomationFollowUp => self
+                .state
+                .automations
+                .editor
+                .as_mut()
+                .is_some_and(|ed| ed.set_follow_up_step_mode(step_idx, mode)),
         };
         if updated {
             cx.notify();
@@ -2084,6 +2186,12 @@ impl AgentDeskView {
                 .run_editor
                 .as_mut()
                 .is_some_and(|ed| ed.set_target_session(step_idx, &session_id)),
+            WorkflowStepEditorTarget::AutomationFollowUp => self
+                .state
+                .automations
+                .editor
+                .as_mut()
+                .is_some_and(|ed| ed.set_follow_up_step_target_session(step_idx, &session_id)),
             WorkflowStepEditorTarget::Template | WorkflowStepEditorTarget::CustomRun => false,
         };
         if updated {
@@ -2130,6 +2238,14 @@ impl AgentDeskView {
                 if let Some(ed) = &mut self.state.workflows.run_editor {
                     ed.error = None;
                     ed.steps.get_mut(step_idx)
+                } else {
+                    None
+                }
+            }
+            WorkflowStepEditorTarget::AutomationFollowUp => {
+                if let Some(ed) = &mut self.state.automations.editor {
+                    ed.error = None;
+                    ed.follow_up_steps.get_mut(step_idx)
                 } else {
                     None
                 }
@@ -3647,6 +3763,7 @@ impl AgentDeskView {
                     );
             } else {
                 let run_tid = tpl.id.clone();
+                let sched_tpl = tpl.clone();
                 let edit_tid = tpl.id.clone();
                 let req_del_tid = tpl.id.clone();
                 actions = actions
@@ -3665,6 +3782,26 @@ impl AgentDeskView {
                                 this.open_workflow_run_modal(
                                     Some(run_tid.clone()),
                                     None,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                        }),
+                    )
+                    .child(
+                        workflow_action_button(
+                            ("wf-tpl-schedule", idx),
+                            "Lập lịch",
+                            0x0f766e,
+                            0x115e59,
+                            0xccfbf1,
+                            disabled,
+                        )
+                        .when(!disabled, |btn| {
+                            btn.on_click(cx.listener(move |this, _event, window, cx| {
+                                cx.stop_propagation();
+                                this.open_automation_job_editor_for_template(
+                                    sched_tpl.clone(),
                                     window,
                                     cx,
                                 );
@@ -5260,7 +5397,7 @@ impl AgentDeskView {
             .child(footer)
     }
 
-    fn render_workflow_step_editor_section(
+    pub(crate) fn render_workflow_step_editor_section(
         &self,
         target: WorkflowStepEditorTarget,
         submitting: bool,
@@ -5292,11 +5429,25 @@ impl AgentDeskView {
                         None => (&[], 0, 0),
                     }
                 }
+                WorkflowStepEditorTarget::AutomationFollowUp => {
+                    match self.state.automations.editor.as_ref() {
+                        Some(editor) => (
+                            &editor.follow_up_steps,
+                            editor.active_follow_up_step_index,
+                            0,
+                        ),
+                        None => (&[], 0, 0),
+                    }
+                }
             };
         let can_remove = steps.len() > 1
             || (target == WorkflowStepEditorTarget::RunEditor
                 && step_number_offset > 0
-                && !steps.is_empty());
+                && !steps.is_empty())
+            || (target == WorkflowStepEditorTarget::AutomationFollowUp && !steps.is_empty());
+        let add_disabled = submitting
+            || (target == WorkflowStepEditorTarget::AutomationFollowUp
+                && steps.len() >= MAX_AUTOMATION_FOLLOW_UP_STEPS);
 
         let mut step_list = div().flex().flex_col().gap(px(6.0));
         if steps.is_empty() {
@@ -5449,7 +5600,15 @@ impl AgentDeskView {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xe4e4e7))
-                            .child(format!("Danh sách bước ({})", steps.len())),
+                            .child(if target == WorkflowStepEditorTarget::AutomationFollowUp {
+                                format!(
+                                    "Bước tùy chỉnh tiếp nối ({}/{})",
+                                    steps.len(),
+                                    MAX_AUTOMATION_FOLLOW_UP_STEPS
+                                )
+                            } else {
+                                format!("Danh sách bước ({})", steps.len())
+                            }),
                     )
                     .child(
                         div()
@@ -5463,9 +5622,9 @@ impl AgentDeskView {
                                     0x1e3a8a,
                                     0x1d4ed8,
                                     0xdbeafe,
-                                    submitting,
+                                    add_disabled,
                                 )
-                                .when(!submitting, |btn| {
+                                .when(!add_disabled, |btn| {
                                     btn.on_click(cx.listener(move |this, _event, _window, cx| {
                                         this.handle_wf_step_add(
                                             target,
@@ -5482,9 +5641,9 @@ impl AgentDeskView {
                                     0x78350f,
                                     0x92400e,
                                     0xfef3c7,
-                                    submitting,
+                                    add_disabled,
                                 )
-                                .when(!submitting, |btn| {
+                                .when(!add_disabled, |btn| {
                                     btn.on_click(cx.listener(move |this, _event, _window, cx| {
                                         this.handle_wf_step_add(
                                             target,
@@ -5553,7 +5712,9 @@ impl AgentDeskView {
 
                 let existing_session_section: Option<Div> = if matches!(
                     target,
-                    WorkflowStepEditorTarget::Attach | WorkflowStepEditorTarget::RunEditor
+                    WorkflowStepEditorTarget::Attach
+                        | WorkflowStepEditorTarget::RunEditor
+                        | WorkflowStepEditorTarget::AutomationFollowUp
                 ) && active_step.session_mode
                     == WorkflowSessionMode::Existing
                 {
@@ -5565,6 +5726,13 @@ impl AgentDeskView {
                             .state
                             .workflows
                             .run_editor
+                            .as_ref()
+                            .map(|ed| ed.workspace_path.trim())
+                            .filter(|ws| !ws.is_empty()),
+                        WorkflowStepEditorTarget::AutomationFollowUp => self
+                            .state
+                            .automations
+                            .editor
                             .as_ref()
                             .map(|ed| ed.workspace_path.trim())
                             .filter(|ws| !ws.is_empty()),
@@ -6341,6 +6509,11 @@ mod tests {
                 WorkflowSessionMode::Existing,
             ]
         );
+
+        let aut_modes = super::allowed_session_modes_for_step_editor(
+            super::WorkflowStepEditorTarget::AutomationFollowUp,
+        );
+        assert!(aut_modes.contains(&WorkflowSessionMode::Existing));
     }
 
     #[test]

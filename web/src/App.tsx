@@ -211,7 +211,8 @@ export function App() {
   const [automationJobSheet, setAutomationJobSheet] = useState<{
     open: boolean;
     job: AutomationJob | null;
-  }>({ open: false, job: null });
+    initialTemplate: WorkflowTemplate | null;
+  }>({ open: false, job: null, initialTemplate: null });
 
   const awaitingCreateKindRef = useRef<"new" | "branch" | null>(null);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
@@ -1349,7 +1350,10 @@ export function App() {
             })
           }
           onOpenAutomationJob={(job) =>
-            setAutomationJobSheet({ open: true, job })
+            setAutomationJobSheet({ open: true, job, initialTemplate: null })
+          }
+          onScheduleTemplate={(template) =>
+            setAutomationJobSheet({ open: true, job: null, initialTemplate: template })
           }
           onEnableKeepAwake={() => void handleEnableKeepAwake()}
           onRefresh={handleMetadataUpdated}
@@ -1447,15 +1451,18 @@ export function App() {
       <AutomationJobSheet
         open={automationJobSheet.open}
         job={automationJobSheet.job}
+        initialTemplate={automationJobSheet.initialTemplate}
         projects={projects}
         sessions={sessions}
         groups={groups}
         workflowTemplates={workflowTemplates}
+        availableModels={availableModels}
+        defaultModelId={defaultModelId}
         onSaved={async () => {
           await loadState();
         }}
         onClose={() =>
-          setAutomationJobSheet({ open: false, job: null })
+          setAutomationJobSheet({ open: false, job: null, initialTemplate: null })
         }
       />
 
