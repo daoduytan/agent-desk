@@ -534,7 +534,7 @@ pub(crate) fn active_attach_workspace_filter(state: &WorkspaceState) -> Option<&
     }
 }
 
-fn workflow_badge(label: impl Into<SharedString>, color_rgb: u32) -> Div {
+pub(crate) fn workflow_badge(label: impl Into<SharedString>, color_rgb: u32) -> Div {
     div()
         .flex_shrink_0()
         .px(px(7.0))
@@ -549,7 +549,7 @@ fn workflow_badge(label: impl Into<SharedString>, color_rgb: u32) -> Div {
         .child(label.into())
 }
 
-fn workflow_action_button(
+pub(crate) fn workflow_action_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     bg_hex: u32,
@@ -2614,6 +2614,8 @@ impl AgentDeskView {
 
         let is_runs_tab = ui.tab == WorkflowTab::Runs;
         let is_templates_tab = ui.tab == WorkflowTab::Templates;
+        let is_schedules_tab = ui.tab == WorkflowTab::Schedules;
+        let automation_enabled_count = self.state.automations.enabled_count();
         let tabs_segment = div()
             .flex()
             .items_center()
@@ -2643,6 +2645,18 @@ impl AgentDeskView {
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.state.workflows.set_tab(WorkflowTab::Templates);
+                    this.sync_workflow_checkpoint_note_input(cx);
+                    cx.notify();
+                })),
+            )
+            .child(
+                header_button(
+                    "wf-tab-schedules",
+                    format!("Schedules ({automation_enabled_count})"),
+                    is_schedules_tab,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.state.workflows.set_tab(WorkflowTab::Schedules);
                     this.sync_workflow_checkpoint_note_input(cx);
                     cx.notify();
                 })),
@@ -2746,19 +2760,7 @@ impl AgentDeskView {
         let body: AnyElement = match ui.tab {
             WorkflowTab::Runs => self.render_workflow_runs_tab(cx).into_any_element(),
             WorkflowTab::Templates => self.render_workflow_templates_tab(cx).into_any_element(),
-            // Placeholder until `automation_view.rs` lands (Task 7).
-            WorkflowTab::Schedules => div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(0xa1a1aa))
-                        .child("Lịch tự động"),
-                )
-                .into_any_element(),
+            WorkflowTab::Schedules => self.render_automation_schedules_tab(cx).into_any_element(),
         };
 
         col.child(div().flex_1().min_h(px(0.0)).w_full().flex().child(body))
