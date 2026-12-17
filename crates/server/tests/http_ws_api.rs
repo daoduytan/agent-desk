@@ -15,6 +15,7 @@ use agent_desk_core::acp::{
 };
 use agent_desk_core::attachments::{
     EMPTY_ATTACHMENT_PROMPT_FALLBACK, ResolvedPromptAttachment, get_attachment_record,
+    save_uploaded_attachment,
 };
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use agent_desk_core::branch::{build_branch_handoff_prompt, filter_messages_up_to_step};
@@ -10134,6 +10135,61 @@ async fn attachment_upload_content_delete_and_hub_fallback() {
     )
     .await;
     assert_eq!(resp.status, 404);
+
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test]
+async fn startup_orphan_sweep_removes_old_draft_attachments() {
+    let temp = TempDir::new("att-startup-sweep");
+    let home = temp.path().to_path_buf();
+    let store_path = temp.path().join(".agent-desk").join("state.db");
+    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+    let store = Arc::new(SettingsStore::open(store_path).unwrap());
+    let paths = WorkspacePaths::from_home(&home);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    // Draft older than the 24h orphan threshold is swept at startup;
+    // a fresh draft must survive.
+    let old = save_uploaded_attachment(&store, "old.txt", b"old", now_ms - 25 * 3_600_000).unwrap();
+    let fresh = save_uploaded_attachment(&store, "fresh.txt", b"fresh", now_ms).unwrap();
+
+    let acp = make_fake_acp("s-sweep", "ok");
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: None,
+        allowed_roots: Some(vec![temp.path().to_path_buf()]),
+        home_dir: Some(home.clone()),
+    };
+    let (keep_awake, _) = make_fake_keep_awake();
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    // The startup sweep runs before the server reports ready.
+    assert!(
+        get_attachment_record(&store, &old.attachment.id)
+            .unwrap()
+            .is_none(),
+        "old draft attachment should be swept at startup"
+    );
+    assert!(
+        get_attachment_record(&store, &fresh.attachment.id)
+            .unwrap()
+            .is_some(),
+        "fresh draft attachment should survive the startup sweep"
+    );
 
     handle.shutdown();
     acp.shutdown();

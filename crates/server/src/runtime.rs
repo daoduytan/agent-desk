@@ -642,46 +642,34 @@ fn start_inner(
                         None
                     };
 
-                // Periodic orphan draft-attachment sweeper (every 6h).
+                // Orphan draft-attachment sweeper: one startup pass (matching
+                // the Go reference, which sweeps at server start) followed by
+                // a periodic pass every 6h.
                 if let Some(sweep_store) = sweep_store {
-                    let sweep_protected = Arc::clone(&sweep_protected_ids);
+                    // Startup sweep: best-effort, bounded by the SQLite busy
+                    // timeout; runs before the router starts serving.
+                    sweep_orphan_draft_attachments(
+                        Arc::clone(&sweep_store),
+                        Arc::clone(&sweep_protected_ids),
+                        "startup",
+                    )
+                    .await;
+                    let periodic_store = sweep_store;
+                    let periodic_protected = Arc::clone(&sweep_protected_ids);
                     tokio::spawn(async move {
                         const SWEEP_INTERVAL: std::time::Duration =
                             std::time::Duration::from_secs(6 * 60 * 60);
                         loop {
-                            let protected_ids = read_unpoisoned(&sweep_protected).clone();
-                            let store_for_sweep = Arc::clone(&sweep_store);
-                            let sweep_result = tokio::task::spawn_blocking(move || {
-                                cleanup_orphan_draft_attachments(
-                                    &store_for_sweep,
-                                    ATTACHMENT_ORPHAN_MAX_AGE_MS,
-                                    now_epoch_ms(),
-                                    &protected_ids,
-                                )
-                            })
-                            .await;
-                            match sweep_result {
-                                Ok(Ok(removed)) if removed > 0 => {
-                                    eprintln!(
-                                        "[agent-desk-server] swept {removed} orphan draft attachment(s)"
-                                    );
-                                }
-                                Ok(Err(err)) => {
-                                    eprintln!(
-                                        "[agent-desk-server] warning: orphan attachment sweep failed: {err}"
-                                    );
-                                }
-                                Err(err) => {
-                                    eprintln!(
-                                        "[agent-desk-server] warning: orphan attachment sweep task failed: {err}"
-                                    );
-                                }
-                                _ => {}
-                            }
                             tokio::select! {
                                 _ = tokio::time::sleep(SWEEP_INTERVAL) => {}
                                 _ = wait_for_shutdown(&mut sweep_shutdown_rx) => break,
                             }
+                            sweep_orphan_draft_attachments(
+                                Arc::clone(&periodic_store),
+                                Arc::clone(&periodic_protected),
+                                "periodic",
+                            )
+                            .await;
                         }
                     });
                 }
@@ -775,6 +763,39 @@ fn start_inner(
             let _ = http_thread.join();
             Err("embedded HTTP server thread exited before becoming ready".to_string())
         }
+    }
+}
+
+/// Runs one orphan draft-attachment sweep pass on the blocking pool.
+/// Best-effort: errors are logged and never propagate to the caller.
+async fn sweep_orphan_draft_attachments(
+    store: Arc<SettingsStore>,
+    protected_ids: Arc<RwLock<HashSet<String>>>,
+    phase: &'static str,
+) {
+    let protected_ids = read_unpoisoned(&protected_ids).clone();
+    let sweep_result = tokio::task::spawn_blocking(move || {
+        cleanup_orphan_draft_attachments(
+            &store,
+            ATTACHMENT_ORPHAN_MAX_AGE_MS,
+            now_epoch_ms(),
+            &protected_ids,
+        )
+    })
+    .await;
+    match sweep_result {
+        Ok(Ok(removed)) if removed > 0 => {
+            eprintln!("[agent-desk-server] {phase} orphan sweep removed {removed} attachment(s)");
+        }
+        Ok(Err(err)) => {
+            eprintln!("[agent-desk-server] warning: {phase} orphan attachment sweep failed: {err}");
+        }
+        Err(err) => {
+            eprintln!(
+                "[agent-desk-server] warning: {phase} orphan attachment sweep task failed: {err}"
+            );
+        }
+        _ => {}
     }
 }
 
