@@ -13,24 +13,35 @@ import {
 } from "../api";
 import {
   AUTOMATION_WEEKDAY_OPTIONS,
-  buildAutomationJobPayloadPreservingAdvanced,
+  buildAutomationJobPayload,
   buildAutomationSchedule,
   computeNextAutomationPreview,
+  expandSkipDateRange,
   formatAutomationDateTime,
-  hasPreservedAutomationAdvancedFields,
-  localDateTimeInputToMs,
+  formatFollowUpChainPreview,
   msToLocalDateTimeInput,
   parseAutomationDaysOfMonthInput,
 } from "../lib/automations";
-import { collectWorkflowProjectOptions } from "../lib/workflows";
+import {
+  collectWorkflowProjectOptions,
+  validateWorkflowSteps,
+  type WorkflowTargetSession,
+} from "../lib/workflows";
+import { WorkflowStepEditor } from "./WorkflowTemplateSheet";
 import {
   countUnicodeChars,
   groupsForProjectName,
+  MAX_AUTOMATION_FOLLOW_UP_STEPS,
+  MAX_AUTOMATION_FOLLOW_UP_TEMPLATES,
   MAX_AUTOMATION_INTERVAL_MINUTES,
   MAX_AUTOMATION_NAME_CHARS,
+  MAX_AUTOMATION_RUN_ATS,
+  MAX_AUTOMATION_SKIP_DATES,
+  MAX_AUTOMATION_TIMES_OF_DAY,
   normalizePathForCompare,
   normalizeProjectKey,
   sessionDisplayTitle,
+  type AgentModelInfo,
   type AgentType,
   type AutomationAction,
   type AutomationActionKind,
@@ -40,16 +51,20 @@ import {
   type Project,
   type Session,
   type SessionGroup,
+  type WorkflowStepSpec,
   type WorkflowTemplate,
 } from "../types";
 
 export interface AutomationJobSheetProps {
   open: boolean;
   job: AutomationJob | null;
+  initialTemplate?: WorkflowTemplate | null;
   projects: Project[];
   sessions: Session[];
   groups: SessionGroup[];
   workflowTemplates: WorkflowTemplate[];
+  availableModels?: AgentModelInfo[];
+  defaultModelId?: string | null;
   onSaved: () => Promise<void> | void;
   onClose: () => void;
 }
@@ -88,10 +103,13 @@ function defaultOnceInputValue(runAtMs?: number): string {
 export function AutomationJobSheet({
   open,
   job,
+  initialTemplate = null,
   projects,
   sessions,
   groups,
   workflowTemplates,
+  availableModels = [],
+  defaultModelId = null,
   onSaved,
   onClose,
 }: AutomationJobSheetProps) {
@@ -106,11 +124,17 @@ export function AutomationJobSheet({
 
   const [scheduleKind, setScheduleKind] =
     useState<AutomationScheduleKind>("daily");
-  const [onceInput, setOnceInput] = useState("");
-  const [timeOfDay, setTimeOfDay] = useState("08:00");
+  const [onceInputs, setOnceInputs] = useState<string[]>([""]);
+  const [timesOfDay, setTimesOfDay] = useState<string[]>(["08:00"]);
   const [weekdays, setWeekdays] = useState<number[]>([1, 2, 3, 4, 5]);
   const [daysOfMonthInput, setDaysOfMonthInput] = useState("1");
   const [intervalText, setIntervalText] = useState("60");
+  const [skipWeekdays, setSkipWeekdays] = useState<number[]>([]);
+  const [skipDates, setSkipDates] = useState<string[]>([]);
+  const [skipDateMode, setSkipDateMode] = useState<"single" | "range">("single");
+  const [skipDateFrom, setSkipDateFrom] = useState("");
+  const [skipDateTo, setSkipDateTo] = useState("");
+  const [skipDateError, setSkipDateError] = useState<string | null>(null);
 
   const [actionKind, setActionKind] = useState<AutomationActionKind>("session");
   const [sessionMode, setSessionMode] =
@@ -122,6 +146,11 @@ export function AutomationJobSheet({
   const [templateId, setTemplateId] = useState("");
   const [inputTitle, setInputTitle] = useState("");
   const [inputDescription, setInputDescription] = useState("");
+
+  const [followUpTemplateIds, setFollowUpTemplateIds] = useState<string[]>([]);
+  const [followUpTemplateNames, setFollowUpTemplateNames] = useState<string[]>([]);
+  const [followUpSteps, setFollowUpSteps] = useState<WorkflowStepSpec[]>([]);
+  const [activeFollowUpStepIdx, setActiveFollowUpStepIdx] = useState(0);
 
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -137,6 +166,10 @@ export function AutomationJobSheet({
     if (!open || wasOpen) return;
 
     setError(null);
+    setSkipDateError(null);
+    setSkipDateFrom("");
+    setSkipDateTo("");
+    setSkipDateMode("single");
     setSubmitting(false);
     composingRef.current = false;
 
@@ -147,10 +180,24 @@ export function AutomationJobSheet({
       setAutoApprove(Boolean(job.autoApprove));
       setTitleTimestamp(job.titleTimestamp ?? true);
       setScheduleKind(sched.kind ?? "daily");
-      setOnceInput(defaultOnceInputValue(sched.runAt));
-      setTimeOfDay(
-        String(sched.timeOfDay ?? sched.timesOfDay?.[0] ?? "08:00")
+      const rawRunAts =
+        Array.isArray(sched.runAts) && sched.runAts.length > 0
+          ? sched.runAts
+          : sched.runAt
+            ? [sched.runAt]
+            : [];
+      setOnceInputs(
+        rawRunAts.length > 0
+          ? rawRunAts.map((ms) => defaultOnceInputValue(ms))
+          : [defaultOnceInputValue()]
       );
+      const rawTimes =
+        Array.isArray(sched.timesOfDay) && sched.timesOfDay.length > 0
+          ? sched.timesOfDay.map((t) => String(t ?? "").trim()).filter(Boolean)
+          : sched.timeOfDay
+            ? [String(sched.timeOfDay).trim()]
+            : [];
+      setTimesOfDay(rawTimes.length > 0 ? rawTimes : ["08:00"]);
       setWeekdays(
         sched.weekdays && sched.weekdays.length > 0
           ? [...sched.weekdays]
@@ -162,6 +209,10 @@ export function AutomationJobSheet({
           : "1"
       );
       setIntervalText(String(sched.intervalMinutes ?? 60));
+      setSkipWeekdays(
+        Array.isArray(sched.skipWeekdays) ? [...sched.skipWeekdays] : []
+      );
+      setSkipDates(Array.isArray(sched.skipDates) ? [...sched.skipDates] : []);
       setActionKind(job.action?.kind ?? "session");
       setSessionMode(job.action?.sessionMode ?? "new");
       setWorkspacePath(job.action?.workspacePath ?? "");
@@ -171,17 +222,68 @@ export function AutomationJobSheet({
       setTemplateId(job.action?.templateId ?? "");
       setInputTitle(job.action?.inputTitle ?? "");
       setInputDescription(job.action?.inputDescription ?? "");
+      const fuIds = (job.action?.followUpTemplateIds ?? [])
+        .map((id) => String(id ?? "").trim())
+        .filter(Boolean);
+      setFollowUpTemplateIds(fuIds);
+      setFollowUpTemplateNames(
+        fuIds.map((_, idx) =>
+          String(job.action?.followUpTemplateNames?.[idx] ?? "").trim()
+        )
+      );
+      setFollowUpSteps(
+        (job.action?.followUpSteps ?? [])
+          .filter(
+            (s) => s.kind === "agent_prompt" || s.kind === "checkpoint"
+          )
+          .map((s) => ({ ...s }))
+      );
+      setActiveFollowUpStepIdx(0);
+    } else if (initialTemplate) {
+      const targetProj = initialTemplate.defaultProjectName?.trim().toLowerCase();
+      const matchedWs = targetProj
+        ? projectOptions.find(
+            (o) => o.projectName.trim().toLowerCase() === targetProj
+          )?.workspacePath
+        : undefined;
+      setName(initialTemplate.name ?? "");
+      setEnabled(true);
+      setAutoApprove(Boolean(initialTemplate.autoApprove));
+      setTitleTimestamp(true);
+      setScheduleKind("daily");
+      setOnceInputs([defaultOnceInputValue()]);
+      setTimesOfDay(["09:00"]);
+      setWeekdays([1, 2, 3, 4, 5]);
+      setDaysOfMonthInput("1");
+      setIntervalText("60");
+      setSkipWeekdays([]);
+      setSkipDates([]);
+      setActionKind("workflow");
+      setSessionMode("new");
+      setWorkspacePath(matchedWs ?? projectOptions[0]?.workspacePath ?? "");
+      setGroupId("");
+      setSessionId(sessions[0]?.id ?? "");
+      setPrompt("");
+      setTemplateId(initialTemplate.id ?? "");
+      setInputTitle("");
+      setInputDescription("");
+      setFollowUpTemplateIds([]);
+      setFollowUpTemplateNames([]);
+      setFollowUpSteps([]);
+      setActiveFollowUpStepIdx(0);
     } else {
       setName("");
       setEnabled(true);
       setAutoApprove(false);
       setTitleTimestamp(true);
       setScheduleKind("daily");
-      setOnceInput(defaultOnceInputValue());
-      setTimeOfDay("08:00");
+      setOnceInputs([defaultOnceInputValue()]);
+      setTimesOfDay(["08:00"]);
       setWeekdays([1, 2, 3, 4, 5]);
       setDaysOfMonthInput("1");
       setIntervalText("60");
+      setSkipWeekdays([]);
+      setSkipDates([]);
       setActionKind("session");
       setSessionMode("new");
       setWorkspacePath(projectOptions[0]?.workspacePath ?? "");
@@ -191,8 +293,12 @@ export function AutomationJobSheet({
       setTemplateId(workflowTemplates[0]?.id ?? "");
       setInputTitle("");
       setInputDescription("");
+      setFollowUpTemplateIds([]);
+      setFollowUpTemplateNames([]);
+      setFollowUpSteps([]);
+      setActiveFollowUpStepIdx(0);
     }
-  }, [open, job, projectOptions, sessions, workflowTemplates]);
+  }, [open, job, initialTemplate, projectOptions, sessions, workflowTemplates]);
 
   useEffect(() => {
     if (!open) return;
@@ -290,23 +396,40 @@ export function AutomationJobSheet({
     return list;
   }, [sessions, job?.action]);
 
+  const followUpTargetSessions = useMemo<WorkflowTargetSession[]>(
+    () =>
+      selectableSessions.map((s) => ({
+        session: s,
+        inWorkflow: false,
+        externalRunning: false,
+        localRunning: false,
+        statusHint: s.projectName || "",
+        disabledReason: null,
+      })),
+    [selectableSessions]
+  );
+
   const candidateSchedule = useMemo(() => {
     const built = buildAutomationSchedule({
       kind: scheduleKind,
-      onceDateTimeInput: onceInput,
-      timeOfDay,
+      onceDateTimeInputs: onceInputs,
+      timesOfDay,
       weekdays,
       daysOfMonth: parseAutomationDaysOfMonthInput(daysOfMonthInput),
       intervalMinutes: Number(intervalText),
+      skipWeekdays,
+      skipDates,
     });
     return built.schedule ?? null;
   }, [
     scheduleKind,
-    onceInput,
-    timeOfDay,
+    onceInputs,
+    timesOfDay,
     weekdays,
     daysOfMonthInput,
     intervalText,
+    skipWeekdays,
+    skipDates,
   ]);
 
   const nextPreview = useMemo(
@@ -316,7 +439,6 @@ export function AutomationJobSheet({
 
   const nameCharCount = countUnicodeChars(name.trim());
   const nameTooLong = nameCharCount > MAX_AUTOMATION_NAME_CHARS;
-  const hasAdvancedFields = hasPreservedAutomationAdvancedFields(job);
   const intervalMinutesNum = Number(intervalText);
   const intervalInvalid =
     scheduleKind === "interval" &&
@@ -331,17 +453,102 @@ export function AutomationJobSheet({
     setError(null);
   };
 
+  const toggleSkipWeekday = (day: number) => {
+    setSkipWeekdays((prev) =>
+      prev.includes(day) ? prev.filter((d) => d !== day) : [...prev, day]
+    );
+    setError(null);
+  };
+
+  const handleAddSkipDates = () => {
+    const expanded =
+      skipDateMode === "single"
+        ? expandSkipDateRange(skipDateFrom)
+        : expandSkipDateRange(skipDateFrom, skipDateTo);
+    if (expanded.error || !expanded.dates) {
+      setSkipDateError(expanded.error ?? "Ngày không hợp lệ.");
+      return;
+    }
+    const merged = Array.from(new Set([...skipDates, ...expanded.dates])).sort();
+    if (merged.length > MAX_AUTOMATION_SKIP_DATES) {
+      setSkipDateError(
+        `Tổng số ngày loại trừ tối đa ${MAX_AUTOMATION_SKIP_DATES} ngày.`
+      );
+      return;
+    }
+    setSkipDates(merged);
+    setSkipDateFrom("");
+    setSkipDateTo("");
+    setSkipDateError(null);
+    setError(null);
+  };
+
+  const resolveFollowUpTemplateLabel = (idx: number): string => {
+    const id = followUpTemplateIds[idx] ?? "";
+    const live = workflowTemplates.find((t) => t.id === id);
+    if (live?.name?.trim()) return live.name.trim();
+    if (followUpTemplateNames[idx]?.trim()) return followUpTemplateNames[idx].trim();
+    return id;
+  };
+
+  const handleAddFollowUpTemplate = (tid: string) => {
+    const clean = tid.trim();
+    if (!clean || followUpTemplateIds.includes(clean)) return;
+    if (followUpTemplateIds.length >= MAX_AUTOMATION_FOLLOW_UP_TEMPLATES) return;
+    const live = workflowTemplates.find((t) => t.id === clean);
+    setFollowUpTemplateIds((prev) => [...prev, clean]);
+    setFollowUpTemplateNames((prev) => [...prev, live?.name?.trim() ?? ""]);
+  };
+
+  const handleRemoveFollowUpTemplate = (idx: number) => {
+    setFollowUpTemplateIds((prev) => prev.filter((_, i) => i !== idx));
+    setFollowUpTemplateNames((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const handleMoveFollowUpTemplate = (idx: number, up: boolean) => {
+    const target = up ? idx - 1 : idx + 1;
+    if (target < 0 || target >= followUpTemplateIds.length) return;
+    setFollowUpTemplateIds((prev) => {
+      const next = [...prev];
+      [next[idx], next[target]] = [next[target], next[idx]];
+      return next;
+    });
+    setFollowUpTemplateNames((prev) => {
+      const next = [...prev];
+      [next[idx], next[target]] = [next[target], next[idx]];
+      return next;
+    });
+  };
+
+  const primaryChainLabel =
+    actionKind === "workflow"
+      ? workflowTemplates.find((t) => t.id === templateId)?.name ||
+        job?.action?.templateName ||
+        "Workflow"
+      : sessionMode === "existing"
+        ? "Phiên có sẵn"
+        : "Phiên mới";
+  const chainPreview = formatFollowUpChainPreview(
+    primaryChainLabel,
+    followUpTemplateIds,
+    followUpTemplateNames,
+    workflowTemplates,
+    followUpSteps.length
+  );
+
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (submitting) return;
 
     const built = buildAutomationSchedule({
       kind: scheduleKind,
-      onceDateTimeInput: onceInput,
-      timeOfDay,
+      onceDateTimeInputs: onceInputs,
+      timesOfDay,
       weekdays,
       daysOfMonth: parseAutomationDaysOfMonthInput(daysOfMonthInput),
       intervalMinutes: Number(intervalText),
+      skipWeekdays,
+      skipDates,
     });
     if (built.error || !built.schedule) {
       setError(built.error ?? "Cấu hình lịch không hợp lệ.");
@@ -428,7 +635,20 @@ export function AutomationJobSheet({
       };
     }
 
-    const builtPayload = buildAutomationJobPayloadPreservingAdvanced({
+    if (followUpSteps.length > 0) {
+      const stepErr = validateWorkflowSteps(followUpSteps, false, true);
+      if (stepErr) {
+        setError(stepErr);
+        return;
+      }
+    }
+    action.followUpTemplateIds = [...followUpTemplateIds];
+    action.followUpTemplateNames = followUpTemplateIds.map((_, idx) =>
+      resolveFollowUpTemplateLabel(idx)
+    );
+    action.followUpSteps = followUpSteps.map((s) => ({ ...s }));
+
+    const builtPayload = buildAutomationJobPayload({
       job,
       name,
       enabled,
@@ -466,15 +686,9 @@ export function AutomationJobSheet({
     }
   };
 
-  const previewText = (() => {
-    if (scheduleKind === "once") {
-      const ms = localDateTimeInputToMs(onceInput);
-      if (ms === null) return null;
-      return formatAutomationDateTime(ms);
-    }
-    if (!nextPreview) return null;
-    return formatAutomationDateTime(nextPreview.getTime());
-  })();
+  const previewText = nextPreview
+    ? formatAutomationDateTime(nextPreview.getTime())
+    : null;
 
   if (!open) return null;
 
@@ -604,17 +818,54 @@ export function AutomationJobSheet({
 
           {scheduleKind === "once" && (
             <div className="field-group">
-              <label className="field-label" htmlFor="auto-job-once">
-                Ngày giờ chạy *
-              </label>
-              <input
-                id="auto-job-once"
-                type="datetime-local"
-                className="text-input"
-                value={onceInput}
-                disabled={submitting}
-                onChange={(e) => setOnceInput(e.target.value)}
-              />
+              <div className="action-section-head">
+                <span className="field-label">
+                  Ngày giờ chạy ({onceInputs.length}/{MAX_AUTOMATION_RUN_ATS}) *
+                </span>
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  disabled={submitting || onceInputs.length >= MAX_AUTOMATION_RUN_ATS}
+                  onClick={() =>
+                    setOnceInputs((prev) => [...prev, defaultOnceInputValue()])
+                  }
+                >
+                  + Thêm mốc
+                </button>
+              </div>
+              <div className="auto-slot-list">
+                {onceInputs.map((val, idx) => (
+                  <div key={idx} className="auto-slot-row">
+                    <input
+                      id={idx === 0 ? "auto-job-once" : `auto-job-once-${idx}`}
+                      type="datetime-local"
+                      className="text-input"
+                      value={val}
+                      disabled={submitting}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setOnceInputs((prev) =>
+                          prev.map((item, i) => (i === idx ? next : item))
+                        );
+                        setError(null);
+                      }}
+                    />
+                    {onceInputs.length > 1 && (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={`Xóa mốc ${idx + 1}`}
+                        disabled={submitting}
+                        onClick={() =>
+                          setOnceInputs((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 
@@ -622,17 +873,52 @@ export function AutomationJobSheet({
             scheduleKind === "weekly" ||
             scheduleKind === "monthly") && (
             <div className="field-group">
-              <label className="field-label" htmlFor="auto-job-time">
-                Giờ chạy (HH:MM) *
-              </label>
-              <input
-                id="auto-job-time"
-                type="time"
-                className="text-input"
-                value={timeOfDay}
-                disabled={submitting}
-                onChange={(e) => setTimeOfDay(e.target.value)}
-              />
+              <div className="action-section-head">
+                <span className="field-label">
+                  Khung giờ chạy ({timesOfDay.length}/{MAX_AUTOMATION_TIMES_OF_DAY}) *
+                </span>
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  disabled={submitting || timesOfDay.length >= MAX_AUTOMATION_TIMES_OF_DAY}
+                  onClick={() => setTimesOfDay((prev) => [...prev, "09:00"])}
+                >
+                  + Thêm giờ
+                </button>
+              </div>
+              <div className="auto-slot-list">
+                {timesOfDay.map((val, idx) => (
+                  <div key={idx} className="auto-slot-row">
+                    <input
+                      id={idx === 0 ? "auto-job-time" : `auto-job-time-${idx}`}
+                      type="time"
+                      className="text-input"
+                      value={val}
+                      disabled={submitting}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setTimesOfDay((prev) =>
+                          prev.map((item, i) => (i === idx ? next : item))
+                        );
+                        setError(null);
+                      }}
+                    />
+                    {timesOfDay.length > 1 && (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={`Xóa khung giờ ${idx + 1}`}
+                        disabled={submitting}
+                        onClick={() =>
+                          setTimesOfDay((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                      >
+                        ×
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 
@@ -713,6 +999,122 @@ export function AutomationJobSheet({
             </div>
           )}
 
+          {scheduleKind !== "once" && (
+            <div className="field-group">
+              <span className="field-label">Ngày loại trừ (tùy chọn)</span>
+              {(scheduleKind === "daily" ||
+                scheduleKind === "monthly" ||
+                scheduleKind === "interval") && (
+                <div className="chip-row" role="group" aria-label="Bỏ qua các thứ">
+                  {AUTOMATION_WEEKDAY_OPTIONS.map((opt) => {
+                    const picked = skipWeekdays.includes(opt.value);
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        className={`chip ${picked ? "chip--active" : ""}`}
+                        disabled={submitting}
+                        aria-pressed={picked}
+                        onClick={() => toggleSkipWeekday(opt.value)}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              <div className="action-section-head">
+                <div className="chip-row" role="group" aria-label="Chế độ ngày loại trừ">
+                  <button
+                    type="button"
+                    className={`chip ${skipDateMode === "single" ? "chip--active" : ""}`}
+                    disabled={submitting}
+                    onClick={() => {
+                      setSkipDateMode("single");
+                      setSkipDateError(null);
+                    }}
+                  >
+                    1 ngày
+                  </button>
+                  <button
+                    type="button"
+                    className={`chip ${skipDateMode === "range" ? "chip--active" : ""}`}
+                    disabled={submitting}
+                    onClick={() => {
+                      setSkipDateMode("range");
+                      setSkipDateError(null);
+                    }}
+                  >
+                    Khoảng ngày
+                  </button>
+                </div>
+                {skipDates.length > 1 && (
+                  <button
+                    type="button"
+                    className="btn btn--sm"
+                    disabled={submitting}
+                    onClick={() => setSkipDates([])}
+                  >
+                    Xóa tất cả ({skipDates.length})
+                  </button>
+                )}
+              </div>
+              <div className="auto-skip-range-row">
+                <input
+                  type="date"
+                  className="text-input"
+                  aria-label="Ngày bắt đầu loại trừ"
+                  value={skipDateFrom}
+                  disabled={submitting}
+                  onChange={(e) => {
+                    setSkipDateFrom(e.target.value);
+                    setSkipDateError(null);
+                  }}
+                />
+                {skipDateMode === "range" && (
+                  <input
+                    type="date"
+                    className="text-input"
+                    aria-label="Ngày kết thúc loại trừ"
+                    value={skipDateTo}
+                    disabled={submitting}
+                    onChange={(e) => {
+                      setSkipDateTo(e.target.value);
+                      setSkipDateError(null);
+                    }}
+                  />
+                )}
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  disabled={submitting || skipDates.length >= MAX_AUTOMATION_SKIP_DATES}
+                  onClick={handleAddSkipDates}
+                >
+                  + Thêm
+                </button>
+              </div>
+              {skipDateError && <p className="auto-run-note">{skipDateError}</p>}
+              {skipDates.length > 0 && (
+                <div className="chip-row">
+                  {skipDates.map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      className="chip"
+                      disabled={submitting}
+                      aria-label={`Bỏ ngày loại trừ ${d}`}
+                      onClick={() =>
+                        setSkipDates((prev) => prev.filter((item) => item !== d))
+                      }
+                    >
+                      {d} ×
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="setting-card">
             <div className="option-main">
               <span className="option-name">Lần chạy kế tiếp</span>
@@ -727,16 +1129,6 @@ export function AutomationJobSheet({
               </span>
             </div>
           </div>
-
-          {hasAdvancedFields && (
-            <div className="banner banner--info" style={{ margin: 0 }}>
-              <span>
-                Lịch này có cấu hình nâng cao (nhiều khung giờ, ngày bỏ qua
-                hoặc chuỗi follow-up). Các thiết lập đó sẽ được giữ nguyên khi
-                lưu — chỉnh sửa chi tiết sẽ có ở phiên bản sau.
-              </span>
-            </div>
-          )}
 
           <div className="field-group">
             <span className="field-label">Hành động khi đến giờ</span>
@@ -1067,6 +1459,97 @@ export function AutomationJobSheet({
               <span className="toggle-knob" />
             </button>
           </div>
+
+          <div className="field-group">
+            <span className="field-label">
+              Chuỗi tiếp nối — Templates ({followUpTemplateIds.length}/
+              {MAX_AUTOMATION_FOLLOW_UP_TEMPLATES})
+            </span>
+            {followUpTemplateIds.length > 0 && (
+              <div className="auto-followup-list">
+                {followUpTemplateIds.map((tid, idx) => (
+                  <div key={`${tid}-${idx}`} className="auto-followup-row">
+                    <span className="auto-followup-label">
+                      {idx + 1}. {resolveFollowUpTemplateLabel(idx)}
+                    </span>
+                    <div className="auto-followup-actions">
+                      <button
+                        type="button"
+                        className="btn btn--sm"
+                        aria-label="Di chuyển lên"
+                        disabled={submitting || idx === 0}
+                        onClick={() => handleMoveFollowUpTemplate(idx, true)}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn--sm"
+                        aria-label="Di chuyển xuống"
+                        disabled={submitting || idx + 1 >= followUpTemplateIds.length}
+                        onClick={() => handleMoveFollowUpTemplate(idx, false)}
+                      >
+                        ↓
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn--sm btn--danger"
+                        aria-label="Xóa template tiếp nối"
+                        disabled={submitting}
+                        onClick={() => handleRemoveFollowUpTemplate(idx)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+            {followUpTemplateIds.length < MAX_AUTOMATION_FOLLOW_UP_TEMPLATES && (
+              <select
+                className="select-input"
+                aria-label="Thêm workflow template tiếp nối"
+                value=""
+                disabled={submitting}
+                onChange={(e) => {
+                  if (e.target.value) handleAddFollowUpTemplate(e.target.value);
+                }}
+              >
+                <option value="">+ Chọn template tiếp nối...</option>
+                {workflowTemplates
+                  .filter((t) => !followUpTemplateIds.includes(t.id))
+                  .map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name || t.id}
+                    </option>
+                  ))}
+              </select>
+            )}
+          </div>
+
+          <WorkflowStepEditor
+            steps={followUpSteps}
+            activeStepIndex={activeFollowUpStepIdx}
+            onSelectStep={setActiveFollowUpStepIdx}
+            onChangeSteps={(next, nextIdx) => {
+              setFollowUpSteps(next);
+              if (nextIdx !== undefined) setActiveFollowUpStepIdx(nextIdx);
+              setError(null);
+            }}
+            availableModels={availableModels}
+            defaultModelId={defaultModelId}
+            disabled={submitting}
+            idPrefix="auto-fu-step"
+            allowExistingSession
+            targetSessions={followUpTargetSessions}
+            minSteps={0}
+            maxSteps={MAX_AUTOMATION_FOLLOW_UP_STEPS}
+            emptyHint="Chưa có bước tùy chỉnh tiếp nối. Nhấn nút ở trên nếu muốn nối thêm bước sau bước chính."
+          />
+
+          {chainPreview && (
+            <div className="auto-chain-preview">{chainPreview}</div>
+          )}
 
           <div className="action-btn-row">
             <button

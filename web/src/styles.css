@@ -4283,3 +4283,59 @@ button:disabled {
   color: var(--text-muted);
   font-family: monospace;
 }
+
+.auto-slot-list,
+.auto-followup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.auto-slot-row,
+.auto-skip-range-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.auto-slot-row .text-input,
+.auto-skip-range-row .text-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.auto-followup-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2, var(--surface));
+}
+
+.auto-followup-label {
+  font-size: 13px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.auto-followup-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.auto-chain-preview {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  background: rgba(59, 130, 246, 0.08);
+  font-size: 12px;
+  color: var(--accent, #60a5fa);
+  overflow-wrap: anywhere;
+}
