@@ -1,5 +1,4 @@
-// Pure attachment/`@` mention state; consumed by view.rs wiring (Task 6).
-#[allow(dead_code)]
+// Pure attachment/`@` mention state; consumed by view.rs wiring.
 mod attachment_state;
 mod automation_state;
 mod automation_view;

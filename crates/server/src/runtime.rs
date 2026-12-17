@@ -61,6 +61,7 @@ pub struct EmbeddedServerHandle {
     automation_engine: Arc<AutomationEngine>,
     bridge_sync: Arc<AcpBridgeSync>,
     protected_attachment_ids: Arc<RwLock<HashSet<String>>>,
+    composer_protected_attachment_ids: Arc<RwLock<HashSet<String>>>,
     http_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -196,6 +197,20 @@ impl EmbeddedServerHandle {
     /// orphan sweeper while session creation is in flight.
     pub fn protected_attachment_ids(&self) -> Arc<RwLock<HashSet<String>>> {
         Arc::clone(&self.protected_attachment_ids)
+    }
+
+    /// Replaces the set of upload attachment IDs referenced by desktop composer
+    /// drafts and in-memory queued prompts so the orphan sweeper never deletes
+    /// them. Kept separate from `protected_attachment_ids` (in-flight session
+    /// creates) so neither side clobbers the other.
+    pub fn set_protected_attachment_ids(&self, ids: HashSet<String>) {
+        let normalized: HashSet<String> = ids
+            .into_iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let mut guard = write_unpoisoned(&self.composer_protected_attachment_ids);
+        *guard = normalized;
     }
 
     /// Evaluates queued ACP and hook permissions against `cfg` and immediately approves eligible ones.
@@ -467,6 +482,7 @@ fn start_inner(
     let queued_sessions = Arc::new(RwLock::new(HashSet::new()));
     let workspace_file_cache = Arc::new(WorkspaceFileCache::new());
     let protected_attachment_ids = Arc::new(RwLock::new(HashSet::new()));
+    let composer_protected_attachment_ids = Arc::new(RwLock::new(HashSet::new()));
 
     let (push_tx, push_rx_opt) = if push.is_some() {
         let (tx, rx) = tokio_mpsc::unbounded_channel::<PushPayload>();
@@ -593,6 +609,7 @@ fn start_inner(
     let mut sweep_shutdown_rx = shutdown_rx.clone();
     let sweep_store = handle_settings_store.clone();
     let sweep_protected_ids = Arc::clone(&protected_attachment_ids);
+    let sweep_composer_protected_ids = Arc::clone(&composer_protected_attachment_ids);
     let http_thread = match thread::Builder::new()
         .name("agent-desk-http".to_string())
         .spawn(move || {
@@ -651,11 +668,13 @@ fn start_inner(
                     sweep_orphan_draft_attachments(
                         Arc::clone(&sweep_store),
                         Arc::clone(&sweep_protected_ids),
+                        Arc::clone(&sweep_composer_protected_ids),
                         "startup",
                     )
                     .await;
                     let periodic_store = sweep_store;
                     let periodic_protected = Arc::clone(&sweep_protected_ids);
+                    let periodic_composer_protected = Arc::clone(&sweep_composer_protected_ids);
                     tokio::spawn(async move {
                         const SWEEP_INTERVAL: std::time::Duration =
                             std::time::Duration::from_secs(6 * 60 * 60);
@@ -667,6 +686,7 @@ fn start_inner(
                             sweep_orphan_draft_attachments(
                                 Arc::clone(&periodic_store),
                                 Arc::clone(&periodic_protected),
+                                Arc::clone(&periodic_composer_protected),
                                 "periodic",
                             )
                             .await;
@@ -744,6 +764,7 @@ fn start_inner(
                 automation_engine,
                 bridge_sync,
                 protected_attachment_ids,
+                composer_protected_attachment_ids,
                 http_thread: Mutex::new(Some(http_thread)),
             })
         }
@@ -771,15 +792,19 @@ fn start_inner(
 async fn sweep_orphan_draft_attachments(
     store: Arc<SettingsStore>,
     protected_ids: Arc<RwLock<HashSet<String>>>,
+    composer_protected_ids: Arc<RwLock<HashSet<String>>>,
     phase: &'static str,
 ) {
-    let protected_ids = read_unpoisoned(&protected_ids).clone();
+    // Union of in-flight session-create protections and desktop composer/queue
+    // draft protections; both sets are read fresh at sweep time.
+    let mut protected = read_unpoisoned(&protected_ids).clone();
+    protected.extend(read_unpoisoned(&composer_protected_ids).iter().cloned());
     let sweep_result = tokio::task::spawn_blocking(move || {
         cleanup_orphan_draft_attachments(
             &store,
             ATTACHMENT_ORPHAN_MAX_AGE_MS,
             now_epoch_ms(),
-            &protected_ids,
+            &protected,
         )
     })
     .await;

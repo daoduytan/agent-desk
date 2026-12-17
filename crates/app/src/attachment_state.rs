@@ -360,6 +360,7 @@ pub fn has_workspace_attachment_for(items: &[ComposerAttachmentItem], rel_path: 
 /// Pushes a `Ready` workspace chip built from `entry` unless `items` already
 /// references the same `rel_path` or is at [`MAX_PROMPT_ATTACHMENTS`].
 /// Returns `true` when the item was added.
+#[cfg(test)]
 pub fn dedupe_workspace_attachment(
     items: &mut Vec<ComposerAttachmentItem>,
     entry: &WorkspaceFileEntry,
@@ -487,11 +488,6 @@ fn is_base_query_char(c: char) -> bool {
 /// `AT_QUERY_CHAR_RE`: base chars plus `.` and `/` for path-like queries.
 fn is_at_query_char(c: char) -> bool {
     is_base_query_char(c) || matches!(c, '.' | '/')
-}
-
-/// `IDENT_CHAR_RE`: letters, numbers, `_`.
-fn is_ident_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
 }
 
 fn is_whitespace_char(c: char) -> bool {
