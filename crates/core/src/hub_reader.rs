@@ -6,6 +6,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::de::Deserializer;
 use serde::{Deserialize, de::DeserializeOwned};
 
+use crate::attachments::{AttachmentRecord, MessageAttachmentBinding};
 use crate::automation::models::{AutomationJob, AutomationRun};
 use crate::models::{
     AgentType, ChatMessage, CoreError, Project, Session, SessionBranchOrigin, SessionGroup,
@@ -296,6 +297,68 @@ pub fn load_hub_messages(db_path: &Path, session_id: &str) -> Result<Vec<ChatMes
 
     snapshots.extend(live_messages.into_iter().map(|(msg, _)| msg));
     Ok(snapshots)
+}
+
+/// Reads a single `attachment` record from legacy `hub.db` strictly read-only.
+/// Returns `Ok(None)` when the DB or row is absent.
+pub fn load_hub_attachment_record(
+    db_path: &Path,
+    id: &str,
+) -> Result<Option<AttachmentRecord>, CoreError> {
+    let id = id.trim();
+    if id.is_empty() || !db_path.exists() {
+        return Ok(None);
+    }
+    let conn = open_sqlite_readonly(db_path)?;
+    let mut stmt = match conn
+        .prepare("SELECT payload FROM kv_records WHERE bucket = 'attachment' AND id = ?1")
+    {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_kv_records_table(&err) => return Ok(None),
+        Err(err) => return Err(sqlite_err(err)),
+    };
+    let payload: Option<String> = stmt
+        .query_row([id], |row| row.get(0))
+        .optional()
+        .map_err(sqlite_err)?;
+    let Some(raw) = payload else {
+        return Ok(None);
+    };
+    serde_json::from_str::<AttachmentRecord>(&raw)
+        .map(Some)
+        .map_err(|err| CoreError::Parse(format!("corrupt hub.db attachment '{id}': {err}")))
+}
+
+/// Reads the `session_msg_attachments` binding list for `session_id` from
+/// legacy `hub.db` strictly read-only. Returns an empty vec when absent.
+pub fn load_hub_message_attachment_bindings(
+    db_path: &Path,
+    session_id: &str,
+) -> Result<Vec<MessageAttachmentBinding>, CoreError> {
+    let sid = session_id.trim();
+    if sid.is_empty() || !db_path.exists() {
+        return Ok(Vec::new());
+    }
+    let conn = open_sqlite_readonly(db_path)?;
+    let mut stmt = match conn.prepare(
+        "SELECT payload FROM kv_records WHERE bucket = 'session_msg_attachments' AND id = ?1",
+    ) {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_kv_records_table(&err) => return Ok(Vec::new()),
+        Err(err) => return Err(sqlite_err(err)),
+    };
+    let payload: Option<String> = stmt
+        .query_row([sid], |row| row.get(0))
+        .optional()
+        .map_err(sqlite_err)?;
+    let Some(raw) = payload else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str::<Vec<MessageAttachmentBinding>>(&raw).map_err(|err| {
+        CoreError::Parse(format!(
+            "corrupt hub.db session_msg_attachments '{sid}': {err}"
+        ))
+    })
 }
 
 fn load_branch_snapshot_messages(
