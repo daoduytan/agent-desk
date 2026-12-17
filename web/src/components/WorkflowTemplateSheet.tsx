@@ -49,6 +49,9 @@ export interface WorkflowStepEditorProps {
   idPrefix: string;
   allowExistingSession?: boolean;
   targetSessions?: WorkflowTargetSession[];
+  minSteps?: number;
+  maxSteps?: number;
+  emptyHint?: string;
 }
 
 const EDITABLE_SESSION_MODES: readonly WorkflowSessionMode[] = [
@@ -82,9 +85,14 @@ export function WorkflowStepEditor({
   idPrefix,
   allowExistingSession = false,
   targetSessions = [],
+  minSteps: minStepsProp,
+  maxSteps,
+  emptyHint,
 }: WorkflowStepEditorProps) {
   const lockedCount = lockedSteps.length;
-  const minSteps = lockedCount > 0 ? 0 : 1;
+  const minSteps = minStepsProp ?? (lockedCount > 0 ? 0 : 1);
+  const addDisabled =
+    disabled || (maxSteps !== undefined && steps.length >= maxSteps);
   const safeActiveIdx =
     activeStepIndex >= 0 && activeStepIndex < steps.length ? activeStepIndex : 0;
   const activeStep = steps[safeActiveIdx];
@@ -172,13 +180,15 @@ export function WorkflowStepEditor({
         <span className="field-label">
           {lockedCount > 0
             ? `Bước có thể sửa (${steps.length})`
-            : `Danh sách bước (${steps.length})`}
+            : maxSteps !== undefined
+              ? `Danh sách bước (${steps.length}/${maxSteps})`
+              : `Danh sách bước (${steps.length})`}
         </span>
         <div className="wf-step-add-row">
           <button
             type="button"
             className="btn btn--sm"
-            disabled={disabled}
+            disabled={addDisabled}
             onClick={() => addStep("agent_prompt")}
           >
             + Bước Agent
@@ -186,7 +196,7 @@ export function WorkflowStepEditor({
           <button
             type="button"
             className="btn btn--sm wf-btn-warn"
-            disabled={disabled}
+            disabled={addDisabled}
             onClick={() => addStep("checkpoint")}
           >
             + Checkpoint
@@ -196,7 +206,8 @@ export function WorkflowStepEditor({
 
       {steps.length === 0 ? (
         <div className="wf-step-empty">
-          Chưa có bước đuôi nào. Thêm bước ở trên hoặc lưu để chỉ cập nhật dự án.
+          {emptyHint ??
+            "Chưa có bước đuôi nào. Thêm bước ở trên hoặc lưu để chỉ cập nhật dự án."}
         </div>
       ) : (
         <div className="wf-step-list" role="list">
