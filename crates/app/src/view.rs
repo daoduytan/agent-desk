@@ -71,7 +71,8 @@ use gpui::{
 use crate::attachment_state::{
     AttachmentUiState, ComposerAttachmentItem, ComposerAttachmentStatus, ComposerDraftContext,
     apply_at_mention_selection, can_submit_composer, extract_active_at_mention_query,
-    format_attachment_size, has_workspace_attachment_for, merge_queued_attachments,
+    format_attachment_size, has_workspace_attachment_for, is_base_query_char,
+    is_valid_preceding_boundary, merge_queued_attachments,
 };
 
 use crate::automation_state::{
@@ -6521,6 +6522,43 @@ impl AgentDeskView {
             });
         })
         .detach();
+    }
+
+    /// `@ File` toolbar button: inserts `@` at the composer cursor (with a
+    /// separating space when the preceding char needs a boundary, and a
+    /// trailing space when the next char would block the query scan) so the
+    /// workspace-file mention popup opens immediately.
+    fn handle_insert_at_mention_trigger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.composer_eligibility().is_editable() {
+            return;
+        }
+        let (content, cursor) = {
+            let view = self.composer.read(cx);
+            (view.content().to_string(), view.cursor_offset())
+        };
+        let mut cursor = cursor.min(content.len());
+        while cursor > 0 && !content.is_char_boundary(cursor) {
+            cursor = cursor.saturating_sub(1);
+        }
+        let needs_space_before = !is_valid_preceding_boundary(&content, cursor);
+        let needs_space_after = content[cursor..]
+            .chars()
+            .next()
+            .is_some_and(is_base_query_char);
+        let mut insertion = String::with_capacity(3);
+        if needs_space_before {
+            insertion.push(' ');
+        }
+        insertion.push('@');
+        let new_cursor = cursor.saturating_add(insertion.len());
+        if needs_space_after {
+            insertion.push(' ');
+        }
+        self.composer.update(cx, |composer, cx| {
+            composer.replace_byte_range(cursor..cursor, &insertion, Some(new_cursor), cx);
+        });
+        let focus_handle = self.composer.read(cx).focus_handle().clone();
+        window.focus(&focus_handle);
     }
 
     /// Drag-and-drop of files onto Column 3.
@@ -14791,6 +14829,60 @@ impl AgentDeskView {
                 .into_any_element()
         };
 
+        let mention_disabled = !editable || has_attach;
+        let mention_btn: AnyElement = if mention_disabled {
+            let mut btn = div()
+                .id("composer-at-mention-btn-disabled")
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(0x27272a))
+                .bg(rgb(0x141417))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(0x52525b))
+                .child("@ File");
+            if has_attach {
+                btn = btn.tooltip(|_window, cx| {
+                    cx.new(|_| ComposerToolbarTooltip {
+                        text:
+                            "Chưa hỗ trợ đính kèm tệp khi đang gắn chuỗi bước (sẽ có ở nhịp 2E-2)."
+                                .into(),
+                    })
+                    .into()
+                });
+            }
+            btn.into_any_element()
+        } else {
+            div()
+                .id("composer-at-mention-btn")
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(0x3f3f46))
+                .bg(rgb(0x18181b))
+                .hover(|style| style.bg(rgb(0x27272a)))
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(0xd4d4d8))
+                .tooltip(|_window, cx| {
+                    cx.new(|_| ComposerToolbarTooltip {
+                        text: "Chèn @ để tìm tệp workspace".into(),
+                    })
+                    .into()
+                })
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.handle_insert_at_mention_trigger(window, cx);
+                }))
+                .child("@ File")
+                .into_any_element()
+        };
+
         let toolbar_row = div()
             .w_full()
             .flex()
@@ -14799,6 +14891,7 @@ impl AgentDeskView {
             .child(model_chip)
             .child(skill_btn)
             .child(file_btn)
+            .child(mention_btn)
             .child(attach_btn);
 
         let attach_send_enabled = composer_attach_send_enabled(
@@ -17412,6 +17505,26 @@ impl AgentDeskView {
             .child(header)
             .child(body)
             .child(footer)
+    }
+}
+
+/// Minimal hover tooltip label for composer toolbar buttons.
+struct ComposerToolbarTooltip {
+    text: SharedString,
+}
+
+impl Render for ComposerToolbarTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(rgb(0x3f3f46))
+            .bg(rgb(0x1f1f23))
+            .text_xs()
+            .text_color(rgb(0xe4e4e7))
+            .child(self.text.clone())
     }
 }
 

@@ -481,7 +481,7 @@ fn prev_char_before(text: &str, byte: usize) -> Option<char> {
 }
 
 /// `BASE_QUERY_CHAR_RE`: letters, numbers, `_`, `:`, `-`.
-fn is_base_query_char(c: char) -> bool {
+pub fn is_base_query_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | ':' | '-')
 }
 
@@ -502,7 +502,7 @@ fn is_preceding_punct(c: char) -> bool {
 }
 
 /// `isValidPrecedingBoundary`: start of text, whitespace, or opening punctuation.
-fn is_valid_preceding_boundary(text: &str, byte_idx: usize) -> bool {
+pub fn is_valid_preceding_boundary(text: &str, byte_idx: usize) -> bool {
     if byte_idx == 0 {
         return true;
     }
