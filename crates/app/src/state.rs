@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveScope};
@@ -12,8 +12,8 @@ use agent_desk_core::metadata::{
     normalize_session_hierarchy_and_groups, resolve_root_session_id, session_belongs_to_project,
 };
 use agent_desk_core::models::{
-    AgentType, ChatMessage, Project, Session, SessionBranchOrigin, SessionGroup, SessionLabel,
-    SessionLifecycleState, SessionStatus, SubagentInfo, WorkspaceSnapshot,
+    AgentType, ChatMessage, Project, PromptAttachment, Session, SessionBranchOrigin, SessionGroup,
+    SessionLabel, SessionLifecycleState, SessionStatus, SubagentInfo, WorkspaceSnapshot,
 };
 use agent_desk_core::questions::{
     AskQuestionAnswer, AskQuestionItem, format_ask_question_answers_summary,
@@ -26,6 +26,7 @@ use agent_desk_core::workspace::{
 };
 use agent_desk_server::HOOK_PERM_ID_PREFIX;
 
+use crate::attachment_state::AttachmentUiState;
 use crate::automation_state::{AutomationUiState, automation_action_summary};
 use crate::workflow_state::{WorkflowTab, WorkflowUiState, workflow_run_status_label};
 
@@ -154,6 +155,9 @@ pub struct StreamingTurn {
     pub thinking_text: String,
     pub activity: String,
     pub started_at_ms: i64,
+    /// Prompt attachments carried by this turn (empty for text-only prompts).
+    #[allow(dead_code)] // rendered by view.rs in Task 6
+    pub attachments: Vec<PromptAttachment>,
 }
 
 /// Source message snapshot context when drafting a branched Antigravity session.
@@ -185,6 +189,9 @@ pub struct QueuedPrompt {
     pub id: u64,
     pub prompt: String,
     pub model: Option<String>,
+    /// Attachments stay `Draft` until the queued prompt is actually dispatched.
+    #[allow(dead_code)] // consumed by queue dispatch wiring in Task 6
+    pub attachments: Vec<PromptAttachment>,
 }
 
 /// Composer input eligibility derived from draft mode, active session metadata, workflow locks, and local turns.
@@ -255,6 +262,12 @@ pub enum ActiveModal {
     WorkflowAttachEditor,
     AutomationJobEditor,
     AutomationDeleteConfirm,
+    /// Fullscreen image lightbox for prompt/chat attachment thumbnails.
+    #[allow(dead_code)] // opened by view.rs thumbnail clicks in Task 6
+    ImageLightbox {
+        path: PathBuf,
+        name: String,
+    },
 }
 
 /// Currently open session header popover in Column 3.
@@ -549,6 +562,13 @@ pub struct WorkspaceState {
     pub stopped_subagents: HashMap<String, i64>,
     pub diff_by_session: HashMap<String, SessionDiffState>,
     pub queued_prompts: HashMap<String, VecDeque<QueuedPrompt>>,
+    /// Session ids with a queued prompt currently being dispatched to ACP
+    /// (guards against double-dispatch while resolution is in flight).
+    #[allow(dead_code)] // mutated by queue dispatch wiring in Task 6
+    pub dispatching_queued_sessions: HashSet<String>,
+    /// Composer attachment chips + `@` mention popup state.
+    #[allow(dead_code)] // driven by view.rs composer wiring in Task 6
+    pub attachments: AttachmentUiState,
     next_queue_id: u64,
     pub available_models: Vec<AgentModelInfo>,
     pub default_model_id: Option<String>,
@@ -626,6 +646,8 @@ impl WorkspaceState {
             stopped_subagents: HashMap::new(),
             diff_by_session: HashMap::new(),
             queued_prompts: HashMap::new(),
+            dispatching_queued_sessions: HashSet::new(),
+            attachments: AttachmentUiState::default(),
             next_queue_id: 1,
             available_models: Vec::new(),
             default_model_id: None,
@@ -2460,6 +2482,7 @@ impl WorkspaceState {
                 workspace_path,
                 project_name,
                 prompt,
+                attachments,
                 ..
             } => {
                 let active_draft = self.new_session_draft.take();
@@ -2568,6 +2591,7 @@ impl WorkspaceState {
                         thinking_text: String::new(),
                         activity: String::new(),
                         started_at_ms: now_ms,
+                        attachments,
                     },
                 );
 
@@ -2596,7 +2620,10 @@ impl WorkspaceState {
                 effect.restore_prompt = Some(prompt);
             }
             AcpEvent::TurnStarted {
-                session_id, prompt, ..
+                session_id,
+                prompt,
+                attachments,
+                ..
             } => {
                 self.session_errors.remove(&session_id);
                 self.update_synthetic_session_status(&session_id, SessionStatus::Running, now_ms);
@@ -2608,6 +2635,7 @@ impl WorkspaceState {
                         thinking_text: String::new(),
                         activity: String::new(),
                         started_at_ms: now_ms,
+                        attachments,
                     },
                 );
                 self.apply_subagent_overlays_to_snapshot(now_ms);
@@ -3299,6 +3327,19 @@ impl WorkspaceState {
         prompt: String,
         model: Option<String>,
     ) -> QueuedPrompt {
+        self.enqueue_prompt_with_attachments(session_id, prompt, model, Vec::new())
+    }
+
+    /// Enqueues a follow-up prompt carrying prompt attachments. Upload
+    /// attachments intentionally stay `Draft` until the queue item is actually
+    /// dispatched to ACP (see `dispatching_queued_sessions`).
+    pub fn enqueue_prompt_with_attachments(
+        &mut self,
+        session_id: &str,
+        prompt: String,
+        model: Option<String>,
+        attachments: Vec<PromptAttachment>,
+    ) -> QueuedPrompt {
         let id = self.next_queue_id;
         self.next_queue_id = self.next_queue_id.saturating_add(1);
         let normalized_model = model
@@ -3308,6 +3349,7 @@ impl WorkspaceState {
             id,
             prompt,
             model: normalized_model,
+            attachments,
         };
         self.queued_prompts
             .entry(session_id.to_string())
@@ -5163,6 +5205,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: 1000,
+                attachments: Vec::new(),
             },
         );
         assert!(state.is_local_turn_active("s-idle"));
@@ -8013,6 +8056,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: 1000,
+                attachments: Vec::new(),
             },
         );
         assert_eq!(
@@ -8031,6 +8075,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: 1000,
+                attachments: Vec::new(),
             },
         );
         assert_eq!(
@@ -8112,6 +8157,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: 100,
+                attachments: Vec::new(),
             },
         );
         let eff_clean = state.apply_acp_event(
@@ -8669,6 +8715,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: 2150,
+                attachments: Vec::new(),
             },
         );
         state
@@ -10975,6 +11022,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: BASE_TS + 50,
+                attachments: Vec::new(),
             },
         );
         assert!(state.is_local_turn_active("s1"));
@@ -11072,6 +11120,7 @@ mod tests {
                 thinking_text: String::new(),
                 activity: String::new(),
                 started_at_ms: BASE_TS + 420,
+                attachments: Vec::new(),
             },
         );
         assert!(!state.is_session_locked_by_workflow("s1"));
