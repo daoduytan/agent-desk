@@ -7,9 +7,11 @@
 use agent_desk_core::automation::{
     AutomationActionKind, AutomationError, AutomationJob, AutomationJobInput, AutomationJobPatch,
     AutomationRun, AutomationRunStatus, AutomationScheduleKind, AutomationSessionMode,
-    MAX_AUTOMATION_RUNS_IN_STATE, SystemLocalCalendar,
+    MAX_AUTOMATION_FOLLOW_UP_TEMPLATES, MAX_AUTOMATION_RUN_ATS, MAX_AUTOMATION_RUNS_IN_STATE,
+    MAX_AUTOMATION_SKIP_DATES, MAX_AUTOMATION_TIMES_OF_DAY, SystemLocalCalendar,
 };
 use agent_desk_core::models::AgentType;
+use agent_desk_core::workflow::WorkflowTemplate;
 use gpui::{
     Context, Div, ElementId, FontWeight, SharedString, Stateful, Window, div, prelude::*, px, rgb,
 };
@@ -26,7 +28,7 @@ use crate::view::{
     normalize_project_path_for_compare, now_epoch_ms, truncate_chars,
 };
 use crate::workflow_state::WorkflowTab;
-use crate::workflow_view::{workflow_action_button, workflow_badge};
+use crate::workflow_view::{WorkflowStepEditorTarget, workflow_action_button, workflow_badge};
 
 /// Offline notice shown when the embedded local server / `AutomationEngine` failed to start.
 pub(crate) fn automation_offline_banner_text() -> &'static str {
@@ -143,6 +145,32 @@ impl AgentDeskView {
         self.state.automations.error = None;
     }
 
+    /// Opens the Create automation job modal pre-filled from a Workflow Template card shortcut.
+    pub(crate) fn open_automation_job_editor_for_template(
+        &mut self,
+        template: WorkflowTemplate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.automations.engine_available {
+            self.state.automations.error = Some(automation_offline_banner_text().to_string());
+            cx.notify();
+            return;
+        }
+        let now_ms = now_epoch_ms();
+        let calendar = SystemLocalCalendar;
+        let picker_projects = self.state.snapshot.projects.clone();
+        let picker_templates = self.state.workflows.templates.clone();
+        let draft = AutomationJobEditorState::new_from_template(
+            &template,
+            &picker_projects,
+            &picker_templates,
+            now_ms,
+            &calendar,
+        );
+        self.open_automation_job_editor_with_draft(draft, window, cx);
+    }
+
     /// Opens the Create/Edit automation job modal, wiring picker options and IME inputs.
     pub(crate) fn open_automation_job_editor(
         &mut self,
@@ -159,17 +187,8 @@ impl AgentDeskView {
         let calendar = SystemLocalCalendar;
         let picker_projects = self.state.snapshot.projects.clone();
         let picker_templates = self.state.workflows.templates.clone();
-        let picker_groups = self.state.snapshot.groups.clone();
-        let picker_sessions: Vec<_> = self
-            .state
-            .snapshot
-            .sessions
-            .iter()
-            .filter(|sess| sess.agent_type == AgentType::Antigravity && !sess.is_multi_agent)
-            .cloned()
-            .collect();
 
-        let mut draft = match job_id.as_deref() {
+        let draft = match job_id.as_deref() {
             Some(id) => self
                 .state
                 .automations
@@ -192,6 +211,26 @@ impl AgentDeskView {
                 &calendar,
             ),
         };
+        self.open_automation_job_editor_with_draft(draft, window, cx);
+    }
+
+    fn open_automation_job_editor_with_draft(
+        &mut self,
+        mut draft: AutomationJobEditorState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let picker_projects = self.state.snapshot.projects.clone();
+        let picker_templates = self.state.workflows.templates.clone();
+        let picker_groups = self.state.snapshot.groups.clone();
+        let picker_sessions: Vec<_> = self
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|sess| sess.agent_type == AgentType::Antigravity && !sess.is_multi_agent)
+            .cloned()
+            .collect();
         draft.set_picker_options(
             &picker_projects,
             &picker_templates,
@@ -219,6 +258,8 @@ impl AgentDeskView {
         let time = ed.time_of_day_input.clone();
         let days = ed.days_of_month_input.clone();
         let interval = ed.interval_minutes_input.clone();
+        let skip_from = ed.skip_date_from_input.clone();
+        let skip_to = ed.skip_date_to_input.clone();
         let prompt = ed.prompt.clone();
         let title = ed.input_title.clone();
         let desc = ed.input_description.clone();
@@ -232,12 +273,17 @@ impl AgentDeskView {
             .update(cx, |input, cx| input.restore_text(days, cx));
         self.aut_interval_minutes_input
             .update(cx, |input, cx| input.restore_text(interval, cx));
+        self.aut_skip_date_from_input
+            .update(cx, |input, cx| input.restore_text(skip_from, cx));
+        self.aut_skip_date_to_input
+            .update(cx, |input, cx| input.restore_text(skip_to, cx));
         self.aut_prompt_input
             .update(cx, |input, cx| input.restore_text(prompt, cx));
         self.aut_input_title_input
             .update(cx, |input, cx| input.restore_text(title, cx));
         self.aut_input_desc_input
             .update(cx, |input, cx| input.restore_text(desc, cx));
+        self.sync_workflow_step_inputs_to_active_step(cx);
     }
 
     /// Clears all automation modal inputs (called when any modal closes).
@@ -248,6 +294,8 @@ impl AgentDeskView {
             &self.aut_time_of_day_input,
             &self.aut_days_of_month_input,
             &self.aut_interval_minutes_input,
+            &self.aut_skip_date_from_input,
+            &self.aut_skip_date_to_input,
             &self.aut_prompt_input,
             &self.aut_input_title_input,
             &self.aut_input_desc_input,
@@ -258,6 +306,7 @@ impl AgentDeskView {
 
     /// Pulls the live `ComposerView` contents back into the editor draft before submit.
     fn flush_automation_editor_inputs(&mut self, cx: &Context<Self>) {
+        self.flush_workflow_modal_inputs_to_draft(cx);
         let Some(ed) = self.state.automations.editor.as_mut() else {
             return;
         };
@@ -270,6 +319,8 @@ impl AgentDeskView {
             .read(cx)
             .content()
             .to_string();
+        ed.skip_date_from_input = self.aut_skip_date_from_input.read(cx).content().to_string();
+        ed.skip_date_to_input = self.aut_skip_date_to_input.read(cx).content().to_string();
         ed.prompt = self.aut_prompt_input.read(cx).content().to_string();
         ed.input_title = self.aut_input_title_input.read(cx).content().to_string();
         ed.input_description = self.aut_input_desc_input.read(cx).content().to_string();
@@ -289,18 +340,27 @@ impl AgentDeskView {
             return;
         };
         ed.focused_field = Some(field);
+        let is_skip_field = matches!(
+            field,
+            AutomationEditorField::SkipDateFrom | AutomationEditorField::SkipDateTo
+        );
         let slot = match field {
             AutomationEditorField::Name => &mut ed.name,
             AutomationEditorField::OnceDateTime => &mut ed.once_datetime_input,
             AutomationEditorField::TimeOfDay => &mut ed.time_of_day_input,
             AutomationEditorField::DaysOfMonth => &mut ed.days_of_month_input,
             AutomationEditorField::IntervalMinutes => &mut ed.interval_minutes_input,
+            AutomationEditorField::SkipDateFrom => &mut ed.skip_date_from_input,
+            AutomationEditorField::SkipDateTo => &mut ed.skip_date_to_input,
             AutomationEditorField::Prompt => &mut ed.prompt,
             AutomationEditorField::InputTitle => &mut ed.input_title,
             AutomationEditorField::InputDescription => &mut ed.input_description,
         };
         if *slot != text {
             *slot = text;
+            if is_skip_field {
+                ed.skip_date_error = None;
+            }
             ed.error = None;
             cx.notify();
         }
@@ -826,6 +886,7 @@ impl AgentDeskView {
     ) -> Div {
         let ui = &self.state.automations;
         let job_id = job.id.clone();
+        let is_focused = ui.focused_job_id.as_deref() == Some(job.id.as_str());
         let busy_toggle = ui.toggling_job_id.as_deref() == Some(job.id.as_str());
         let busy_run = ui.running_job_id.as_deref() == Some(job.id.as_str());
         let card_busy = busy_toggle || busy_run;
@@ -887,8 +948,16 @@ impl AgentDeskView {
             .p(px(12.0))
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x111113))
+            .border_color(if is_focused {
+                rgb(0x14b8a6)
+            } else {
+                rgb(0x27272a)
+            })
+            .bg(if is_focused {
+                rgb(0x0f1a19)
+            } else {
+                rgb(0x111113)
+            })
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -1312,31 +1381,18 @@ impl AgentDeskView {
 
         match draft.schedule_kind {
             AutomationScheduleKind::Once => {
-                body = body.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xd4d4d8))
-                                .child("Ngày giờ chạy (YYYY-MM-DD HH:MM, giờ địa phương)"),
-                        )
-                        .child(self.aut_once_datetime_input.clone()),
-                );
+                body = body.child(self.render_automation_once_inputs(cx));
             }
             AutomationScheduleKind::Daily => {
-                body = body.child(self.render_automation_time_input());
+                body = body.child(self.render_automation_time_input(cx));
             }
             AutomationScheduleKind::Weekly => {
                 body = body
-                    .child(self.render_automation_time_input())
+                    .child(self.render_automation_time_input(cx))
                     .child(self.render_automation_weekday_chips(cx));
             }
             AutomationScheduleKind::Monthly => {
-                body = body.child(self.render_automation_time_input()).child(
+                body = body.child(self.render_automation_time_input(cx)).child(
                     div()
                         .flex()
                         .flex_col()
@@ -1367,6 +1423,10 @@ impl AgentDeskView {
                         .child(self.aut_interval_minutes_input.clone()),
                 );
             }
+        }
+
+        if draft.schedule_kind != AutomationScheduleKind::Once {
+            body = body.child(self.render_automation_skip_section(draft.schedule_kind, cx));
         }
 
         // Live next-run preview.
@@ -1575,20 +1635,8 @@ impl AgentDeskView {
                 ),
             );
 
-        // Read-only advanced settings notice (Review Focus #3).
-        if let Some(summary) = draft.preserved_advanced_summary() {
-            body = body.child(
-                div()
-                    .p(px(10.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(rgb(0x3b82f6))
-                    .bg(rgb(0x0d1b2a))
-                    .text_xs()
-                    .text_color(rgb(0x93c5fd))
-                    .child(summary),
-            );
-        }
+        // -- Follow-up chain (optional) ---------------------------------------
+        body = body.child(self.render_automation_follow_up_section(submitting, cx));
 
         let footer = div()
             .px(px(14.0))
@@ -1652,20 +1700,570 @@ impl AgentDeskView {
             .child(footer)
     }
 
-    /// Renders the HH:MM input row shared by Daily/Weekly/Monthly schedules.
-    fn render_automation_time_input(&self) -> Div {
-        div()
+    /// Renders the multi-timestamp editor for `Once` schedules.
+    fn render_automation_once_inputs(&self, cx: &mut Context<Self>) -> Div {
+        let slots = self
+            .state
+            .automations
+            .editor
+            .as_ref()
+            .map(|ed| ed.once_run_ats.clone())
+            .unwrap_or_default();
+        let at_limit = slots.len() >= MAX_AUTOMATION_RUN_ATS;
+        let mut container = div().flex().flex_col().gap(px(6.0)).child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(0xd4d4d8))
+                .child(format!(
+                    "Ngày giờ chạy (YYYY-MM-DD HH:MM, tối đa {MAX_AUTOMATION_RUN_ATS} mốc)"
+                )),
+        );
+        if !slots.is_empty() {
+            let mut chips = div().flex().flex_wrap().items_center().gap(px(6.0));
+            for (sidx, label) in slots.iter().enumerate() {
+                chips = chips.child(
+                    automation_chip_button(("aut-once-chip", sidx), format!("{label} ×"), true)
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            if let Some(ed) = this.state.automations.editor.as_mut() {
+                                ed.remove_once_run_at(sidx);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            container = container.child(chips);
+        }
+        container.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(self.aut_once_datetime_input.clone()),
+                )
+                .child(
+                    workflow_action_button(
+                        "aut-once-add-btn",
+                        "+ Thêm mốc",
+                        0x27272a,
+                        0x3f3f46,
+                        0xe4e4e7,
+                        at_limit,
+                    )
+                    .when(!at_limit, |btn| {
+                        btn.on_click(cx.listener(|this, _event, _window, cx| {
+                            let calendar = SystemLocalCalendar;
+                            let text = this.aut_once_datetime_input.read(cx).content().to_string();
+                            let added = if let Some(ed) = this.state.automations.editor.as_mut() {
+                                ed.once_datetime_input = text;
+                                match ed.add_once_run_at(&calendar) {
+                                    Ok(()) => true,
+                                    Err(err) => {
+                                        ed.error = Some(err);
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
+                            };
+                            if added {
+                                this.aut_once_datetime_input
+                                    .update(cx, |input, cx| input.restore_text(String::new(), cx));
+                            }
+                            cx.notify();
+                        }))
+                    }),
+                ),
+        )
+    }
+
+    /// Renders the multi-slot HH:MM editor shared by Daily/Weekly/Monthly schedules.
+    fn render_automation_time_input(&self, cx: &mut Context<Self>) -> Div {
+        let slots = self
+            .state
+            .automations
+            .editor
+            .as_ref()
+            .map(|ed| ed.times_of_day.clone())
+            .unwrap_or_default();
+        let at_limit = slots.len() >= MAX_AUTOMATION_TIMES_OF_DAY;
+        let mut container = div().flex().flex_col().gap(px(6.0)).child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(0xd4d4d8))
+                .child(format!(
+                    "Khung giờ chạy (HH:MM, tối đa {MAX_AUTOMATION_TIMES_OF_DAY} khung giờ)"
+                )),
+        );
+        if !slots.is_empty() {
+            let mut chips = div().flex().flex_wrap().items_center().gap(px(6.0));
+            for (tidx, label) in slots.iter().enumerate() {
+                chips = chips.child(
+                    automation_chip_button(("aut-time-chip", tidx), format!("{label} ×"), true)
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            if let Some(ed) = this.state.automations.editor.as_mut() {
+                                ed.remove_time_of_day(tidx);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            container = container.child(chips);
+        }
+        container.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(self.aut_time_of_day_input.clone()),
+                )
+                .child(
+                    workflow_action_button(
+                        "aut-time-add-btn",
+                        "+ Thêm giờ",
+                        0x27272a,
+                        0x3f3f46,
+                        0xe4e4e7,
+                        at_limit,
+                    )
+                    .when(!at_limit, |btn| {
+                        btn.on_click(cx.listener(|this, _event, _window, cx| {
+                            let text = this.aut_time_of_day_input.read(cx).content().to_string();
+                            let added = if let Some(ed) = this.state.automations.editor.as_mut() {
+                                ed.time_of_day_input = text;
+                                match ed.add_time_of_day() {
+                                    Ok(()) => true,
+                                    Err(err) => {
+                                        ed.error = Some(err);
+                                        false
+                                    }
+                                }
+                            } else {
+                                false
+                            };
+                            if added {
+                                this.aut_time_of_day_input
+                                    .update(cx, |input, cx| input.restore_text(String::new(), cx));
+                            }
+                            cx.notify();
+                        }))
+                    }),
+                ),
+        )
+    }
+
+    /// Renders `skipWeekdays` (Daily/Monthly/Interval) and `skipDates` (all except Once).
+    fn render_automation_skip_section(
+        &self,
+        kind: AutomationScheduleKind,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (skip_weekdays, skip_dates, skip_error) = self
+            .state
+            .automations
+            .editor
+            .as_ref()
+            .map(|ed| {
+                (
+                    ed.skip_weekdays.clone(),
+                    ed.skip_dates.clone(),
+                    ed.skip_date_error.clone(),
+                )
+            })
+            .unwrap_or_default();
+        let show_weekdays = matches!(
+            kind,
+            AutomationScheduleKind::Daily
+                | AutomationScheduleKind::Monthly
+                | AutomationScheduleKind::Interval
+        );
+        let at_limit = skip_dates.len() >= MAX_AUTOMATION_SKIP_DATES;
+
+        let mut section = div()
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x0d0d10))
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(8.0))
             .child(
                 div()
                     .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xd4d4d8))
-                    .child("Giờ chạy (HH:MM)"),
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xe4e4e7))
+                    .child("Ngày loại trừ (tùy chọn)"),
+            );
+
+        if show_weekdays {
+            let mut wd_chips = div().flex().flex_wrap().items_center().gap(px(6.0));
+            for (didx, label) in WEEKDAY_CHIP_LABELS.iter().enumerate() {
+                let day_val = didx as u8;
+                let picked = skip_weekdays.contains(&day_val);
+                wd_chips = wd_chips.child(
+                    automation_chip_button(("aut-skip-wd", didx), *label, picked).on_click(
+                        cx.listener(move |this, _event, _window, cx| {
+                            if let Some(ed) = this.state.automations.editor.as_mut() {
+                                ed.toggle_skip_weekday(day_val);
+                                cx.notify();
+                            }
+                        }),
+                    ),
+                );
+            }
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xa1a1aa))
+                            .child("Bỏ qua các thứ"),
+                    )
+                    .child(wd_chips),
+            );
+        }
+
+        let mut dates_block = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
+                        "Bỏ qua ngày cụ thể ({}/{MAX_AUTOMATION_SKIP_DATES})",
+                        skip_dates.len()
+                    )))
+                    .when(skip_dates.len() > 1, |row| {
+                        row.child(
+                            workflow_action_button(
+                                "aut-skip-dates-clear",
+                                "Xóa tất cả",
+                                0x27272a,
+                                0x3f3f46,
+                                0xfca5a5,
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                |this, _event, _window, cx| {
+                                    if let Some(ed) = this.state.automations.editor.as_mut() {
+                                        ed.clear_skip_dates();
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        )
+                    }),
             )
-            .child(self.aut_time_of_day_input.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(self.aut_skip_date_from_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(self.aut_skip_date_to_input.clone()),
+                    )
+                    .child(
+                        workflow_action_button(
+                            "aut-skip-date-add-btn",
+                            "+ Thêm",
+                            0x27272a,
+                            0x3f3f46,
+                            0xe4e4e7,
+                            at_limit,
+                        )
+                        .when(!at_limit, |btn| {
+                            btn.on_click(cx.listener(|this, _event, _window, cx| {
+                                let from =
+                                    this.aut_skip_date_from_input.read(cx).content().to_string();
+                                let to = this.aut_skip_date_to_input.read(cx).content().to_string();
+                                let added = if let Some(ed) = this.state.automations.editor.as_mut()
+                                {
+                                    ed.skip_date_from_input = from;
+                                    ed.skip_date_to_input = to;
+                                    ed.add_skip_dates_from_inputs().is_ok()
+                                } else {
+                                    false
+                                };
+                                if added {
+                                    this.aut_skip_date_from_input.update(cx, |input, cx| {
+                                        input.restore_text(String::new(), cx)
+                                    });
+                                    this.aut_skip_date_to_input.update(cx, |input, cx| {
+                                        input.restore_text(String::new(), cx)
+                                    });
+                                }
+                                cx.notify();
+                            }))
+                        }),
+                    ),
+            );
+
+        if let Some(err) = skip_error {
+            dates_block = dates_block.child(div().text_xs().text_color(rgb(0xfca5a5)).child(err));
+        }
+
+        if !skip_dates.is_empty() {
+            let mut date_chips = div().flex().flex_wrap().items_center().gap(px(6.0));
+            for (didx, date_str) in skip_dates.iter().enumerate() {
+                let target = date_str.clone();
+                date_chips = date_chips.child(
+                    automation_chip_button(
+                        ("aut-skip-date-chip", didx),
+                        format!("{date_str} ×"),
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if let Some(ed) = this.state.automations.editor.as_mut() {
+                            ed.remove_skip_date(&target);
+                            cx.notify();
+                        }
+                    })),
+                );
+            }
+            dates_block = dates_block.child(date_chips);
+        }
+
+        section.child(dates_block)
+    }
+
+    /// Renders follow-up workflow templates, custom follow-up steps (reusing workflow step editor),
+    /// and the execution chain preview.
+    fn render_automation_follow_up_section(&self, submitting: bool, cx: &mut Context<Self>) -> Div {
+        let (templates, selected_ids, selected_labels, preview) = self
+            .state
+            .automations
+            .editor
+            .as_ref()
+            .map(|ed| {
+                let labels: Vec<String> = (0..ed.follow_up_template_ids.len())
+                    .map(|i| ed.follow_up_template_label(i))
+                    .collect();
+                (
+                    ed.templates.clone(),
+                    ed.follow_up_template_ids.clone(),
+                    labels,
+                    ed.follow_up_chain_preview(),
+                )
+            })
+            .unwrap_or_default();
+
+        let mut section = div()
+            .p(px(10.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x0d0d10))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xe4e4e7))
+                    .child("Chuỗi tiếp nối (Follow-up, tùy chọn)"),
+            );
+
+        // Selected follow-up workflow templates.
+        let mut tpl_block = div().flex().flex_col().gap(px(6.0)).child(
+            div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
+                "Workflow templates tiếp nối ({}/{MAX_AUTOMATION_FOLLOW_UP_TEMPLATES})",
+                selected_ids.len()
+            )),
+        );
+        if !selected_labels.is_empty() {
+            let mut list = div().flex().flex_col().gap(px(4.0));
+            let total = selected_labels.len();
+            for (fidx, label) in selected_labels.iter().enumerate() {
+                let up_disabled = submitting || fidx == 0;
+                let down_disabled = submitting || fidx + 1 >= total;
+                list = list.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(rgb(0x27272a))
+                        .bg(rgb(0x141417))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xe4e4e7))
+                                .child(format!("{}. {label}", fidx + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    workflow_action_button(
+                                        ("aut-fu-tpl-up", fidx),
+                                        "↑",
+                                        0x27272a,
+                                        0x3f3f46,
+                                        0xe4e4e7,
+                                        up_disabled,
+                                    )
+                                    .when(
+                                        !up_disabled,
+                                        |btn| {
+                                            btn.on_click(cx.listener(
+                                                move |this, _event, _window, cx| {
+                                                    if let Some(ed) =
+                                                        this.state.automations.editor.as_mut()
+                                                    {
+                                                        ed.move_follow_up_template(fidx, true);
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    workflow_action_button(
+                                        ("aut-fu-tpl-down", fidx),
+                                        "↓",
+                                        0x27272a,
+                                        0x3f3f46,
+                                        0xe4e4e7,
+                                        down_disabled,
+                                    )
+                                    .when(
+                                        !down_disabled,
+                                        |btn| {
+                                            btn.on_click(cx.listener(
+                                                move |this, _event, _window, cx| {
+                                                    if let Some(ed) =
+                                                        this.state.automations.editor.as_mut()
+                                                    {
+                                                        ed.move_follow_up_template(fidx, false);
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    workflow_action_button(
+                                        ("aut-fu-tpl-del", fidx),
+                                        "×",
+                                        0x7f1d1d,
+                                        0x991b1b,
+                                        0xfecaca,
+                                        submitting,
+                                    )
+                                    .when(!submitting, |btn| {
+                                        btn.on_click(cx.listener(
+                                            move |this, _event, _window, cx| {
+                                                if let Some(ed) =
+                                                    this.state.automations.editor.as_mut()
+                                                {
+                                                    ed.remove_follow_up_template(fidx);
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                    }),
+                                ),
+                        ),
+                );
+            }
+            tpl_block = tpl_block.child(list);
+        }
+
+        if selected_ids.len() < MAX_AUTOMATION_FOLLOW_UP_TEMPLATES {
+            let available: Vec<&WorkflowTemplate> = templates
+                .iter()
+                .filter(|t| !selected_ids.iter().any(|id| id == &t.id))
+                .collect();
+            if !available.is_empty() {
+                let mut picker = div().flex().flex_wrap().items_center().gap(px(6.0));
+                for (aidx, tpl) in available.iter().enumerate() {
+                    let tid = tpl.id.clone();
+                    let tname = tpl.name.clone();
+                    let label = format!(
+                        "+ {}",
+                        if tpl.name.trim().is_empty() {
+                            tpl.id.as_str()
+                        } else {
+                            tpl.name.trim()
+                        }
+                    );
+                    picker = picker.child(
+                        automation_chip_button(("aut-fu-tpl-add", aidx), label, false).when(
+                            !submitting,
+                            |btn| {
+                                btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                                    if let Some(ed) = this.state.automations.editor.as_mut()
+                                        && let Err(err) = ed.add_follow_up_template(&tid, &tname)
+                                    {
+                                        ed.error = Some(err);
+                                    }
+                                    cx.notify();
+                                }))
+                            },
+                        ),
+                    );
+                }
+                tpl_block = tpl_block.child(picker);
+            }
+        }
+        section = section.child(tpl_block);
+
+        // Reuse the full workflow step editor for custom follow-up steps.
+        section = section.child(self.render_workflow_step_editor_section(
+            WorkflowStepEditorTarget::AutomationFollowUp,
+            submitting,
+            cx,
+        ));
+
+        if let Some(line) = preview {
+            section = section.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(0x1e3a8a))
+                    .bg(rgb(0x0b1526))
+                    .text_xs()
+                    .text_color(rgb(0x93c5fd))
+                    .child(line),
+            );
+        }
+
+        section
     }
 
     /// Renders the weekday toggle chips (CN, T2..T7) for Weekly schedules.
