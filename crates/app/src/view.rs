@@ -1262,6 +1262,7 @@ fn spotlight_kind_badge(kind: &SpotlightItemKind) -> (&'static str, u32) {
         SpotlightItemKind::WorkflowTemplate { .. } | SpotlightItemKind::WorkflowRun { .. } => {
             ("Workflow", 0x0ea5e9)
         }
+        SpotlightItemKind::AutomationJob { .. } => ("Lịch", 0x14b8a6),
     }
 }
 
@@ -1530,6 +1531,8 @@ pub struct AgentDeskView {
     pub(crate) aut_time_of_day_input: Entity<ComposerView>,
     pub(crate) aut_days_of_month_input: Entity<ComposerView>,
     pub(crate) aut_interval_minutes_input: Entity<ComposerView>,
+    pub(crate) aut_skip_date_from_input: Entity<ComposerView>,
+    pub(crate) aut_skip_date_to_input: Entity<ComposerView>,
     pub(crate) aut_prompt_input: Entity<ComposerView>,
     pub(crate) aut_input_title_input: Entity<ComposerView>,
     pub(crate) aut_input_desc_input: Entity<ComposerView>,
@@ -1834,6 +1837,8 @@ impl AgentDeskView {
         );
         let aut_interval_minutes_input =
             make_wf_modal_input("Số phút giữa các lần chạy (VD: 30)...", true, cx);
+        let aut_skip_date_from_input = make_wf_modal_input("YYYY-MM-DD...", true, cx);
+        let aut_skip_date_to_input = make_wf_modal_input("Đến ngày (tùy chọn)...", true, cx);
         let aut_prompt_input = make_wf_modal_input(
             "Nhập prompt gửi cho agent... (Shift+Enter xuống dòng)",
             false,
@@ -1915,6 +1920,22 @@ impl AgentDeskView {
                 let text = input.read(cx).content().to_string();
                 this.handle_automation_editor_text_changed(
                     AutomationEditorField::IntervalMinutes,
+                    text,
+                    cx,
+                );
+            }),
+            cx.observe(&aut_skip_date_from_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_automation_editor_text_changed(
+                    AutomationEditorField::SkipDateFrom,
+                    text,
+                    cx,
+                );
+            }),
+            cx.observe(&aut_skip_date_to_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.handle_automation_editor_text_changed(
+                    AutomationEditorField::SkipDateTo,
                     text,
                     cx,
                 );
@@ -2030,6 +2051,8 @@ impl AgentDeskView {
             aut_time_of_day_input,
             aut_days_of_month_input,
             aut_interval_minutes_input,
+            aut_skip_date_from_input,
+            aut_skip_date_to_input,
             aut_prompt_input,
             aut_input_title_input,
             aut_input_desc_input,
@@ -2596,6 +2619,8 @@ impl AgentDeskView {
             self.aut_time_of_day_input.read(cx).focus_handle(),
             self.aut_days_of_month_input.read(cx).focus_handle(),
             self.aut_interval_minutes_input.read(cx).focus_handle(),
+            self.aut_skip_date_from_input.read(cx).focus_handle(),
+            self.aut_skip_date_to_input.read(cx).focus_handle(),
             self.aut_prompt_input.read(cx).focus_handle(),
             self.aut_input_title_input.read(cx).focus_handle(),
             self.aut_input_desc_input.read(cx).focus_handle(),
@@ -2990,6 +3015,13 @@ impl AgentDeskView {
                 self.close_active_modal_without_focus(cx);
                 self.modal_previous_focus = None;
                 self.handle_open_workflows(WorkflowTab::Runs, Some(run_id), window, cx);
+            }
+            SpotlightItemKind::AutomationJob { job_id, .. } => {
+                self.close_active_modal_without_focus(cx);
+                self.modal_previous_focus = None;
+                self.state.automations.focused_job_id = Some(job_id.clone());
+                self.state.automations.expanded_history_ids.insert(job_id);
+                self.handle_open_workflows(WorkflowTab::Schedules, None, window, cx);
             }
         }
     }
@@ -3817,6 +3849,8 @@ impl AgentDeskView {
                 &self.aut_time_of_day_input,
                 &self.aut_days_of_month_input,
                 &self.aut_interval_minutes_input,
+                &self.aut_skip_date_from_input,
+                &self.aut_skip_date_to_input,
                 &self.aut_prompt_input,
                 &self.aut_input_title_input,
                 &self.aut_input_desc_input,
