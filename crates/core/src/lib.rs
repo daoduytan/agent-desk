@@ -19,6 +19,7 @@ pub mod spotlight;
 pub mod time_parse;
 pub mod workflow;
 pub mod workspace;
+pub mod workspace_files;
 
 use std::path::{Path, PathBuf};
 
