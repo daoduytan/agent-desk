@@ -1,4 +1,6 @@
 pub mod acp;
+pub mod agent_runtime;
+pub mod agent_store;
 pub mod antigravity;
 pub mod antigravity_ls;
 pub mod attachments;

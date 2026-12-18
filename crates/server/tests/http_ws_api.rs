@@ -11,7 +11,8 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{
-    AcpConfig, AcpManager, AcpStarter, AcpTransport, PendingPermissionInfo, build_acp_prompt_text,
+    AcpConfig, AcpStarter, AcpTransport, AgentRuntime, PendingPermissionInfo,
+    build_acp_prompt_text,
 };
 use agent_desk_core::attachments::{
     AttachmentStatus, EMPTY_ATTACHMENT_PROMPT_FALLBACK, ResolvedPromptAttachment,
@@ -257,14 +258,15 @@ impl AcpStarter for FakeAcpStarter {
     }
 }
 
-fn make_fake_acp(session_id: &str, reply_text: &str) -> Arc<AcpManager> {
+fn make_fake_acp(session_id: &str, reply_text: &str) -> Arc<AgentRuntime> {
     let cfg = AcpConfig {
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
+        agent_type: AgentType::Antigravity,
         starter: Arc::new(FakeAcpStarter::new(session_id, reply_text)),
     };
-    let (mgr, _rx) = AcpManager::new(cfg);
+    let (mgr, _rx) = AgentRuntime::new(cfg);
     Arc::new(mgr)
 }
 
@@ -3012,7 +3014,7 @@ fn make_controllable_acp(
     session_id: &str,
     reply_text: &str,
     initially_held: bool,
-) -> (Arc<AcpManager>, Arc<ControllableAcpHarness>) {
+) -> (Arc<AgentRuntime>, Arc<ControllableAcpHarness>) {
     let harness = Arc::new(ControllableAcpHarness::new(initially_held));
     let starter = Arc::new(ControllableAcpStarter {
         session_id: session_id.to_string(),
@@ -3024,9 +3026,10 @@ fn make_controllable_acp(
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
+        agent_type: AgentType::Antigravity,
         starter,
     };
-    let (mgr, _rx) = AcpManager::new(cfg);
+    let (mgr, _rx) = AgentRuntime::new(cfg);
     (Arc::new(mgr), harness)
 }
 
@@ -4337,15 +4340,16 @@ impl AcpStarter for RecordingAcpStarter {
 fn make_recording_acp(
     session_prefix: &str,
     reply_text: &str,
-) -> (Arc<AcpManager>, RecordedPrompts) {
+) -> (Arc<AgentRuntime>, RecordedPrompts) {
     let (starter, recorded_prompts) = RecordingAcpStarter::new(session_prefix, reply_text);
     let cfg = AcpConfig {
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
+        agent_type: AgentType::Antigravity,
         starter: Arc::new(starter),
     };
-    let (mgr, _rx) = AcpManager::new(cfg);
+    let (mgr, _rx) = AgentRuntime::new(cfg);
     (Arc::new(mgr), recorded_prompts)
 }
 
@@ -7020,9 +7024,10 @@ async fn acp_subagent_permission_wired_by_start_inner_resyncs_on_decide() {
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
+        agent_type: AgentType::Antigravity,
         starter: Arc::new(SubagentAcpPermissionStarter),
     };
-    let (acp, _rx) = AcpManager::new(acp_cfg);
+    let (acp, _rx) = AgentRuntime::new(acp_cfg);
     let acp = Arc::new(acp);
     let (keep_awake, _) = make_fake_keep_awake();
     let cfg = ServerConfig {
@@ -7135,9 +7140,10 @@ async fn desktop_acp_decide_subagent_permission_emits_resync_and_workspace_metad
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
+        agent_type: AgentType::Antigravity,
         starter: Arc::new(SubagentAcpPermissionStarter),
     };
-    let (acp, _rx) = AcpManager::new(acp_cfg);
+    let (acp, _rx) = AgentRuntime::new(acp_cfg);
     let acp = Arc::new(acp);
     let (keep_awake, _) = make_fake_keep_awake();
     let cfg = ServerConfig {
@@ -7706,13 +7712,14 @@ async fn workflow_multi_step_advances_on_acp_turn_completed_uses_live_output_and
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
+        agent_type: AgentType::Antigravity,
         starter: Arc::new(RecordingWorkflowAcpStarter {
             session_id: "s-wf-multi".to_string(),
             step_replies,
             captured_prompts: Arc::clone(&captured_prompts),
         }),
     };
-    let (acp, _rx) = AcpManager::new(acp_cfg);
+    let (acp, _rx) = AgentRuntime::new(acp_cfg);
     let acp = Arc::new(acp);
     let (keep_awake, _) = make_fake_keep_awake();
     let cfg = ServerConfig {
@@ -8421,9 +8428,10 @@ async fn workflow_auto_approve_sweeps_pending_and_inherits_subagent_without_muta
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
+        agent_type: AgentType::Antigravity,
         starter: Arc::new(SubagentAcpPermissionStarter),
     };
-    let (acp, _rx) = AcpManager::new(acp_cfg);
+    let (acp, _rx) = AgentRuntime::new(acp_cfg);
     let acp = Arc::new(acp);
     let (keep_awake, _) = make_fake_keep_awake();
     let cfg = ServerConfig {
@@ -8858,9 +8866,10 @@ async fn sweep_auto_approve_acp_subagent_permission_emits_resync() {
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
+        agent_type: AgentType::Antigravity,
         starter: Arc::new(SubagentAcpPermissionStarter),
     };
-    let (acp, _rx) = AcpManager::new(acp_cfg);
+    let (acp, _rx) = AgentRuntime::new(acp_cfg);
     let acp = Arc::new(acp);
     let (keep_awake, _) = make_fake_keep_awake();
     let cfg = ServerConfig {
@@ -9794,19 +9803,20 @@ impl AcpStarter for SequentialAcpStarter {
     }
 }
 
-fn make_sequential_fake_acp(prefix: &str, reply_text: &str) -> (Arc<AcpManager>, Arc<AtomicUsize>) {
+fn make_sequential_fake_acp(prefix: &str, reply_text: &str) -> (Arc<AgentRuntime>, Arc<AtomicUsize>) {
     let counter = Arc::new(AtomicUsize::new(0));
     let cfg = AcpConfig {
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
+        agent_type: AgentType::Antigravity,
         starter: Arc::new(SequentialAcpStarter {
             prefix: prefix.to_string(),
             counter: Arc::clone(&counter),
             reply_text: reply_text.to_string(),
         }),
     };
-    let (mgr, _rx) = AcpManager::new(cfg);
+    let (mgr, _rx) = AgentRuntime::new(cfg);
     (Arc::new(mgr), counter)
 }
 
@@ -10944,4 +10954,262 @@ async fn workflow_run_attachment_only_step_binds_upload_and_cleans_up_on_cancel(
 
     handle.shutdown();
     acp.shutdown();
+}
+
+#[tokio::test]
+async fn cline_sessions_create_prompt_persist_and_reject_unsupported_requests() {
+    let temp = TempDir::new("cline-api");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj = temp.path().join("repos").join("ClineProj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+    let ag_starter = Arc::new(FakeAcpStarter::new("s-ag", "agy reply"));
+    let cline_starter = Arc::new(FakeAcpStarter::new("raw-api", "cline reply"));
+    let (runtime, _rx) = AgentRuntime::from_configs(
+        AcpConfig {
+            binary_path: Some(PathBuf::from("fake-agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: true,
+            starter: ag_starter,
+            agent_type: AgentType::Antigravity,
+        },
+        Some(AcpConfig {
+            binary_path: Some(PathBuf::from("fake-cline")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            starter: cline_starter,
+            agent_type: AgentType::Cline,
+        }),
+        Some(make_default_auto_approve()),
+    );
+    let runtime = Arc::new(runtime);
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("cline-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths.clone(),
+        Arc::clone(&runtime),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth_header = ("Authorization", "Bearer cline-pin");
+    let json_ct = ("Content-Type", "application/json");
+    let ws_str = proj.display().to_string();
+
+    // Unsupported agent type.
+    let bad_agent = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": ws_str,
+                "prompt": "hi",
+                "agentType": "codex"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(bad_agent.status, 400);
+    assert_eq!(bad_agent.json()["code"], "unsupported_agent");
+
+    // Cline rejects images.
+    let image_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": ws_str,
+                "prompt": "look",
+                "agentType": "cline",
+                "attachments": [{ "id": "att-1", "kind": "upload", "name": "x.png", "isImage": true }]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(image_resp.status, 400);
+    assert_eq!(image_resp.json()["code"], "cline_image_unsupported");
+
+    // Cline rejects parent/sub-session for now.
+    let parent_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": ws_str,
+                "prompt": "hi",
+                "agentType": "cline",
+                "parentSessionId": "s-existing"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(parent_resp.status, 400);
+    assert_eq!(parent_resp.json()["code"], "unsupported_agent");
+
+    // Create Cline session.
+    let create_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "workspacePath": ws_str,
+                "prompt": "hello cline",
+                "agentType": "cline"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(create_resp.status, 202, "body: {}", create_resp.body);
+
+    // Poll until the session record and first turn are persisted in state.db.
+    let session_id = "cline-raw-api";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let messages = loop {
+        let resp = send_http(
+            addr,
+            "GET",
+            &format!("/api/sessions/{session_id}/messages"),
+            &[auth_header],
+            None,
+        )
+        .await;
+        if resp.status == 200 {
+            let msgs = resp.json()["messages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if msgs.iter().any(|m| m["role"] == "assistant") {
+                break msgs;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Cline turn"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(
+        messages
+            .iter()
+            .any(|m| m["role"] == "user" && m["content"] == "hello cline"),
+        "user message missing: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m["role"] == "assistant" && m["content"] == "cline reply"),
+        "assistant message missing: {messages:?}"
+    );
+
+    // /api/state includes the persisted Cline session.
+    let state_resp = send_http(addr, "GET", "/api/state", &[auth_header], None).await;
+    assert_eq!(state_resp.status, 200);
+    let state_json = state_resp.json();
+    let sess = state_json["sessions"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|s| s["id"] == session_id))
+        .unwrap_or_else(|| panic!("cline session missing in /api/state: {state_json}"));
+    assert_eq!(sess["agentType"], "cline");
+    assert_eq!(sess["title"], "hello cline");
+
+    // Follow-up prompt routes to the Cline manager and appends messages.
+    let prompt_resp = send_http(
+        addr,
+        "POST",
+        &format!("/api/sessions/{session_id}/prompt"),
+        &[auth_header, json_ct],
+        Some(&json!({ "prompt": "second turn" }).to_string()),
+    )
+    .await;
+    assert_eq!(prompt_resp.status, 202, "body: {}", prompt_resp.body);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let resp = send_http(
+            addr,
+            "GET",
+            &format!("/api/sessions/{session_id}/messages"),
+            &[auth_header],
+            None,
+        )
+        .await;
+        let msgs = resp.json()["messages"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let has_user = msgs
+            .iter()
+            .any(|m| m["role"] == "user" && m["content"] == "second turn");
+        let assistant_count = msgs.iter().filter(|m| m["role"] == "assistant").count();
+        if has_user && assistant_count >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for follow-up turn"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Image prompt for a Cline session is rejected too.
+    let prompt_img = send_http(
+        addr,
+        "POST",
+        &format!("/api/sessions/{session_id}/prompt"),
+        &[auth_header, json_ct],
+        Some(
+            &json!({
+                "prompt": "img",
+                "attachments": [{ "id": "att-1", "kind": "upload", "name": "x.png", "isImage": true }]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(prompt_img.status, 400);
+    assert_eq!(prompt_img.json()["code"], "cline_image_unsupported");
+
+    // Delete removes the stored Cline session and its messages.
+    let del = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/sessions/{session_id}"),
+        &[auth_header],
+        None,
+    )
+    .await;
+    assert_eq!(del.status, 200, "body: {}", del.body);
+    assert!(
+        store
+            .get_kv(agent_desk_core::agent_store::AGENT_SESSION_BUCKET, session_id)
+            .unwrap()
+            .is_none()
+    );
+
+    handle.shutdown();
+    runtime.shutdown();
 }

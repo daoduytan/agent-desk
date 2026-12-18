@@ -152,6 +152,40 @@ fn resolve_agy_binary_with_fallbacks(
     None
 }
 
+/// Resolves the `cline` binary in order: `$HOME/.local/bin/cline`, `PATH`,
+/// `/opt/homebrew/bin/cline`, `/usr/local/bin/cline`.
+pub fn resolve_cline_binary(home_dir: Option<&Path>, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let fallbacks = [
+        Path::new("/opt/homebrew/bin/cline"),
+        Path::new("/usr/local/bin/cline"),
+    ];
+    if let Some(home) = home_dir
+        && !home.as_os_str().is_empty()
+    {
+        let candidate = home.join(".local/bin/cline");
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join("cline");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for &candidate in &fallbacks {
+        if is_executable_file(candidate) {
+            return Some(candidate.to_path_buf());
+        }
+    }
+    None
+}
+
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -868,6 +902,31 @@ mod tests {
                 "--sandbox",
                 "--stdio",
             ]
+        );
+    }
+
+    #[test]
+    fn resolve_cline_binary_prefers_home_local_bin_then_path() {
+        let temp = TempDir::new("resolve-cline");
+        let home_dir = temp.path().join("home");
+        let home_bin = home_dir.join(".local/bin/cline");
+        let path_dir = temp.path().join("bin");
+        let path_bin = path_dir.join("cline");
+        write_test_file(&path_bin, true);
+        let joined_path = std::env::join_paths([&path_dir]).expect("join PATH");
+
+        assert_eq!(
+            resolve_cline_binary(Some(&home_dir), Some(joined_path.as_os_str())),
+            Some(path_bin.clone())
+        );
+        write_test_file(&home_bin, true);
+        assert_eq!(
+            resolve_cline_binary(Some(&home_dir), Some(joined_path.as_os_str())),
+            Some(home_bin)
+        );
+        assert_eq!(
+            resolve_cline_binary(Some(&home_dir), Some(OsString::new().as_os_str())),
+            Some(home_dir.join(".local/bin/cline"))
         );
     }
 

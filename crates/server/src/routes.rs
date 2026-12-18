@@ -7,9 +7,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::manager::{SessionCreatedCallback, StartSessionOptions};
 use agent_desk_core::acp::{
-    AcpEvent, AcpManager, AgentModelInfo, PendingPermissionInfo, SendPromptOptions,
-    build_acp_prompt_text,
+    AcpEvent, AgentModelInfo, AgentRuntime, CLINE_IMAGE_UNSUPPORTED_CODE, PendingPermissionInfo,
+    SendPromptOptions, build_acp_prompt_text,
 };
+use agent_desk_core::agent_store::{delete_agent_session, record_cline_session_created};
 use agent_desk_core::antigravity::resolve_subagent_lineage;
 use agent_desk_core::antigravity_ls::cancel_cascade_direct;
 use agent_desk_core::attachments::{
@@ -117,7 +118,7 @@ pub enum ServerUiEvent {
 pub struct AppServerState {
     pub config: ServerConfig,
     pub paths: WorkspacePaths,
-    pub acp: Arc<AcpManager>,
+    pub acp: Arc<AgentRuntime>,
     pub app_info: AppInfo,
     pub live: Arc<RwLock<ServerLiveState>>,
     pub ws_tx: broadcast::Sender<WsServerMessage>,
@@ -640,7 +641,7 @@ pub(crate) fn resolve_hook_permission_in_live_inner(
 }
 
 pub(crate) fn sweep_pending_permissions_for_auto_approve(
-    acp: &AcpManager,
+    acp: &AgentRuntime,
     hook_bridge: &HookBridge,
     live: &RwLock<ServerLiveState>,
     ws_tx: &broadcast::Sender<WsServerMessage>,
@@ -1513,6 +1514,7 @@ async fn delete_session_handler(
         tokio::task::spawn_blocking(move || -> Result<Option<AutoApproveConfig>, ApiError> {
             delete_session(&store, &sid_for_write, is_active, now_ms)
                 .map_err(map_metadata_error)?;
+            let _ = delete_agent_session(&store, &sid_for_write);
             let next_cfg =
                 clear_deleted_session_auto_approve(&auto_approve, &store, &sid_for_write);
             let _ = acp.invalidate_idle_session(&sid_for_write);
@@ -1690,18 +1692,51 @@ async fn create_session(
         return Err(ApiError::bad_request("prompt must not be empty"));
     }
 
-    if let Some(raw_agent) = body
+    let agent = match body
         .agent_type
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && !raw_agent.eq_ignore_ascii_case("antigravity")
     {
-        return Err(ApiError::with_code(
-            StatusCode::BAD_REQUEST,
-            "unsupported_agent",
-            format!("Agent '{raw_agent}' is not supported; only Antigravity is supported"),
-        ));
+        None => AgentType::Antigravity,
+        Some(raw) if raw.eq_ignore_ascii_case("antigravity") => AgentType::Antigravity,
+        Some(raw) if raw.eq_ignore_ascii_case("cline") => AgentType::Cline,
+        Some(raw) => {
+            return Err(ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                "unsupported_agent",
+                format!("Agent '{raw}' is not supported; only Antigravity and Cline are supported"),
+            ));
+        }
+    };
+
+    let clean_branch_from = body
+        .branch_from_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let has_parent = body
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    if agent == AgentType::Cline {
+        if clean_branch_from.is_some() || has_parent {
+            return Err(ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                "unsupported_agent",
+                "Cline does not support branching or sub-sessions yet",
+            ));
+        }
+        if body.attachments.iter().any(|a| a.is_image) {
+            return Err(ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                CLINE_IMAGE_UNSUPPORTED_CODE,
+                "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.",
+            ));
+        }
     }
 
     let normalized_model = body
@@ -1710,18 +1745,55 @@ async fn create_session(
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty());
 
-    let clean_branch_from = body
-        .branch_from_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
     let mut launch = if let Some(branch_from_id) = clean_branch_from {
         prepare_branched_session_launch(&state, branch_from_id, body, normalized_model).await?
     } else {
         prepare_standard_session_launch(&state, body, normalized_model).await?
     };
+
+    if agent == AgentType::Cline
+        && launch
+            .options
+            .attachments
+            .iter()
+            .any(|item| item.attachment.is_image)
+    {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            CLINE_IMAGE_UNSUPPORTED_CODE,
+            "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.",
+        ));
+    }
+
+    if agent == AgentType::Cline
+        && let Some(store) = state.settings_store.clone()
+    {
+        let inner_on_created = launch.options.on_created.take();
+        let ws_for_cb = launch.workspace_path.clone();
+        let prompt_for_cb = launch.display_prompt.clone();
+        let project_for_cb = Path::new(&ws_for_cb)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("workspace")
+            .to_string();
+        launch.options.on_created = Some(Box::new(move |new_sid: &str| {
+            if let Err(err) = record_cline_session_created(
+                &store,
+                new_sid,
+                &ws_for_cb,
+                &project_for_cb,
+                &prompt_for_cb,
+                now_epoch_ms(),
+            ) {
+                eprintln!(
+                    "[agent-desk-server] warning: failed to save Cline session {new_sid}: {err}"
+                );
+            }
+            if let Some(cb) = inner_on_created {
+                cb(new_sid);
+            }
+        }));
+    }
 
     // Protect freshly resolved uploads from the orphan sweeper until the
     // session-create callback binds them (or creation fails).
@@ -1743,7 +1815,8 @@ async fn create_session(
         }));
     }
 
-    if let Err(err) = state.acp.start_session_with_options(
+    if let Err(err) = state.acp.start_session_for_agent(
+        agent,
         launch.workspace_path,
         launch.display_prompt,
         launch.options,
@@ -2559,12 +2632,19 @@ async fn send_session_prompt(
 
     let session = resolve_session(&state, &session_id).await?;
     ensure_session_not_locked_by_workflow(&state, &session.id).await?;
-    if session.agent_type != AgentType::Antigravity
+    if !matches!(session.agent_type, AgentType::Antigravity | AgentType::Cline)
         || session.is_multi_agent
         || session.workspace_path.trim().is_empty()
     {
         return Err(ApiError::bad_request(
-            "only single-agent Antigravity sessions with a workspace path support prompts",
+            "only single-agent Antigravity or Cline sessions with a workspace path support prompts",
+        ));
+    }
+    if session.agent_type == AgentType::Cline && body.attachments.iter().any(|a| a.is_image) {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            CLINE_IMAGE_UNSUPPORTED_CODE,
+            "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.",
         ));
     }
 
@@ -2578,6 +2658,17 @@ async fn send_session_prompt(
     let resolved_attachments =
         resolve_session_prompt_attachments(&state, &ws_path, &body.attachments, Some(&session.id))
             .await?;
+    if session.agent_type == AgentType::Cline
+        && resolved_attachments
+            .iter()
+            .any(|item| item.attachment.is_image)
+    {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            CLINE_IMAGE_UNSUPPORTED_CODE,
+            "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.",
+        ));
+    }
 
     let dispatched_content = if resolved_attachments.is_empty() {
         String::new()
@@ -2648,7 +2739,8 @@ async fn send_session_prompt(
         .as_ref()
         .map(|_| state.ws_tx.subscribe());
 
-    let send_result = state.acp.send_prompt_with_options(
+    let send_result = state.acp.send_prompt_for_agent(
+        session.agent_type.clone(),
         session.id.clone(),
         session.workspace_path.clone(),
         body.prompt.clone(),
@@ -2936,7 +3028,7 @@ async fn stop_session_coordinated(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stop_session_coordinated_blocking(
-    acp: &AcpManager,
+    acp: &AgentRuntime,
     hook_bridge: &HookBridge,
     live: &RwLock<ServerLiveState>,
     ws_tx: &broadcast::Sender<WsServerMessage>,
