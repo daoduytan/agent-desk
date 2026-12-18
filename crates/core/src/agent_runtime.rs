@@ -10,9 +10,12 @@ use std::thread::{self, JoinHandle};
 use crate::acp::{
     AcpConfig, AcpEvent, AcpManager, SendPromptOptions, StartSessionOptions, SubagentParentResolver,
 };
+use crate::agent_store::agent_type_from_session_id;
 use crate::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use crate::codex::{CODEX_SESSION_PREFIX, CodexConfig, CodexManager};
+use crate::model_catalog::AgentModelCatalog;
 use crate::models::{AgentType, CoreError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const CLINE_SESSION_PREFIX: &str = "cline-";
 const CURSOR_SESSION_PREFIX: &str = "cursor-";
@@ -26,9 +29,18 @@ struct RuntimeInner {
     devin: Option<Arc<AcpManager>>,
     opencode: Option<Arc<AcpManager>>,
     codex: Option<Arc<CodexManager>>,
+    models_catalog: Mutex<AgentModelCatalog>,
+    model_refresh_mu: Mutex<()>,
     subscribers: Mutex<Vec<mpsc::Sender<AcpEvent>>>,
     forwarders: Mutex<Vec<JoinHandle<()>>>,
     shutting_down: AtomicBool,
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 impl RuntimeInner {
@@ -146,6 +158,8 @@ impl AgentRuntime {
             devin,
             opencode,
             codex,
+            models_catalog: Mutex::new(AgentModelCatalog::default()),
+            model_refresh_mu: Mutex::new(()),
             subscribers: Mutex::new(vec![event_tx]),
             forwarders: Mutex::new(Vec::new()),
             shutting_down: AtomicBool::new(false),
@@ -428,6 +442,114 @@ impl AgentRuntime {
         acp + codex
     }
 
+    /// Returns a snapshot of the per-agent model catalog.
+    pub fn models_catalog(&self) -> AgentModelCatalog {
+        lock_unpoisoned(&self.inner.models_catalog).clone()
+    }
+
+    /// Seeds empty per-agent slices in the runtime catalog from cached `state.db` data.
+    pub fn seed_models_catalog(&self, cached: AgentModelCatalog) {
+        lock_unpoisoned(&self.inner.models_catalog).seed_missing_from(cached);
+    }
+
+    /// Runs model discovery concurrently across all enabled agents, preserving prior
+    /// cached entries for any agent whose refresh fails or returns empty, and emits
+    /// `ModelsDiscovered` for each agent whose catalog changed.
+    pub fn refresh_models(&self, probe_workspace: Option<&str>) -> AgentModelCatalog {
+        let _guard = lock_unpoisoned(&self.inner.model_refresh_mu);
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return self.models_catalog();
+        }
+        let ag = Arc::clone(&self.inner.antigravity);
+        let cline = self.inner.cline.clone();
+        let cursor = self.inner.cursor.clone();
+        let devin = self.inner.devin.clone();
+        let opencode = self.inner.opencode.clone();
+        let codex = self.inner.codex.clone();
+
+        let (ag_res, cline_res, cursor_res, devin_res, opencode_res, codex_res) =
+            thread::scope(|scope| {
+                let ag_h = scope.spawn(move || ag.discover_models(probe_workspace));
+                let cline_h = cline
+                    .map(|mgr| scope.spawn(move || mgr.discover_models(probe_workspace)));
+                let cursor_h = cursor
+                    .map(|mgr| scope.spawn(move || mgr.discover_models(probe_workspace)));
+                let devin_h = devin
+                    .map(|mgr| scope.spawn(move || mgr.discover_models(probe_workspace)));
+                let opencode_h = opencode
+                    .map(|mgr| scope.spawn(move || mgr.discover_models(probe_workspace)));
+                let codex_h = codex.map(|mgr| scope.spawn(move || mgr.discover_models()));
+
+                (
+                    ag_h.join().ok().and_then(Result::ok).unwrap_or_default(),
+                    cline_h
+                        .and_then(|h| h.join().ok())
+                        .and_then(Result::ok)
+                        .unwrap_or_default(),
+                    cursor_h
+                        .and_then(|h| h.join().ok())
+                        .and_then(Result::ok)
+                        .unwrap_or_default(),
+                    devin_h
+                        .and_then(|h| h.join().ok())
+                        .and_then(Result::ok)
+                        .unwrap_or_default(),
+                    opencode_h
+                        .and_then(|h| h.join().ok())
+                        .and_then(Result::ok)
+                        .unwrap_or_default(),
+                    codex_h
+                        .and_then(|h| h.join().ok())
+                        .and_then(Result::ok)
+                        .unwrap_or_default(),
+                )
+            });
+
+        let now_ms = now_epoch_ms();
+        let mut changed_events: Vec<AcpEvent> = Vec::new();
+        let snapshot = {
+            let mut catalog = lock_unpoisoned(&self.inner.models_catalog);
+            if !ag_res.is_empty()
+                && catalog.merge_models_for(&AgentType::Antigravity, ag_res, Some(now_ms))
+            {
+                let models = catalog.models_for(&AgentType::Antigravity).to_vec();
+                let current_model_id = catalog.default_model_id_for(&AgentType::Antigravity);
+                changed_events.push(AcpEvent::ModelsDiscovered {
+                    agent_type: Some(AgentType::Antigravity),
+                    session_id: None,
+                    models,
+                    current_model_id,
+                });
+            }
+            for (agent, models) in [
+                (AgentType::Cline, cline_res),
+                (AgentType::Cursor, cursor_res),
+                (AgentType::Devin, devin_res),
+                (AgentType::OpenCode, opencode_res),
+                (AgentType::Codex, codex_res),
+            ] {
+                if !models.is_empty()
+                    && catalog.set_models_for(&agent, models, None, Some(now_ms))
+                {
+                    let updated = catalog.models_for(&agent).to_vec();
+                    let current_model_id = catalog.default_model_id_for(&agent);
+                    changed_events.push(AcpEvent::ModelsDiscovered {
+                        agent_type: Some(agent),
+                        session_id: None,
+                        models: updated,
+                        current_model_id,
+                    });
+                }
+            }
+            catalog.clone()
+        };
+
+        for ev in changed_events {
+            self.inner.emit_event(ev);
+        }
+        snapshot
+    }
+
     /// Shuts down all managers, joins fan-in workers, and closes subscribers.
     pub fn shutdown(&self) {
         if self.inner.shutting_down.swap(true, Ordering::AcqRel) {
@@ -460,10 +582,31 @@ fn spawn_forwarder(inner: Weak<RuntimeInner>, rx: mpsc::Receiver<AcpEvent>) -> J
     thread::Builder::new()
         .name("agent-runtime-fan-in".to_string())
         .spawn(move || {
-            while let Ok(event) = rx.recv() {
+            while let Ok(mut event) = rx.recv() {
                 let Some(inner) = inner.upgrade() else {
                     break;
                 };
+                if let AcpEvent::ModelsDiscovered {
+                    agent_type,
+                    session_id,
+                    models,
+                    current_model_id,
+                } = &mut event
+                {
+                    let effective_agent = agent_type
+                        .clone()
+                        .or_else(|| session_id.as_deref().and_then(agent_type_from_session_id))
+                        .unwrap_or(AgentType::Antigravity);
+                    if !models.is_empty() {
+                        lock_unpoisoned(&inner.models_catalog).set_models_for(
+                            &effective_agent,
+                            models.clone(),
+                            current_model_id.as_deref(),
+                            Some(now_epoch_ms()),
+                        );
+                    }
+                    *agent_type = Some(effective_agent);
+                }
                 inner.emit_event(event);
             }
         })
@@ -531,6 +674,7 @@ mod tests {
 
     fn antigravity_cfg(starter: Arc<FailingStarter>) -> AcpConfig {
         AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("fake-agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: true,
@@ -541,6 +685,7 @@ mod tests {
 
     fn cline_cfg(starter: Arc<FailingStarter>) -> AcpConfig {
         AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("fake-cline")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -551,6 +696,7 @@ mod tests {
 
     fn cursor_cfg(starter: Arc<FailingStarter>) -> AcpConfig {
         AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/grok")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -561,6 +707,7 @@ mod tests {
 
     fn devin_cfg(starter: Arc<FailingStarter>) -> AcpConfig {
         AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("fake-devin")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -571,6 +718,7 @@ mod tests {
 
     fn opencode_cfg(starter: Arc<FailingStarter>) -> AcpConfig {
         AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("fake-opencode")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -581,6 +729,7 @@ mod tests {
 
     fn codex_cfg(starter: Arc<FailingStarter>) -> crate::codex::CodexConfig {
         crate::codex::CodexConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("fake-codex")),
             starter,
             decision_timeout: Duration::from_secs(5),
@@ -920,6 +1069,7 @@ mod tests {
         let temp = TempDir::new("from-manager");
         let starter = FailingStarter::new();
         let (mgr, _rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("fake-agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: true,
@@ -938,6 +1088,239 @@ mod tests {
             .cancel_session("cline-abc")
             .expect_err("cline not enabled");
         assert!(err.to_string().contains("not enabled"));
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn refresh_models_preserves_cached_slices_and_emits_agent_typed_events() {
+        use crate::acp::AgentModelInfo;
+        use std::collections::VecDeque;
+        use std::io::{self, BufRead, BufReader, Read, Write};
+        use std::sync::Condvar;
+
+        struct PipeBuf {
+            buf: VecDeque<u8>,
+            closed: bool,
+        }
+        #[derive(Clone)]
+        struct PipeEnd(Arc<(Mutex<PipeBuf>, Condvar)>);
+        impl PipeEnd {
+            fn pair() -> (Self, Self) {
+                let shared = Arc::new((
+                    Mutex::new(PipeBuf {
+                        buf: VecDeque::new(),
+                        closed: false,
+                    }),
+                    Condvar::new(),
+                ));
+                (Self(shared.clone()), Self(shared))
+            }
+        }
+        impl Read for PipeEnd {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let (m, cv) = &*self.0;
+                let mut st = m.lock().unwrap();
+                while st.buf.is_empty() && !st.closed {
+                    st = cv.wait(st).unwrap();
+                }
+                let mut n = 0;
+                while n < out.len() {
+                    let Some(b) = st.buf.pop_front() else {
+                        break;
+                    };
+                    out[n] = b;
+                    n += 1;
+                }
+                Ok(n)
+            }
+        }
+        impl Write for PipeEnd {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                let (m, cv) = &*self.0;
+                let mut st = m.lock().unwrap();
+                if st.closed {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"));
+                }
+                st.buf.extend(data);
+                cv.notify_all();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for PipeEnd {
+            fn drop(&mut self) {
+                let (m, cv) = &*self.0;
+                m.lock().unwrap().closed = true;
+                cv.notify_all();
+            }
+        }
+
+        struct ScriptedStarter {
+            kind: &'static str,
+        }
+        impl AcpStarter for ScriptedStarter {
+            fn start(&self, _binary: &str, _args: &[String]) -> Result<AcpTransport, CoreError> {
+                let (c2s_r, c2s_w) = PipeEnd::pair();
+                let (s2c_r, mut s2c_w) = PipeEnd::pair();
+                let c2s_ctrl = c2s_w.0.clone();
+                let s2c_ctrl = s2c_w.0.clone();
+                let kind = self.kind;
+                let handle = thread::spawn(move || {
+                    let mut reader = BufReader::new(c2s_r);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                            line.clear();
+                            continue;
+                        };
+                        line.clear();
+                        let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        let Some(id) = val.get("id").cloned() else {
+                            continue;
+                        };
+                        let resp = match (kind, method) {
+                            (_, "initialize") => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "protocolVersion": 1 }
+                            }),
+                            ("cursor", "cursor/list_available_models") => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "models": [
+                                        { "value": "default", "name": "Auto" },
+                                        { "value": "grok-4", "name": "Grok 4" }
+                                    ]
+                                }
+                            }),
+                            ("codex", "model/list") => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "data": [
+                                        { "model": "gpt-5-codex", "displayName": "GPT-5 Codex", "isDefault": true }
+                                    ]
+                                }
+                            }),
+                            _ => serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": "boom" }
+                            }),
+                        };
+                        let mut raw = serde_json::to_vec(&resp).unwrap();
+                        raw.push(b'\n');
+                        if s2c_w.write_all(&raw).is_err() {
+                            break;
+                        }
+                    }
+                });
+                Ok(AcpTransport {
+                    stdin: Box::new(c2s_w),
+                    stdout: Box::new(s2c_r),
+                    stderr: None,
+                    shutdown: Box::new(move || {
+                        for ctrl in [c2s_ctrl, s2c_ctrl] {
+                            let (m, cv) = &*ctrl;
+                            m.lock().unwrap().closed = true;
+                            cv.notify_all();
+                        }
+                        let _ = handle.join();
+                    }),
+                })
+            }
+        }
+
+        let (runtime, rx) = AgentRuntime::from_all_configs(
+            AcpConfig {
+                home_dir: None,
+                binary_path: None,
+                app_data_dir: "antigravity".to_string(),
+                disable_sandbox: true,
+                starter: FailingStarter::new(),
+                agent_type: AgentType::Antigravity,
+            },
+            Some(AcpConfig {
+                home_dir: None,
+                binary_path: Some(PathBuf::from("fake-cline")),
+                app_data_dir: String::new(),
+                disable_sandbox: true,
+                starter: FailingStarter::new(),
+                agent_type: AgentType::Cline,
+            }),
+            Some(AcpConfig {
+                home_dir: None,
+                binary_path: Some(PathBuf::from("fake-grok")),
+                app_data_dir: String::new(),
+                disable_sandbox: true,
+                starter: Arc::new(ScriptedStarter { kind: "cursor" }),
+                agent_type: AgentType::Cursor,
+            }),
+            None,
+            None,
+            Some(crate::codex::CodexConfig {
+                home_dir: None,
+                binary_path: Some(PathBuf::from("fake-codex")),
+                starter: Arc::new(ScriptedStarter { kind: "codex" }),
+                decision_timeout: Duration::from_secs(5),
+            }),
+            None,
+        );
+
+        let mut seed = AgentModelCatalog::default();
+        seed.set_models_for(
+            &AgentType::Antigravity,
+            vec![AgentModelInfo {
+                id: "agy-1".to_string(),
+                name: "AGY 1".to_string(),
+                provider: String::new(),
+                is_default: true,
+            }],
+            None,
+            Some(10),
+        );
+        seed.set_models_for(
+            &AgentType::Cline,
+            vec![AgentModelInfo {
+                id: "cline-cached".to_string(),
+                name: "Cline Cached".to_string(),
+                provider: String::new(),
+                is_default: true,
+            }],
+            None,
+            Some(10),
+        );
+        runtime.seed_models_catalog(seed);
+
+        let catalog = runtime.refresh_models(Some("/tmp/ws"));
+        assert_eq!(catalog.antigravity.len(), 1);
+        assert_eq!(catalog.antigravity[0].id, "agy-1");
+        assert_eq!(catalog.cline.len(), 1);
+        assert_eq!(catalog.cline[0].id, "cline-cached");
+        assert_eq!(catalog.cursor.len(), 2);
+        assert_eq!(catalog.cursor[0].id, "default");
+        assert_eq!(catalog.codex.len(), 1);
+        assert_eq!(catalog.codex[0].id, "gpt-5-codex");
+
+        let mut seen_agents = Vec::new();
+        while let Ok(ev) = rx.recv_timeout(Duration::from_millis(250)) {
+            if let AcpEvent::ModelsDiscovered {
+                agent_type: Some(agent),
+                models,
+                ..
+            } = ev
+                && !models.is_empty()
+            {
+                seen_agents.push(agent);
+            }
+        }
+        assert!(seen_agents.contains(&AgentType::Cursor));
+        assert!(seen_agents.contains(&AgentType::Codex));
+        assert!(!seen_agents.contains(&AgentType::Antigravity));
+        assert!(!seen_agents.contains(&AgentType::Cline));
         runtime.shutdown();
     }
 }

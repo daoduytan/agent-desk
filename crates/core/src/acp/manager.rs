@@ -21,11 +21,15 @@ use crate::acp::wire::{
     build_session_cancel_params, build_session_load_params, build_session_new_params,
     build_session_prompt_params_with_blocks, build_session_set_config_option_params,
     build_session_set_mode_params, build_session_set_model_params, parse_acp_models,
-    parse_permission_request, parse_session_update,
+    parse_config_option_models, parse_permission_request, parse_session_update,
 };
 use crate::attachments::ResolvedPromptAttachment;
 use crate::auto_approve::{
     AutoApproveConfig, AutoApproveManager, AutoApproveVerdict, evaluate_auto_approve,
+};
+use crate::model_catalog::{
+    DEFAULT_MODEL_DISCOVERY_TIMEOUT, discover_antigravity_models, discover_opencode_models,
+    merge_model_lists, parse_cursor_available_models,
 };
 use crate::models::{AgentType, CoreError, PromptAttachment};
 use crate::questions::AskQuestionItem;
@@ -66,6 +70,7 @@ const OPENCODE_AUTH_REQUIRED_MESSAGE: &str =
 #[derive(Clone)]
 pub struct AcpConfig {
     pub binary_path: Option<PathBuf>,
+    pub home_dir: Option<PathBuf>,
     pub app_data_dir: String,
     pub disable_sandbox: bool,
     pub starter: Arc<dyn AcpStarter>,
@@ -76,6 +81,7 @@ impl fmt::Debug for AcpConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AcpConfig")
             .field("binary_path", &self.binary_path)
+            .field("home_dir", &self.home_dir)
             .field("app_data_dir", &self.app_data_dir)
             .field("disable_sandbox", &self.disable_sandbox)
             .field("agent_type", &self.agent_type)
@@ -89,6 +95,7 @@ impl AcpConfig {
     pub fn default_antigravity(home_dir: Option<&Path>) -> Self {
         Self {
             binary_path: resolve_agy_binary(home_dir, std::env::var_os("PATH").as_deref()),
+            home_dir: home_dir.map(Path::to_path_buf),
             app_data_dir: DEFAULT_APP_DATA_DIR.to_string(),
             disable_sandbox: false,
             starter: Arc::new(DefaultAcpStarter),
@@ -101,6 +108,7 @@ impl AcpConfig {
     pub fn default_cline(home_dir: Option<&Path>) -> Self {
         Self {
             binary_path: resolve_cline_binary(home_dir, std::env::var_os("PATH").as_deref()),
+            home_dir: home_dir.map(Path::to_path_buf),
             app_data_dir: String::new(),
             disable_sandbox: true,
             starter: Arc::new(DefaultAcpStarter),
@@ -113,6 +121,7 @@ impl AcpConfig {
     pub fn default_cursor(home_dir: Option<&Path>) -> Self {
         Self {
             binary_path: resolve_cursor_binary(home_dir, std::env::var_os("PATH").as_deref()),
+            home_dir: home_dir.map(Path::to_path_buf),
             app_data_dir: String::new(),
             disable_sandbox: true,
             starter: Arc::new(DefaultAcpStarter),
@@ -125,6 +134,7 @@ impl AcpConfig {
     pub fn default_devin(home_dir: Option<&Path>) -> Self {
         Self {
             binary_path: resolve_devin_binary(home_dir, std::env::var_os("PATH").as_deref()),
+            home_dir: home_dir.map(Path::to_path_buf),
             app_data_dir: String::new(),
             disable_sandbox: true,
             starter: Arc::new(DefaultAcpStarter),
@@ -137,6 +147,7 @@ impl AcpConfig {
     pub fn default_opencode(home_dir: Option<&Path>) -> Self {
         Self {
             binary_path: resolve_opencode_binary(home_dir, std::env::var_os("PATH").as_deref()),
+            home_dir: home_dir.map(Path::to_path_buf),
             app_data_dir: String::new(),
             disable_sandbox: true,
             starter: Arc::new(DefaultAcpStarter),
@@ -241,6 +252,8 @@ pub enum AcpEvent {
         error: Option<String>,
     },
     ModelsDiscovered {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_type: Option<AgentType>,
         session_id: Option<String>,
         models: Vec<AgentModelInfo>,
         current_model_id: Option<String>,
@@ -282,6 +295,7 @@ struct ManagerState {
     closing_sessions: HashSet<String>,
     session_models: HashMap<String, String>,
     session_model_catalogs: HashMap<String, Vec<String>>,
+    cached_models: Vec<AgentModelInfo>,
     session_projects: HashMap<String, String>,
     active_turns: HashMap<String, ActiveTurn>,
     startup_cancels: HashMap<u64, Arc<AtomicBool>>,
@@ -994,6 +1008,150 @@ impl AcpManager {
         count
     }
 
+    /// Returns a copy of the latest discovered model catalog cached by this manager.
+    pub fn cached_models(&self) -> Vec<AgentModelInfo> {
+        lock_unpoisoned(&self.inner.state).cached_models.clone()
+    }
+
+    /// Queries the backing CLI/ACP agent for its available model catalog without
+    /// emitting duplicate `ModelsDiscovered` events (`AgentRuntime::refresh_models`
+    /// coordinates catalog merges and event broadcast).
+    pub fn discover_models(
+        &self,
+        probe_workspace: Option<&str>,
+    ) -> Result<Vec<AgentModelInfo>, CoreError> {
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return Err(CoreError::Acp("acp manager closed".to_string()));
+        }
+        let Some(binary_path) = self.inner.cfg.binary_path.as_deref() else {
+            return Ok(self.cached_models());
+        };
+        let cancel = AtomicBool::new(false);
+        match self.inner.cfg.agent_type {
+            AgentType::Antigravity => {
+                match discover_antigravity_models(Some(binary_path), DEFAULT_MODEL_DISCOVERY_TIMEOUT)
+                {
+                    Ok(models) if !models.is_empty() => {
+                        let mut state = lock_unpoisoned(&self.inner.state);
+                        let merged = merge_model_lists(&models, &state.cached_models);
+                        state.cached_models = merged.clone();
+                        Ok(merged)
+                    }
+                    Ok(_) => Ok(self.cached_models()),
+                    Err(err) => {
+                        let cached = self.cached_models();
+                        if cached.is_empty() {
+                            Err(err)
+                        } else {
+                            Ok(cached)
+                        }
+                    }
+                }
+            }
+            AgentType::OpenCode => {
+                match discover_opencode_models(
+                    Some(binary_path),
+                    self.inner.cfg.home_dir.as_deref(),
+                    DEFAULT_MODEL_DISCOVERY_TIMEOUT,
+                ) {
+                    Ok(models) if !models.is_empty() => {
+                        let mut state = lock_unpoisoned(&self.inner.state);
+                        state.cached_models = models.clone();
+                        Ok(models)
+                    }
+                    Ok(_) => Ok(self.cached_models()),
+                    Err(err) => {
+                        let cached = self.cached_models();
+                        if cached.is_empty() {
+                            Err(err)
+                        } else {
+                            Ok(cached)
+                        }
+                    }
+                }
+            }
+            AgentType::Cursor => {
+                let managed = ensure_process(&self.inner, &cancel)?;
+                let res = managed.proc.call_with_cancel(
+                    "cursor/list_available_models",
+                    json!({}),
+                    &cancel,
+                    DEFAULT_MODEL_DISCOVERY_TIMEOUT,
+                )?;
+                let models = parse_cursor_available_models(&res);
+                if !models.is_empty() {
+                    lock_unpoisoned(&self.inner.state).cached_models = models.clone();
+                    Ok(models)
+                } else {
+                    Ok(self.cached_models())
+                }
+            }
+            AgentType::Devin => {
+                let Some(ws) = probe_workspace
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(self.cached_models());
+                };
+                let managed = ensure_process(&self.inner, &cancel)?;
+                let res = managed.proc.call_with_cancel(
+                    "_cognition.ai/session/defaultConfigOptions",
+                    json!({ "cwd": ws }),
+                    &cancel,
+                    DEFAULT_MODEL_DISCOVERY_TIMEOUT,
+                )?;
+                let models = parse_config_option_models(&res).models;
+                if !models.is_empty() {
+                    lock_unpoisoned(&self.inner.state).cached_models = models.clone();
+                    Ok(models)
+                } else {
+                    Ok(self.cached_models())
+                }
+            }
+            AgentType::Cline => {
+                let Some(ws) = probe_workspace
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(self.cached_models());
+                };
+                let managed = ensure_process(&self.inner, &cancel)?;
+                let res = managed.proc.call_with_cancel(
+                    "session/new",
+                    build_session_new_params(ws),
+                    &cancel,
+                    DEFAULT_MODEL_DISCOVERY_TIMEOUT,
+                )?;
+                if config_option_is_true(&res, "auto_approve")
+                    && let Some(wire_sid) = res
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    let _ = managed.proc.call_with_cancel(
+                        "session/set_config_option",
+                        build_session_set_config_option_params(
+                            wire_sid,
+                            "auto_approve",
+                            Value::Bool(false),
+                        ),
+                        &cancel,
+                        DEFAULT_MODEL_DISCOVERY_TIMEOUT,
+                    );
+                }
+                let models = parse_acp_models(&res).models;
+                if !models.is_empty() {
+                    lock_unpoisoned(&self.inner.state).cached_models = models.clone();
+                    Ok(models)
+                } else {
+                    Ok(self.cached_models())
+                }
+            }
+            _ => Ok(self.cached_models()),
+        }
+    }
+
     /// Idempotently cancels all active turns and pending permissions, terminates the `agy acp`
     /// subprocess, and joins background worker threads cleanly.
     pub fn shutdown(&self) {
@@ -1422,6 +1580,22 @@ fn prepare_session_for_prompt(
     Ok(managed)
 }
 
+fn config_option_is_true(result: &Value, target_id: &str) -> bool {
+    let Some(options) = result.get("configOptions").and_then(Value::as_array) else {
+        return false;
+    };
+    options.iter().filter_map(Value::as_object).any(|obj| {
+        obj.get("id")
+            .or_else(|| obj.get("configId"))
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.trim() == target_id)
+            && obj
+                .get("currentValue")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+    })
+}
+
 fn emit_models_discovered(
     inner: &Arc<ManagerInner>,
     session_id: Option<String>,
@@ -1430,7 +1604,11 @@ fn emit_models_discovered(
     if parsed.models.is_empty() && parsed.current_model_id.is_none() {
         return;
     }
+    if !parsed.models.is_empty() {
+        lock_unpoisoned(&inner.state).cached_models = parsed.models.clone();
+    }
     inner.emit_event(AcpEvent::ModelsDiscovered {
+        agent_type: Some(inner.cfg.agent_type.clone()),
         session_id,
         models: parsed.models,
         current_model_id: parsed.current_model_id,
@@ -1524,11 +1702,24 @@ fn ensure_session_model(
             .map_err(|err| CoreError::Acp(format!("acp session/set_model: {err}")))?;
     }
 
-    let mut state = lock_unpoisoned(&inner.state);
-    if state.proc.as_ref().is_some_and(|p| p.seq == managed.seq) {
-        state
-            .session_models
-            .insert(session_id.to_string(), target.to_string());
+    let updated = {
+        let mut state = lock_unpoisoned(&inner.state);
+        if state.proc.as_ref().is_some_and(|p| p.seq == managed.seq) {
+            state
+                .session_models
+                .insert(session_id.to_string(), target.to_string());
+            true
+        } else {
+            false
+        }
+    };
+    if updated {
+        inner.emit_event(AcpEvent::ModelsDiscovered {
+            agent_type: Some(inner.cfg.agent_type.clone()),
+            session_id: Some(session_id.to_string()),
+            models: Vec::new(),
+            current_model_id: Some(target.to_string()),
+        });
     }
     Ok(())
 }
@@ -2530,6 +2721,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -2612,6 +2804,7 @@ mod tests {
         // 1. Missing binary_path
         let unused_starter = ScriptedAcpStarter::new(|_| unreachable!("must not start"));
         let (mgr_missing, rx_missing) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: None,
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -2646,6 +2839,7 @@ mod tests {
             ))
         });
         let (mgr_spawn_err, rx_spawn_err) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: true,
@@ -2692,6 +2886,7 @@ mod tests {
             }))
         });
         let (mgr_rpc_err, rx_rpc_err) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -2830,6 +3025,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -3011,6 +3207,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -3120,6 +3317,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -3249,6 +3447,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -3370,6 +3569,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -3436,6 +3636,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -3519,6 +3720,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -3627,6 +3829,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -3808,6 +4011,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -3963,6 +4167,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -3974,11 +4179,13 @@ mod tests {
             AgentModelInfo {
                 id: "claude-sonnet".to_string(),
                 name: "Claude Sonnet".to_string(),
+                provider: String::new(),
                 is_default: true,
             },
             AgentModelInfo {
                 id: "gemini-pro".to_string(),
                 name: "Gemini Pro".to_string(),
+                provider: String::new(),
                 is_default: false,
             },
         ];
@@ -3996,9 +4203,16 @@ mod tests {
             matches!(ev, AcpEvent::TurnCompleted { .. })
         });
         assert!(ev1.contains(&AcpEvent::ModelsDiscovered {
+            agent_type: Some(AgentType::Antigravity),
             session_id: Some("sess-1".to_string()),
             models: expected_models.clone(),
             current_model_id: Some("claude-sonnet".to_string()),
+        }));
+        assert!(ev1.contains(&AcpEvent::ModelsDiscovered {
+            agent_type: Some(AgentType::Antigravity),
+            session_id: Some("sess-1".to_string()),
+            models: Vec::new(),
+            current_model_id: Some("gemini-pro".to_string()),
         }));
         assert!(ev1.contains(&AcpEvent::TurnCompleted {
             session_id: "sess-1".to_string(),
@@ -4055,6 +4269,7 @@ mod tests {
             matches!(ev, AcpEvent::TurnCompleted { .. })
         });
         assert!(ev4.contains(&AcpEvent::ModelsDiscovered {
+            agent_type: Some(AgentType::Antigravity),
             session_id: Some("sess-2".to_string()),
             models: expected_models,
             current_model_id: Some("claude-sonnet".to_string()),
@@ -4197,6 +4412,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -4353,6 +4569,7 @@ mod tests {
         });
 
         let (manager, primary_rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -4410,6 +4627,7 @@ mod tests {
     fn shutdown_closes_all_subscribers_and_post_shutdown_subscribe_is_closed() {
         let starter = ScriptedAcpStarter::new(|_| Ok(Box::new(|_, _, _| {})));
         let (manager, primary_rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -4465,6 +4683,7 @@ mod tests {
         let model_json = serde_json::to_value(AgentModelInfo {
             id: "claude-sonnet".to_string(),
             name: "Claude Sonnet".to_string(),
+            provider: String::new(),
             is_default: true,
         })
         .expect("AgentModelInfo should serialize");
@@ -4555,10 +4774,12 @@ mod tests {
         );
 
         let models_json = serde_json::to_value(AcpEvent::ModelsDiscovered {
+            agent_type: None,
             session_id: Some("sess-1".to_string()),
             models: vec![AgentModelInfo {
                 id: "m-1".to_string(),
                 name: "Model 1".to_string(),
+                provider: String::new(),
                 is_default: false,
             }],
             current_model_id: Some("m-1".to_string()),
@@ -4785,6 +5006,7 @@ mod tests {
 
         let (manager, rx) = AcpManager::with_auto_approve(
             AcpConfig {
+                home_dir: None,
                 binary_path: Some(PathBuf::from("/fake/agy")),
                 app_data_dir: "antigravity".to_string(),
                 disable_sandbox: false,
@@ -5039,6 +5261,7 @@ mod tests {
 
         let (manager, rx) = AcpManager::with_auto_approve(
             AcpConfig {
+                home_dir: None,
                 binary_path: Some(PathBuf::from("/fake/agy")),
                 app_data_dir: "antigravity".to_string(),
                 disable_sandbox: false,
@@ -5285,6 +5508,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -5522,6 +5746,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -5741,6 +5966,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -5934,6 +6160,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -6190,6 +6417,7 @@ mod tests {
 
         let (manager, rx) = AcpManager::with_auto_approve(
             AcpConfig {
+                home_dir: None,
                 binary_path: Some(PathBuf::from("/fake/agy")),
                 app_data_dir: "antigravity".to_string(),
                 disable_sandbox: false,
@@ -6398,6 +6626,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -6533,6 +6762,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -6625,6 +6855,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -6733,6 +6964,7 @@ mod tests {
 
         let (manager, rx) = AcpManager::with_auto_approve(
             AcpConfig {
+                home_dir: None,
                 binary_path: Some(PathBuf::from("/fake/agy")),
                 app_data_dir: "antigravity".to_string(),
                 disable_sandbox: false,
@@ -6775,6 +7007,7 @@ mod tests {
         // --- Fail-fast: missing attachment file errors synchronously ---
         let fail_starter = ScriptedAcpStarter::new(|_| Ok(Box::new(|_, _reader, _writer| {})));
         let (fail_manager, fail_rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -6909,6 +7142,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
@@ -7133,6 +7367,7 @@ mod tests {
         });
 
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/cline")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -7239,6 +7474,7 @@ mod tests {
         // Image rejection happens before any subprocess spawn.
         let starter = ScriptedAcpStarter::new(|_| Ok(Box::new(|_, _r, _w| {})));
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/cline")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -7286,6 +7522,7 @@ mod tests {
 
         // Missing binary maps to install instructions.
         let (missing, missing_rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: None,
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -7324,6 +7561,7 @@ mod tests {
             }))
         });
         let (proto_mgr, proto_rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/cline")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -7374,6 +7612,7 @@ mod tests {
             }))
         });
         let (auth_mgr, auth_rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/cline")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -7517,6 +7756,7 @@ mod tests {
                 }))
             });
             let (manager, rx) = AcpManager::new(AcpConfig {
+                home_dir: None,
                 binary_path: Some(PathBuf::from(binary)),
                 app_data_dir: String::new(),
                 disable_sandbox: true,
@@ -7569,6 +7809,7 @@ mod tests {
             (AgentType::Devin, "Không tìm thấy Devin CLI"),
         ] {
             let (mgr, rx) = AcpManager::new(AcpConfig {
+                home_dir: None,
                 binary_path: None,
                 app_data_dir: String::new(),
                 disable_sandbox: true,
@@ -7606,6 +7847,7 @@ mod tests {
             }))
         });
         let (mgr, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/grok")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -7644,6 +7886,7 @@ mod tests {
             }))
         });
         let (mgr, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/devin")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -7690,6 +7933,7 @@ mod tests {
             }))
         });
         let (mgr, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/devin")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -7801,6 +8045,7 @@ mod tests {
             }))
         });
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/opencode")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -7841,6 +8086,7 @@ mod tests {
     fn opencode_maps_missing_binary_auth_and_incompatible_errors() {
         let idle = ScriptedAcpStarter::new(|_| Ok(Box::new(|_, _, _| {})));
         let (mgr, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: None,
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -7877,6 +8123,7 @@ mod tests {
             }))
         });
         let (mgr, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/opencode")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -7915,6 +8162,7 @@ mod tests {
             }))
         });
         let (mgr, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/opencode")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -7991,6 +8239,7 @@ mod tests {
             }))
         });
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/opencode")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -8092,6 +8341,7 @@ mod tests {
             }))
         });
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/grok")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -8186,6 +8436,7 @@ mod tests {
             }))
         });
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/devin")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -8265,6 +8516,7 @@ mod tests {
             }))
         });
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/devin")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -8298,6 +8550,7 @@ mod tests {
     fn antigravity_owns_session_excludes_codex_prefix() {
         let starter = ScriptedAcpStarter::new(|_| Ok(Box::new(|_, _reader, _writer| {})));
         let (manager, _rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("fake-agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: true,
@@ -8379,6 +8632,7 @@ mod tests {
             }))
         });
         let (manager, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/devin")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -8407,5 +8661,136 @@ mod tests {
         );
         manager.shutdown();
         starter.join_servers();
+    }
+
+    #[test]
+    fn discover_models_covers_cursor_devin_and_cline_protocols() {
+        // Cursor: calls cursor/list_available_models, never session/new.
+        let cursor_methods = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cursor_seen = Arc::clone(&cursor_methods);
+        let cursor_starter = ScriptedAcpStarter::new(move |_| {
+            let seen = Arc::clone(&cursor_seen);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                while let Some(msg) = read_json_line(&mut reader) {
+                    let method = msg["method"].as_str().unwrap_or("").to_string();
+                    seen.lock().unwrap().push(method.clone());
+                    let resp = match method.as_str() {
+                        "initialize" => json!({ "protocolVersion": 1 }),
+                        "cursor/list_available_models" => json!({
+                            "models": [
+                                { "value": "default", "name": "Auto" },
+                                { "value": "grok-4", "name": "Grok 4" }
+                            ]
+                        }),
+                        _ => json!({}),
+                    };
+                    write_json_line(&mut writer, &json!({ "jsonrpc": "2.0", "id": msg["id"], "result": resp }));
+                }
+            }))
+        });
+        let (cursor_mgr, _rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
+            binary_path: Some(PathBuf::from("/fake/grok")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::Cursor,
+            starter: cursor_starter.clone(),
+        });
+        let cursor_models = cursor_mgr.discover_models(Some("/ws")).expect("cursor discover");
+        assert_eq!(cursor_models.len(), 2);
+        assert_eq!(cursor_models[0].id, "default");
+        assert!(cursor_models[0].is_default);
+        assert!(!cursor_methods.lock().unwrap().contains(&"session/new".to_string()));
+        cursor_mgr.shutdown();
+        cursor_starter.join_servers();
+
+        // Devin: calls _cognition.ai/session/defaultConfigOptions, never session/new.
+        let devin_methods = Arc::new(Mutex::new(Vec::<String>::new()));
+        let devin_seen = Arc::clone(&devin_methods);
+        let devin_starter = ScriptedAcpStarter::new(move |_| {
+            let seen = Arc::clone(&devin_seen);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                while let Some(msg) = read_json_line(&mut reader) {
+                    let method = msg["method"].as_str().unwrap_or("").to_string();
+                    seen.lock().unwrap().push(method.clone());
+                    let resp = match method.as_str() {
+                        "initialize" => json!({ "protocolVersion": 1 }),
+                        "_cognition.ai/session/defaultConfigOptions" => json!({
+                            "configOptions": [{
+                                "id": "primary",
+                                "category": "model",
+                                "currentValue": "devin/swe-2",
+                                "options": [
+                                    { "value": "devin/swe-2", "name": "SWE-2" },
+                                    { "value": "devin/swe-1", "name": "SWE-1" }
+                                ]
+                            }]
+                        }),
+                        _ => json!({}),
+                    };
+                    write_json_line(&mut writer, &json!({ "jsonrpc": "2.0", "id": msg["id"], "result": resp }));
+                }
+            }))
+        });
+        let (devin_mgr, _rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
+            binary_path: Some(PathBuf::from("/fake/devin")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::Devin,
+            starter: devin_starter.clone(),
+        });
+        let devin_models = devin_mgr.discover_models(Some("/ws/de")).expect("devin discover");
+        assert_eq!(devin_models.len(), 2);
+        assert_eq!(devin_models[0].provider, "devin");
+        assert!(devin_models[0].is_default);
+        assert!(!devin_methods.lock().unwrap().contains(&"session/new".to_string()));
+        devin_mgr.shutdown();
+        devin_starter.join_servers();
+
+        // Cline: calls session/new and turns off auto_approve when enabled.
+        let cline_calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let cline_seen = Arc::clone(&cline_calls);
+        let cline_starter = ScriptedAcpStarter::new(move |_| {
+            let seen = Arc::clone(&cline_seen);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                while let Some(msg) = read_json_line(&mut reader) {
+                    let method = msg["method"].as_str().unwrap_or("").to_string();
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    seen.lock().unwrap().push((method.clone(), params));
+                    let resp = match method.as_str() {
+                        "initialize" => json!({ "protocolVersion": 1 }),
+                        "session/new" => json!({
+                            "sessionId": "cl-1",
+                            "configOptions": [{ "id": "auto_approve", "currentValue": true }],
+                            "models": {
+                                "currentModelId": "anthropic/claude-sonnet",
+                                "availableModels": [
+                                    { "modelId": "anthropic/claude-sonnet", "name": "Claude Sonnet" }
+                                ]
+                            }
+                        }),
+                        _ => json!({}),
+                    };
+                    write_json_line(&mut writer, &json!({ "jsonrpc": "2.0", "id": msg["id"], "result": resp }));
+                }
+            }))
+        });
+        let (cline_mgr, _rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
+            binary_path: Some(PathBuf::from("/fake/cline")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::Cline,
+            starter: cline_starter.clone(),
+        });
+        let cline_models = cline_mgr.discover_models(Some("/ws/cl")).expect("cline discover");
+        assert_eq!(cline_models.len(), 1);
+        assert_eq!(cline_models[0].id, "anthropic/claude-sonnet");
+        assert!(cline_calls.lock().unwrap().iter().any(|(m, p)| {
+            m == "session/set_config_option" && p["configId"] == "auto_approve" && p["value"] == false
+        }));
+        cline_mgr.shutdown();
+        cline_starter.join_servers();
     }
 }

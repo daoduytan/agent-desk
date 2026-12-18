@@ -266,11 +266,14 @@ impl PendingPermissionInfo {
 }
 
 /// Model metadata advertised by an ACP server in `session/new` or `session/load`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentModelInfo {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+    #[serde(default, alias = "default")]
     pub is_default: bool,
 }
 
@@ -635,6 +638,7 @@ pub fn parse_acp_models(result: &Value) -> ParsedAcpModels {
         models.push(AgentModelInfo {
             id: id.to_string(),
             name,
+            provider: String::new(),
             is_default,
         });
     }
@@ -645,68 +649,103 @@ pub fn parse_acp_models(result: &Value) -> ParsedAcpModels {
     }
 }
 
-/// Parses model metadata from an ACP `configOptions` array (`id: "model"`,
-/// `currentValue`, and `options` entries with `value`/`name`), used by Cline.
-fn parse_config_option_models(result: &Value) -> ParsedAcpModels {
+/// Parses model metadata from an ACP `configOptions` array (`category: "model"`
+/// preferred over `id`/`configId: "model"`, flattening grouped nested `options`
+/// and extracting `provider` from entry metadata or `<provider>/<model>` IDs).
+pub fn parse_config_option_models(result: &Value) -> ParsedAcpModels {
     let Some(options) = result.get("configOptions").and_then(Value::as_array) else {
         return ParsedAcpModels::default();
     };
-    for item in options {
-        let Some(obj) = item.as_object() else {
+    let model_opt = options
+        .iter()
+        .filter_map(Value::as_object)
+        .find(|obj| {
+            obj.get("category")
+                .and_then(Value::as_str)
+                .is_some_and(|cat| cat.trim().eq_ignore_ascii_case("model"))
+        })
+        .or_else(|| {
+            options.iter().filter_map(Value::as_object).find(|obj| {
+                obj.get("id")
+                    .or_else(|| obj.get("configId"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.trim().eq_ignore_ascii_case("model"))
+            })
+        });
+    let Some(obj) = model_opt else {
+        return ParsedAcpModels::default();
+    };
+    let current_model_id = obj
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(entries) = obj.get("options").and_then(Value::as_array) {
+        collect_config_option_choices(entries, current_model_id.as_deref(), &mut seen, &mut models);
+    }
+    ParsedAcpModels {
+        models,
+        current_model_id,
+    }
+}
+
+fn collect_config_option_choices(
+    entries: &[Value],
+    current_model_id: Option<&str>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<AgentModelInfo>,
+) {
+    for entry in entries {
+        let Some(opt) = entry.as_object() else {
             continue;
         };
-        let is_model = obj
-            .get("id")
-            .or_else(|| obj.get("configId"))
+        if let Some(nested) = opt.get("options").and_then(Value::as_array) {
+            collect_config_option_choices(nested, current_model_id, seen, out);
+        }
+        let Some(id) = opt
+            .get("value")
             .and_then(Value::as_str)
-            .is_some_and(|id| id.trim() == "model");
-        if !is_model {
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(id.to_string()) {
             continue;
         }
-        let current_model_id = obj
-            .get("currentValue")
+        let name = opt
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_string();
+        let explicit_provider = opt
+            .get("provider")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let mut models = Vec::new();
-        let mut seen = HashSet::new();
-        if let Some(entries) = obj.get("options").and_then(Value::as_array) {
-            for entry in entries {
-                let Some(opt) = entry.as_object() else {
-                    continue;
-                };
-                let Some(id) = opt
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                if !seen.insert(id.to_string()) {
-                    continue;
-                }
-                let name = opt
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(id)
-                    .to_string();
-                models.push(AgentModelInfo {
-                    id: id.to_string(),
-                    name,
-                    is_default: current_model_id.as_deref() == Some(id),
-                });
+        let provider = explicit_provider.unwrap_or_else(|| {
+            if let Some((prefix, suffix)) = id.split_once('/')
+                && !prefix.is_empty()
+                && !suffix.is_empty()
+            {
+                prefix.to_string()
+            } else {
+                String::new()
             }
-        }
-        return ParsedAcpModels {
-            models,
-            current_model_id,
-        };
+        });
+        out.push(AgentModelInfo {
+            id: id.to_string(),
+            name,
+            provider,
+            is_default: current_model_id == Some(id),
+        });
     }
-    ParsedAcpModels::default()
 }
 
 /// Builds a `session/request_permission` response result selecting `option_id`.
@@ -1734,16 +1773,19 @@ mod tests {
                     AgentModelInfo {
                         id: "claude-sonnet-4".to_string(),
                         name: "Claude Sonnet 4".to_string(),
+                        provider: String::new(),
                         is_default: true,
                     },
                     AgentModelInfo {
                         id: "gemini-2.5-pro".to_string(),
                         name: "gemini-2.5-pro".to_string(),
+                        provider: String::new(),
                         is_default: false,
                     },
                     AgentModelInfo {
                         id: "gpt-5".to_string(),
                         name: "gpt-5".to_string(),
+                        provider: String::new(),
                         is_default: false,
                     },
                 ],
@@ -1787,6 +1829,111 @@ mod tests {
                 "modelId": "gemini-2.5-pro"
             })
         );
+    }
+
+    #[test]
+    fn parse_config_option_models_prefers_category_flattens_groups_and_extracts_provider() {
+        let parsed = parse_config_option_models(&json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "currentValue": "wrong-id",
+                    "options": [{ "value": "wrong-id", "name": "Wrong" }]
+                },
+                {
+                    "id": "primary_llm",
+                    "category": "MODEL",
+                    "currentValue": "anthropic/claude-opus-4",
+                    "options": [
+                        {
+                            "group": "Anthropic",
+                            "options": [
+                                { "value": "anthropic/claude-opus-4", "name": "Claude Opus 4" },
+                                { "value": "anthropic/claude-opus-4", "name": "Dup" }
+                            ]
+                        },
+                        {
+                            "value": "openai/gpt-5",
+                            "name": "GPT-5",
+                            "provider": "openai-direct"
+                        },
+                        {
+                            "value": "plain-model",
+                            "name": "Plain"
+                        }
+                    ]
+                }
+            ]
+        }));
+        assert_eq!(
+            parsed.current_model_id.as_deref(),
+            Some("anthropic/claude-opus-4")
+        );
+        assert_eq!(
+            parsed.models,
+            vec![
+                AgentModelInfo {
+                    id: "anthropic/claude-opus-4".to_string(),
+                    name: "Claude Opus 4".to_string(),
+                    provider: "anthropic".to_string(),
+                    is_default: true,
+                },
+                AgentModelInfo {
+                    id: "openai/gpt-5".to_string(),
+                    name: "GPT-5".to_string(),
+                    provider: "openai-direct".to_string(),
+                    is_default: false,
+                },
+                AgentModelInfo {
+                    id: "plain-model".to_string(),
+                    name: "Plain".to_string(),
+                    provider: String::new(),
+                    is_default: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn agent_model_info_round_trips_provider_and_default_alias() {
+        let plain = AgentModelInfo {
+            id: "m1".to_string(),
+            name: "Model 1".to_string(),
+            provider: String::new(),
+            is_default: true,
+        };
+        let plain_json = serde_json::to_value(&plain).expect("serialize plain");
+        assert_eq!(
+            plain_json,
+            json!({ "id": "m1", "name": "Model 1", "isDefault": true })
+        );
+
+        let with_provider = AgentModelInfo {
+            id: "openai/gpt-5".to_string(),
+            name: "GPT-5".to_string(),
+            provider: "openai".to_string(),
+            is_default: false,
+        };
+        let with_json = serde_json::to_value(&with_provider).expect("serialize provider");
+        assert_eq!(
+            with_json,
+            json!({
+                "id": "openai/gpt-5",
+                "name": "GPT-5",
+                "provider": "openai",
+                "isDefault": false
+            })
+        );
+
+        let decoded: AgentModelInfo = serde_json::from_value(json!({
+            "id": "gpt-5",
+            "name": "GPT-5",
+            "provider": "openai",
+            "default": true
+        }))
+        .expect("deserialize Go default alias");
+        assert!(decoded.is_default);
+        assert_eq!(decoded.provider, "openai");
     }
 
     #[test]
