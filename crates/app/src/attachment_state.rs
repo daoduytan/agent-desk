@@ -61,15 +61,7 @@ impl ComposerAttachmentItem {
 
     /// Builds a `Ready` item for a `@`-mentioned workspace file.
     pub fn ready_workspace(client_id: u64, entry: &WorkspaceFileEntry) -> Self {
-        let attachment = PromptAttachment {
-            id: String::new(),
-            kind: ATTACHMENT_KIND_WORKSPACE.to_string(),
-            name: entry.name.clone(),
-            rel_path: entry.rel_path.clone(),
-            mime_type: entry.mime_type.clone(),
-            size_bytes: entry.size_bytes,
-            is_image: entry.is_image,
-        };
+        let attachment = workspace_attachment_for_entry(entry);
         Self {
             client_id,
             status: ComposerAttachmentStatus::Ready,
@@ -374,6 +366,28 @@ pub fn dedupe_workspace_attachment(
     true
 }
 
+/// Builds the `workspace`-kind [`PromptAttachment`] for a picked `@` file.
+pub fn workspace_attachment_for_entry(entry: &WorkspaceFileEntry) -> PromptAttachment {
+    PromptAttachment {
+        id: String::new(),
+        kind: ATTACHMENT_KIND_WORKSPACE.to_string(),
+        name: entry.name.clone(),
+        rel_path: entry.rel_path.clone(),
+        mime_type: entry.mime_type.clone(),
+        size_bytes: entry.size_bytes,
+        is_image: entry.is_image,
+    }
+}
+
+/// `true` when `items` already contains an attachment sharing `att`'s dedupe
+/// key (upload id / workspace rel_path / fallback kind+id+rel_path).
+pub fn has_prompt_attachment(items: &[PromptAttachment], att: &PromptAttachment) -> bool {
+    let key = attachment_dedupe_key(att);
+    items
+        .iter()
+        .any(|existing| attachment_dedupe_key(existing) == key)
+}
+
 /// Stable dedupe key for a [`PromptAttachment`]: uploads dedupe by `id`,
 /// workspace files by `rel_path`, anything else by kind+id+rel_path.
 fn attachment_dedupe_key(att: &PromptAttachment) -> String {
@@ -410,9 +424,9 @@ pub fn merge_queued_attachments(
 /// Pure submit-eligibility check shared by Chat / New / Sub / Branch composers.
 ///
 /// * `false` while any chip is in [`ComposerAttachmentStatus::Error`].
-/// * `false` when `has_workflow_attach` (the `＋ Chain steps` bar) is combined
-///   with composer attachments — deferred to stage 2E-2.
 /// * Otherwise `true` when prompt text, chips, or a workflow attach exist.
+///   Stage 2E-2 lifts the earlier mutual exclusion: composer attachments may be
+///   combined with an attached workflow (merged into the run payload).
 pub fn can_submit_composer(
     prompt: &str,
     items: &[ComposerAttachmentItem],
@@ -422,9 +436,6 @@ pub fn can_submit_composer(
         .iter()
         .any(|item| item.status == ComposerAttachmentStatus::Error)
     {
-        return false;
-    }
-    if has_workflow_attach && !items.is_empty() {
         return false;
     }
     !prompt.trim().is_empty() || !items.is_empty() || has_workflow_attach
@@ -943,7 +954,7 @@ mod tests {
     }
 
     #[test]
-    fn can_submit_composer_blocks_errors_and_workflow_attach_conflicts() {
+    fn can_submit_composer_allows_workflow_attach_with_attachments() {
         let ready = ComposerAttachmentItem::ready_workspace(1, &ws_entry("a.rs"));
         let err = ComposerAttachmentItem::error(2, "bad.png", "too large", true, 0);
 
@@ -954,12 +965,28 @@ mod tests {
         // Attachments alone (empty prompt) work.
         assert!(can_submit_composer("", std::slice::from_ref(&ready), false));
         // Error chip blocks everything.
-        assert!(!can_submit_composer("hello", &[err], false));
+        assert!(!can_submit_composer(
+            "hello",
+            std::slice::from_ref(&err),
+            false
+        ));
         // Workflow attach alone allows submit.
         assert!(can_submit_composer("", &[], true));
         assert!(can_submit_composer("run it", &[], true));
-        // Composer attachments + workflow attach conflict -> blocked.
-        assert!(!can_submit_composer("run it", &[ready], true));
+        // Stage 2E-2: composer attachments may combine with a workflow attach.
+        assert!(can_submit_composer(
+            "run it",
+            std::slice::from_ref(&ready),
+            true
+        ));
+        assert!(can_submit_composer("", std::slice::from_ref(&ready), true));
+        // ...but an error chip still blocks the combination.
+        assert!(!can_submit_composer(
+            "run it",
+            std::slice::from_ref(&err),
+            true
+        ));
+        assert!(!can_submit_composer("", std::slice::from_ref(&err), true));
     }
 
     #[test]

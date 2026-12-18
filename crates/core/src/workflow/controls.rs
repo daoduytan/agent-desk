@@ -4,23 +4,24 @@ use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 
 use crate::hub_reader::path_basename;
-use crate::models::{SessionStatus, deserialize_null_default};
+use crate::models::{CoreError, SessionStatus, deserialize_null_default};
 
 use super::WorkflowError;
 use super::engine::{
-    AdvanceEffects, AdvanceOutcome, BusyCheckOutcome, ERR_MSG_SESSION_ERROR, WorkflowEngine,
-    append_effects, append_unique_string, collect_missing_with_ancestors, collect_run_session_ids,
-    collect_spec_target_session_ids, current_epoch_ms, extract_output_from_cache,
-    fail_step_and_run_locked, same_workspace_path, valid_step_index,
+    AdvanceEffects, AdvanceOutcome, BusyCheckOutcome, ERR_MSG_SESSION_ERROR, RunnerSessionCache,
+    WorkflowEngine, append_effects, append_unique_string, collect_missing_with_ancestors,
+    collect_run_session_ids, collect_spec_target_session_ids, current_epoch_ms,
+    extract_output_from_cache, fail_step_and_run_locked, same_workspace_path, valid_step_index,
     validate_existing_step_guards_from_cache,
 };
 use super::models::{
-    WorkflowRetrySessionMode, WorkflowRun, WorkflowRunStatus, WorkflowStepKind, WorkflowStepSpec,
-    WorkflowStepStatus, deserialize_opt_retry_session_mode, next_step_id, step_specs_to_runs,
-    validate_workflow_step_specs,
+    WorkflowRetrySessionMode, WorkflowRun, WorkflowRunStatus, WorkflowSessionMode,
+    WorkflowStepKind, WorkflowStepSpec, WorkflowStepStatus, deserialize_opt_retry_session_mode,
+    next_step_id, step_specs_to_runs, validate_workflow_step_specs,
 };
 use super::store::{
     delete_workflow_run, get_workflow_run, list_workflow_runs, upsert_workflow_run,
+    upsert_workflow_run_in_tx,
 };
 
 const ERR_MSG_SERVER_RESTART: &str = "Interrupted by server restart";
@@ -1150,9 +1151,13 @@ impl WorkflowEngine {
                     upsert_workflow_run(store, &run)?;
                     guard.in_flight_dispatch.remove(&run.id);
                     self.rebuild_auto_approve_sessions_locked(store);
+                    let cleanup_rid = run.id.clone();
                     CheckpointStep::Done {
                         run: Box::new(run),
-                        eff: None,
+                        eff: Some(AdvanceEffects {
+                            cleanup_run_ids: vec![cleanup_rid],
+                            ..AdvanceEffects::default()
+                        }),
                         need_advance: None,
                     }
                 }
@@ -1249,6 +1254,9 @@ impl WorkflowEngine {
             (run, session_to_stop, wake_sid)
         };
 
+        // Run is now `Cancelled`: drop workflow uploads not referenced by live sessions.
+        self.cleanup_terminal_run_attachments(rid);
+
         if let Some(ref sid) = session_to_stop
             && let Some(ref runner) = self.inner.runner
         {
@@ -1284,10 +1292,69 @@ impl WorkflowEngine {
             });
         }
 
+        // Phase 1 — brief `mu` snapshot to learn editability and the editable window.
+        let (snapshot, editable_start, allow_empty) = {
+            let _guard = self.lock_mu();
+            let run = get_workflow_run(&self.inner.paths, store, rid)?.ok_or_else(|| {
+                WorkflowError::NotFound {
+                    code: "workflow_run_not_found",
+                    message: format!("Workflow run '{rid}' not found"),
+                }
+            })?;
+            if !is_editable_run_status(run.status) {
+                return Err(WorkflowError::InvalidTransition {
+                    code: "invalid_transition",
+                    message: format!(
+                        "Cannot edit steps for workflow run in status '{}'",
+                        run.status.as_str()
+                    ),
+                });
+            }
+            let start = Self::find_editable_step_start_index(&run);
+            (run, start, start > 0)
+        };
+
+        // Phase 2 — structural validation + runner attachment resolution OUTSIDE `mu`
+        // (runner may touch SQLite/filesystem; `mu` must never be held across it).
+        let mut norm_specs = validate_workflow_step_specs(&steps, allow_empty, false, true)?;
+
         let mut cache = self.new_session_cache();
-        let raw_target_ids = collect_spec_target_session_ids(&steps);
-        if !raw_target_ids.is_empty() {
-            self.populate_cache(&mut cache, &raw_target_ids, false);
+        let mut warm_ids = collect_spec_target_session_ids(&norm_specs);
+        for sid in collect_run_session_ids(&snapshot) {
+            append_unique_string(&mut warm_ids, &sid);
+        }
+        for _ in 0..16 {
+            let missing = collect_missing_with_ancestors(&cache, &warm_ids, false);
+            if missing.is_empty() {
+                break;
+            }
+            self.populate_cache(&mut cache, &missing, false);
+        }
+
+        if cache.has_runner {
+            validate_existing_step_guards_from_cache(&cache, &norm_specs)?;
+        }
+
+        if norm_specs.iter().any(|sp| !sp.attachments.is_empty())
+            && let Some(ref runner) = self.inner.runner
+        {
+            let mut chain_ws = initial_editable_chain_workspace(&snapshot, editable_start, &cache);
+            for spec in norm_specs.iter_mut() {
+                let (step_ws, next_chain) = resolve_step_workspace_and_chain(
+                    spec,
+                    &snapshot.workspace_path,
+                    &chain_ws,
+                    &cache,
+                );
+                chain_ws = next_chain;
+                if spec.kind == WorkflowStepKind::AgentPrompt && !spec.attachments.is_empty() {
+                    spec.attachments = runner.validate_and_normalize_step_attachments(
+                        &spec.attachments,
+                        &step_ws,
+                        Some(rid),
+                    )?;
+                }
+            }
         }
 
         enum UpdateStepsPhase {
@@ -1296,6 +1363,7 @@ impl WorkflowEngine {
                 run: Box<WorkflowRun>,
                 eff: Option<AdvanceEffects>,
                 need_advance: Option<Vec<String>>,
+                keep_ids: HashSet<String>,
             },
         }
 
@@ -1319,11 +1387,18 @@ impl WorkflowEngine {
                         ),
                     });
                 }
+                // Re-check edit-window invariants against the pre-validation snapshot;
+                // a concurrent edit/project change invalidates the resolved attachments.
+                if Self::find_editable_step_start_index(&run) != editable_start
+                    || !same_workspace_path(&run.workspace_path, &snapshot.workspace_path)
+                {
+                    return Err(WorkflowError::Conflict {
+                        code: "workflow_run_changed",
+                        message: "Workflow run changed while validating step attachments"
+                            .to_string(),
+                    });
+                }
 
-                let editable_start = Self::find_editable_step_start_index(&run);
-                let allow_empty = editable_start > 0;
-                let mut norm_specs =
-                    validate_workflow_step_specs(&steps, allow_empty, false, true)?;
                 let should_advance = !run.waiting_target_session_id.trim().is_empty()
                     && isize::try_from(editable_start).unwrap_or(isize::MAX)
                         <= run.current_step_index
@@ -1339,10 +1414,6 @@ impl WorkflowEngine {
                 if !missing.is_empty() {
                     UpdateStepsPhase::NeedFetch(missing)
                 } else {
-                    if cache.has_runner {
-                        validate_existing_step_guards_from_cache(&cache, &norm_specs)?;
-                    }
-
                     let mut locked_ids: HashSet<String> = run.steps[..editable_start]
                         .iter()
                         .map(|s| s.spec.id.clone())
@@ -1369,7 +1440,37 @@ impl WorkflowEngine {
                         run.waiting_target_session_id.clear();
                     }
 
-                    upsert_workflow_run(store, &run)?;
+                    // Persist run + (re)bind all referenced uploads atomically.
+                    // The nested `Ok(Err(_))` from the bind helper would still COMMIT,
+                    // so convert domain errors into an outer `Err` to force rollback.
+                    let keep_ids =
+                        crate::attachments::collect_upload_ids_from_step_runs(&run.steps);
+                    let keep_vec: Vec<String> = keep_ids.iter().cloned().collect();
+                    let mut bind_err: Option<crate::attachments::AttachmentError> = None;
+                    let persist_res = store.with_transaction(|tx| {
+                        upsert_workflow_run_in_tx(tx, &run).map_err(|e| match e {
+                            WorkflowError::Storage(se) => se,
+                            other => CoreError::Parse(other.to_string()),
+                        })?;
+                        match crate::attachments::bind_attachments_to_workflow_run_in_tx(
+                            tx, rid, &keep_vec,
+                        )? {
+                            Ok(()) => Ok(()),
+                            Err(att_err) => {
+                                bind_err = Some(att_err);
+                                Err(CoreError::Parse(
+                                    "workflow attachment bind failed".to_string(),
+                                ))
+                            }
+                        }
+                    });
+                    if let Err(core_err) = persist_res {
+                        if let Some(att_err) = bind_err {
+                            return Err(super::map_attachment_error_to_workflow(att_err));
+                        }
+                        return Err(WorkflowError::Storage(core_err));
+                    }
+
                     let (eff, need_advance) = if should_advance {
                         match self.advance_after_event_locked_with_cache(
                             &mut guard, store, &cache, &mut run, now_ms,
@@ -1385,6 +1486,7 @@ impl WorkflowEngine {
                         run: Box::new(run),
                         eff,
                         need_advance,
+                        keep_ids,
                     }
                 }
             };
@@ -1397,18 +1499,23 @@ impl WorkflowEngine {
                     run,
                     eff,
                     need_advance,
+                    keep_ids,
                 } => {
-                    step_result = Some((*run, eff, need_advance));
+                    step_result = Some((*run, eff, need_advance, keep_ids));
                     break;
                 }
             }
         }
 
-        let (mut run_out, mut eff_opt, need_advance) = step_result.ok_or_else(|| {
+        let (mut run_out, mut eff_opt, need_advance, keep_ids) = step_result.ok_or_else(|| {
             WorkflowError::RunnerUnavailable(
                 "Workflow session resolution retry limit reached".into(),
             )
         })?;
+
+        // Delete workflow uploads dropped from the editable tail (outside `mu`).
+        // Records still referenced by live sessions or bound sessions are kept.
+        let _ = crate::attachments::delete_unbound_workflow_attachments(store, rid, &keep_ids);
 
         if let Some(missing) = need_advance {
             self.populate_cache(&mut cache, &missing, false);
@@ -1675,8 +1782,74 @@ impl WorkflowEngine {
             self.rebuild_auto_approve_sessions_locked(store);
         }
 
+        // Run row is gone: drop workflow uploads not referenced by live sessions.
+        self.cleanup_terminal_run_attachments(rid);
+
         self.notify_state_changed();
         Ok(())
+    }
+}
+
+/// Resolves the workspace path of `session_id` from the runner cache,
+/// falling back to `fallback` when the session or its workspace is unknown.
+fn session_workspace_from_cache(
+    cache: &RunnerSessionCache,
+    session_id: &str,
+    fallback: &str,
+) -> String {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return fallback.to_string();
+    }
+    cache
+        .get_session(sid)
+        .map(|sess| sess.workspace_path.trim().to_string())
+        .filter(|ws| !ws.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Computes the workspace that the first editable step of `run` would dispatch
+/// into: the workspace of the session the editable region continues (last
+/// executed step's session, else `current_session_id`), else `run.workspace_path`.
+fn initial_editable_chain_workspace(
+    run: &WorkflowRun,
+    editable_start: usize,
+    cache: &RunnerSessionCache,
+) -> String {
+    let preserved = editable_start.min(run.steps.len());
+    for step in run.steps[..preserved].iter().rev() {
+        if !step.session_id.trim().is_empty() {
+            return session_workspace_from_cache(cache, &step.session_id, &run.workspace_path);
+        }
+    }
+    if !run.current_session_id.trim().is_empty() {
+        return session_workspace_from_cache(cache, &run.current_session_id, &run.workspace_path);
+    }
+    run.workspace_path.clone()
+}
+
+/// Returns `(dispatch_workspace, next_chain_workspace)` for an editable step.
+/// `Existing` steps resolve `@` attachments against their target session's
+/// workspace; chained `Continue` steps inherit the workspace of the session
+/// they continue; `New`/`NewSub` steps always use the run workspace.
+fn resolve_step_workspace_and_chain(
+    spec: &WorkflowStepSpec,
+    run_workspace: &str,
+    chain_workspace: &str,
+    cache: &RunnerSessionCache,
+) -> (String, String) {
+    if spec.kind != WorkflowStepKind::AgentPrompt {
+        return (run_workspace.to_string(), chain_workspace.to_string());
+    }
+    match spec.session_mode.unwrap_or(WorkflowSessionMode::Continue) {
+        WorkflowSessionMode::Existing => {
+            let ws = session_workspace_from_cache(cache, &spec.target_session_id, run_workspace);
+            (ws.clone(), ws)
+        }
+        WorkflowSessionMode::New | WorkflowSessionMode::NewSub => {
+            (run_workspace.to_string(), run_workspace.to_string())
+        }
+        WorkflowSessionMode::Continue => (chain_workspace.to_string(), chain_workspace.to_string()),
     }
 }
 

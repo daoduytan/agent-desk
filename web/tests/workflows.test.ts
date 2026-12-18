@@ -34,13 +34,18 @@ import {
   shouldShowComposerSendButton,
   syncEditingRunState,
   toWorkflowStepSpec,
+  sanitizeStepsForTemplate,
+  stripUploadAttachmentsFromSteps,
   validateAttachedWorkflowDraft,
   validateWorkflowSteps,
   workflowRunProgressLabel,
   workflowRunStatusLabel,
   workflowSessionModeLabel,
+  type WorkflowAttachDraft,
 } from "../src/lib/workflows.ts";
+import type { ComposerAttachmentItem } from "../src/lib/attachments.ts";
 import type {
+  PromptAttachment,
   Session,
   WorkflowRun,
   WorkflowStepRun,
@@ -1761,4 +1766,433 @@ test("reconcileEditingRunTransition promotes step-2 editError to actionError whe
   });
   assert.equal(openRes.closeEditor, false);
   assert.equal(openRes.promotedActionError, null);
+});
+
+// ---------------------------------------------------------------------------
+// Stage 2E-2: workflow step attachments & composer/workflow merge
+// ---------------------------------------------------------------------------
+
+function makePromptAttachment(
+  overrides: Partial<PromptAttachment> = {}
+): PromptAttachment {
+  return {
+    id: "",
+    kind: "workspace",
+    name: "file.txt",
+    relPath: "src/file.txt",
+    mimeType: "text/plain",
+    sizeBytes: 12,
+    isImage: false,
+    ...overrides,
+  };
+}
+
+function makeUploadAttachment(id: string): PromptAttachment {
+  return makePromptAttachment({
+    id,
+    kind: "upload",
+    name: `${id}.png`,
+    relPath: "",
+    mimeType: "image/png",
+    sizeBytes: 2048,
+    isImage: true,
+  });
+}
+
+function makeReadyAttachmentItem(
+  attachment: PromptAttachment,
+  clientId = `att-${attachment.id || attachment.relPath}`
+): ComposerAttachmentItem {
+  return {
+    clientId,
+    status: "ready",
+    attachment,
+    name: attachment.name,
+    isImage: Boolean(attachment.isImage),
+    sizeBytes: attachment.sizeBytes,
+  };
+}
+
+test("canSubmitComposer allows composer attachments together with attachDraft", () => {
+  const draft = createCustomAttachedDraft();
+  draft.steps[0].prompt = "Review the diff";
+  const readyUpload = makeReadyAttachmentItem(makeUploadAttachment("att-1"));
+  const readyWorkspace = makeReadyAttachmentItem(
+    makePromptAttachment({ relPath: "docs/spec.md", name: "spec.md" }),
+    "att-ws"
+  );
+
+  // Empty prompt + attachDraft + ready attachments -> allowed (2E-2 lifted mutual exclusion).
+  assert.equal(
+    canSubmitComposer({
+      prompt: "",
+      attachDraft: draft,
+      sending: false,
+      attachments: [readyUpload],
+    }),
+    true
+  );
+  assert.equal(
+    canSubmitComposer({
+      prompt: "   ",
+      attachDraft: draft,
+      sending: false,
+      attachments: [readyUpload, readyWorkspace],
+    }),
+    true
+  );
+  // Attachments alone (no draft, no text) still submit.
+  assert.equal(
+    canSubmitComposer({
+      prompt: "",
+      attachDraft: null,
+      sending: false,
+      attachments: [readyUpload],
+    }),
+    true
+  );
+  // Uploading/error chips still block submission.
+  const uploadingItem: ComposerAttachmentItem = {
+    clientId: "att-up",
+    status: "uploading",
+    name: "pending.png",
+    isImage: true,
+  };
+  assert.equal(
+    canSubmitComposer({
+      prompt: "hi",
+      attachDraft: draft,
+      sending: false,
+      attachments: [readyUpload, uploadingItem],
+    }),
+    false
+  );
+  const errorItem: ComposerAttachmentItem = {
+    clientId: "att-err",
+    status: "error",
+    name: "bad.png",
+    isImage: true,
+    errorMessage: "boom",
+  };
+  assert.equal(
+    canSubmitComposer({
+      prompt: "hi",
+      attachDraft: null,
+      sending: false,
+      attachments: [errorItem],
+    }),
+    false
+  );
+});
+
+test("buildAttachedWorkflowRunInput append mode merges composer attachments into step 0", () => {
+  const draft: WorkflowAttachDraft = {
+    source: "custom",
+    combineMode: "append",
+    steps: [
+      { kind: "agent_prompt", sessionMode: "continue", prompt: "Review code" },
+    ],
+  };
+  const upload = makeUploadAttachment("att-up-1");
+  const ws = makePromptAttachment({ relPath: "docs/a.md", name: "a.md" });
+
+  // Attachment-only submit (empty prompt) still creates step 0.
+  const res = buildAttachedWorkflowRunInput({
+    draft,
+    prompt: "   ",
+    workspacePath: "/tmp/proj-a",
+    attachments: [upload, ws],
+  });
+  assert.equal(res.error, undefined);
+  assert.ok(res.input);
+  assert.equal(res.input.steps?.length, 2);
+  const step0 = res.input.steps?.[0];
+  assert.equal(step0?.kind, "agent_prompt");
+  assert.equal(step0?.prompt, "");
+  assert.equal(step0?.sessionMode, "continue");
+  assert.deepEqual(step0?.attachments, [upload, ws]);
+
+  // firstStepSessionMode still applies to the prepended step.
+  const resNew = buildAttachedWorkflowRunInput({
+    draft,
+    prompt: "",
+    workspacePath: "/tmp/proj-a",
+    firstStepSessionMode: "new",
+    attachments: [upload],
+  });
+  assert.equal(resNew.input?.steps?.[0].sessionMode, "new");
+  assert.equal(resNew.input?.steps?.[0].attachments?.length, 1);
+
+  // No attachments + empty prompt + append keeps old behaviour (no step 0).
+  const resNoAtt = buildAttachedWorkflowRunInput({
+    draft,
+    prompt: "",
+    workspacePath: "/tmp/proj-a",
+  });
+  assert.equal(resNoAtt.input?.steps?.length, 1);
+  assert.equal(resNoAtt.input?.steps?.[0].prompt, "Review code");
+});
+
+test("buildAttachedWorkflowRunInput template_vars merges composer attachments into first agent_prompt", () => {
+  const stepWs = makePromptAttachment({
+    relPath: "docs/existing.md",
+    name: "existing.md",
+  });
+  const tpl = makeTemplate({
+    id: "wft-att",
+    name: "Attach Flow",
+    steps: [
+      {
+        title: "Implement",
+        kind: "agent_prompt",
+        sessionMode: "continue",
+        prompt: "Implement {{title}}",
+        attachments: [stepWs],
+      },
+      { title: "Gate", kind: "checkpoint" },
+    ],
+  });
+  const draft = createAttachedDraftFromTemplate(tpl);
+  assert.equal(draft.combineMode, "template_vars");
+
+  const upload1 = makeUploadAttachment("att-1");
+  const upload2 = makeUploadAttachment("att-2");
+  // Duplicate of the step's workspace attachment must dedupe away.
+  const wsDup = makePromptAttachment({
+    relPath: "docs/existing.md",
+    name: "existing.md",
+  });
+
+  const res = buildAttachedWorkflowRunInput({
+    draft,
+    prompt: "Auth fix",
+    workspacePath: "/tmp/proj-a",
+    attachments: [upload1, wsDup, upload2],
+  });
+  assert.equal(res.error, undefined);
+  assert.ok(res.input);
+  assert.equal(res.input.steps?.length, 2);
+  assert.deepEqual(res.input.steps?.[0].attachments, [
+    stepWs,
+    upload1,
+    upload2,
+  ]);
+  // Checkpoint step never receives attachments.
+  assert.equal(res.input.steps?.[1].attachments, undefined);
+
+  // Merged step exceeding MAX_PROMPT_ATTACHMENTS (10) is rejected.
+  const manyTpl = makeTemplate({
+    steps: [
+      {
+        kind: "agent_prompt",
+        sessionMode: "continue",
+        prompt: "Do {{title}}",
+        attachments: Array.from({ length: 9 }, (_, i) =>
+          makeUploadAttachment(`tpl-${i}`)
+        ),
+      },
+    ],
+  });
+  const manyRes = buildAttachedWorkflowRunInput({
+    draft: createAttachedDraftFromTemplate(manyTpl),
+    prompt: "x",
+    workspacePath: "/tmp/proj-a",
+    attachments: [makeUploadAttachment("extra-1"), makeUploadAttachment("extra-2")],
+  });
+  assert.match(manyRes.error ?? "", /10|tệp|attachment/i);
+
+  // template_vars draft without any agent_prompt step cannot absorb attachments.
+  const noAgentDraft: WorkflowAttachDraft = {
+    source: "custom",
+    combineMode: "template_vars",
+    steps: [{ title: "Gate", kind: "checkpoint" }],
+  };
+  const noAgentRes = buildAttachedWorkflowRunInput({
+    draft: noAgentDraft,
+    prompt: "x",
+    workspacePath: "/tmp/proj-a",
+    attachments: [upload1],
+  });
+  assert.match(noAgentRes.error ?? "", /agent|bước|prompt/i);
+});
+
+test("validateWorkflowSteps enforces attachment rules for agent_prompt steps", () => {
+  const upload = makeUploadAttachment("att-1");
+  const ws = makePromptAttachment({ relPath: "src/a.ts", name: "a.ts" });
+
+  // Attachment-only agent_prompt step is valid (prompt may be empty).
+  assert.equal(
+    validateWorkflowSteps(
+      [{ kind: "agent_prompt", sessionMode: "continue", prompt: "", attachments: [upload, ws] }],
+      false
+    ),
+    null
+  );
+  // Still invalid when both prompt and attachments are empty.
+  assert.match(
+    validateWorkflowSteps(
+      [{ kind: "agent_prompt", sessionMode: "continue", prompt: "  " }],
+      false
+    ) ?? "",
+    /prompt/i
+  );
+
+  // Non-agent_prompt steps reject attachments.
+  assert.match(
+    validateWorkflowSteps(
+      [{ kind: "checkpoint", attachments: [ws] }],
+      false
+    ) ?? "",
+    /agent_prompt|chỉ|step/i
+  );
+  assert.match(
+    validateWorkflowSteps(
+      [{ kind: "update_task_status", targetStatus: "review", attachments: [ws] }],
+      false
+    ) ?? "",
+    /agent_prompt|chỉ|step/i
+  );
+
+  // Max 10 attachments per step.
+  const eleven = Array.from({ length: 11 }, (_, i) =>
+    makeUploadAttachment(`att-${i}`)
+  );
+  assert.match(
+    validateWorkflowSteps(
+      [{ kind: "agent_prompt", sessionMode: "continue", prompt: "go", attachments: eleven }],
+      false
+    ) ?? "",
+    /10|tệp|attachment/i
+  );
+  const ten = eleven.slice(0, 10);
+  assert.equal(
+    validateWorkflowSteps(
+      [{ kind: "agent_prompt", sessionMode: "continue", prompt: "go", attachments: ten }],
+      false
+    ),
+    null
+  );
+
+  // Templates reject upload attachments but keep workspace ones.
+  assert.match(
+    validateWorkflowSteps(
+      [{ kind: "agent_prompt", sessionMode: "continue", prompt: "go", attachments: [upload] }],
+      true
+    ) ?? "",
+    /template|upload|tệp/i
+  );
+  assert.equal(
+    validateWorkflowSteps(
+      [{ kind: "agent_prompt", sessionMode: "continue", prompt: "go", attachments: [ws] }],
+      true
+    ),
+    null
+  );
+
+  // Workspace path validation: absolute and traversal rejected.
+  for (const badPath of ["/etc/passwd", "../secret.txt", "a/../../b.txt", ""]) {
+    assert.match(
+      validateWorkflowSteps(
+        [
+          {
+            kind: "agent_prompt",
+            sessionMode: "continue",
+            prompt: "go",
+            attachments: [makePromptAttachment({ relPath: badPath, name: "x" })],
+          },
+        ],
+        false
+      ) ?? "",
+      /relPath|path|đường dẫn|tệp/i,
+      `expected rejection for relPath=${JSON.stringify(badPath)}`
+    );
+  }
+  // Upload attachments require a non-empty id.
+  assert.match(
+    validateWorkflowSteps(
+      [
+        {
+          kind: "agent_prompt",
+          sessionMode: "continue",
+          prompt: "go",
+          attachments: [makePromptAttachment({ kind: "upload", id: "  " })],
+        },
+      ],
+      false
+    ) ?? "",
+    /id|tệp|attachment/i
+  );
+});
+
+test("sanitizeStepsForTemplate and stripUploadAttachmentsFromSteps drop upload attachments", () => {
+  const steps: WorkflowStepSpec[] = [
+    {
+      title: "Implement",
+      kind: "agent_prompt",
+      sessionMode: "continue",
+      prompt: "Do it",
+      attachments: [
+        makeUploadAttachment("att-1"),
+        makePromptAttachment({ relPath: "docs/a.md", name: "a.md" }),
+        makeUploadAttachment("att-2"),
+      ],
+    },
+    { title: "Gate", kind: "checkpoint" },
+  ];
+
+  const stripped = stripUploadAttachmentsFromSteps(steps);
+  assert.equal(stripped.strippedUploadCount, 2);
+  assert.equal(stripped.steps.length, 2);
+  assert.deepEqual(
+    stripped.steps[0].attachments?.map((a) => `${a.kind}:${a.relPath || a.id}`),
+    ["workspace:docs/a.md"]
+  );
+  // Input array is not mutated.
+  assert.equal(steps[0].attachments?.length, 3);
+
+  const sanitized = sanitizeStepsForTemplate(steps);
+  assert.deepEqual(
+    sanitized[0].attachments?.map((a) => a.kind),
+    ["workspace"]
+  );
+
+  // Steps without uploads report zero stripped count.
+  const clean = stripUploadAttachmentsFromSteps([
+    {
+      kind: "agent_prompt",
+      sessionMode: "new",
+      prompt: "hi",
+      attachments: [makePromptAttachment({ relPath: "a.txt", name: "a.txt" })],
+    },
+  ]);
+  assert.equal(clean.strippedUploadCount, 0);
+  assert.equal(clean.steps[0].attachments?.length, 1);
+});
+
+test("formatAttachedWorkflowPreviewSteps shows step 0 for attachment-only append", () => {
+  const appendDraft = createAttachedDraftFromTemplate(
+    makeTemplate({
+      steps: [
+        { title: "Review", kind: "agent_prompt", prompt: "Review it" },
+      ],
+    })
+  );
+  assert.deepEqual(formatAttachedWorkflowPreviewSteps(appendDraft, "", true), [
+    "Yêu cầu của bạn",
+    "Bước 1: Review",
+  ]);
+  assert.deepEqual(formatAttachedWorkflowPreviewSteps(appendDraft, "", false), [
+    "Bước 1: Review",
+  ]);
+  // template_vars never prepends the composer step.
+  const varsDraft = createAttachedDraftFromTemplate(
+    makeTemplate({
+      steps: [
+        { title: "Implement", kind: "agent_prompt", prompt: "Implement {{title}}" },
+      ],
+    })
+  );
+  assert.deepEqual(formatAttachedWorkflowPreviewSteps(varsDraft, "", true), [
+    "Bước 1: Implement",
+  ]);
 });

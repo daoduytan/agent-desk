@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  buildAttachmentContentUrl,
   cancelWorkflowRun,
   deleteWorkflowRun,
   deleteWorkflowTemplate,
@@ -47,6 +48,7 @@ import {
   type WorkflowTemplate,
 } from "../types";
 import { AutomationSchedulesTab } from "./AutomationSchedulesTab";
+import { ImageLightboxModal } from "./ImageLightboxModal";
 import { WorkflowCheckpointCard } from "./WorkflowCheckpointCard";
 import { WorkflowStepEditor } from "./WorkflowTemplateSheet";
 
@@ -128,6 +130,10 @@ export function WorkflowsView({
   const [editProjectName, setEditProjectName] = useState("");
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<{
+    src: string;
+    name: string;
+  } | null>(null);
   const editErrorRef = useRef<string | null>(null);
   editErrorRef.current = editError;
 
@@ -717,6 +723,8 @@ export function WorkflowsView({
               idPrefix={`wf-run-edit-${run.id}`}
               allowExistingSession={true}
               targetSessions={editTargetSessions}
+              attachmentMode="full"
+              workspacePath={editWorkspacePath.trim() || run.workspacePath}
             />
 
             <div className="wf-run-editor-actions action-btn-row">
@@ -793,6 +801,50 @@ export function WorkflowsView({
                       </button>
                     )}
                   </div>
+
+                  {(step.attachments?.length ?? 0) > 0 && (
+                    <div
+                      className="wf-step-attachments"
+                      data-testid="wf-step-attachments"
+                    >
+                      {step.attachments!.map((att, attIdx) => {
+                        const attName =
+                          att.name || att.relPath || "attachment";
+                        const attSrc = att.isImage
+                          ? buildAttachmentContentUrl(att, {
+                              workspacePath: run.workspacePath,
+                            })
+                          : null;
+                        const attKey = `${stepKey}-att-${attIdx}`;
+                        if (attSrc) {
+                          return (
+                            <button
+                              key={attKey}
+                              type="button"
+                              className="wf-step-att-thumb"
+                              title={attName}
+                              aria-label={`Xem trước ${attName}`}
+                              onClick={() =>
+                                setLightboxImage({ src: attSrc, name: attName })
+                              }
+                            >
+                              <img src={attSrc} alt={attName} />
+                            </button>
+                          );
+                        }
+                        return (
+                          <span
+                            key={attKey}
+                            className="wf-step-att-chip"
+                            title={att.relPath || attName}
+                          >
+                            {att.kind === "workspace" ? "@" : "📄"}{" "}
+                            {att.relPath || attName}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   {step.note && (
                     <div className="wf-step-note">Ghi chú: {step.note}</div>
@@ -1317,6 +1369,11 @@ export function WorkflowsView({
           </div>
         </div>
       )}
+
+      <ImageLightboxModal
+        image={lightboxImage}
+        onClose={() => setLightboxImage(null)}
+      />
     </>
   );
 }

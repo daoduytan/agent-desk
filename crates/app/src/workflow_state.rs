@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use agent_desk_core::attachments::{ATTACHMENT_KIND_WORKSPACE, MAX_PROMPT_ATTACHMENTS};
 use agent_desk_core::models::{AgentType, PromptAttachment, Session, WorkspaceSnapshot};
 use agent_desk_core::workflow::{
     MAX_WORKFLOW_NAME_CHARS, StartRunInput, TemplateInput, WorkflowEngine,
@@ -8,6 +9,9 @@ use agent_desk_core::workflow::{
     validate_workflow_step_specs,
 };
 
+use crate::attachment_state::{
+    AtMentionPopupState, AttachmentStateError, has_prompt_attachment, merge_queued_attachments,
+};
 use crate::state::{
     ComposerEligibility, WorkspaceState, normalize_project_key, project_name_from_path,
 };
@@ -51,6 +55,81 @@ pub enum WorkflowAttachSource {
     #[default]
     Template,
     Custom,
+}
+
+/// Which workflow step editor surface is active (pure state moved out of `workflow_view`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowStepEditorTarget {
+    /// Reusable template editor (`WorkflowTemplateEditor` modal).
+    Template,
+    /// Custom-steps mode of the Run Launcher modal.
+    CustomRun,
+    /// Composer `＋ Chain steps` attach editor.
+    Attach,
+    /// Inline run-detail tail editor.
+    RunEditor,
+    /// Automation follow-up step editor (`attachmentMode = "none"`).
+    AutomationFollowUp,
+}
+
+/// Attachment capability level for a workflow step editor (Stage 2E-2).
+///
+/// Consumed by the step-editor attachment UI in `workflow_view.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowStepAttachmentMode {
+    /// No `@` mention, paste/drop, or upload controls (Automation stays `none`).
+    None,
+    /// `@` workspace picker only; uploads are rejected with a notice (templates).
+    WorkspaceOnly,
+    /// Full upload + `@` workspace attachment support.
+    Full,
+}
+
+impl WorkflowStepEditorTarget {
+    /// Resolves the step attachment capability for this editor surface.
+    pub fn attachment_mode(self) -> WorkflowStepAttachmentMode {
+        match self {
+            Self::AutomationFollowUp => WorkflowStepAttachmentMode::None,
+            Self::Template => WorkflowStepAttachmentMode::WorkspaceOnly,
+            Self::CustomRun | Self::Attach | Self::RunEditor => WorkflowStepAttachmentMode::Full,
+        }
+    }
+}
+
+/// Transient per-editor attachment UI state for workflow step editors.
+///
+/// `created_draft_upload_ids` tracks `Draft` upload IDs created inside the
+/// active editor scope so closing/cancelling can best-effort delete only
+/// unreferenced drafts (see spec §4.1.3).
+#[derive(Debug, Clone, Default)]
+pub struct WorkflowStepAttachmentUiState {
+    /// Live `@` mention popup state for the active step prompt input.
+    pub mention_popup: AtMentionPopupState,
+    /// Number of uploads currently in flight for the active step editor.
+    pub uploading_count: usize,
+    /// Blocking error surfaced inside the step editor.
+    pub error: Option<String>,
+    /// Non-blocking notice (e.g. uploads stripped when converting to a template).
+    pub notice: Option<String>,
+    /// Upload IDs created as `Draft` within the active editor scope.
+    pub created_draft_upload_ids: HashSet<String>,
+}
+
+impl WorkflowStepAttachmentUiState {
+    /// Clears transient UI (mention popup, upload progress, error/notice)
+    /// while retaining `created_draft_upload_ids` for draft-cleanup decisions.
+    pub fn clear_transient(&mut self) {
+        if self.uploading_count > 0
+            || self.error.is_some()
+            || self.notice.is_some()
+            || self.mention_popup.should_capture_keys()
+        {
+            self.uploading_count = 0;
+            self.error = None;
+            self.notice = None;
+            self.mention_popup.dismiss();
+        }
+    }
 }
 
 /// How the typed Composer prompt combines with the attached workflow steps.
@@ -231,6 +310,26 @@ impl WorkflowStepDraft {
         self.prompt = append_variable_token(&self.prompt, clean);
         true
     }
+
+    /// Adds `att` to this step's attachments, deduplicated by upload id /
+    /// workspace rel_path. Returns `Ok(true)` when appended, `Ok(false)` when
+    /// an equivalent attachment was already present, and
+    /// [`AttachmentStateError::TooManyAttachments`] at [`MAX_PROMPT_ATTACHMENTS`].
+    pub fn add_attachment(&mut self, att: PromptAttachment) -> Result<bool, AttachmentStateError> {
+        if self.attachments.len() >= MAX_PROMPT_ATTACHMENTS {
+            return Err(AttachmentStateError::TooManyAttachments);
+        }
+        if has_prompt_attachment(&self.attachments, &att) {
+            return Ok(false);
+        }
+        self.attachments.push(att);
+        Ok(true)
+    }
+
+    /// Removes the attachment at `index`, returning it when present.
+    pub fn remove_attachment(&mut self, index: usize) -> Option<PromptAttachment> {
+        (index < self.attachments.len()).then(|| self.attachments.remove(index))
+    }
 }
 
 /// Appends `token` onto `existing`, inserting a single space separator when `existing`
@@ -251,6 +350,67 @@ pub fn append_variable_token(existing: &str, token: &str) -> String {
     }
 }
 
+/// Advances the chained dispatch workspace across one step, mirroring
+/// `resolve_step_workspace_and_chain` in `agent_desk_core::workflow`:
+/// `Existing` resolves the target session's workspace (falling back to
+/// `base_workspace`), `New`/`NewSub` reset the chain to `base_workspace`,
+/// `Continue` inherits the current chain, and non-`agent_prompt` steps leave
+/// the chain untouched.
+fn advance_step_workspace_chain(
+    step: &WorkflowStepDraft,
+    base_workspace: &str,
+    chain_workspace: &str,
+    session_workspace: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    if step.kind != WorkflowStepKind::AgentPrompt {
+        return chain_workspace.to_string();
+    }
+    match step.session_mode {
+        WorkflowSessionMode::Existing => {
+            let target = step.target_session_id.trim();
+            if !target.is_empty()
+                && let Some(ws) = session_workspace(target)
+                && !ws.trim().is_empty()
+            {
+                return ws;
+            }
+            base_workspace.to_string()
+        }
+        WorkflowSessionMode::New | WorkflowSessionMode::NewSub => base_workspace.to_string(),
+        WorkflowSessionMode::Continue => chain_workspace.to_string(),
+    }
+}
+
+/// Resolves the effective workspace used to validate `@` workspace mentions and
+/// step attachments for the `agent_prompt` step at `step_index`.
+///
+/// `prior_steps` are already-locked/executed steps preceding the editable
+/// `steps` list (empty for Template / Run Launcher / Attach editors; the
+/// `locked_steps` prefix for the Run Detail tail editor). `base_workspace` is
+/// the run/modal workspace that `New`/`NewSub` steps dispatch into and the
+/// initial chain value. `session_workspace` maps a session id to its
+/// `workspace_path` (`None` entries fall back like the core engine).
+pub fn resolve_step_effective_workspace(
+    prior_steps: &[WorkflowStepDraft],
+    steps: &[WorkflowStepDraft],
+    step_index: usize,
+    base_workspace: &str,
+    session_workspace: impl Fn(&str) -> Option<String>,
+) -> String {
+    let lookup = &session_workspace;
+    let mut chain = base_workspace.to_string();
+    for step in prior_steps
+        .iter()
+        .chain(steps.iter().take(step_index.min(steps.len())))
+    {
+        chain = advance_step_workspace_chain(step, base_workspace, &chain, lookup);
+    }
+    match steps.get(step_index) {
+        Some(step) => advance_step_workspace_chain(step, base_workspace, &chain, lookup),
+        None => chain,
+    }
+}
+
 /// Pure draft state for creating or editing a reusable [`WorkflowTemplate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowTemplateEditorDraft {
@@ -264,6 +424,11 @@ pub struct WorkflowTemplateEditorDraft {
     pub active_step_index: usize,
     pub error: Option<String>,
     pub submitting: bool,
+    /// Count of `upload` attachments stripped when converting run steps into
+    /// this template draft (templates only persist `workspace` `@` files).
+    pub stripped_upload_count: usize,
+    /// Non-blocking notice shown when uploads were stripped during conversion.
+    pub notice: Option<String>,
 }
 
 impl Default for WorkflowTemplateEditorDraft {
@@ -286,6 +451,8 @@ impl WorkflowTemplateEditorDraft {
             active_step_index: 0,
             error: None,
             submitting: false,
+            stripped_upload_count: 0,
+            notice: None,
         }
     }
 
@@ -319,14 +486,19 @@ impl WorkflowTemplateEditorDraft {
             active_step_index: 0,
             error: None,
             submitting: false,
+            stripped_upload_count: 0,
+            notice: None,
         }
     }
 
     /// Prefills a blank template editor draft from existing step drafts, downgrading `Existing`
-    /// steps to `Continue` and clearing run-specific IDs and target sessions.
+    /// steps to `Continue`, clearing run-specific IDs and target sessions, and stripping
+    /// `upload` attachments (templates only persist `workspace` `@` files). Stripped uploads
+    /// are counted in `stripped_upload_count` and surfaced via a non-blocking `notice`.
     pub fn from_steps(name: &str, steps: &[WorkflowStepDraft]) -> Self {
         let mut draft = Self::new_blank();
         draft.name = name.trim().to_string();
+        let mut stripped_upload_count = 0usize;
         let sanitized: Vec<WorkflowStepDraft> = steps
             .iter()
             .cloned()
@@ -338,11 +510,22 @@ impl WorkflowTemplateEditorDraft {
                     step.session_mode = WorkflowSessionMode::Continue;
                 }
                 step.target_session_id.clear();
+                let before = step.attachments.len();
+                step.attachments
+                    .retain(|att| att.kind == ATTACHMENT_KIND_WORKSPACE);
+                stripped_upload_count = stripped_upload_count
+                    .saturating_add(before.saturating_sub(step.attachments.len()));
                 step
             })
             .collect();
         if !sanitized.is_empty() {
             draft.steps = sanitized;
+        }
+        draft.stripped_upload_count = stripped_upload_count;
+        if stripped_upload_count > 0 {
+            draft.notice = Some(format!(
+                "Đã loại {stripped_upload_count} tệp tải lên — template chỉ hỗ trợ tệp đính kèm @ workspace."
+            ));
         }
         draft.active_step_index = 0;
         draft
@@ -507,9 +690,14 @@ impl WorkflowAttachDraft {
     }
 
     /// Returns the display labels of the steps in execution order, for chip tooltips.
-    pub fn preview_steps(&self, prompt: &str) -> Vec<String> {
+    ///
+    /// `has_composer_attachments` lets an attachment-only `Append` composition
+    /// (empty prompt + composer attachments) still preview its Step 0.
+    pub fn preview_steps(&self, prompt: &str, has_composer_attachments: bool) -> Vec<String> {
         let mut labels = Vec::with_capacity(self.steps.len().saturating_add(1));
-        if self.combine_mode == WorkflowAttachCombineMode::Append && !prompt.trim().is_empty() {
+        if self.combine_mode == WorkflowAttachCombineMode::Append
+            && (!prompt.trim().is_empty() || has_composer_attachments)
+        {
             labels.push("Yêu cầu của bạn".to_string());
         }
         labels.extend(
@@ -593,11 +781,20 @@ impl WorkflowAttachDraft {
             .map_err(|err| err.to_string())
     }
 
-    /// Combines the Composer prompt with the attached steps and builds a [`StartRunInput`].
+    /// Combines the Composer prompt and `composer_attachments` with the attached
+    /// steps and builds a [`StartRunInput`].
+    ///
+    /// * `Append`: the Composer prompt + attachments form Step 0 (an
+    ///   attachment-only Step 0 is allowed when `prompt` is empty).
+    /// * `TemplateVars`: `composer_attachments` merge into the first
+    ///   `agent_prompt` step (existing attachments first, deduplicated, capped
+    ///   at [`MAX_PROMPT_ATTACHMENTS`]); a clear error is returned when no
+    ///   `agent_prompt` step exists to receive them.
     pub fn build_start_run_input(
         &self,
         prompt: &str,
         target: &AttachRunTarget<'_>,
+        composer_attachments: &[PromptAttachment],
     ) -> Result<StartRunInput, String> {
         let workspace_path = target.workspace_path.trim();
         if workspace_path.is_empty() {
@@ -605,23 +802,51 @@ impl WorkflowAttachDraft {
         }
 
         let prompt_text = prompt.trim();
+        let has_composer_attachments = !composer_attachments.is_empty();
         let mut specs: Vec<WorkflowStepSpec> =
             self.steps.iter().map(WorkflowStepDraft::to_spec).collect();
-        if self.combine_mode == WorkflowAttachCombineMode::Append && !prompt_text.is_empty() {
-            specs.insert(
-                0,
-                WorkflowStepSpec {
-                    title: first_non_empty_line(prompt_text, 60),
-                    kind: WorkflowStepKind::AgentPrompt,
-                    prompt: prompt_text.to_string(),
-                    session_mode: Some(
-                        target
-                            .first_step_session_mode
-                            .unwrap_or(WorkflowSessionMode::Continue),
-                    ),
-                    ..Default::default()
-                },
-            );
+        match self.combine_mode {
+            WorkflowAttachCombineMode::Append => {
+                if !prompt_text.is_empty() || has_composer_attachments {
+                    specs.insert(
+                        0,
+                        WorkflowStepSpec {
+                            title: first_non_empty_line(prompt_text, 60),
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: prompt_text.to_string(),
+                            attachments: composer_attachments.to_vec(),
+                            session_mode: Some(
+                                target
+                                    .first_step_session_mode
+                                    .unwrap_or(WorkflowSessionMode::Continue),
+                            ),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            WorkflowAttachCombineMode::TemplateVars => {
+                if has_composer_attachments {
+                    let Some(first_agent_step) = specs
+                        .iter_mut()
+                        .find(|spec| spec.kind == WorkflowStepKind::AgentPrompt)
+                    else {
+                        return Err(
+                            "Không có bước agent_prompt nào để gộp tệp đính kèm từ Composer."
+                                .to_string(),
+                        );
+                    };
+                    first_agent_step.attachments = merge_queued_attachments(
+                        &first_agent_step.attachments,
+                        composer_attachments,
+                    )
+                    .map_err(|_| {
+                        format!(
+                            "Mỗi bước workflow chỉ hỗ trợ tối đa {MAX_PROMPT_ATTACHMENTS} tệp đính kèm."
+                        )
+                    })?;
+                }
+            }
         }
         force_first_step_session_mode(&mut specs, target.first_step_session_mode);
 
@@ -1341,6 +1566,13 @@ pub struct WorkflowUiState {
     pub attach_editor_backup: Option<Option<WorkflowAttachDraft>>,
     pub attach_popover_open: bool,
     pub run_editor: Option<WorkflowRunStepsEditorDraft>,
+    /// Transient attachment UI state for the active workflow step editor
+    /// (`@` mention popup, upload progress, notices, per-scope draft upload ids).
+    pub step_attachment_ui: WorkflowStepAttachmentUiState,
+    /// Upload attachment IDs submitted with an in-flight `start_run` /
+    /// `update_run_steps` call; kept protected from the orphan sweeper until
+    /// the blocking engine call returns.
+    pub in_flight_upload_ids: HashSet<String>,
     pub pending_delete_template_id: Option<String>,
     pub pending_delete_run_id: Option<String>,
     pub checkpoint_retry_target_index: Option<usize>,
@@ -1394,6 +1626,13 @@ impl WorkflowUiState {
         self.attach = draft;
         self.attach_editor_backup = None;
         self.attach_popover_open = false;
+        self.step_attachment_ui.clear_transient();
+    }
+
+    /// Clears transient step-attachment UI (mention popup, upload progress,
+    /// error/notice) while retaining `created_draft_upload_ids`.
+    pub fn clear_step_attachment_ui_transient(&mut self) {
+        self.step_attachment_ui.clear_transient();
     }
 
     /// Snapshots the prior `attach` draft before opening `WorkflowAttachEditor`, optionally
@@ -1456,6 +1695,7 @@ impl WorkflowUiState {
     /// Closes any open live run tail editor.
     pub fn close_run_editor(&mut self) {
         self.run_editor = None;
+        self.step_attachment_ui.clear_transient();
     }
 
     /// Updates whether the embedded server / workflow engine is unavailable.
@@ -2480,7 +2720,7 @@ mod tests {
                 prompt: "Inspect files".into(),
                 attachments: vec![PromptAttachment {
                     id: "att-1".into(),
-                    kind: "file".into(),
+                    kind: "workspace".into(),
                     name: "spec.md".into(),
                     rel_path: "docs/spec.md".into(),
                     mime_type: "text/markdown".into(),
@@ -2503,7 +2743,12 @@ mod tests {
             .expect("round-trip input valid");
         assert_eq!(round_trip_input.default_agent, Some(AgentType::Antigravity));
         assert_eq!(round_trip_input.steps[0].attachments.len(), 1);
-        assert_eq!(round_trip_input.steps[0].attachments[0].id, "att-1");
+        // Workspace attachments carry no upload id; rel_path is the identity.
+        assert_eq!(round_trip_input.steps[0].attachments[0].kind, "workspace");
+        assert_eq!(
+            round_trip_input.steps[0].attachments[0].rel_path,
+            "docs/spec.md"
+        );
         assert_eq!(round_trip_input.steps[0].subagent_id, "sub-role-1");
         assert_eq!(
             round_trip_input.steps[0].agent_type,
@@ -2693,7 +2938,7 @@ mod tests {
         let target = attach_target(None);
 
         assert_eq!(
-            draft.preview_steps(prompt),
+            draft.preview_steps(prompt, false),
             vec![
                 "Yêu cầu của bạn".to_string(),
                 "Bước 1: Review".to_string(),
@@ -2702,7 +2947,7 @@ mod tests {
         );
 
         let input = draft
-            .build_start_run_input(prompt, &target)
+            .build_start_run_input(prompt, &target, &[])
             .expect("append attach input valid");
         assert_eq!(input.steps.len(), 3);
         assert_eq!(input.steps[0].prompt, prompt);
@@ -2732,7 +2977,7 @@ mod tests {
             make_attach_template("wft-long", &long_name, &[("Review", "Review the change")]);
         let long_prompt = format!("{}\nsecond line", "L".repeat(100));
         let long_input = WorkflowAttachDraft::from_template(&long_tpl)
-            .build_start_run_input(&long_prompt, &target)
+            .build_start_run_input(&long_prompt, &target, &[])
             .expect("long attach input valid");
         assert_eq!(long_input.name.chars().count(), 80);
         assert!(long_input.name.starts_with(&long_name));
@@ -2755,7 +3000,7 @@ mod tests {
 
         let prompt = "Auth fix\nHandle expired tokens";
         let input = draft
-            .build_start_run_input(prompt, &attach_target(None))
+            .build_start_run_input(prompt, &attach_target(None), &[])
             .expect("template-vars attach input valid");
         assert_eq!(input.steps.len(), tpl.steps.len());
         assert_eq!(
@@ -2769,7 +3014,7 @@ mod tests {
         assert_eq!(input.template_id, "wft-vars");
         // No prompt step is prepended in `TemplateVars` mode.
         assert_eq!(
-            draft.preview_steps(prompt),
+            draft.preview_steps(prompt, false),
             vec![
                 "Bước 1: Implement".to_string(),
                 "Bước 2: Review".to_string(),
@@ -2791,7 +3036,7 @@ mod tests {
         let target = attach_target(None);
 
         let input = draft
-            .build_start_run_input("", &target)
+            .build_start_run_input("", &target, &[])
             .expect("empty prompt is valid");
         assert_eq!(input.name, "Review");
         assert_eq!(input.steps.len(), 2);
@@ -2799,18 +3044,18 @@ mod tests {
         assert!(input.input_description.is_empty());
         assert_eq!(input.steps[0].title, "Review");
         assert_eq!(
-            draft.preview_steps(""),
+            draft.preview_steps("", false),
             vec!["Bước 1: Review".to_string(), "Bước 2: Report".to_string()]
         );
 
         // Zero steps with an empty prompt leaves nothing to run.
         let mut empty = WorkflowAttachDraft::from_custom();
         empty.steps.clear();
-        assert!(empty.build_start_run_input("", &target).is_err());
+        assert!(empty.build_start_run_input("", &target, &[]).is_err());
 
         // Zero steps with a prompt is still valid: the prompt becomes step 1.
         let input = empty
-            .build_start_run_input("Do it", &target)
+            .build_start_run_input("Do it", &target, &[])
             .expect("prompt-only attach valid");
         assert_eq!(input.steps.len(), 1);
         assert_eq!(input.steps[0].title, "Do it");
@@ -2824,7 +3069,7 @@ mod tests {
         // A blank agent_prompt step is rejected by core step validation.
         let mut custom = WorkflowAttachDraft::from_custom();
         let err = custom
-            .build_start_run_input("", &target)
+            .build_start_run_input("", &target, &[])
             .expect_err("blank step rejected");
         assert!(err.contains("prompt"), "unexpected error: {err}");
         assert!(custom.validate().is_err());
@@ -2834,14 +3079,14 @@ mod tests {
         assert!(custom.set_step_mode(0, WorkflowSessionMode::Existing));
         assert!(custom.steps[0].target_session_id.is_empty());
         let err = custom
-            .build_start_run_input("", &target)
+            .build_start_run_input("", &target, &[])
             .expect_err("existing step without target rejected");
         assert!(err.contains("targetSessionId"), "unexpected error: {err}");
 
         // NUL bytes in the run name are rejected before reaching the engine.
         let nul_tpl = make_attach_template("wft-nul", "Bad\0Name", &[("Plan", "Plan it")]);
         let err = WorkflowAttachDraft::from_template(&nul_tpl)
-            .build_start_run_input("", &target)
+            .build_start_run_input("", &target, &[])
             .expect_err("NUL name rejected");
         assert!(err.contains("NUL"), "unexpected error: {err}");
 
@@ -2851,7 +3096,7 @@ mod tests {
             ..attach_target(None)
         };
         let err = WorkflowAttachDraft::from_custom()
-            .build_start_run_input("Do it", &no_ws)
+            .build_start_run_input("Do it", &no_ws, &[])
             .expect_err("missing workspace rejected");
         assert!(err.contains("workspace"), "unexpected error: {err}");
 
@@ -2861,7 +3106,7 @@ mod tests {
         ready.steps[0].prompt = "Run cargo test".into();
         assert_eq!(ready.template_id, None);
         let input = ready
-            .build_start_run_input("", &target)
+            .build_start_run_input("", &target, &[])
             .expect("custom attach valid");
         assert!(input.template_id.is_empty());
         assert_eq!(input.name, "Run tests");
@@ -2874,7 +3119,7 @@ mod tests {
             ..attach_target(None)
         };
         let input = WorkflowAttachDraft::from_template(&tpl)
-            .build_start_run_input("", &no_project)
+            .build_start_run_input("", &no_project, &[])
             .expect("template attach valid");
         assert_eq!(input.template_id, "wft-review");
         assert_eq!(input.project_name, "proj-a");
@@ -2895,7 +3140,7 @@ mod tests {
         draft.steps[1].model = "opus".into();
 
         let input = draft
-            .build_start_run_input("", &attach_target(Some(WorkflowSessionMode::New)))
+            .build_start_run_input("", &attach_target(Some(WorkflowSessionMode::New)), &[])
             .expect("new-session attach valid");
         assert_eq!(input.steps.len(), 2);
         assert_eq!(input.steps[0].session_mode, Some(WorkflowSessionMode::New));
@@ -2911,7 +3156,7 @@ mod tests {
         // `NewSub` is preserved when the request only asks for `New`.
         assert!(draft.set_step_mode(0, WorkflowSessionMode::NewSub));
         let input = draft
-            .build_start_run_input("", &attach_target(Some(WorkflowSessionMode::New)))
+            .build_start_run_input("", &attach_target(Some(WorkflowSessionMode::New)), &[])
             .expect("new-sub attach valid");
         assert_eq!(
             input.steps[0].session_mode,
@@ -2927,7 +3172,11 @@ mod tests {
         let mut append_draft = WorkflowAttachDraft::from_template(&tpl);
         append_draft.steps[1].session_mode = WorkflowSessionMode::NewSub;
         let input = append_draft
-            .build_start_run_input("Fix it", &attach_target(Some(WorkflowSessionMode::New)))
+            .build_start_run_input(
+                "Fix it",
+                &attach_target(Some(WorkflowSessionMode::New)),
+                &[],
+            )
             .expect("append attach valid");
         assert_eq!(input.steps[0].session_mode, Some(WorkflowSessionMode::New));
         assert_eq!(
@@ -2969,7 +3218,7 @@ mod tests {
 
         // An unedited handoff step has no prompt of its own, so it cannot run yet.
         let err = draft
-            .build_start_run_input("", &attach_target(None))
+            .build_start_run_input("", &attach_target(None), &[])
             .expect_err("handoff step needs its own prompt");
         assert!(err.contains("prompt"), "unexpected error: {err}");
 
@@ -2997,7 +3246,7 @@ mod tests {
         // With the step prompt filled in, an empty Composer prompt still builds a valid run.
         draft.steps[0].prompt = "Continue the refactor".into();
         let input = draft
-            .build_start_run_input("", &attach_target(None))
+            .build_start_run_input("", &attach_target(None), &[])
             .expect("handoff attach valid");
         assert_eq!(input.steps.len(), 1);
         assert_eq!(
@@ -3007,6 +3256,233 @@ mod tests {
         assert_eq!(input.steps[0].target_session_id, "sess-handoff");
         assert_eq!(input.name, "Handoff: Refactor auth");
         assert_eq!(input.attach_session_id, "sess-attach");
+    }
+
+    fn upload_attachment(id: &str) -> PromptAttachment {
+        PromptAttachment {
+            id: id.into(),
+            kind: "upload".into(),
+            name: format!("{id}.png"),
+            rel_path: String::new(),
+            mime_type: "image/png".into(),
+            size_bytes: 128,
+            is_image: true,
+        }
+    }
+
+    fn workspace_attachment(rel_path: &str) -> PromptAttachment {
+        PromptAttachment {
+            id: String::new(),
+            kind: "workspace".into(),
+            name: rel_path.rsplit('/').next().unwrap_or(rel_path).into(),
+            rel_path: rel_path.into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 64,
+            is_image: false,
+        }
+    }
+
+    #[test]
+    fn attach_draft_append_merges_composer_attachments_into_step_zero() {
+        let tpl = make_attach_template("wft-review", "Review", &[("Review", "Review it")]);
+        let draft = WorkflowAttachDraft::from_template(&tpl);
+        let atts = vec![
+            upload_attachment("up-1"),
+            workspace_attachment("docs/spec.md"),
+        ];
+        let target = attach_target(None);
+
+        // Prompt + attachments: Step 0 carries both.
+        let input = draft
+            .build_start_run_input("Fix bug", &target, &atts)
+            .expect("append with composer attachments valid");
+        assert_eq!(input.steps.len(), 2);
+        assert_eq!(input.steps[0].prompt, "Fix bug");
+        assert_eq!(input.steps[0].attachments.len(), 2);
+        assert_eq!(input.steps[0].attachments[0].id, "up-1");
+        assert_eq!(input.steps[0].attachments[1].rel_path, "docs/spec.md");
+        assert_eq!(
+            input.steps[0].session_mode,
+            Some(WorkflowSessionMode::Continue)
+        );
+
+        // Empty prompt + attachments still produces an attachment-only Step 0.
+        let input = draft
+            .build_start_run_input("", &target, &atts)
+            .expect("attachment-only append step 0 valid");
+        assert_eq!(input.steps.len(), 2);
+        assert!(input.steps[0].prompt.is_empty());
+        assert_eq!(input.steps[0].attachments.len(), 2);
+        assert_eq!(input.input_title, "");
+
+        // `first_step_session_mode` is preserved on the attachment-only step.
+        let input = draft
+            .build_start_run_input("", &attach_target(Some(WorkflowSessionMode::New)), &atts)
+            .expect("attachment-only new-session step valid");
+        assert_eq!(input.steps[0].session_mode, Some(WorkflowSessionMode::New));
+
+        // Preview shows Step 0 for attachment-only append, and hides it without attachments.
+        assert_eq!(
+            draft.preview_steps("", true),
+            vec!["Yêu cầu của bạn".to_string(), "Bước 1: Review".to_string(),]
+        );
+        assert_eq!(
+            draft.preview_steps("", false),
+            vec!["Bước 1: Review".to_string()]
+        );
+        assert_eq!(
+            draft.preview_steps("Fix bug", false),
+            vec!["Yêu cầu của bạn".to_string(), "Bước 1: Review".to_string(),]
+        );
+    }
+
+    #[test]
+    fn attach_draft_template_vars_merges_dedupes_and_caps_composer_attachments() {
+        let mut tpl = make_attach_template(
+            "wft-vars",
+            "Templated",
+            &[("Implement", "Implement {{title}}")],
+        );
+        tpl.steps[0].attachments =
+            vec![workspace_attachment("docs/a.md"), upload_attachment("up-1")];
+        let draft = WorkflowAttachDraft::from_template(&tpl);
+        assert_eq!(draft.combine_mode, WorkflowAttachCombineMode::TemplateVars);
+
+        // Existing step attachments stay first; composer duplicates collapse.
+        let atts = vec![
+            workspace_attachment("docs/a.md"), // duplicate rel_path -> dropped
+            upload_attachment("up-1"),         // duplicate id -> dropped
+            upload_attachment("up-2"),
+            workspace_attachment("docs/b.md"),
+        ];
+        let input = draft
+            .build_start_run_input("Auth fix", &attach_target(None), &atts)
+            .expect("template-vars merge valid");
+        assert_eq!(input.steps.len(), 1);
+        assert_eq!(input.steps[0].attachments.len(), 4);
+        assert_eq!(input.steps[0].attachments[0].rel_path, "docs/a.md");
+        assert_eq!(input.steps[0].attachments[1].id, "up-1");
+        assert_eq!(input.steps[0].attachments[2].id, "up-2");
+        assert_eq!(input.steps[0].attachments[3].rel_path, "docs/b.md");
+        // TemplateVars never prepends a composer step.
+        assert_eq!(
+            draft.preview_steps("Auth fix", true),
+            vec!["Bước 1: Implement".to_string()]
+        );
+
+        // Merged step attachments beyond MAX_PROMPT_ATTACHMENTS fail pre-submit.
+        let mut big_tpl = make_attach_template("wft-big", "Big", &[("Step", "Do {{title}}")]);
+        big_tpl.steps[0].attachments = (0..6)
+            .map(|i| upload_attachment(&format!("step-{i}")))
+            .collect();
+        let big_draft = WorkflowAttachDraft::from_template(&big_tpl);
+        let composer_atts: Vec<PromptAttachment> = (0..6)
+            .map(|i| upload_attachment(&format!("composer-{i}")))
+            .collect();
+        let err = big_draft
+            .build_start_run_input("T", &attach_target(None), &composer_atts)
+            .expect_err("over-cap merge rejected");
+        assert!(err.contains("tối đa"), "unexpected error: {err}");
+
+        // TemplateVars with attachments but no agent_prompt step errors clearly.
+        let mut no_agent = WorkflowAttachDraft::from_custom();
+        no_agent.combine_mode = WorkflowAttachCombineMode::TemplateVars;
+        no_agent.steps.clear();
+        no_agent.add_step(WorkflowStepKind::Checkpoint);
+        let err = no_agent
+            .build_start_run_input("", &attach_target(None), &atts)
+            .expect_err("no agent_prompt step to receive attachments");
+        assert!(err.contains("agent_prompt"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn template_editor_from_steps_strips_upload_attachments_with_notice() {
+        let mut step = WorkflowStepDraft::agent_prompt(WorkflowSessionMode::Continue);
+        step.prompt = "Review files".into();
+        step.attachments = vec![
+            upload_attachment("up-1"),
+            workspace_attachment("docs/spec.md"),
+            upload_attachment("up-2"),
+        ];
+
+        let draft = WorkflowTemplateEditorDraft::from_steps("My flow", &[step]);
+        assert_eq!(draft.stripped_upload_count, 2);
+        assert!(draft.notice.is_some(), "notice expected");
+        assert_eq!(draft.steps[0].attachments.len(), 1);
+        assert_eq!(draft.steps[0].attachments[0].kind, "workspace");
+        assert_eq!(draft.steps[0].attachments[0].rel_path, "docs/spec.md");
+
+        // The sanitized draft still builds a valid template input.
+        let input = draft
+            .build_template_input()
+            .expect("template input valid after stripping uploads");
+        assert_eq!(input.steps[0].attachments.len(), 1);
+        assert_eq!(input.steps[0].attachments[0].kind, "workspace");
+
+        // No uploads -> no notice, count stays zero.
+        let clean = WorkflowTemplateEditorDraft::from_steps(
+            "Clean",
+            &[WorkflowStepDraft {
+                prompt: "Do it".into(),
+                attachments: vec![workspace_attachment("a.md")],
+                ..WorkflowStepDraft::default()
+            }],
+        );
+        assert_eq!(clean.stripped_upload_count, 0);
+        assert!(clean.notice.is_none());
+        assert_eq!(clean.steps[0].attachments.len(), 1);
+    }
+
+    #[test]
+    fn step_editor_attachment_mode_and_transient_ui_state() {
+        use crate::attachment_state::AtMentionPopupState;
+
+        assert_eq!(
+            WorkflowStepEditorTarget::AutomationFollowUp.attachment_mode(),
+            WorkflowStepAttachmentMode::None
+        );
+        assert_eq!(
+            WorkflowStepEditorTarget::Template.attachment_mode(),
+            WorkflowStepAttachmentMode::WorkspaceOnly
+        );
+        for target in [
+            WorkflowStepEditorTarget::CustomRun,
+            WorkflowStepEditorTarget::Attach,
+            WorkflowStepEditorTarget::RunEditor,
+        ] {
+            assert_eq!(target.attachment_mode(), WorkflowStepAttachmentMode::Full);
+        }
+
+        // Transient clear resets popup/upload/error/notice but keeps draft ids.
+        let mut ui = WorkflowStepAttachmentUiState {
+            mention_popup: AtMentionPopupState {
+                query: Some(crate::attachment_state::ActiveAtMentionQuery {
+                    start_byte: 0,
+                    end_byte: 1,
+                    query: "a".into(),
+                }),
+                ..Default::default()
+            },
+            uploading_count: 2,
+            error: Some("err".into()),
+            notice: Some("note".into()),
+            created_draft_upload_ids: HashSet::from(["draft-1".to_string()]),
+        };
+        ui.clear_transient();
+        assert_eq!(ui.uploading_count, 0);
+        assert!(ui.error.is_none());
+        assert!(ui.notice.is_none());
+        assert!(!ui.mention_popup.should_capture_keys());
+        assert!(ui.created_draft_upload_ids.contains("draft-1"));
+
+        // WorkflowUiState lifecycle helpers clear transient state.
+        let mut wf = WorkflowUiState::default();
+        wf.step_attachment_ui.error = Some("boom".into());
+        wf.clear_step_attachment_ui_transient();
+        assert!(wf.step_attachment_ui.error.is_none());
+        wf.step_attachment_ui.notice = Some("n".into());
+        wf.close_run_editor();
+        assert!(wf.step_attachment_ui.notice.is_none());
     }
 
     fn make_editable_run(
@@ -3536,7 +4012,7 @@ mod tests {
         // Ensure an empty-prompt template attach builds with `first_step_session_mode = New` and empty `attach_session_id`.
         let tpl = make_attach_template("wft-draft", "Draft Flow", &[("Plan", "Plan work")]);
         let input = WorkflowAttachDraft::from_template(&tpl)
-            .build_start_run_input("", &target)
+            .build_start_run_input("", &target, &[])
             .expect("draft empty prompt should build StartRunInput");
         assert!(input.attach_session_id.is_empty());
         assert_eq!(input.parent_session_id, "root-parent");
@@ -3651,5 +4127,168 @@ mod tests {
         assert_eq!(editor.steps.len(), 1);
         assert!(editor.remove_step(0));
         assert!(editor.steps.is_empty());
+    }
+
+    #[test]
+    fn workflow_step_draft_add_remove_attachment_dedupes_and_caps() {
+        let mut step = WorkflowStepDraft::agent_prompt(WorkflowSessionMode::Continue);
+
+        assert!(matches!(
+            step.add_attachment(upload_attachment("up-1")),
+            Ok(true)
+        ));
+        assert!(step.attachments.len() == 1);
+
+        // Same upload id dedupes; a workspace file with a different key appends.
+        assert!(matches!(
+            step.add_attachment(upload_attachment("up-1")),
+            Ok(false)
+        ));
+        assert!(matches!(
+            step.add_attachment(workspace_attachment("docs/a.md")),
+            Ok(true)
+        ));
+        assert_eq!(step.attachments.len(), 2);
+
+        // Different workspace rel_path appends; same rel_path dedupes.
+        assert!(matches!(
+            step.add_attachment(workspace_attachment("docs/a.md")),
+            Ok(false)
+        ));
+        assert!(matches!(
+            step.add_attachment(workspace_attachment("docs/b.md")),
+            Ok(true)
+        ));
+
+        // Fill to the cap then expect TooManyAttachments.
+        while step.attachments.len() < MAX_PROMPT_ATTACHMENTS {
+            let n = step.attachments.len();
+            assert!(matches!(
+                step.add_attachment(upload_attachment(&format!("fill-{n}"))),
+                Ok(true)
+            ));
+        }
+        assert!(matches!(
+            step.add_attachment(upload_attachment("overflow")),
+            Err(AttachmentStateError::TooManyAttachments)
+        ));
+
+        // remove_attachment returns the removed item and out-of-range is None.
+        let removed = step.remove_attachment(0).expect("first attachment removed");
+        assert_eq!(removed.id, "up-1");
+        assert!(step.remove_attachment(step.attachments.len()).is_none());
+    }
+
+    #[test]
+    fn resolve_step_effective_workspace_covers_modes_chain_and_prior_steps() {
+        let no_sessions = |_id: &str| -> Option<String> { None };
+
+        // New/NewSub/Continue all resolve to the base workspace.
+        for mode in [
+            WorkflowSessionMode::New,
+            WorkflowSessionMode::NewSub,
+            WorkflowSessionMode::Continue,
+        ] {
+            let step = WorkflowStepDraft {
+                kind: WorkflowStepKind::AgentPrompt,
+                session_mode: mode,
+                ..WorkflowStepDraft::default()
+            };
+            assert_eq!(
+                resolve_step_effective_workspace(&[], &[step], 0, "/tmp/base", no_sessions),
+                "/tmp/base",
+                "mode {mode:?} should resolve to base workspace"
+            );
+        }
+
+        // Existing resolves the target session's workspace.
+        let existing = WorkflowStepDraft {
+            kind: WorkflowStepKind::AgentPrompt,
+            session_mode: WorkflowSessionMode::Existing,
+            target_session_id: "sess-a".into(),
+            ..WorkflowStepDraft::default()
+        };
+        let lookup = |id: &str| (id == "sess-a").then(|| "/tmp/ws-a".to_string());
+        assert_eq!(
+            resolve_step_effective_workspace(
+                &[],
+                std::slice::from_ref(&existing),
+                0,
+                "/tmp/base",
+                lookup
+            ),
+            "/tmp/ws-a"
+        );
+
+        // Unknown session id falls back to the base workspace.
+        assert_eq!(
+            resolve_step_effective_workspace(
+                &[],
+                std::slice::from_ref(&existing),
+                0,
+                "/tmp/base",
+                no_sessions
+            ),
+            "/tmp/base"
+        );
+
+        // A chained Continue step inherits the previous step's resolved workspace.
+        let continue_step = WorkflowStepDraft {
+            kind: WorkflowStepKind::AgentPrompt,
+            session_mode: WorkflowSessionMode::Continue,
+            ..WorkflowStepDraft::default()
+        };
+        assert_eq!(
+            resolve_step_effective_workspace(
+                &[],
+                &[existing.clone(), continue_step.clone()],
+                1,
+                "/tmp/base",
+                lookup
+            ),
+            "/tmp/ws-a"
+        );
+
+        // Prior (locked) steps seed the chain: Existing in the locked prefix
+        // makes a trailing Continue step resolve to that session's workspace.
+        assert_eq!(
+            resolve_step_effective_workspace(
+                std::slice::from_ref(&existing),
+                std::slice::from_ref(&continue_step),
+                0,
+                "/tmp/base",
+                lookup
+            ),
+            "/tmp/ws-a"
+        );
+
+        // Non-agent steps do not advance the chain.
+        let checkpoint = WorkflowStepDraft {
+            kind: WorkflowStepKind::Checkpoint,
+            session_mode: WorkflowSessionMode::Continue,
+            ..WorkflowStepDraft::default()
+        };
+        assert_eq!(
+            resolve_step_effective_workspace(
+                &[],
+                &[checkpoint, continue_step.clone()],
+                1,
+                "/tmp/base",
+                no_sessions
+            ),
+            "/tmp/base"
+        );
+
+        // Out-of-range index returns the chain after all preceding steps.
+        assert_eq!(
+            resolve_step_effective_workspace(
+                &[],
+                std::slice::from_ref(&existing),
+                5,
+                "/tmp/base",
+                lookup
+            ),
+            "/tmp/ws-a"
+        );
     }
 }

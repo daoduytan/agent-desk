@@ -72,6 +72,33 @@ pub struct WorkflowPushAlert {
     pub session_id: String,
 }
 
+/// Parameters for starting a new ACP-backed workflow session.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkflowStartSessionParams {
+    pub workflow_run_id: String,
+    pub agent_type: AgentType,
+    pub workspace_path: String,
+    pub prompt: String,
+    pub attachments: Vec<crate::models::PromptAttachment>,
+    pub model: Option<String>,
+    pub hidden_context: Option<String>,
+    pub session_title: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub group_id: Option<String>,
+}
+
+/// Parameters for sending a prompt to an existing workflow session.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkflowSendPromptParams {
+    pub workflow_run_id: String,
+    pub session_id: String,
+    pub workspace_path: String,
+    pub prompt: String,
+    pub attachments: Vec<crate::models::PromptAttachment>,
+    pub model: Option<String>,
+    pub hidden_context: Option<String>,
+}
+
 /// Runtime adapter bridging [`WorkflowEngine`] to local workspace validation and session execution.
 pub trait WorkflowSessionRunner: Send + Sync {
     fn validate_workspace_path(&self, raw_path: &str) -> Result<(String, String), WorkflowError>;
@@ -79,27 +106,24 @@ pub trait WorkflowSessionRunner: Send + Sync {
     fn is_session_busy(&self, session_id: &str) -> bool;
     fn extract_session_output(&self, session_id: &str) -> String;
 
-    #[allow(clippy::too_many_arguments)]
+    /// Validates/normalizes step attachments for a target workspace before workflow state is mutated.
+    fn validate_and_normalize_step_attachments(
+        &self,
+        attachments: &[crate::models::PromptAttachment],
+        _workspace_path: &str,
+        _allowed_workflow_run_id: Option<&str>,
+    ) -> Result<Vec<crate::models::PromptAttachment>, WorkflowError> {
+        // Structural default: workflow core validation already normalized shape.
+        // Server runner overrides this to resolve workspace/upload records.
+        Ok(attachments.to_vec())
+    }
+
     fn start_new_session(
         &self,
-        agent_type: AgentType,
-        workspace_path: &str,
-        prompt: String,
-        model: Option<String>,
-        hidden_context: Option<String>,
-        session_title: Option<String>,
-        parent_session_id: Option<String>,
-        group_id: Option<String>,
+        params: WorkflowStartSessionParams,
     ) -> Result<String, WorkflowError>;
 
-    fn send_prompt(
-        &self,
-        session_id: &str,
-        workspace_path: &str,
-        prompt: String,
-        model: Option<String>,
-        hidden_context: Option<String>,
-    ) -> Result<(), WorkflowError>;
+    fn send_prompt(&self, params: WorkflowSendPromptParams) -> Result<(), WorkflowError>;
 
     fn stop_session(&self, session_id: &str) -> bool;
 }
@@ -261,12 +285,16 @@ pub(crate) struct DispatchJob {
     pub(crate) group_id: Option<String>,
     pub(crate) workspace_path: String,
     pub(crate) prompt: String,
+    pub(crate) attachments: Vec<crate::models::PromptAttachment>,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct AdvanceEffects {
     pub(crate) job: Option<Box<DispatchJob>>,
     pub(crate) pushes: Vec<WorkflowPushAlert>,
+    /// Run IDs that reached a terminal state (`Completed`/`Cancelled`) during this
+    /// advance; their unbound workflow uploads are cleaned up after `mu` is released.
+    pub(crate) cleanup_run_ids: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -385,7 +413,7 @@ pub(crate) enum CompletedStep {
         notify: bool,
         primary_eff: Option<AdvanceEffects>,
         primary_need_advance: Option<(String, Vec<String>)>,
-        wake_eff: Option<AdvanceEffects>,
+        wake_eff: Option<Box<AdvanceEffects>>,
         wake_need_retry: Option<Vec<String>>,
         wake_need_advance: Option<(String, Vec<String>)>,
     },
@@ -393,6 +421,11 @@ pub(crate) enum CompletedStep {
 
 pub(crate) fn append_effects(dst: &mut AdvanceEffects, src: AdvanceEffects) {
     dst.pushes.extend(src.pushes);
+    for rid in src.cleanup_run_ids {
+        if !dst.cleanup_run_ids.iter().any(|existing| existing == &rid) {
+            dst.cleanup_run_ids.push(rid);
+        }
+    }
     if let Some(job) = src.job {
         dst.job = Some(job);
     }
@@ -849,12 +882,75 @@ impl WorkflowEngine {
         let group_id = input.group_id.trim().to_string();
         let session_title = input.session_title.trim().to_string();
 
-        let step_runs = step_specs_to_runs(&norm_specs);
-
         // Refresh attached session snapshot + output right before acquiring `mu` (still outside `mu`).
         if !attach_sid.is_empty() {
             self.refresh_cache(&mut cache, std::slice::from_ref(&attach_sid), true);
         }
+
+        // Validate/normalize attachments against destination workspace before mutating state.
+        let mut normalized_specs = norm_specs.clone();
+        for spec in normalized_specs.iter_mut() {
+            if spec.attachments.is_empty() {
+                continue;
+            }
+            let target_workspace = if spec.kind == WorkflowStepKind::AgentPrompt {
+                let sid = spec.target_session_id.trim();
+                if !sid.is_empty() {
+                    cache
+                        .get_session(sid)
+                        .map(|s| s.workspace_path.clone())
+                        .filter(|p| !p.trim().is_empty())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+            .unwrap_or_else(|| clean_ws.clone());
+            let normalized = runner.validate_and_normalize_step_attachments(
+                &spec.attachments,
+                &target_workspace,
+                None,
+            )?;
+            spec.attachments = normalized;
+        }
+        let step_runs = step_specs_to_runs(&normalized_specs);
+        let upload_ids = crate::attachments::collect_upload_attachment_ids(&normalized_specs);
+        let run_id = next_run_id(now_ms);
+        let pre_run = WorkflowRun {
+            id: run_id.clone(),
+            template_id: template.as_ref().map(|t| t.id.clone()).unwrap_or_default(),
+            template_name: template
+                .as_ref()
+                .map(|t| t.name.clone())
+                .unwrap_or_default(),
+            name: name.clone(),
+            node_id: node_id.clone(),
+            project_name: project_name.clone(),
+            workspace_path: clean_ws.clone(),
+            task_id: task_id.clone(),
+            attached_session_id: attach_sid.clone(),
+            parent_session_id: parent_session_id.clone(),
+            group_id: group_id.clone(),
+            session_title: session_title.clone(),
+            default_agent: default_agent.clone(),
+            auto_approve,
+            input_title: input_title.clone(),
+            input_description: input_description.clone(),
+            initial_output: String::new(),
+            status: WorkflowRunStatus::Running,
+            current_step_index: 0,
+            waiting_current_turn: false,
+            waiting_target_session_id: String::new(),
+            current_session_id: String::new(),
+            session_ids: Vec::new(),
+            pause_reason: String::new(),
+            error_message: String::new(),
+            steps: step_runs,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            finished_at_ms: None,
+        };
 
         let (mut run_out, mut eff_opt, pending_advance, should_sweep) = {
             let mut guard = self.lock_mu();
@@ -863,9 +959,12 @@ impl WorkflowEngine {
                     "Workflow engine is shutting down".to_string(),
                 ));
             }
-
+            // Re-check conflicts under mu (state may have changed since validation).
             let existing_runs = list_workflow_runs(&self.inner.paths, store)?;
             for existing in &existing_runs {
+                if existing.id == run_id {
+                    continue;
+                }
                 if !existing.status.is_active() {
                     continue;
                 }
@@ -889,40 +988,40 @@ impl WorkflowEngine {
                 }
             }
 
-            let mut run = WorkflowRun {
-                id: next_run_id(now_ms),
-                template_id: template.as_ref().map(|t| t.id.clone()).unwrap_or_default(),
-                template_name: template
-                    .as_ref()
-                    .map(|t| t.name.clone())
-                    .unwrap_or_default(),
-                name,
-                node_id,
-                project_name,
-                workspace_path: clean_ws,
-                task_id,
-                attached_session_id: attach_sid.clone(),
-                parent_session_id,
-                group_id,
-                session_title,
-                default_agent,
-                auto_approve,
-                input_title,
-                input_description,
-                initial_output: String::new(),
-                status: WorkflowRunStatus::Running,
-                current_step_index: 0,
-                waiting_current_turn: false,
-                waiting_target_session_id: String::new(),
-                current_session_id: String::new(),
-                session_ids: Vec::new(),
-                pause_reason: String::new(),
-                error_message: String::new(),
-                steps: step_runs,
-                created_at_ms: now_ms,
-                updated_at_ms: now_ms,
-                finished_at_ms: None,
-            };
+            // Persist run + bind uploads atomically inside `mu` BEFORE advancing.
+            // The transaction is short-lived; `advance_*` opens its own transactions
+            // afterwards (`SettingsStore::with_transaction` is non-reentrant).
+            // NOTE: `bind_attachments_to_workflow_run_in_tx` reports domain errors via a
+            // nested `Ok(Err(_))` which would still COMMIT — convert it into an outer
+            // `Err` so the whole transaction (run row + bindings) rolls back.
+            let mut bind_err: Option<crate::attachments::AttachmentError> = None;
+            let persist_res = store.with_transaction(|tx| {
+                super::store::upsert_workflow_run_in_tx(tx, &pre_run).map_err(|e| match e {
+                    WorkflowError::Storage(se) => se,
+                    other => CoreError::Parse(other.to_string()),
+                })?;
+                match crate::attachments::bind_attachments_to_workflow_run_in_tx(
+                    tx,
+                    &run_id,
+                    &upload_ids,
+                )? {
+                    Ok(()) => Ok(()),
+                    Err(att_err) => {
+                        bind_err = Some(att_err);
+                        Err(CoreError::Parse(
+                            "workflow attachment bind failed".to_string(),
+                        ))
+                    }
+                }
+            });
+            if let Err(core_err) = persist_res {
+                if let Some(att_err) = bind_err {
+                    return Err(super::map_attachment_error_to_workflow(att_err));
+                }
+                return Err(WorkflowError::Storage(core_err));
+            }
+
+            let mut run = pre_run;
 
             if !attach_sid.is_empty() {
                 let fresh_sess =
@@ -949,31 +1048,44 @@ impl WorkflowEngine {
                     run.waiting_current_turn = false;
                     run.current_step_index = 0;
                     upsert_workflow_run(store, &run)?;
-                    match self.advance_run_locked_with_cache(
-                        &mut guard, store, &cache, &mut run, now_ms,
-                    )? {
-                        AdvanceOutcome::Ready(eff) => {
+                    match self
+                        .advance_run_locked_with_cache(&mut guard, store, &cache, &mut run, now_ms)
+                    {
+                        Ok(AdvanceOutcome::Ready(eff)) => {
                             self.rebuild_auto_approve_sessions_locked(store);
                             (run, Some(eff), None, auto_approve)
                         }
-                        AdvanceOutcome::NeedSessionInfo(missing) => {
+                        Ok(AdvanceOutcome::NeedSessionInfo(missing)) => {
                             self.rebuild_auto_approve_sessions_locked(store);
                             (run, None, Some(missing), auto_approve)
+                        }
+                        Err(err) => {
+                            self.rollback_start_run_persistence(
+                                store,
+                                &run_id,
+                                &upload_ids,
+                                now_ms,
+                            );
+                            return Err(err);
                         }
                     }
                 }
             } else {
                 upsert_workflow_run(store, &run)?;
                 match self
-                    .advance_run_locked_with_cache(&mut guard, store, &cache, &mut run, now_ms)?
+                    .advance_run_locked_with_cache(&mut guard, store, &cache, &mut run, now_ms)
                 {
-                    AdvanceOutcome::Ready(eff) => {
+                    Ok(AdvanceOutcome::Ready(eff)) => {
                         self.rebuild_auto_approve_sessions_locked(store);
                         (run, Some(eff), None, auto_approve)
                     }
-                    AdvanceOutcome::NeedSessionInfo(missing) => {
+                    Ok(AdvanceOutcome::NeedSessionInfo(missing)) => {
                         self.rebuild_auto_approve_sessions_locked(store);
                         (run, None, Some(missing), auto_approve)
+                    }
+                    Err(err) => {
+                        self.rollback_start_run_persistence(store, &run_id, &upload_ids, now_ms);
+                        return Err(err);
                     }
                 }
             }
@@ -1084,7 +1196,8 @@ impl WorkflowEngine {
                             if woke_loop {
                                 consumed = true;
                                 notify = true;
-                                let eff = wake_eff_out.get_or_insert_with(AdvanceEffects::default);
+                                let eff = wake_eff_out
+                                    .get_or_insert_with(|| Box::new(AdvanceEffects::default()));
                                 append_effects(eff, loop_eff);
                             }
                         } else if let Some((wid, missing)) = wake_need_advance {
@@ -1092,7 +1205,8 @@ impl WorkflowEngine {
                             if let Some((_, extra)) =
                                 self.advance_persisted_run_loop(&wid, now_ms, &mut cache)
                             {
-                                let eff = wake_eff_out.get_or_insert_with(AdvanceEffects::default);
+                                let eff = wake_eff_out
+                                    .get_or_insert_with(|| Box::new(AdvanceEffects::default()));
                                 append_effects(eff, extra);
                             }
                         }
@@ -1112,7 +1226,7 @@ impl WorkflowEngine {
             self.execute_effects(eff);
         }
         if let Some(eff) = wake_eff {
-            self.execute_effects(eff);
+            self.execute_effects(*eff);
         }
         consumed
     }
@@ -1252,7 +1366,7 @@ impl WorkflowEngine {
             notify,
             primary_eff,
             primary_need_advance,
-            wake_eff,
+            wake_eff: wake_eff.map(Box::new),
             wake_need_retry,
             wake_need_advance,
         }
@@ -1837,6 +1951,7 @@ impl WorkflowEngine {
                 run.finished_at_ms = Some(now_ms);
                 upsert_workflow_run(store, run)?;
                 eff.pushes.push(build_completed_push_alert(run));
+                eff.cleanup_run_ids.push(run.id.clone());
                 return Ok(AdvanceOutcome::Ready(eff));
             }
 
@@ -2172,6 +2287,7 @@ impl WorkflowEngine {
                         group_id,
                         workspace_path: dispatch_workspace,
                         prompt: rendered,
+                        attachments: step_snapshot.spec.attachments.clone(),
                     }));
                     return Ok(AdvanceOutcome::Ready(eff));
                 }
@@ -2208,6 +2324,49 @@ impl WorkflowEngine {
         }
         for alert in eff.pushes {
             self.send_push(alert);
+        }
+        // `execute_effects` always runs after `mu` is released; filesystem/DB
+        // attachment cleanup must never happen under the engine mutex.
+        if !eff.cleanup_run_ids.is_empty()
+            && let Some(store) = self.inner.settings_store.as_ref()
+        {
+            for rid in &eff.cleanup_run_ids {
+                let _ = crate::attachments::delete_unbound_workflow_attachments(
+                    store,
+                    rid,
+                    &HashSet::new(),
+                );
+            }
+        }
+    }
+
+    /// Rolls back a `start_run` persistence+binding commit when the initial
+    /// advance fails: deletes the partial run row and releases upload bindings
+    /// back to `Draft`. Call ONLY while holding `mu` (all ops are short txs).
+    fn rollback_start_run_persistence(
+        &self,
+        store: &SettingsStore,
+        run_id: &str,
+        upload_ids: &[String],
+        now_ms: i64,
+    ) {
+        let _ = crate::attachments::unbind_workflow_uploads(store, run_id, upload_ids);
+        let _ = super::store::delete_workflow_run(&self.inner.paths, store, run_id, now_ms);
+    }
+
+    /// Removes workflow-owned uploads that are no longer referenced after a run
+    /// reached a terminal state or was deleted. Call ONLY outside `mu`.
+    pub(crate) fn cleanup_terminal_run_attachments(&self, run_id: &str) {
+        let rid = run_id.trim();
+        if rid.is_empty() {
+            return;
+        }
+        if let Some(store) = self.inner.settings_store.as_ref() {
+            let _ = crate::attachments::delete_unbound_workflow_attachments(
+                store,
+                rid,
+                &HashSet::new(),
+            );
         }
     }
 
@@ -2278,27 +2437,31 @@ impl WorkflowEngine {
         };
 
         if job.mode == DispatchMode::Continue {
-            let res = runner.send_prompt(
-                &job.session_id,
-                &job.workspace_path,
-                job.prompt.clone(),
-                job.model.clone(),
-                job.hidden_context.clone(),
-            );
+            let res = runner.send_prompt(WorkflowSendPromptParams {
+                workflow_run_id: job.run_id.clone(),
+                session_id: job.session_id.clone(),
+                workspace_path: job.workspace_path.clone(),
+                prompt: job.prompt.clone(),
+                attachments: job.attachments.clone(),
+                model: job.model.clone(),
+                hidden_context: job.hidden_context.clone(),
+            });
             self.finish_continue_dispatch(job, res);
             return;
         }
 
-        let res = runner.start_new_session(
-            job.agent_type.clone(),
-            &job.workspace_path,
-            job.prompt.clone(),
-            job.model.clone(),
-            job.hidden_context.clone(),
-            job.session_title.clone(),
-            job.parent_session_id.clone(),
-            job.group_id.clone(),
-        );
+        let res = runner.start_new_session(WorkflowStartSessionParams {
+            workflow_run_id: job.run_id.clone(),
+            agent_type: job.agent_type.clone(),
+            workspace_path: job.workspace_path.clone(),
+            prompt: job.prompt.clone(),
+            attachments: job.attachments.clone(),
+            model: job.model.clone(),
+            hidden_context: job.hidden_context.clone(),
+            session_title: job.session_title.clone(),
+            parent_session_id: job.parent_session_id.clone(),
+            group_id: job.group_id.clone(),
+        });
         self.finish_new_session_dispatch(job, res);
     }
 
@@ -2319,7 +2482,7 @@ impl WorkflowEngine {
             Advance {
                 primary_eff: Option<AdvanceEffects>,
                 primary_need_advance: Option<(String, Vec<String>)>,
-                wake_eff: Option<AdvanceEffects>,
+                wake_eff: Option<Box<AdvanceEffects>>,
                 wake_need_retry: Option<Vec<String>>,
                 wake_need_advance: Option<(String, Vec<String>)>,
             },
@@ -2432,7 +2595,7 @@ impl WorkflowEngine {
                     PostContinueAction::Advance {
                         primary_eff: None,
                         primary_need_advance: None,
-                        wake_eff,
+                        wake_eff: wake_eff.map(Box::new),
                         wake_need_retry,
                         wake_need_advance,
                     }
@@ -2519,7 +2682,7 @@ impl WorkflowEngine {
                         PostContinueAction::Advance {
                             primary_eff,
                             primary_need_advance,
-                            wake_eff,
+                            wake_eff: wake_eff.map(Box::new),
                             wake_need_retry,
                             wake_need_advance,
                         }
@@ -2562,7 +2725,8 @@ impl WorkflowEngine {
                     let (woke_loop, loop_eff) =
                         self.wake_waiting_target_loop(&job.session_id, now_ms, &mut cache);
                     if woke_loop {
-                        let eff = wake_eff.get_or_insert_with(AdvanceEffects::default);
+                        let eff =
+                            wake_eff.get_or_insert_with(|| Box::new(AdvanceEffects::default()));
                         append_effects(eff, loop_eff);
                     }
                 } else if let Some((wid, missing)) = wake_need_advance {
@@ -2570,7 +2734,8 @@ impl WorkflowEngine {
                     if let Some((_, extra)) =
                         self.advance_persisted_run_loop(&wid, now_ms, &mut cache)
                     {
-                        let eff = wake_eff.get_or_insert_with(AdvanceEffects::default);
+                        let eff =
+                            wake_eff.get_or_insert_with(|| Box::new(AdvanceEffects::default()));
                         append_effects(eff, extra);
                     }
                 }
@@ -2580,7 +2745,7 @@ impl WorkflowEngine {
                     self.execute_effects(pe);
                 }
                 if let Some(we) = wake_eff {
-                    self.execute_effects(we);
+                    self.execute_effects(*we);
                 }
             }
         }
@@ -3903,6 +4068,8 @@ mod tests {
         session_title: Option<String>,
         parent_session_id: Option<String>,
         group_id: Option<String>,
+        attachments: Vec<crate::models::PromptAttachment>,
+        workflow_run_id: String,
         created_session_id: String,
     }
 
@@ -3913,6 +4080,8 @@ mod tests {
         prompt: String,
         model: Option<String>,
         hidden_context: Option<String>,
+        attachments: Vec<crate::models::PromptAttachment>,
+        workflow_run_id: String,
     }
 
     type StartHook = Box<dyn Fn(&str, &WorkflowEngine) + Send + Sync>;
@@ -3938,6 +4107,11 @@ mod tests {
         engine_slot: Option<WorkflowEngine>,
         reentrant_probe: bool,
         reentrant_probe_calls: usize,
+        /// When true, `validate_and_normalize_step_attachments` performs real
+        /// workspace/upload resolution like `ServerWorkflowRunner` does.
+        resolve_step_attachments: bool,
+        /// `(workspace_path, allowed_workflow_run_id)` observed by validation.
+        attachment_validate_calls: Vec<(String, Option<String>)>,
     }
 
     #[derive(Clone, Default)]
@@ -4065,6 +4239,14 @@ mod tests {
         fn stop_calls(&self) -> Vec<String> {
             self.inner.lock().unwrap().stop_calls.clone()
         }
+
+        fn set_resolve_step_attachments(&self, enabled: bool) {
+            self.inner.lock().unwrap().resolve_step_attachments = enabled;
+        }
+
+        fn attachment_validate_calls(&self) -> Vec<(String, Option<String>)> {
+            self.inner.lock().unwrap().attachment_validate_calls.clone()
+        }
     }
 
     impl WorkflowSessionRunner for FakeRunner {
@@ -4127,16 +4309,45 @@ mod tests {
             out
         }
 
+        fn validate_and_normalize_step_attachments(
+            &self,
+            attachments: &[crate::models::PromptAttachment],
+            workspace_path: &str,
+            allowed_workflow_run_id: Option<&str>,
+        ) -> Result<Vec<crate::models::PromptAttachment>, WorkflowError> {
+            let enabled = {
+                let mut g = self.inner.lock().unwrap();
+                let enabled = g.resolve_step_attachments;
+                if enabled {
+                    g.attachment_validate_calls.push((
+                        workspace_path.to_string(),
+                        allowed_workflow_run_id.map(str::to_string),
+                    ));
+                }
+                enabled
+            };
+            if !enabled {
+                return Ok(attachments.to_vec());
+            }
+            // Mirror `ServerWorkflowRunner`: resolve against the workspace the
+            // engine selected for this step (run ws or target session ws).
+            let resolved = crate::workspace_files::resolve_prompt_attachments(
+                None,
+                None,
+                Some(workspace_path),
+                attachments,
+                None,
+                None,
+                None,
+                allowed_workflow_run_id,
+            )
+            .map_err(crate::workflow::map_attachment_error_to_workflow)?;
+            Ok(resolved.into_iter().map(|r| r.attachment).collect())
+        }
+
         fn start_new_session(
             &self,
-            agent_type: AgentType,
-            workspace_path: &str,
-            prompt: String,
-            model: Option<String>,
-            hidden_context: Option<String>,
-            session_title: Option<String>,
-            parent_session_id: Option<String>,
-            group_id: Option<String>,
+            params: WorkflowStartSessionParams,
         ) -> Result<String, WorkflowError> {
             self.maybe_probe("");
             let (sid, hook, engine_opt) = {
@@ -4149,32 +4360,35 @@ mod tests {
                 let sid = format!("fake-sess-{seq}");
                 let sess = WorkflowSessionRef {
                     id: sid.clone(),
-                    workspace_path: workspace_path.to_string(),
-                    project_name: workspace_path
+                    workspace_path: params.workspace_path.clone(),
+                    project_name: params
+                        .workspace_path
                         .rsplit('/')
                         .next()
                         .unwrap_or("proj")
                         .to_string(),
-                    title: session_title.clone().unwrap_or_default(),
+                    title: params.session_title.clone().unwrap_or_default(),
                     summary: String::new(),
-                    agent_type: agent_type.clone(),
+                    agent_type: params.agent_type.clone(),
                     status: SessionStatus::Running,
                     is_local_busy: true,
                     is_external_busy: false,
                     has_queued_prompts: false,
-                    parent_session_id: parent_session_id.clone().unwrap_or_default(),
-                    group_id: group_id.clone().unwrap_or_default(),
+                    parent_session_id: params.parent_session_id.clone().unwrap_or_default(),
+                    group_id: params.group_id.clone().unwrap_or_default(),
                 };
                 g.sessions.insert(sid.clone(), sess);
                 g.start_calls.push(RecordedStartCall {
-                    agent_type,
-                    workspace_path: workspace_path.to_string(),
-                    prompt,
-                    model,
-                    hidden_context,
-                    session_title,
-                    parent_session_id,
-                    group_id,
+                    agent_type: params.agent_type,
+                    workspace_path: params.workspace_path,
+                    prompt: params.prompt,
+                    model: params.model,
+                    hidden_context: params.hidden_context,
+                    session_title: params.session_title,
+                    parent_session_id: params.parent_session_id,
+                    group_id: params.group_id,
+                    attachments: params.attachments,
+                    workflow_run_id: params.workflow_run_id,
                     created_session_id: sid.clone(),
                 });
                 let hook = g.on_start_hook.take();
@@ -4187,37 +4401,33 @@ mod tests {
             Ok(sid)
         }
 
-        fn send_prompt(
-            &self,
-            session_id: &str,
-            workspace_path: &str,
-            prompt: String,
-            model: Option<String>,
-            hidden_context: Option<String>,
-        ) -> Result<(), WorkflowError> {
-            self.maybe_probe(session_id);
+        fn send_prompt(&self, params: WorkflowSendPromptParams) -> Result<(), WorkflowError> {
+            self.maybe_probe(&params.session_id);
+            let session_id = params.session_id.clone();
             let (hook, engine_opt) = {
                 let mut g = self.inner.lock().unwrap();
                 if let Some(err) = g.send_errors.pop_front() {
                     return Err(err);
                 }
-                if let Some(s) = g.sessions.get_mut(session_id) {
+                if let Some(s) = g.sessions.get_mut(session_id.as_str()) {
                     s.status = SessionStatus::Running;
                     s.is_local_busy = true;
                 }
                 g.send_calls.push(RecordedSendCall {
-                    session_id: session_id.to_string(),
-                    workspace_path: workspace_path.to_string(),
-                    prompt,
-                    model,
-                    hidden_context,
+                    session_id: params.session_id,
+                    workspace_path: params.workspace_path,
+                    prompt: params.prompt,
+                    model: params.model,
+                    hidden_context: params.hidden_context,
+                    attachments: params.attachments,
+                    workflow_run_id: params.workflow_run_id,
                 });
                 let hook = g.on_send_hook.take();
                 let engine_opt = g.engine_slot.clone();
                 (hook, engine_opt)
             };
             if let (Some(cb), Some(engine)) = (hook, engine_opt) {
-                cb(session_id, &engine);
+                cb(&session_id, &engine);
             }
             Ok(())
         }
@@ -6666,6 +6876,479 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code(), Some("invalid_input"));
         }
+
+        engine.shutdown();
+    }
+
+    fn upload_step_attachment(att_id: &str) -> crate::models::PromptAttachment {
+        crate::models::PromptAttachment {
+            id: att_id.to_string(),
+            kind: crate::attachments::ATTACHMENT_KIND_UPLOAD.to_string(),
+            name: "file.txt".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn workspace_step_attachment(rel_path: &str) -> crate::models::PromptAttachment {
+        crate::models::PromptAttachment {
+            kind: crate::attachments::ATTACHMENT_KIND_WORKSPACE.to_string(),
+            rel_path: rel_path.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn attachment_record(
+        store: &SettingsStore,
+        att_id: &str,
+    ) -> Option<crate::attachments::AttachmentRecord> {
+        crate::attachments::get_attachment_record(store, att_id).unwrap()
+    }
+
+    #[test]
+    fn workflow_step_attachments_dispatch_bind_and_cleanup_respects_live_sessions() {
+        let env = TestEnv::new("step-attach-dispatch");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier);
+
+        let up1 =
+            crate::attachments::save_uploaded_attachment(&env.store, "one.txt", b"one", BASE_TS)
+                .unwrap();
+        let up2 =
+            crate::attachments::save_uploaded_attachment(&env.store, "two.txt", b"two", BASE_TS)
+                .unwrap();
+        let id1 = up1.attachment.id.clone();
+        let id2 = up2.attachment.id.clone();
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Attach Dispatch".into(),
+                    workspace_path: "/ws/demo".into(),
+                    steps: vec![
+                        WorkflowStepSpec {
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "first".into(),
+                            attachments: vec![upload_step_attachment(&id1)],
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: String::new(), // attachment-only step
+                            session_mode: Some(WorkflowSessionMode::Continue),
+                            attachments: vec![upload_step_attachment(&id2)],
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+
+        // Both uploads bound to the run atomically at start_run.
+        for id in [&id1, &id2] {
+            let rec = attachment_record(&env.store, id).expect("record exists");
+            assert_eq!(rec.workflow_run_id, run.id);
+            assert_eq!(rec.status, crate::attachments::AttachmentStatus::Bound);
+        }
+
+        // Step 0 dispatched via start_new_session carrying attachments + run id.
+        let start_calls = runner.start_calls();
+        assert_eq!(start_calls.len(), 1);
+        assert_eq!(start_calls[0].workflow_run_id, run.id);
+        assert_eq!(start_calls[0].attachments.len(), 1);
+        assert_eq!(start_calls[0].attachments[0].id, id1);
+        let sid = start_calls[0].created_session_id.clone();
+
+        // Complete step 0 -> step 1 (attachment-only, Continue) dispatches via send_prompt.
+        runner.set_session_idle(&sid, "step0 done");
+        assert!(engine.handle_session_completed(&sid, BASE_TS + 2_000));
+        engine.wait_dispatches_for_test();
+
+        let send_calls = runner.send_calls();
+        assert_eq!(send_calls.len(), 1);
+        assert_eq!(send_calls[0].session_id, sid);
+        assert_eq!(send_calls[0].workflow_run_id, run.id);
+        assert_eq!(send_calls[0].attachments.len(), 1);
+        assert_eq!(send_calls[0].attachments[0].id, id2);
+
+        // Simulate server-side session binding for id2 only.
+        crate::attachments::attach_workflow_uploads_to_session(
+            &env.store,
+            &run.id,
+            &sid,
+            std::slice::from_ref(&id2),
+        )
+        .unwrap();
+        crate::attachments::record_message_attachment_binding(
+            &env.store,
+            crate::attachments::MessageAttachmentBinding {
+                session_id: sid.clone(),
+                clean_content: String::new(),
+                dispatched_content: String::new(),
+                baseline_user_count: 0,
+                attachments: vec![upload_step_attachment(&id2)],
+                created_at_ms: BASE_TS + 2_100,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Cancel -> unbound id1 deleted; id2 kept (live session reference).
+        engine
+            .cancel_run(&run.id, CancelRunInput::default(), BASE_TS + 3_000)
+            .unwrap();
+        assert!(attachment_record(&env.store, &id1).is_none());
+        assert!(!env.store.attachments_dir().join(&id1).exists());
+        let kept = attachment_record(&env.store, &id2).expect("id2 kept");
+        assert_eq!(kept.workflow_run_id, run.id);
+        assert_eq!(kept.session_id, sid);
+
+        // delete_run on terminal run keeps live-session-referenced upload too.
+        engine.delete_run(&run.id, BASE_TS + 4_000).unwrap();
+        assert!(attachment_record(&env.store, &id2).is_some());
+
+        engine.shutdown();
+    }
+
+    #[test]
+    fn update_run_steps_binds_new_uploads_and_deletes_dropped_ones() {
+        let env = TestEnv::new("update-steps-attach");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier);
+
+        let up =
+            crate::attachments::save_uploaded_attachment(&env.store, "step.txt", b"s", BASE_TS)
+                .unwrap();
+        let att_id = up.attachment.id.clone();
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Editable Attach".into(),
+                    workspace_path: "/ws/demo".into(),
+                    steps: vec![
+                        WorkflowStepSpec {
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "step0".into(),
+                            ..Default::default()
+                        },
+                        WorkflowStepSpec {
+                            kind: WorkflowStepKind::AgentPrompt,
+                            prompt: "step1".into(),
+                            session_mode: Some(WorkflowSessionMode::Continue),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+        let sid = runner.start_calls()[0].created_session_id.clone();
+        runner.set_session_idle(&sid, "done0");
+        assert!(engine.handle_session_completed(&sid, BASE_TS + 2_000));
+        engine.wait_dispatches_for_test();
+        engine.pause_run(&run.id, BASE_TS + 2_500).unwrap();
+
+        // Append an attachment-bearing step -> upload binds to the run.
+        let updated = engine
+            .update_run_steps(
+                &run.id,
+                vec![WorkflowStepSpec {
+                    kind: WorkflowStepKind::AgentPrompt,
+                    prompt: String::new(),
+                    attachments: vec![upload_step_attachment(&att_id)],
+                    ..Default::default()
+                }],
+                BASE_TS + 3_000,
+            )
+            .unwrap();
+        assert_eq!(updated.steps.len(), 3);
+        let rec = attachment_record(&env.store, &att_id).expect("record exists");
+        assert_eq!(rec.workflow_run_id, run.id);
+        assert_eq!(rec.status, crate::attachments::AttachmentStatus::Bound);
+
+        // Replace the editable tail without the upload -> record is cleaned up.
+        let updated2 = engine
+            .update_run_steps(
+                &run.id,
+                vec![WorkflowStepSpec {
+                    kind: WorkflowStepKind::AgentPrompt,
+                    prompt: "plain tail".into(),
+                    ..Default::default()
+                }],
+                BASE_TS + 4_000,
+            )
+            .unwrap();
+        assert_eq!(updated2.steps.len(), 3);
+        assert!(attachment_record(&env.store, &att_id).is_none());
+        assert!(!env.store.attachments_dir().join(&att_id).exists());
+
+        engine.shutdown();
+    }
+
+    #[test]
+    fn update_run_steps_rejects_non_editable_run_and_foreign_bound_upload() {
+        let env = TestEnv::new("update-steps-guards");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier);
+
+        let up = crate::attachments::save_uploaded_attachment(&env.store, "g.txt", b"g", BASE_TS)
+            .unwrap();
+        let att_id = up.attachment.id.clone();
+
+        // Run 1 binds the upload.
+        let run1 = engine
+            .start_run(
+                StartRunInput {
+                    name: "Owner".into(),
+                    workspace_path: "/ws/demo".into(),
+                    steps: vec![WorkflowStepSpec {
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "hold".into(),
+                        attachments: vec![upload_step_attachment(&att_id)],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+
+        // Run 2 referencing the same upload fails with attachment_bound and
+        // persists no run row.
+        let err = engine
+            .start_run(
+                StartRunInput {
+                    name: "Thief".into(),
+                    workspace_path: "/ws/demo".into(),
+                    steps: vec![WorkflowStepSpec {
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "steal".into(),
+                        attachments: vec![upload_step_attachment(&att_id)],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 2_000,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), Some("attachment_bound"));
+        let runs = engine.list_runs(None, None, None).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, run1.id);
+
+        // Complete run1 -> terminal; update_run_steps must reject.
+        let sid = runner.start_calls()[0].created_session_id.clone();
+        runner.set_session_idle(&sid, "done");
+        assert!(engine.handle_session_completed(&sid, BASE_TS + 3_000));
+        engine.wait_dispatches_for_test();
+        let finished = engine.get_run(&run1.id).unwrap();
+        assert_eq!(finished.status, WorkflowRunStatus::Completed);
+        let err = engine
+            .update_run_steps(
+                &run1.id,
+                vec![WorkflowStepSpec {
+                    kind: WorkflowStepKind::AgentPrompt,
+                    prompt: "late edit".into(),
+                    ..Default::default()
+                }],
+                BASE_TS + 4_000,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), Some("invalid_transition"));
+
+        engine.shutdown();
+    }
+
+    #[test]
+    fn reconcile_on_startup_pauses_stale_run_without_deleting_attachments() {
+        let env = TestEnv::new("reconcile-attach");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier);
+
+        let up =
+            crate::attachments::save_uploaded_attachment(&env.store, "keep.txt", b"k", BASE_TS)
+                .unwrap();
+        let att_id = up.attachment.id.clone();
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Stale Attach".into(),
+                    workspace_path: "/ws/demo".into(),
+                    steps: vec![WorkflowStepSpec {
+                        kind: WorkflowStepKind::AgentPrompt,
+                        prompt: "work".into(),
+                        attachments: vec![upload_step_attachment(&att_id)],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+
+        // Session goes idle without completing the turn -> run is stale.
+        let sid = runner.start_calls()[0].created_session_id.clone();
+        runner.set_session_idle(&sid, "partial");
+
+        engine.reconcile_on_startup();
+
+        let paused = engine.get_run(&run.id).unwrap();
+        assert_eq!(paused.status, WorkflowRunStatus::Paused);
+        let rec = attachment_record(&env.store, &att_id).expect("record kept");
+        assert_eq!(rec.workflow_run_id, run.id);
+        assert_eq!(rec.status, crate::attachments::AttachmentStatus::Bound);
+
+        engine.shutdown();
+    }
+
+    fn insert_idle_session(runner: &FakeRunner, id: &str, workspace_path: &str) {
+        runner.insert_session(WorkflowSessionRef {
+            id: id.to_string(),
+            workspace_path: workspace_path.to_string(),
+            project_name: path_basename(workspace_path),
+            title: id.to_string(),
+            summary: String::new(),
+            agent_type: AgentType::Antigravity,
+            status: SessionStatus::Idle,
+            is_local_busy: false,
+            is_external_busy: false,
+            has_queued_prompts: false,
+            parent_session_id: String::new(),
+            group_id: String::new(),
+        });
+    }
+
+    fn existing_step_with_workspace_attachment(
+        target_session_id: &str,
+        rel_path: &str,
+    ) -> WorkflowStepSpec {
+        WorkflowStepSpec {
+            kind: WorkflowStepKind::AgentPrompt,
+            prompt: "review the attached file".into(),
+            session_mode: Some(WorkflowSessionMode::Existing),
+            target_session_id: target_session_id.to_string(),
+            attachments: vec![workspace_step_attachment(rel_path)],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn workflow_existing_step_workspace_attachment_resolves_against_target_workspace() {
+        let env = TestEnv::new("cross-ws-attach");
+        let runner = Arc::new(FakeRunner::new());
+        runner.set_resolve_step_attachments(true);
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier);
+
+        // W1 = run workspace, W2 = target session workspace. The referenced
+        // file exists ONLY under W2, so resolution can only succeed via W2.
+        let w1 = env.dir.join("w1");
+        let w2 = env.dir.join("w2");
+        std::fs::create_dir_all(w2.join("docs")).unwrap();
+        std::fs::write(w2.join("docs/spec.md"), "spec-from-w2").unwrap();
+        std::fs::create_dir_all(&w1).unwrap();
+        let w1_str = w1.to_string_lossy().into_owned();
+        let w2_str = w2.to_string_lossy().into_owned();
+
+        insert_idle_session(&runner, "s-ext", &w2_str);
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Cross WS".into(),
+                    workspace_path: w1_str.clone(),
+                    steps: vec![existing_step_with_workspace_attachment(
+                        "s-ext",
+                        "docs/spec.md",
+                    )],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+
+        // Attachment validation ran against W2 (target session ws), not W1.
+        let calls = runner.attachment_validate_calls();
+        assert!(
+            calls.iter().any(|(ws, _)| ws == &w2_str),
+            "expected validation against {w2_str}, got {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|(ws, _)| ws == &w1_str),
+            "validation must not use run workspace {w1_str}: {calls:?}"
+        );
+
+        // Dispatch continued into s-ext carrying the target session workspace.
+        let send = runner.send_calls();
+        assert_eq!(send.len(), 1);
+        assert_eq!(send[0].session_id, "s-ext");
+        assert_eq!(send[0].workspace_path, w2_str);
+        assert_eq!(send[0].workflow_run_id, run.id);
+        assert_eq!(send[0].attachments.len(), 1);
+        assert_eq!(send[0].attachments[0].rel_path, "docs/spec.md");
+
+        engine.shutdown();
+    }
+
+    #[test]
+    fn workflow_existing_step_workspace_attachment_missing_file_fails_cleanly() {
+        let env = TestEnv::new("cross-ws-attach-missing");
+        let runner = Arc::new(FakeRunner::new());
+        runner.set_resolve_step_attachments(true);
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier);
+
+        // File exists only under W1 (run workspace) — a stale @mention left
+        // over from before the session moved projects. Resolution against the
+        // target session workspace W2 must fail instead of silently using W1.
+        let w1 = env.dir.join("w1");
+        let w2 = env.dir.join("w2");
+        std::fs::create_dir_all(w1.join("docs")).unwrap();
+        std::fs::write(w1.join("docs/spec.md"), "spec-from-w1").unwrap();
+        std::fs::create_dir_all(&w2).unwrap();
+        let w1_str = w1.to_string_lossy().into_owned();
+        let w2_str = w2.to_string_lossy().into_owned();
+
+        insert_idle_session(&runner, "s-ext", &w2_str);
+
+        let err = engine
+            .start_run(
+                StartRunInput {
+                    name: "Cross WS Missing".into(),
+                    workspace_path: w1_str.clone(),
+                    steps: vec![existing_step_with_workspace_attachment(
+                        "s-ext",
+                        "docs/spec.md",
+                    )],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), Some("attachment_not_found"));
+
+        // Validation targeted W2 and nothing was persisted or dispatched.
+        let calls = runner.attachment_validate_calls();
+        assert!(
+            calls.iter().any(|(ws, _)| ws == &w2_str),
+            "expected validation against {w2_str}, got {calls:?}"
+        );
+        assert!(engine.list_runs(None, None, None).unwrap().is_empty());
+        assert!(runner.send_calls().is_empty());
+        assert!(runner.start_calls().is_empty());
 
         engine.shutdown();
     }

@@ -379,7 +379,8 @@ test("canSubmitComposer allows attachments-only submit and blocks conflicts", ()
     }),
     false
   );
-  // Workflow attachDraft + any composer attachment -> blocked.
+  // Stage 2E-2: attachDraft + composer attachments is allowed — composer
+  // attachments merge into the workflow run per combine mode.
   assert.equal(
     canSubmitComposer({
       prompt: "run",
@@ -387,7 +388,7 @@ test("canSubmitComposer allows attachments-only submit and blocks conflicts", ()
       sending: false,
       attachments: [readyItem()],
     }),
-    false
+    true
   );
   // Existing callers without attachments param still work.
   assert.equal(canSubmitComposer({ prompt: "hi", attachDraft: null, sending: false }), true);

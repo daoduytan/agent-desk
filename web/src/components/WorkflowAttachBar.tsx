@@ -77,6 +77,8 @@ export interface WorkflowAttachBarProps {
   onMenuOpenChange?: (open: boolean) => void;
   error?: string | null;
   onClearError?: () => void;
+  /** Number of ready composer attachments merged into the run (Stage 2E-2). */
+  composerAttachmentCount?: number;
 }
 
 function cloneStepSpecs(steps: readonly WorkflowStepSpec[]): WorkflowStepSpec[] {
@@ -106,6 +108,7 @@ export function WorkflowAttachBar({
   onMenuOpenChange,
   error = null,
   onClearError,
+  composerAttachmentCount = 0,
 }: WorkflowAttachBarProps) {
   const [internalMenuOpen, setInternalMenuOpen] = useState(false);
   const [editorDraft, setEditorDraft] = useState<WorkflowAttachDraft | null>(
@@ -175,8 +178,15 @@ export function WorkflowAttachBar({
   );
 
   const previewSteps = useMemo(
-    () => (draft ? formatAttachedWorkflowPreviewSteps(draft, prompt) : []),
-    [draft, prompt]
+    () =>
+      draft
+        ? formatAttachedWorkflowPreviewSteps(
+            draft,
+            prompt,
+            composerAttachmentCount > 0
+          )
+        : [],
+    [draft, prompt, composerAttachmentCount]
   );
 
   const draftValidationError = useMemo(
@@ -395,6 +405,14 @@ export function WorkflowAttachBar({
             </div>
           )}
 
+          {composerAttachmentCount > 0 && draft && (
+            <div className="wf-attach-chip-att-summary">
+              {draft.combineMode === "append"
+                ? `${composerAttachmentCount} tệp từ Composer sẽ gửi ở Bước 0`
+                : `${composerAttachmentCount} tệp từ Composer sẽ gộp vào bước AI đầu tiên`}
+            </div>
+          )}
+
           {previewSteps.length > 0 && (
             <div className="wf-attach-chip-preview">
               {previewSteps.join(" → ")}
@@ -512,6 +530,8 @@ export function WorkflowAttachBar({
                 idPrefix="wf-attach"
                 allowExistingSession={true}
                 targetSessions={targetSessions}
+                attachmentMode="full"
+                workspacePath={currentSession.workspacePath}
               />
 
               <div className="action-btn-row">
