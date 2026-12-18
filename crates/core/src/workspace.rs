@@ -616,10 +616,11 @@ fn load_session_messages_raw(
         return load_hub_messages(&paths.hub_db, sid);
     }
 
-    if matches!(
-        session.agent_type,
-        AgentType::Cline | AgentType::Cursor | AgentType::Devin
-    ) {
+    // Only app-created sessions (ids with the owning agent's prefix) live in `agent_store`;
+    // hub-backed sessions of the same agent type (e.g. legacy Cursor ids) stay on `hub.db`.
+    let is_app_managed = crate::agent_store::agent_type_from_session_id(sid)
+        .is_some_and(|derived| derived == session.agent_type);
+    if is_app_managed && session.agent_type != AgentType::Antigravity {
         return Ok(match store {
             Some(store) => crate::agent_store::load_agent_messages(store, sid),
             None => Vec::new(),
