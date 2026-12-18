@@ -11,6 +11,7 @@ use crate::acp::{
     AcpConfig, AcpEvent, AcpManager, SendPromptOptions, StartSessionOptions, SubagentParentResolver,
 };
 use crate::auto_approve::{AutoApproveConfig, AutoApproveManager};
+use crate::codex::{CODEX_SESSION_PREFIX, CodexConfig, CodexManager};
 use crate::models::{AgentType, CoreError};
 
 const CLINE_SESSION_PREFIX: &str = "cline-";
@@ -24,6 +25,7 @@ struct RuntimeInner {
     cursor: Option<Arc<AcpManager>>,
     devin: Option<Arc<AcpManager>>,
     opencode: Option<Arc<AcpManager>>,
+    codex: Option<Arc<CodexManager>>,
     subscribers: Mutex<Vec<mpsc::Sender<AcpEvent>>>,
     forwarders: Mutex<Vec<JoinHandle<()>>>,
     shutting_down: AtomicBool,
@@ -54,6 +56,7 @@ impl fmt::Debug for AgentRuntime {
             .field("has_cursor", &self.inner.cursor.is_some())
             .field("has_devin", &self.inner.devin.is_some())
             .field("has_opencode", &self.inner.opencode.is_some())
+            .field("has_codex", &self.inner.codex.is_some())
             .field(
                 "shutting_down",
                 &self.inner.shutting_down.load(Ordering::Acquire),
@@ -82,16 +85,26 @@ impl AgentRuntime {
         cline_cfg: Option<AcpConfig>,
         auto_approve: Option<Arc<AutoApproveManager>>,
     ) -> (Self, mpsc::Receiver<AcpEvent>) {
-        Self::from_all_configs(antigravity_cfg, cline_cfg, None, None, None, auto_approve)
+        Self::from_all_configs(
+            antigravity_cfg,
+            cline_cfg,
+            None,
+            None,
+            None,
+            None,
+            auto_approve,
+        )
     }
 
-    /// Creates a runtime from Antigravity and optional Cline/Cursor/Devin/OpenCode configs.
+    /// Creates a runtime from Antigravity and optional Cline/Cursor/Devin/OpenCode/Codex configs.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_all_configs(
         antigravity_cfg: AcpConfig,
         cline_cfg: Option<AcpConfig>,
         cursor_cfg: Option<AcpConfig>,
         devin_cfg: Option<AcpConfig>,
         opencode_cfg: Option<AcpConfig>,
+        codex_cfg: Option<CodexConfig>,
         auto_approve: Option<Arc<AutoApproveManager>>,
     ) -> (Self, mpsc::Receiver<AcpEvent>) {
         let (antigravity, _ag_initial_rx) =
@@ -105,12 +118,16 @@ impl AgentRuntime {
         let cursor = cursor_cfg.map(&mut build_manager);
         let devin = devin_cfg.map(&mut build_manager);
         let opencode = opencode_cfg.map(build_manager);
-        Self::build(antigravity, cline, cursor, devin, opencode)
+        let codex = codex_cfg.map(|cfg| {
+            let (mgr, _initial_rx) = CodexManager::with_auto_approve(cfg, auto_approve.clone());
+            Arc::new(mgr)
+        });
+        Self::build(antigravity, cline, cursor, devin, opencode, codex)
     }
 
     /// Wraps an existing Antigravity manager (used by tests and legacy callers).
     pub fn from_manager(antigravity: Arc<AcpManager>) -> (Self, mpsc::Receiver<AcpEvent>) {
-        Self::build(antigravity, None, None, None, None)
+        Self::build(antigravity, None, None, None, None, None)
     }
 
     fn build(
@@ -119,6 +136,7 @@ impl AgentRuntime {
         cursor: Option<Arc<AcpManager>>,
         devin: Option<Arc<AcpManager>>,
         opencode: Option<Arc<AcpManager>>,
+        codex: Option<Arc<CodexManager>>,
     ) -> (Self, mpsc::Receiver<AcpEvent>) {
         let (event_tx, event_rx) = mpsc::channel();
         let inner = Arc::new(RuntimeInner {
@@ -127,6 +145,7 @@ impl AgentRuntime {
             cursor,
             devin,
             opencode,
+            codex,
             subscribers: Mutex::new(vec![event_tx]),
             forwarders: Mutex::new(Vec::new()),
             shutting_down: AtomicBool::new(false),
@@ -146,7 +165,10 @@ impl AgentRuntime {
             handles.push(spawn_forwarder(weak.clone(), devin_mgr.subscribe()));
         }
         if let Some(opencode_mgr) = &inner.opencode {
-            handles.push(spawn_forwarder(weak, opencode_mgr.subscribe()));
+            handles.push(spawn_forwarder(weak.clone(), opencode_mgr.subscribe()));
+        }
+        if let Some(codex_mgr) = &inner.codex {
+            handles.push(spawn_forwarder(weak, codex_mgr.subscribe()));
         }
         *lock_unpoisoned(&inner.forwarders) = handles;
 
@@ -163,6 +185,19 @@ impl AgentRuntime {
             subs.push(tx);
         }
         rx
+    }
+
+    /// Returns whether `agent` is enabled in this runtime (Antigravity is always enabled).
+    pub fn has_agent(&self, agent: &AgentType) -> bool {
+        match agent {
+            AgentType::Antigravity => true,
+            AgentType::Cline => self.inner.cline.is_some(),
+            AgentType::Cursor => self.inner.cursor.is_some(),
+            AgentType::Devin => self.inner.devin.is_some(),
+            AgentType::OpenCode => self.inner.opencode.is_some(),
+            AgentType::Codex => self.inner.codex.is_some(),
+            AgentType::Other(_) => false,
+        }
     }
 
     /// Returns the manager for `agent`, when that agent is enabled in this runtime.
@@ -252,6 +287,12 @@ impl AgentRuntime {
         prompt: String,
         options: StartSessionOptions,
     ) -> Result<(), CoreError> {
+        if agent == AgentType::Codex {
+            let mgr = self.inner.codex.as_ref().ok_or_else(|| {
+                CoreError::Acp(format!("agent `{}` is not enabled", agent.as_str()))
+            })?;
+            return mgr.start_session_with_options(workspace_path, prompt, options);
+        }
         let mgr = self
             .manager_for(&agent)
             .ok_or_else(|| CoreError::Acp(format!("agent `{}` is not enabled", agent.as_str())))?;
@@ -305,6 +346,12 @@ impl AgentRuntime {
         prompt: String,
         options: SendPromptOptions,
     ) -> Result<(), CoreError> {
+        if agent == AgentType::Codex {
+            let mgr = self.inner.codex.as_ref().ok_or_else(|| {
+                CoreError::Acp(format!("agent `{}` is not enabled", agent.as_str()))
+            })?;
+            return mgr.send_prompt_with_options(session_id, workspace_path, prompt, options);
+        }
         let mgr = self
             .manager_for(&agent)
             .ok_or_else(|| CoreError::Acp(format!("agent `{}` is not enabled", agent.as_str())))?;
@@ -313,6 +360,15 @@ impl AgentRuntime {
 
     /// Cancels the active turn for `session_id`, routing to the owning agent manager.
     pub fn cancel_session(&self, session_id: &str) -> Result<(), CoreError> {
+        if session_id.trim().starts_with(CODEX_SESSION_PREFIX) {
+            let Some(mgr) = &self.inner.codex else {
+                return Err(CoreError::Acp(format!(
+                    "agent for session `{}` is not enabled",
+                    session_id.trim()
+                )));
+            };
+            return mgr.cancel_session(session_id);
+        }
         let Some(mgr) = self.manager_for_session(session_id) else {
             return Err(CoreError::Acp(format!(
                 "agent for session `{}` is not enabled",
@@ -329,12 +385,23 @@ impl AgentRuntime {
                 return mgr.decide_permission(perm_id, allow);
             }
         }
+        if let Some(codex) = &self.inner.codex
+            && codex.owns_permission(perm_id)
+        {
+            return codex.decide_permission(perm_id, allow);
+        }
         // Preserve the standard "not found" error from the primary manager.
         self.inner.antigravity.decide_permission(perm_id, allow)
     }
 
     /// Invalidates an idle session on the owning manager.
     pub fn invalidate_idle_session(&self, session_id: &str) -> Result<(), CoreError> {
+        if session_id.trim().starts_with(CODEX_SESSION_PREFIX) {
+            let Some(mgr) = &self.inner.codex else {
+                return Ok(());
+            };
+            return mgr.invalidate_idle_session(session_id);
+        }
         let Some(mgr) = self.manager_for_session(session_id) else {
             return Ok(());
         };
@@ -347,10 +414,18 @@ impl AgentRuntime {
         cfg: &AutoApproveConfig,
         session_projects: &HashMap<String, String>,
     ) -> usize {
-        self.managers()
+        let acp: usize = self
+            .managers()
             .iter()
             .map(|mgr| mgr.sweep_auto_approve_pending(cfg, session_projects))
-            .sum()
+            .sum();
+        let codex = self
+            .inner
+            .codex
+            .as_ref()
+            .map(|mgr| mgr.sweep_auto_approve_pending(cfg, session_projects))
+            .unwrap_or(0);
+        acp + codex
     }
 
     /// Shuts down all managers, joins fan-in workers, and closes subscribers.
@@ -360,6 +435,9 @@ impl AgentRuntime {
         }
         for mgr in self.managers() {
             mgr.shutdown();
+        }
+        if let Some(codex) = &self.inner.codex {
+            codex.shutdown();
         }
         let handles = std::mem::take(&mut *lock_unpoisoned(&self.inner.forwarders));
         let current_tid = thread::current().id();
@@ -501,6 +579,14 @@ mod tests {
         }
     }
 
+    fn codex_cfg(starter: Arc<FailingStarter>) -> crate::codex::CodexConfig {
+        crate::codex::CodexConfig {
+            binary_path: Some(PathBuf::from("fake-codex")),
+            starter,
+            decision_timeout: Duration::from_secs(5),
+        }
+    }
+
     fn recv_until<F>(rx: &mpsc::Receiver<AcpEvent>, timeout: Duration, mut pred: F) -> Vec<AcpEvent>
     where
         F: FnMut(&AcpEvent) -> bool,
@@ -633,6 +719,7 @@ mod tests {
             Some(devin_cfg(devin_starter.clone())),
             None,
             None,
+            None,
         );
         let ws = temp.path().join("proj");
         std::fs::create_dir_all(&ws).unwrap();
@@ -678,13 +765,14 @@ mod tests {
     }
 
     #[test]
-    fn cancel_routes_for_all_four_agents_and_disabled_errors() {
+    fn cancel_routes_for_all_six_agents_and_disabled_errors() {
         let (runtime, rx) = AgentRuntime::from_all_configs(
             antigravity_cfg(FailingStarter::new()),
             Some(cline_cfg(FailingStarter::new())),
             Some(cursor_cfg(FailingStarter::new())),
             Some(devin_cfg(FailingStarter::new())),
             Some(opencode_cfg(FailingStarter::new())),
+            Some(codex_cfg(FailingStarter::new())),
             None,
         );
         runtime.cancel_session("agy-1").expect("antigravity cancel");
@@ -694,13 +782,15 @@ mod tests {
         runtime
             .cancel_session("opencode-abc")
             .expect("opencode cancel");
+        runtime.cancel_session("codex-abc").expect("codex cancel");
         assert!(runtime.manager_for(&AgentType::Cursor).is_some());
         assert!(runtime.manager_for(&AgentType::Devin).is_some());
         assert!(runtime.manager_for(&AgentType::OpenCode).is_some());
+        assert!(runtime.has_agent(&AgentType::Codex));
         runtime.shutdown();
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_err());
 
-        // Two-agent runtime keeps Cursor/Devin disabled.
+        // Two-agent runtime keeps Cursor/Devin/OpenCode/Codex disabled.
         let (legacy, _rx) = AgentRuntime::from_configs(
             antigravity_cfg(FailingStarter::new()),
             Some(cline_cfg(FailingStarter::new())),
@@ -719,6 +809,10 @@ mod tests {
             .expect_err("opencode not enabled");
         assert!(err.to_string().contains("not enabled"));
         let err = legacy
+            .cancel_session("codex-abc")
+            .expect_err("codex not enabled");
+        assert!(err.to_string().contains("not enabled"));
+        let err = legacy
             .start_session_for_agent(
                 AgentType::Cursor,
                 "/tmp".to_string(),
@@ -727,7 +821,62 @@ mod tests {
             )
             .expect_err("cursor not enabled");
         assert!(err.to_string().contains("not enabled"));
+        let err = legacy
+            .start_session_for_agent(
+                AgentType::Codex,
+                "/tmp".to_string(),
+                "hi".to_string(),
+                StartSessionOptions::default(),
+            )
+            .expect_err("codex not enabled");
+        assert!(err.to_string().contains("not enabled"));
+        assert!(!legacy.has_agent(&AgentType::Codex));
         legacy.shutdown();
+    }
+
+    #[test]
+    fn from_all_configs_routes_start_for_codex() {
+        let temp = TempDir::new("route-codex");
+        let ag_starter = FailingStarter::new();
+        let codex_starter = FailingStarter::new();
+        let (runtime, rx) = AgentRuntime::from_all_configs(
+            antigravity_cfg(ag_starter.clone()),
+            None,
+            None,
+            None,
+            None,
+            Some(codex_cfg(codex_starter.clone())),
+            None,
+        );
+        assert!(runtime.has_agent(&AgentType::Codex));
+        let ws = temp.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        runtime
+            .start_session_for_agent(
+                AgentType::Codex,
+                ws.to_string_lossy().to_string(),
+                "hello codex".to_string(),
+                StartSessionOptions::default(),
+            )
+            .expect("dispatch accepted");
+        let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::SessionCreateFailed { .. })
+        });
+        match &events[0] {
+            AcpEvent::SessionCreateFailed { error, .. } => {
+                assert!(error.contains("simulated spawn failure"), "{error}");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let calls = codex_starter.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "fake-codex");
+        assert_eq!(
+            calls[0].1,
+            vec!["app-server".to_string(), "--stdio".to_string()]
+        );
+        assert!(ag_starter.calls().is_empty());
+        runtime.shutdown();
     }
 
     #[test]
@@ -741,6 +890,7 @@ mod tests {
             None,
             None,
             Some(opencode_cfg(opencode_starter.clone())),
+            None,
             None,
         );
         let ws = temp.path().join("proj");
