@@ -1,7 +1,7 @@
 # Stage 2F-6 — Danh mục Model đa Agent & Model Picker (6 Agent) — Design Spec
 
 **Ngày:** 2026-12-19
-**Trạng thái:** Đang triển khai
+**Trạng thái:** Hoàn thành (Đã triển khai 2026-12-19)
 **Phạm vi:** Nhịp thứ sáu của Chặng 2F (Đa Coding Agent): bổ sung `AgentModelCatalog`
 theo từng agent (6 agent: **Antigravity**, **Cline**, **Grok Build/Cursor**, **Devin**,
 **OpenCode**, **Codex**), khám phá song song có giới hạn thời gian, lưu cache trong
