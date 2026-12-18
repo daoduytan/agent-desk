@@ -13,6 +13,9 @@ use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use agent_desk_core::automation::{AutomationEngine, AutomationEngineConfig};
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::metadata::ensure_default_labels_seeded;
+use agent_desk_core::model_catalog::{
+    AgentModelCatalog, load_cached_model_catalog, save_cached_model_catalog,
+};
 use agent_desk_core::network::{AccessEndpoint, AccessUrlKind, discover_access_endpoints};
 use agent_desk_core::questions::AskQuestionAnswer;
 use agent_desk_core::settings_store::SettingsStore;
@@ -168,6 +171,27 @@ impl EmbeddedServerHandle {
     /// Broadcasts a [`WsServerMessage::Resync`] notification to all connected WebSocket clients.
     pub fn broadcast_resync(&self) {
         let _ = self.ws_tx.send(WsServerMessage::Resync);
+    }
+
+    /// Replaces the live per-agent model catalog, persists it to `state.db`, and
+    /// broadcasts `ModelsCatalogUpdated` to connected WebSocket clients.
+    pub fn update_models_catalog(&self, catalog: AgentModelCatalog) {
+        self.acp.seed_models_catalog(catalog.clone());
+        if let Some(store) = self.settings_store.as_deref()
+            && let Err(err) = save_cached_model_catalog(store, &catalog)
+        {
+            eprintln!("[agent-desk-server] warning: failed to save cached model catalog: {err}");
+        }
+        let (available_models, default_model_id) = {
+            let mut live = write_unpoisoned(&self.live);
+            live.apply_models_catalog(catalog.clone());
+            (live.available_models.clone(), live.default_model_id.clone())
+        };
+        let _ = self.ws_tx.send(WsServerMessage::ModelsCatalogUpdated {
+            models_catalog: catalog,
+            available_models,
+            default_model_id,
+        });
     }
 
     /// Removes a deleted session from the live in-memory overlay (`synthetic_sessions` and `session_errors`).
@@ -451,6 +475,11 @@ fn start_inner(
     let (ws_tx, _) = broadcast::channel::<WsServerMessage>(WS_BROADCAST_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let live = Arc::new(RwLock::new(ServerLiveState::default()));
+    if let Some(store) = settings_store.as_deref() {
+        let cached_catalog = load_cached_model_catalog(store);
+        acp.seed_models_catalog(cached_catalog.clone());
+        write_unpoisoned(&live).apply_models_catalog(cached_catalog);
+    }
     let access_urls = Arc::new(RwLock::new(vec![AccessEndpoint {
         kind: AccessUrlKind::Local,
         label: "Local".to_string(),
@@ -604,6 +633,7 @@ fn start_inner(
                     Some(&bridge_workflow_engine),
                     Some(&bridge_automation_engine),
                     Some(&bridge_sync_thread),
+                    bridge_settings_store.as_deref(),
                     event,
                     now_ms,
                 );
@@ -866,6 +896,7 @@ fn handle_acp_bridge_event(
     workflow_engine: Option<&WorkflowEngine>,
     automation_engine: Option<&AutomationEngine>,
     bridge_sync: Option<&AcpBridgeSync>,
+    settings_store: Option<&SettingsStore>,
     event: AcpEvent,
     now_ms: i64,
 ) {
@@ -887,13 +918,23 @@ fn handle_acp_bridge_event(
         _ => None,
     };
 
-    let subagent_perm_cleared = {
+    let has_new_models = matches!(
+        &event,
+        AcpEvent::ModelsDiscovered { models, .. } if !models.is_empty()
+    );
+    let (subagent_perm_cleared, catalog_to_save) = {
         let mut guard = write_unpoisoned(live);
         let cleared = acp_event_clears_subagent_permission(&guard, &event);
         guard.apply_acp_event(&event, now_ms);
         let _ = ws_tx.send(WsServerMessage::AcpEvent { event });
-        cleared
+        let catalog = has_new_models.then(|| guard.models_catalog.clone());
+        (cleared, catalog)
     };
+    if let (Some(store), Some(catalog)) = (settings_store, catalog_to_save)
+        && let Err(err) = save_cached_model_catalog(store, &catalog)
+    {
+        eprintln!("[agent-desk-server] warning: failed to save cached model catalog: {err}");
+    }
 
     if let Some(sync) = bridge_sync {
         if let Some(ref sid) = created_sid {
@@ -1173,6 +1214,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             AcpEvent::PermissionRequested(PendingPermissionInfo {
                 id: "acp-direct-1".to_string(),
                 session_id: "parent-1".to_string(),
@@ -1196,6 +1238,7 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
+            None,
             None,
             None,
             None,
@@ -1224,6 +1267,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             AcpEvent::PermissionRequested(PendingPermissionInfo {
                 id: "acp-sub-1".to_string(),
                 session_id: "sub-1".to_string(),
@@ -1243,6 +1287,7 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
+            None,
             None,
             None,
             None,
@@ -1275,6 +1320,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             AcpEvent::PermissionRequested(PendingPermissionInfo {
                 id: format!("{HOOK_PERM_ID_PREFIX}sub-only"),
                 session_id: "sub-2".to_string(),
@@ -1293,6 +1339,7 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
+            None,
             None,
             None,
             None,
@@ -1321,6 +1368,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             AcpEvent::PermissionRequested(PendingPermissionInfo {
                 id: "acp-sub-orphan".to_string(),
                 session_id: "sub-orphan".to_string(),
@@ -1339,6 +1387,7 @@ mod tests {
             &live,
             &ws_tx,
             &ui_event_tx,
+            None,
             None,
             None,
             None,
@@ -1522,6 +1571,7 @@ mod tests {
             Some(&engine),
             None,
             None,
+            None,
             AcpEvent::TurnStarted {
                 session_id: "s-bridge".to_string(),
                 prompt: "First".to_string(),
@@ -1537,6 +1587,7 @@ mod tests {
             Some(&engine),
             None,
             None,
+            None,
             AcpEvent::Update {
                 session_id: "s-bridge".to_string(),
                 kind: agent_desk_core::acp::AcpUpdateKind::AgentMessageChunk,
@@ -1550,6 +1601,7 @@ mod tests {
             &ui_event_tx,
             Some(&push_tx),
             Some(&engine),
+            None,
             None,
             None,
             AcpEvent::TurnCompleted {
@@ -1583,6 +1635,7 @@ mod tests {
             Some(&engine),
             None,
             None,
+            None,
             AcpEvent::TurnCompleted {
                 session_id: "s-unrelated".to_string(),
                 cancelled: false,
@@ -1605,6 +1658,7 @@ mod tests {
             Some(&engine),
             None,
             Some(&sync),
+            None,
             AcpEvent::TurnCompleted {
                 session_id: "s-early-new".to_string(),
                 cancelled: false,
@@ -1623,6 +1677,7 @@ mod tests {
             Some(&engine),
             None,
             Some(&sync),
+            None,
             AcpEvent::TurnCompleted {
                 session_id: "s-early-new".to_string(),
                 cancelled: false,
