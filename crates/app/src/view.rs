@@ -82,15 +82,16 @@ use crate::automation_state::{
 use crate::composer::ComposerView;
 use crate::state::{
     ActiveHeaderPopover, ActiveModal, ChatRow, ChatViewMode, ComposerEligibility, DiffFilter,
-    DiffRow, InboxRow, InlineRenameState, NewSessionDraft, QueuedPrompt, SpotlightActionKind,
-    SpotlightItem, SpotlightItemKind, SpotlightRow, StreamingTurn, WorkspaceState,
-    chat_load_more_splice, format_relative_time,
+    DiffRow, ImageLightboxState, InboxRow, InlineRenameState, NewSessionDraft, QueuedPrompt,
+    SpotlightActionKind, SpotlightItem, SpotlightItemKind, SpotlightRow, StreamingTurn,
+    WorkspaceState, chat_load_more_splice, format_relative_time,
 };
 use crate::workflow_state::{
-    WorkflowAttachCombineMode, WorkflowAttachDraft, WorkflowTab, can_send_with_attach,
+    WorkflowAttachCombineMode, WorkflowAttachDraft, WorkflowStepEditorTarget, WorkflowTab,
+    can_send_with_attach,
 };
 use crate::workflow_view::{
-    BackgroundWorkflowReloadResolution, WorkflowStepEditorTarget, active_attach_workspace_filter,
+    BackgroundWorkflowReloadResolution, active_attach_workspace_filter,
     apply_workflow_engine_availability, collect_workflow_attachable_sessions,
     composer_attach_exclude_session_id, execute_start_run_blocking, format_workflow_error,
     is_workflow_attach_disabled, resolve_background_workflow_reload,
@@ -608,9 +609,12 @@ pub(crate) fn composer_attach_send_enabled(
 }
 
 /// Validates attach submit eligibility, resolves target context, and builds a [`StartRunInput`].
+/// `composer_attachments` are the ready Composer chips merged into the run payload
+/// (Step 0 in `Append` mode, first `agent_prompt` step in `TemplateVars` mode).
 pub(crate) fn prepare_attach_start_run(
     state: &WorkspaceState,
     prompt: &str,
+    composer_attachments: &[PromptAttachment],
 ) -> Result<StartRunInput, String> {
     let eligibility = state.composer_eligibility();
     if !can_send_with_attach(eligibility) {
@@ -632,7 +636,7 @@ pub(crate) fn prepare_attach_start_run(
     let Some(target) = state.attach_run_target() else {
         return Err("Chưa chọn phiên để gắn workflow.".to_string());
     };
-    attach.build_start_run_input(prompt, &target)
+    attach.build_start_run_input(prompt, &target, composer_attachments)
 }
 
 fn collect_skill_workspace_paths(state: &WorkspaceState) -> Vec<PathBuf> {
@@ -4199,6 +4203,13 @@ impl AgentDeskView {
                 let view = input.read(cx);
                 view.focus_handle().is_focused(window) && view.is_composing_ime()
             });
+            // Escape dismisses the independent image lightbox FIRST, without
+            // touching `active_modal` / run editors / mention popups.
+            if self.state.image_lightbox.is_some() && !focused_composing {
+                self.close_image_lightbox(window, cx);
+                cx.stop_propagation();
+                return;
+            }
             match resolve_root_escape_action(
                 focused_composing,
                 &self.state.active_modal,
@@ -4540,25 +4551,14 @@ impl AgentDeskView {
         self.sync_protected_attachment_ids();
     }
 
-    /// Pushes the set of upload attachment IDs referenced by composer drafts and
-    /// in-memory queued prompts to the embedded server so the orphan sweeper
-    /// never deletes them.
+    /// Pushes the set of upload attachment IDs referenced by composer drafts,
+    /// queued prompts, workflow step drafts, and in-flight workflow submits to
+    /// the embedded server so the orphan sweeper never deletes them.
     fn sync_protected_attachment_ids(&self) {
         let Some(handle) = &self.server_handle else {
             return;
         };
-        let queued_attachments: Vec<&PromptAttachment> = self
-            .state
-            .queued_prompts
-            .values()
-            .flat_map(|queue| queue.iter())
-            .flat_map(|prompt| prompt.attachments.iter())
-            .collect();
-        let ids = self
-            .state
-            .attachments
-            .collect_protected_upload_ids(queued_attachments);
-        handle.set_protected_attachment_ids(ids);
+        handle.set_protected_attachment_ids(self.state.protected_attachment_upload_ids());
     }
 
     fn handle_acp_event(&mut self, event: AcpEvent, cx: &mut Context<Self>) {
@@ -4978,7 +4978,17 @@ impl AgentDeskView {
         }
         self.state.close_composer_pickers();
 
-        let input = match prepare_attach_start_run(&self.state, &prompt) {
+        // Composer attachments are merged into the workflow run payload
+        // (`Append` -> Step 0, `TemplateVars` -> first agent_prompt step).
+        let composer_attachments =
+            ready_prompt_attachments(&composer_attachment_items(&self.state));
+        let in_flight_upload_ids: Vec<String> = composer_attachments
+            .iter()
+            .filter(|att| att.kind == ATTACHMENT_KIND_UPLOAD && !att.id.is_empty())
+            .map(|att| att.id.clone())
+            .collect();
+
+        let input = match prepare_attach_start_run(&self.state, &prompt, &composer_attachments) {
             Ok(input) => input,
             Err(err_msg) => {
                 if let Some(attach) = self.state.workflows.attach.as_mut() {
@@ -5007,6 +5017,13 @@ impl AgentDeskView {
 
         self.wf_attach_submit_in_flight = true;
         self.state.workflows.action_pending = true;
+        // Keep submitted upload IDs protected from the orphan sweeper until the
+        // blocking engine call binds them to the new run (or fails).
+        self.state
+            .workflows
+            .in_flight_upload_ids
+            .extend(in_flight_upload_ids.iter().cloned());
+        self.sync_protected_attachment_ids();
         if let Some(attach) = self.state.workflows.attach.as_mut() {
             attach.error = None;
         }
@@ -5023,6 +5040,9 @@ impl AgentDeskView {
             let _ = this.update_in(cx, |view, window, cx| {
                 view.wf_attach_submit_in_flight = false;
                 view.state.workflows.action_pending = false;
+                for id in &in_flight_upload_ids {
+                    view.state.workflows.in_flight_upload_ids.remove(id);
+                }
                 let same_attach_context = (view.state.new_session_draft.is_some()
                     == submitted_is_draft)
                     && (submitted_is_draft
@@ -5037,6 +5057,11 @@ impl AgentDeskView {
                         view.state.workflows.select_run(Some(run_id.clone()));
                         view.state.open_workflows(WorkflowTab::Runs, Some(run_id));
                         if same_attach_context {
+                            // Submitted chips are now bound to the run; clear them
+                            // (never delete — the server owns the Bound records).
+                            if let Some(key) = current_attachment_draft_key(&view.state) {
+                                view.state.attachments.clear_key(&key);
+                            }
                             view.composer.update(cx, |composer, cx| {
                                 composer.restore_text(String::new(), cx);
                             });
@@ -5074,19 +5099,6 @@ impl AgentDeskView {
             .iter()
             .any(|item| item.status == ComposerAttachmentStatus::Error);
 
-        if self.state.workflows.attach.is_some() {
-            if !attachment_items.is_empty() {
-                self.report_attachment_error(
-                    "Không thể kết hợp tệp đính kèm với ＋ Chain steps. Hãy gỡ bớt tệp hoặc bỏ gắn Workflow.".to_string(),
-                );
-                self.restore_composer_prompt_preserving_draft(&prompt, cx);
-                self.sync_composer_state(cx);
-                cx.notify();
-                return;
-            }
-            self.submit_attach_run(prompt, window, cx);
-            return;
-        }
         if has_error_chip {
             self.report_attachment_error(
                 "Một số tệp đính kèm tải lên thất bại. Hãy xóa các chip lỗi trước khi gửi."
@@ -5095,6 +5107,13 @@ impl AgentDeskView {
             self.restore_composer_prompt_preserving_draft(&prompt, cx);
             self.sync_composer_state(cx);
             cx.notify();
+            return;
+        }
+
+        // Stage 2E-2: composer attachments compose into the attached workflow
+        // run (Step 0 for `Append`, first agent_prompt step for `TemplateVars`).
+        if self.state.workflows.attach.is_some() {
+            self.submit_attach_run(prompt, window, cx);
             return;
         }
         let trimmed = prompt.trim();
@@ -6797,7 +6816,8 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    /// Opens the fullscreen image lightbox for a resolved local image path.
+    /// Opens the independent image lightbox overlay for a resolved local image
+    /// path. Unlike a modal, it never closes `active_modal` or the run editor.
     fn open_image_lightbox(
         &mut self,
         path: PathBuf,
@@ -6806,8 +6826,17 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) {
         self.capture_previous_focus(window, cx);
-        self.state
-            .open_modal(ActiveModal::ImageLightbox { path, name });
+        self.state.open_image_lightbox(path, name);
+        cx.notify();
+    }
+
+    /// Dismisses only the image lightbox overlay (Escape / backdrop / close).
+    fn close_image_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.image_lightbox.is_none() {
+            return;
+        }
+        self.state.close_image_lightbox();
+        self.restore_previous_focus(window, cx);
         cx.notify();
     }
 
@@ -13633,7 +13662,10 @@ impl AgentDeskView {
             return div();
         };
 
-        let preview = attach.preview_steps(self.composer.read(cx).content());
+        let has_composer_attachments =
+            !ready_prompt_attachments(&composer_attachment_items(&self.state)).is_empty();
+        let preview =
+            attach.preview_steps(self.composer.read(cx).content(), has_composer_attachments);
         let preview_text = if preview.is_empty() {
             "Chưa có bước nào".to_string()
         } else {
@@ -15537,10 +15569,6 @@ impl AgentDeskView {
                 "automation-delete-confirm-backdrop",
                 self.render_automation_delete_confirm_modal(cx),
             ),
-            ActiveModal::ImageLightbox { path, name } => (
-                "image-lightbox-backdrop",
-                self.render_image_lightbox_modal(path, name, cx),
-            ),
         };
 
         Some(
@@ -15568,7 +15596,37 @@ impl AgentDeskView {
         )
     }
 
-    /// Fullscreen-ish image lightbox (max 1100×760, `ObjectFit::Contain`).
+    /// Independent image-lightbox overlay (backdrop + dialog), rendered above
+    /// `active_modal` / inline run editors. Dismissal never touches `active_modal`.
+    fn render_image_lightbox_overlay(
+        &self,
+        lightbox: &ImageLightboxState,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id("image-lightbox-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgb_alpha(0x000000, 0xaa))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(20.0))
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.close_image_lightbox(window, cx);
+            }))
+            .child(
+                self.render_image_lightbox_modal(&lightbox.path, &lightbox.name, cx)
+                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_event, _window, cx| {
+                        cx.stop_propagation();
+                    }),
+            )
+    }
+
+    /// Fullscreen-ish image lightbox dialog (max 1100×760, `ObjectFit::Contain`).
     fn render_image_lightbox_modal(
         &self,
         path: &Path,
@@ -15627,7 +15685,7 @@ impl AgentDeskView {
                             .text_xs()
                             .text_color(rgb(0xa1a1aa))
                             .on_click(cx.listener(|this, _event, window, cx| {
-                                this.close_active_modal(window, cx);
+                                this.close_image_lightbox(window, cx);
                             }))
                             .child("Đóng"),
                     ),
@@ -17565,6 +17623,12 @@ impl Render for AgentDeskView {
 
         if let Some(modal) = self.render_active_modal(cx) {
             root = root.child(modal);
+        }
+
+        // The image lightbox is an independent overlay rendered above any
+        // modal / inline run editor.
+        if let Some(lightbox) = self.state.image_lightbox.clone() {
+            root = root.child(self.render_image_lightbox_overlay(&lightbox, cx));
         }
 
         root
@@ -19727,7 +19791,7 @@ mod tests {
             .set_attach(Some(WorkflowAttachDraft::from_template(&tpl)));
 
         // 1. Empty prompt on idle Antigravity session builds StartRunInput attached to s1.
-        let input = prepare_attach_start_run(&state, "")
+        let input = prepare_attach_start_run(&state, "", &[])
             .expect("empty prompt with template attach should prepare");
         assert_eq!(input.attach_session_id, "s1");
         assert_eq!(input.name, "Review");
@@ -19750,7 +19814,7 @@ mod tests {
             state.composer_eligibility(),
             ComposerEligibility::QueueWhileBusy
         );
-        let busy_input = prepare_attach_start_run(&state, "Follow up")
+        let busy_input = prepare_attach_start_run(&state, "Follow up", &[])
             .expect("busy session allows attach dispatch");
         assert_eq!(busy_input.attach_session_id, "s1");
         assert_eq!(busy_input.steps.len(), 2);
@@ -19764,7 +19828,7 @@ mod tests {
             group_id: Some("grp-draft".into()),
             ..Default::default()
         });
-        let draft_input = prepare_attach_start_run(&state, "")
+        let draft_input = prepare_attach_start_run(&state, "", &[])
             .expect("new_session_draft empty prompt prepares StartRunInput");
         assert!(draft_input.attach_session_id.is_empty());
         assert_eq!(draft_input.group_id, "grp-draft");
@@ -19799,7 +19863,7 @@ mod tests {
             state.composer_eligibility(),
             ComposerEligibility::DisabledWorkflowLocked
         );
-        assert!(prepare_attach_start_run(&state, "Follow up").is_err());
+        assert!(prepare_attach_start_run(&state, "Follow up", &[]).is_err());
 
         // 4b. Paused / WaitingCheckpoint workflow on selected session also disables attach and rejects submit.
         state.replace_workflows(
@@ -19813,20 +19877,20 @@ mod tests {
         );
         assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
         assert!(is_workflow_attach_disabled(&state));
-        assert!(prepare_attach_start_run(&state, "Follow up").is_err());
+        assert!(prepare_attach_start_run(&state, "Follow up", &[]).is_err());
 
         // 5. Missing target / no workspace path returns error when eligibility check is bypassed
         // or no session exists.
         state.replace_workflows(vec![tpl], Vec::new());
         state.selected_session_id = None;
-        assert!(prepare_attach_start_run(&state, "Do it").is_err());
+        assert!(prepare_attach_start_run(&state, "Do it", &[]).is_err());
 
         // 6. Custom attach with blank step and blank prompt fails validation.
         state.select_session("s1".into());
         state
             .workflows
             .set_attach(Some(WorkflowAttachDraft::from_custom()));
-        let err = prepare_attach_start_run(&state, "")
+        let err = prepare_attach_start_run(&state, "", &[])
             .expect_err("blank custom attach with empty prompt must fail");
         assert!(err.contains("prompt"));
     }
@@ -19980,7 +20044,7 @@ mod tests {
         state
             .workflows
             .set_attach(Some(WorkflowAttachDraft::from_template(&tpl)));
-        let input = prepare_attach_start_run(&state, "").expect("prepare idle attach");
+        let input = prepare_attach_start_run(&state, "", &[]).expect("prepare idle attach");
         let (run_id, _templates, runs) =
             execute_start_run_blocking(&engine, input, 1_700_000_000_000)
                 .expect("start_run on idle session");
@@ -19991,7 +20055,7 @@ mod tests {
 
         // 2. Submitting a second run on the same active session returns session_in_workflow conflict.
         let conflict_input =
-            prepare_attach_start_run(&state, "Again").expect("prepare duplicate attach");
+            prepare_attach_start_run(&state, "Again", &[]).expect("prepare duplicate attach");
         let err = execute_start_run_blocking(&engine, conflict_input, 1_700_000_001_000)
             .expect_err("duplicate active workflow on same session conflicts");
         assert_eq!(err.code(), Some("session_in_workflow"));
@@ -20014,7 +20078,7 @@ mod tests {
         state
             .workflows
             .set_attach(Some(WorkflowAttachDraft::from_template(&tpl)));
-        let busy_input = prepare_attach_start_run(&state, "").expect("prepare busy attach");
+        let busy_input = prepare_attach_start_run(&state, "", &[]).expect("prepare busy attach");
         let (busy_run_id, _templates, runs) =
             execute_start_run_blocking(&engine, busy_input, 1_700_000_002_000)
                 .expect("start_run on busy session");
