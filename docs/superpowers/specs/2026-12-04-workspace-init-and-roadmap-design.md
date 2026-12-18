@@ -111,17 +111,17 @@ Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** 
 - [x] `app`: Khung giao diện 3 cột GPUI (Sidebar Project, Session Inbox có filter/pin/label + tìm nhanh qua Spotlight `Cmd+K` & ô search trên Mobile PWA, Chat Stream viewer)
 - [x] `app`: Hiển thị lịch sử tin nhắn (user/assistant, khối thinking, tool calls, phân trang tải thêm tin nhắn cũ)
 
-### Chặng 2 — Điều phối Agent (6 Coding Agents) & Tương tác Chat *(Đang triển khai — đã xong Antigravity + Cline + Grok Build (Cursor) + Devin + OpenCode)*
+### Chặng 2 — Điều phối Agent (6 Coding Agents) & Tương tác Chat *(Đang triển khai — đã xong Antigravity + Cline + Grok Build (Cursor) + Devin + OpenCode + Codex)*
 - [x] `core`: Lõi **ACP JSON-RPC over stdio** cho **Antigravity** (`crates/core/src/acp/`)
 - [x] `core`: Mở rộng ACP runner cho **Cline**, **Grok Build (`cursor`)**, **Devin** — *nhịp **2F-1** đã xong nền ACP đa agent + **Cline** đầu-cuối; nhịp **2F-2** đã xong **Grok Build (`cursor`)** + **Devin** ngang Cline (nhận ảnh, đổi model qua config option, Devin khóa chế độ `accept-edits` và từ chối `elicitation/create`, lưu phiên/tin nhắn trong `state.db`, Server + Desktop GPUI + Mobile PWA chọn 4 agent)*
 - [x] `core`: **Antigravity Hooks CLI** (`agent-desk hook [Event]`, `install-hooks`, `uninstall-hooks` ghi key `"agent-desk"` vào `~/.gemini/config/hooks.json`)
 - [x] `core`: **Antigravity Language Server client** *(dừng cascade/steps ở Chặng 4A-2b; permission interaction polling để phần LS mở rộng)*
-- [ ] `core`: Adapter **OpenCode** và **Codex** (CLI/server runner, đồng bộ phiên, stream kết quả, danh sách model) — *nhịp **2F-4** đã xong **OpenCode** ngang Cline (nhận ảnh, đổi model qua config option, lưu phiên/tin nhắn trong `state.db`, Server + Desktop GPUI + Mobile PWA chọn 5 agent); còn **Codex***
+- [x] `core`: Adapter **OpenCode** và **Codex** (CLI/server runner, đồng bộ phiên, stream kết quả, danh sách model) — *nhịp **2F-4** đã xong **OpenCode** ngang Cline (nhận ảnh, đổi model qua config option, lưu phiên/tin nhắn trong `state.db`, Server + Desktop GPUI + Mobile PWA chọn 5 agent); nhịp **2F-5** đã xong **Codex** ngang Cline (app-server JSON-RPC, nhận ảnh, thẻ quyền/câu hỏi, Stop, lưu phiên/tin nhắn trong `state.db`, Server + Desktop GPUI + Mobile PWA chọn 6 agent)*
 - [ ] `core`: Chuyển đổi agent & model giữa phiên (**Cross-agent handoff** giữa 6 agent), chuẩn hóa thứ tự tin nhắn (`message_order`), và làm mới danh mục model đa agent
 - [x] `core` + `app` + `server`: Hàng đợi tin nhắn khi phiên đang bận (**Message Queue**), cơ chế **Auto-Approve** (global / project / session) và **Remote Intercept**
 - [x] `core` + `app` + `server` + `web`: Đính kèm file/ảnh (**Prompt Attachments** + `@` mention file workspace) — *nhịp **2E-1** đã xong (lõi lưu trữ/bảo mật/ACP multi-block, REST API, Desktop GPUI + Mobile PWA cho Chat Composer, Message Queue, New Session, Branching, Chat Stream thumbnails/Lightbox); nhịp **2E-2** (Workflows Attachments) đã xong (`WorkflowStepSpec.attachments`, `WorkflowAttachBar`/step editor `attachmentMode`, gộp Composer attachments theo chế độ Append/TemplateVars, vòng đời ràng buộc & dọn dẹp tệp theo run, Desktop GPUI + Mobile PWA)*
 - [x] `core`: Bộ sinh **Git Diff** theo session (tóm tắt file thay đổi, lọc file task chạm tới, parse hunk từng file)
-- [x] `app`: Khung soạn prompt cơ bản (chọn Model, Skill Picker, tạo phiên mới, gửi/xếp hàng/dừng phiên) — *đã xong, gồm chọn đa Agent (Antigravity, Cline, Grok Build/Cursor, Devin, OpenCode)*
+- [x] `app`: Khung soạn prompt cơ bản (chọn Model, Skill Picker, tạo phiên mới, gửi/xếp hàng/dừng phiên) — *đã xong, gồm chọn đa Agent (Antigravity, Cline, Grok Build/Cursor, Devin, OpenCode, Codex)*
 - [x] `app` + `web`: Thẻ duyệt **Permission Card**, hộp thoại **Question Wizard** nhiều bước (`ask_question`), và **Git Diff Viewer**
 
 ### Chặng 3 — Thay thế hoàn toàn Server Go & Truy cập Điện thoại *(Đang triển khai — gần hoàn tất)*
