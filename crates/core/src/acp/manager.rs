@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use crate::acp::client::{
     AcpProcess, AcpStarter, AcpTransport, DefaultAcpStarter, build_acp_args, build_cursor_acp_args,
-    build_devin_acp_args, resolve_agy_binary, resolve_cline_binary, resolve_cursor_binary,
-    resolve_devin_binary,
+    build_devin_acp_args, build_opencode_acp_args, resolve_agy_binary, resolve_cline_binary,
+    resolve_cursor_binary, resolve_devin_binary, resolve_opencode_binary,
 };
 use crate::acp::wire::{
     AcpUpdateKind, AgentModelInfo, CLINE_IMAGE_UNSUPPORTED_CODE, ParsedAcpModels,
@@ -40,6 +40,7 @@ const RPC_ERR_INVALID_PARAMS: i64 = -32602;
 const CLINE_SESSION_PREFIX: &str = "cline-";
 const CURSOR_SESSION_PREFIX: &str = "cursor-";
 const DEVIN_SESSION_PREFIX: &str = "devin-";
+const OPENCODE_SESSION_PREFIX: &str = "opencode-";
 const CLINE_MISSING_BINARY_MESSAGE: &str =
     "Không tìm thấy cline CLI. Cài bằng `npm install -g cline` rồi chạy `cline auth`.";
 const CLINE_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Cline CLI không tương thích ACP";
@@ -54,6 +55,11 @@ const DEVIN_MISSING_BINARY_MESSAGE: &str =
 const DEVIN_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Devin CLI không tương thích ACP";
 const DEVIN_AUTH_REQUIRED_MESSAGE: &str =
     "Devin chưa đăng nhập. Chạy `devin auth login` trong terminal rồi thử lại.";
+const OPENCODE_MISSING_BINARY_MESSAGE: &str =
+    "Không tìm thấy OpenCode CLI. Cài `opencode` rồi chạy `opencode auth login`.";
+const OPENCODE_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "OpenCode CLI không tương thích ACP";
+const OPENCODE_AUTH_REQUIRED_MESSAGE: &str =
+    "OpenCode chưa đăng nhập. Chạy `opencode auth login` trong terminal rồi thử lại.";
 
 /// Configuration for [`AcpManager`].
 #[derive(Clone)]
@@ -125,6 +131,18 @@ impl AcpConfig {
         }
     }
 
+    /// Builds the default OpenCode ACP configuration (`opencode acp`), resolving
+    /// `opencode` from `home_dir`, `PATH`, and standard macOS install locations.
+    pub fn default_opencode(home_dir: Option<&Path>) -> Self {
+        Self {
+            binary_path: resolve_opencode_binary(home_dir, std::env::var_os("PATH").as_deref()),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            starter: Arc::new(DefaultAcpStarter),
+            agent_type: AgentType::OpenCode,
+        }
+    }
+
     /// Returns the CLI arguments used to start the ACP subprocess for this agent.
     pub fn acp_args(&self) -> Vec<String> {
         match self.agent_type {
@@ -135,6 +153,7 @@ impl AcpConfig {
                 .map(build_cursor_acp_args)
                 .unwrap_or_else(|| vec!["acp".to_string()]),
             AgentType::Devin => build_devin_acp_args(),
+            AgentType::OpenCode => build_opencode_acp_args(),
             _ => build_acp_args(&self.app_data_dir, self.disable_sandbox),
         }
     }
@@ -161,7 +180,7 @@ impl AcpConfig {
     pub fn uses_config_option_model(&self) -> bool {
         matches!(
             self.agent_type,
-            AgentType::Cline | AgentType::Cursor | AgentType::Devin
+            AgentType::Cline | AgentType::Cursor | AgentType::Devin | AgentType::OpenCode
         )
     }
 
@@ -171,6 +190,7 @@ impl AcpConfig {
             AgentType::Cline => Some(CLINE_SESSION_PREFIX),
             AgentType::Cursor => Some(CURSOR_SESSION_PREFIX),
             AgentType::Devin => Some(DEVIN_SESSION_PREFIX),
+            AgentType::OpenCode => Some(OPENCODE_SESSION_PREFIX),
             _ => None,
         }
     }
@@ -314,7 +334,7 @@ impl ManagerInner {
     fn map_agent_error_text(&self, detail: &str) -> String {
         if !matches!(
             self.cfg.agent_type,
-            AgentType::Cline | AgentType::Cursor | AgentType::Devin
+            AgentType::Cline | AgentType::Cursor | AgentType::Devin | AgentType::OpenCode
         ) {
             return detail.to_string();
         }
@@ -323,12 +343,17 @@ impl ManagerInner {
             || lower.contains("not logged in")
             || lower.contains("please log in")
             || lower.contains("/login")
-            || (self.cfg.agent_type == AgentType::Devin && lower.contains("-32000"));
+            || (self.cfg.agent_type == AgentType::Devin && lower.contains("-32000"))
+            || (self.cfg.agent_type == AgentType::OpenCode
+                && (lower.contains("auth login")
+                    || lower.contains("not authenticated")
+                    || lower.contains("unauthorized")));
         if is_auth {
             let message = match self.cfg.agent_type {
                 AgentType::Cline => CLINE_AUTH_REQUIRED_MESSAGE,
                 AgentType::Cursor => CURSOR_AUTH_REQUIRED_MESSAGE,
                 AgentType::Devin => DEVIN_AUTH_REQUIRED_MESSAGE,
+                AgentType::OpenCode => OPENCODE_AUTH_REQUIRED_MESSAGE,
                 _ => return detail.to_string(),
             };
             return message.to_string();
@@ -346,6 +371,7 @@ impl ManagerInner {
             AgentType::Cline => format!("{CLINE_INCOMPATIBLE_PROTOCOL_MESSAGE}: {detail}"),
             AgentType::Cursor => format!("{CURSOR_INCOMPATIBLE_PROTOCOL_MESSAGE}: {detail}"),
             AgentType::Devin => format!("{DEVIN_INCOMPATIBLE_PROTOCOL_MESSAGE}: {detail}"),
+            AgentType::OpenCode => format!("{OPENCODE_INCOMPATIBLE_PROTOCOL_MESSAGE}: {detail}"),
             _ => format!("acp initialize: {detail}"),
         }
     }
@@ -736,6 +762,7 @@ impl AcpManager {
                 !id.starts_with(CLINE_SESSION_PREFIX)
                     && !id.starts_with(CURSOR_SESSION_PREFIX)
                     && !id.starts_with(DEVIN_SESSION_PREFIX)
+                    && !id.starts_with(OPENCODE_SESSION_PREFIX)
             }
         }
     }
@@ -2065,6 +2092,7 @@ fn resolve_binary_str(
             AgentType::Cline => CLINE_MISSING_BINARY_MESSAGE,
             AgentType::Cursor => CURSOR_MISSING_BINARY_MESSAGE,
             AgentType::Devin => DEVIN_MISSING_BINARY_MESSAGE,
+            AgentType::OpenCode => OPENCODE_MISSING_BINARY_MESSAGE,
             _ => {
                 return Err(CoreError::Acp(
                     "`agy` binary not found in ~/.local/bin, PATH, /opt/homebrew/bin, or /usr/local/bin"
@@ -7682,6 +7710,322 @@ mod tests {
         }
         mgr.shutdown();
         devin_auth.join_servers();
+    }
+
+    #[test]
+    fn default_opencode_config_sets_expected_flags() {
+        let temp = TempDir::new("default-oc-cfg");
+        let bin_dir = temp.path().join(".local/bin");
+        fs::create_dir_all(&bin_dir).expect("create bin dir");
+        let opencode_bin = bin_dir.join("opencode");
+        fs::write(&opencode_bin, b"#!/bin/sh\nexit 0\n").expect("write fake bin");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&opencode_bin, fs::Permissions::from_mode(0o755))
+                .expect("set executable permission");
+        }
+
+        let opencode = AcpConfig::default_opencode(Some(temp.path()));
+        assert_eq!(opencode.binary_path, Some(opencode_bin));
+        assert_eq!(opencode.agent_type, AgentType::OpenCode);
+        assert_eq!(opencode.acp_args(), vec!["acp".to_string()]);
+        assert!(opencode.supports_images());
+        assert!(!opencode.forces_auto_approve_off());
+        assert!(opencode.uses_config_option_model());
+        assert_eq!(opencode.session_id_prefix(), Some("opencode-"));
+        assert!(opencode.extra_env().is_empty());
+    }
+
+    #[test]
+    fn opencode_flow_maps_prefix_and_accepts_images() {
+        use crate::attachments::{ATTACHMENT_KIND_UPLOAD, ResolvedPromptAttachment};
+        use crate::models::PromptAttachment;
+
+        let img_dir = TempDir::new("oc-img-att");
+        let png_path = img_dir.path().join("pixel.png");
+        let png_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
+        fs::write(&png_path, png_bytes).expect("write png");
+        let image_att = ResolvedPromptAttachment {
+            attachment: PromptAttachment {
+                id: "att-img".to_string(),
+                kind: ATTACHMENT_KIND_UPLOAD.to_string(),
+                name: "pixel.png".to_string(),
+                rel_path: String::new(),
+                mime_type: "image/png".to_string(),
+                size_bytes: png_bytes.len() as i64,
+                is_image: true,
+            },
+            abs_path: png_path,
+        };
+        let seen_prompt: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_handler = Arc::clone(&seen_prompt);
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let seen = Arc::clone(&seen_for_handler);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("init");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+                let new_req = read_json_line(&mut reader).expect("new");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "result": { "sessionId": "raw-o1" }
+                    }),
+                );
+                let prompt_req = read_json_line(&mut reader).expect("prompt");
+                assert_eq!(prompt_req["method"], "session/prompt");
+                assert_eq!(prompt_req["params"]["sessionId"], "raw-o1");
+                seen.lock()
+                    .expect("seen")
+                    .push(prompt_req["params"].clone());
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt_req["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/opencode")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::OpenCode,
+            starter: starter.clone(),
+        });
+        manager
+            .start_session_with_options(
+                "/ws/oc".to_string(),
+                "look".to_string(),
+                StartSessionOptions {
+                    attachments: vec![image_att],
+                    ..Default::default()
+                },
+            )
+            .expect("start session with image");
+        let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AcpEvent::SessionCreated { session_id, .. } if session_id == "opencode-raw-o1"
+        )));
+        let params = seen_prompt.lock().expect("seen").clone();
+        assert_eq!(params.len(), 1);
+        let blocks = params[0]["prompt"].as_array().expect("blocks");
+        assert!(blocks.iter().any(|b| b["type"] == "image"), "{blocks:?}");
+        let invocations = starter.invocations();
+        assert_eq!(
+            invocations[0],
+            ("/fake/opencode".to_string(), vec!["acp".to_string()])
+        );
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn opencode_maps_missing_binary_auth_and_incompatible_errors() {
+        let idle = ScriptedAcpStarter::new(|_| Ok(Box::new(|_, _, _| {})));
+        let (mgr, rx) = AcpManager::new(AcpConfig {
+            binary_path: None,
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::OpenCode,
+            starter: idle.clone(),
+        });
+        mgr.start_session("/ws/oc".to_string(), "hi".to_string())
+            .expect("dispatch");
+        let ev = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::SessionCreateFailed { .. })
+        })
+        .pop()
+        .expect("event");
+        match ev {
+            AcpEvent::SessionCreateFailed { error, .. } => {
+                assert!(error.contains("Không tìm thấy OpenCode CLI"), "{error}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        mgr.shutdown();
+
+        // Auth error during initialize maps to the OpenCode auth message.
+        let opencode_auth = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("init");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "error": { "code": -32000, "message": "Run `opencode auth login` first" }
+                    }),
+                );
+            }))
+        });
+        let (mgr, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/opencode")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::OpenCode,
+            starter: opencode_auth.clone(),
+        });
+        mgr.start_session("/ws/oc".to_string(), "hi".to_string())
+            .expect("dispatch");
+        let ev = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::SessionCreateFailed { .. })
+        })
+        .pop()
+        .expect("event");
+        match ev {
+            AcpEvent::SessionCreateFailed { error, .. } => {
+                assert!(error.contains("OpenCode chưa đăng nhập"), "{error}");
+                assert!(error.contains("opencode auth login"), "{error}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        mgr.shutdown();
+        opencode_auth.join_servers();
+
+        // Non-auth initialize error maps to incompatible protocol.
+        let opencode_bad = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("init");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "error": { "code": -32600, "message": "bad protocol" }
+                    }),
+                );
+            }))
+        });
+        let (mgr, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/opencode")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::OpenCode,
+            starter: opencode_bad.clone(),
+        });
+        mgr.start_session("/ws/oc".to_string(), "hi".to_string())
+            .expect("dispatch");
+        let ev = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::SessionCreateFailed { .. })
+        })
+        .pop()
+        .expect("event");
+        match ev {
+            AcpEvent::SessionCreateFailed { error, .. } => {
+                assert!(error.contains("OpenCode CLI không tương thích ACP"), "{error}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        mgr.shutdown();
+        opencode_bad.join_servers();
+    }
+
+    #[test]
+    fn opencode_model_uses_config_option_string() {
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_handler = Arc::clone(&seen);
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let seen = Arc::clone(&seen_for_handler);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("init");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+                let new_req = read_json_line(&mut reader).expect("new");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "result": { "sessionId": "raw-om" }
+                    }),
+                );
+                loop {
+                    let Some(req) = read_json_line(&mut reader) else {
+                        break;
+                    };
+                    seen.lock().expect("seen").push(req.clone());
+                    match req["method"].as_str() {
+                        Some("session/set_config_option") => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {}
+                            }),
+                        ),
+                        Some("session/prompt") => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": { "stopReason": "end_turn" }
+                            }),
+                        ),
+                        _ => {}
+                    }
+                }
+            }))
+        });
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/opencode")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::OpenCode,
+            starter: starter.clone(),
+        });
+        manager
+            .start_session_with_options(
+                "/ws/om".to_string(),
+                "hi".to_string(),
+                StartSessionOptions {
+                    model: Some("opencode/model-x".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("dispatch");
+        let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, AcpEvent::TurnCompleted { error: None, .. }))
+        );
+        let seen = seen.lock().expect("seen").clone();
+        let model_reqs: Vec<&Value> = seen
+            .iter()
+            .filter(|r| r["method"] == "session/set_config_option")
+            .collect();
+        assert_eq!(model_reqs.len(), 1);
+        assert_eq!(model_reqs[0]["params"]["configId"], json!("model"));
+        assert_eq!(
+            model_reqs[0]["params"]["value"],
+            json!("opencode/model-x")
+        );
+        manager.shutdown();
+        starter.join_servers();
     }
 
     #[test]
