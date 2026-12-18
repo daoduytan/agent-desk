@@ -1703,12 +1703,13 @@ async fn create_session(
         Some(raw) if raw.eq_ignore_ascii_case("cline") => AgentType::Cline,
         Some(raw) if raw.eq_ignore_ascii_case("cursor") => AgentType::Cursor,
         Some(raw) if raw.eq_ignore_ascii_case("devin") => AgentType::Devin,
+        Some(raw) if raw.eq_ignore_ascii_case("opencode") => AgentType::OpenCode,
         Some(raw) => {
             return Err(ApiError::with_code(
                 StatusCode::BAD_REQUEST,
                 "unsupported_agent",
                 format!(
-                    "Agent '{raw}' is not supported; only Antigravity, Cline, Grok Build and Devin are supported"
+                    "Agent '{raw}' is not supported; only Antigravity, Cline, Grok Build, Devin and OpenCode are supported"
                 ),
             ));
         }
@@ -1772,7 +1773,7 @@ async fn create_session(
 
     if matches!(
         agent,
-        AgentType::Cline | AgentType::Cursor | AgentType::Devin
+        AgentType::Cline | AgentType::Cursor | AgentType::Devin | AgentType::OpenCode
     ) && let Some(store) = state.settings_store.clone()
     {
         let record_agent = agent.clone();
@@ -2644,12 +2645,16 @@ async fn send_session_prompt(
     ensure_session_not_locked_by_workflow(&state, &session.id).await?;
     if !matches!(
         session.agent_type,
-        AgentType::Antigravity | AgentType::Cline | AgentType::Cursor | AgentType::Devin
+        AgentType::Antigravity
+            | AgentType::Cline
+            | AgentType::Cursor
+            | AgentType::Devin
+            | AgentType::OpenCode
     ) || session.is_multi_agent
         || session.workspace_path.trim().is_empty()
     {
         return Err(ApiError::bad_request(
-            "only single-agent Antigravity, Cline, Grok Build or Devin sessions with a workspace path support prompts",
+            "only single-agent Antigravity, Cline, Grok Build, Devin or OpenCode sessions with a workspace path support prompts",
         ));
     }
     if session.agent_type == AgentType::Cline && body.attachments.iter().any(|a| a.is_image) {

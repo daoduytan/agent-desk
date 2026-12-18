@@ -5160,8 +5160,8 @@ async fn create_session_supports_subconversation_group_and_branching_with_state_
         Some(
             &json!({
                 "workspacePath": proj_a.display().to_string(),
-                "prompt": "Try opencode",
-                "agentType": "opencode"
+                "prompt": "Try codex",
+                "agentType": "codex"
             })
             .to_string(),
         ),
@@ -11233,6 +11233,7 @@ async fn cursor_and_devin_sessions_create_prompt_persist_and_allow_images() {
     let cline_starter = Arc::new(FakeAcpStarter::new("raw-api", "cline reply"));
     let cursor_starter = Arc::new(FakeAcpStarter::new("raw-api-cursor", "cursor reply"));
     let devin_starter = Arc::new(FakeAcpStarter::new("raw-api-devin", "devin reply"));
+    let opencode_starter = Arc::new(FakeAcpStarter::new("raw-api-opencode", "opencode reply"));
     let (runtime, _rx) = AgentRuntime::from_all_configs(
         AcpConfig {
             binary_path: Some(PathBuf::from("fake-agy")),
@@ -11261,6 +11262,13 @@ async fn cursor_and_devin_sessions_create_prompt_persist_and_allow_images() {
             disable_sandbox: true,
             starter: devin_starter,
             agent_type: AgentType::Devin,
+        }),
+        Some(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/opencode")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            starter: opencode_starter,
+            agent_type: AgentType::OpenCode,
         }),
         Some(make_default_auto_approve()),
     );
@@ -11498,6 +11506,197 @@ async fn cursor_and_devin_sessions_create_prompt_persist_and_allow_images() {
         .and_then(|arr| arr.iter().find(|s| s["id"] == devin_id))
         .unwrap_or_else(|| panic!("devin session missing in /api/state: {state_json}"));
     assert_eq!(devin_sess["agentType"], "devin");
+
+    handle.shutdown();
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn opencode_sessions_create_prompt_persist_and_allow_images() {
+    let temp = TempDir::new("opencode-api");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj = temp.path().join("repos").join("OpenCodeProj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+    let ag_starter = Arc::new(FakeAcpStarter::new("s-ag", "agy reply"));
+    let opencode_starter = Arc::new(FakeAcpStarter::new("raw-api-oc", "opencode reply"));
+    let (runtime, _rx) = AgentRuntime::from_all_configs(
+        AcpConfig {
+            binary_path: Some(PathBuf::from("fake-agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: true,
+            starter: ag_starter,
+            agent_type: AgentType::Antigravity,
+        },
+        None,
+        None,
+        None,
+        Some(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/opencode")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            starter: opencode_starter,
+            agent_type: AgentType::OpenCode,
+        }),
+        Some(make_default_auto_approve()),
+    );
+    let runtime = Arc::new(runtime);
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: None,
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths.clone(),
+        Arc::clone(&runtime),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let json_ct = ("Content-Type", "application/json");
+    let ws_str = proj.display().to_string();
+
+    // Upload a real PNG so image attachments resolve for OpenCode.
+    let att_resp =
+        upload_attachment_http(addr, "bnd-oc", "filename=\"pixel.png\"", &png_fixture()).await;
+    assert_eq!(att_resp.status, 201, "body: {}", att_resp.body);
+    let att_json = att_resp.json();
+    assert_eq!(att_json["isImage"], true);
+    let att_id = att_json["id"].as_str().expect("attachment id").to_string();
+
+    // Branching / sub-sessions are rejected for OpenCode.
+    for field in ["parentSessionId", "branchFromSessionId"] {
+        let body = json!({
+            "workspacePath": ws_str,
+            "prompt": "hi",
+            "agentType": "opencode",
+            field: "some-session"
+        });
+        let resp = send_http(
+            addr,
+            "POST",
+            "/api/sessions",
+            &[json_ct],
+            Some(&body.to_string()),
+        )
+        .await;
+        assert_eq!(resp.status, 400, "{field}: {}", resp.body);
+        assert_eq!(resp.json()["code"], "unsupported_agent", "{field}");
+    }
+
+    // Create with image attachment.
+    let create_body = json!({
+        "workspacePath": ws_str,
+        "prompt": "hello opencode",
+        "agentType": "opencode",
+        "attachments": [{ "id": att_id, "name": "pixel.png", "isImage": true, "kind": "upload" }]
+    });
+    let create = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[json_ct],
+        Some(&create_body.to_string()),
+    )
+    .await;
+    assert_eq!(create.status, 202, "body: {}", create.body);
+    let opencode_id = "opencode-raw-api-oc";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let resp = send_http(
+            addr,
+            "GET",
+            &format!("/api/sessions/{opencode_id}/messages"),
+            &[],
+            None,
+        )
+        .await;
+        if resp.status == 200 {
+            let msgs = resp.json()["messages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if msgs
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["content"] == "opencode reply")
+            {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for opencode turn"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let state_json = send_http(addr, "GET", "/api/state", &[], None).await.json();
+    let opencode_sess = state_json["sessions"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|s| s["id"] == opencode_id))
+        .unwrap_or_else(|| panic!("opencode session missing in /api/state: {state_json}"));
+    assert_eq!(opencode_sess["agentType"], "opencode");
+    assert_eq!(opencode_sess["title"], "hello opencode");
+
+    // Follow-up prompt is accepted.
+    let follow = send_http(
+        addr,
+        "POST",
+        &format!("/api/sessions/{opencode_id}/prompt"),
+        &[json_ct],
+        Some(&json!({ "prompt": "second opencode" }).to_string()),
+    )
+    .await;
+    assert_eq!(follow.status, 202, "body: {}", follow.body);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let resp = send_http(
+            addr,
+            "GET",
+            &format!("/api/sessions/{opencode_id}/messages"),
+            &[],
+            None,
+        )
+        .await;
+        if resp.status == 200 {
+            let msgs = resp.json()["messages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if msgs
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"] == "second opencode")
+            {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for opencode follow-up"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Unknown agent type is rejected.
+    let bogus = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[json_ct],
+        Some(&json!({ "workspacePath": ws_str, "prompt": "hi", "agentType": "bogus" }).to_string()),
+    )
+    .await;
+    assert_eq!(bogus.status, 400);
+    assert_eq!(bogus.json()["code"], "unsupported_agent");
 
     handle.shutdown();
     runtime.shutdown();
