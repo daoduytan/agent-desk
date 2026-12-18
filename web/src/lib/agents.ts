@@ -6,7 +6,8 @@ export type SelectableAgentType =
   | "cline"
   | "cursor"
   | "devin"
-  | "opencode";
+  | "opencode"
+  | "codex";
 
 export const CLINE_IMAGE_UNSUPPORTED_MESSAGE =
   "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.";
@@ -32,7 +33,8 @@ export function isPromptCapableAgent(agentType: AgentType): boolean {
     agentType === "cline" ||
     agentType === "cursor" ||
     agentType === "devin" ||
-    agentType === "opencode"
+    agentType === "opencode" ||
+    agentType === "codex"
   );
 }
 
@@ -42,7 +44,8 @@ export function isModelReadOnlyAgent(agentType: AgentType): boolean {
     agentType === "cline" ||
     agentType === "cursor" ||
     agentType === "devin" ||
-    agentType === "opencode"
+    agentType === "opencode" ||
+    agentType === "codex"
   );
 }
 
@@ -72,7 +75,8 @@ export function supportsImagesForAgent(agentType: AgentType): boolean {
     agentType === "antigravity" ||
     agentType === "cursor" ||
     agentType === "devin" ||
-    agentType === "opencode"
+    agentType === "opencode" ||
+    agentType === "codex"
   );
 }
 
@@ -148,6 +152,8 @@ const CLINE_PERMISSION_TOOL_LABELS: Record<string, string> = {
   web_fetch: "Truy cập web",
   web_search: "Truy cập web",
   browser_action: "Truy cập web",
+  file_change: "Chỉnh sửa tệp",
+  request_permissions: "Cấp quyền bổ sung",
 };
 
 /** Returns a short Vietnamese label for common Cline permission tool names. */

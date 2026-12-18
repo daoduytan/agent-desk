@@ -417,6 +417,7 @@ export function NewSessionSheet({
                     ["cursor", "Grok Build"],
                     ["devin", "Devin"],
                     ["opencode", "OpenCode"],
+                    ["codex", "Codex"],
                   ] as const
                 ).map(([id, label]) => (
                   <button
