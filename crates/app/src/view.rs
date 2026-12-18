@@ -2936,10 +2936,8 @@ impl AgentDeskView {
                                 let cfg_bg = cfg.clone();
                                 cx.background_executor()
                                     .spawn(async move {
-                                        let _ = handle.sweep_auto_approve_pending(
-                                            &cfg_bg,
-                                            &session_projects,
-                                        );
+                                        let _ = handle
+                                            .sweep_auto_approve_pending(&cfg_bg, &session_projects);
                                     })
                                     .detach();
                             } else {
@@ -8078,7 +8076,9 @@ impl AgentDeskView {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { handle.decide_ls_permission(&perm_id_bg, allow, reason, answers) })
+                .spawn(
+                    async move { handle.decide_ls_permission(&perm_id_bg, allow, reason, answers) },
+                )
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.deciding_ls_perm_ids.remove(&perm_id_owned);

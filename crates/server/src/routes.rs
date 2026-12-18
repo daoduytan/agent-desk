@@ -681,9 +681,7 @@ pub(crate) fn sweep_pending_permissions_for_auto_approve(
         live_guard
             .pending_permissions
             .iter()
-            .filter(|(id, perm)| {
-                !is_external_permission_id(id) && perm.parent_session_id.is_some()
-            })
+            .filter(|(id, perm)| !is_external_permission_id(id) && perm.parent_session_id.is_some())
             .map(|(id, _)| id.clone())
             .collect()
     };

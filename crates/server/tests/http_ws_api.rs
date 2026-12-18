@@ -13035,9 +13035,8 @@ async fn ls_permission_poller_surfaces_decides_guards_double_tap_and_handles_sub
     let paths = WorkspacePaths::from_home(temp.path());
     let proj = temp.path().join("proj");
     std::fs::create_dir_all(&proj).unwrap();
-    let store = Arc::new(
-        SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap(),
-    );
+    let store =
+        Arc::new(SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap());
     let uri_json = json!([format!("file://{}", proj.display())])
         .to_string()
         .replace('\'', "''");
@@ -13089,13 +13088,17 @@ async fn ls_permission_poller_surfaces_decides_guards_double_tap_and_handles_sub
     let auth = ("Authorization", "Bearer secret-pin");
     let json_ct = ("Content-Type", "application/json");
 
-    let parent_waiting: Arc<Mutex<Option<(WaitingInteraction, bool)>>> =
-        Arc::new(Mutex::new(None));
-    let sub_waiting: Arc<Mutex<Option<(WaitingInteraction, bool)>>> =
-        Arc::new(Mutex::new(None));
+    let parent_waiting: Arc<Mutex<Option<(WaitingInteraction, bool)>>> = Arc::new(Mutex::new(None));
+    let sub_waiting: Arc<Mutex<Option<(WaitingInteraction, bool)>>> = Arc::new(Mutex::new(None));
     let saw_draft_poll = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let resolved_calls: Arc<Mutex<Vec<(String, Option<LsPermissionTarget>, bool, Option<String>, usize)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    type ResolvedLsCall = (
+        String,
+        Option<LsPermissionTarget>,
+        bool,
+        Option<String>,
+        usize,
+    );
+    let resolved_calls: Arc<Mutex<Vec<ResolvedLsCall>>> = Arc::new(Mutex::new(Vec::new()));
     let hold_resolve = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let in_resolve = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let return_no_waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -13175,7 +13178,9 @@ async fn ls_permission_poller_surfaces_decides_guards_double_tap_and_handles_sub
     }
     assert!(saw_ui_req, "expected HookPermissionRequested for LS perm");
 
-    let state_json = send_http(addr, "GET", "/api/state", &[auth], None).await.json();
+    let state_json = send_http(addr, "GET", "/api/state", &[auth], None)
+        .await
+        .json();
     assert!(
         state_json["pendingPermissions"]
             .as_array()
@@ -13207,11 +13212,21 @@ async fn ls_permission_poller_surfaces_decides_guards_double_tap_and_handles_sub
         in_resolve.load(std::sync::atomic::Ordering::Acquire),
         "first decide request should have entered resolve hook"
     );
-    let fut2 = send_http(addr, "POST", &url_decide, &[auth, json_ct], Some(&body_decide)).await;
+    let fut2 = send_http(
+        addr,
+        "POST",
+        &url_decide,
+        &[auth, json_ct],
+        Some(&body_decide),
+    )
+    .await;
     hold_resolve.store(false, std::sync::atomic::Ordering::Release);
     let res1 = fut1.await.unwrap();
     let statuses = [res1.status, fut2.status];
-    assert!(statuses.contains(&200) && statuses.contains(&409), "got: {statuses:?}");
+    assert!(
+        statuses.contains(&200) && statuses.contains(&409),
+        "got: {statuses:?}"
+    );
     {
         let calls = resolved_calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
@@ -13260,7 +13275,9 @@ async fn ls_permission_poller_surfaces_decides_guards_double_tap_and_handles_sub
     let sub_perm_id = format_ls_permission_id("conv-ls-sub-1", &sub_w);
     *sub_waiting.lock().unwrap() = Some((sub_w, true));
     assert_eq!(handle.poll_ls_permissions_once().surfaced, 1);
-    let sub_state = send_http(addr, "GET", "/api/state", &[auth], None).await.json();
+    let sub_state = send_http(addr, "GET", "/api/state", &[auth], None)
+        .await
+        .json();
     let parent_entry = sub_state["sessions"]
         .as_array()
         .unwrap()
@@ -13281,11 +13298,16 @@ async fn ls_permission_poller_surfaces_decides_guards_double_tap_and_handles_sub
         "POST",
         "/api/settings/auto-approve",
         &[auth, json_ct],
-        Some(&json!({ "scope": "session", "target": "conv-ls-parent-1", "enabled": true }).to_string()),
+        Some(
+            &json!({ "scope": "session", "target": "conv-ls-parent-1", "enabled": true })
+                .to_string(),
+        ),
     )
     .await;
     assert_eq!(aa_resp.status, 200, "body: {}", aa_resp.body);
-    let after_sweep = send_http(addr, "GET", "/api/state", &[auth], None).await.json();
+    let after_sweep = send_http(addr, "GET", "/api/state", &[auth], None)
+        .await
+        .json();
     assert!(
         !after_sweep["pendingPermissions"]
             .as_array()
@@ -13301,7 +13323,10 @@ async fn ls_permission_poller_surfaces_decides_guards_double_tap_and_handles_sub
         "POST",
         "/api/settings/auto-approve",
         &[auth, json_ct],
-        Some(&json!({ "scope": "session", "target": "conv-ls-parent-1", "enabled": false }).to_string()),
+        Some(
+            &json!({ "scope": "session", "target": "conv-ls-parent-1", "enabled": false })
+                .to_string(),
+        ),
     )
     .await;
     assert_eq!(aa_off.status, 200, "body: {}", aa_off.body);
@@ -13330,7 +13355,9 @@ async fn ls_permission_poller_surfaces_decides_guards_double_tap_and_handles_sub
     .await;
     assert_eq!(stop_resp.status, 200, "body: {}", stop_resp.body);
 
-    let after_stop = send_http(addr, "GET", "/api/state", &[auth], None).await.json();
+    let after_stop = send_http(addr, "GET", "/api/state", &[auth], None)
+        .await
+        .json();
     assert!(
         !after_stop["pendingPermissions"]
             .as_array()

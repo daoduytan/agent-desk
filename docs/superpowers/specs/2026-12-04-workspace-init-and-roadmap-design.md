@@ -95,7 +95,7 @@ agent-desk-with-rust/
 
 ## 6. Danh sách Feature & Task toàn dự án (đối chiếu từ `agent-manager`)
 
-Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** để triển khai và brainstorm dần từng chặng một *(cập nhật trạng thái ngày 2026-12-18)*:
+Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** để triển khai và brainstorm dần từng chặng một *(cập nhật trạng thái ngày 2026-12-19)*:
 
 ### Chặng 0 — Khởi tạo Workspace & Cửa sổ GPUI tối giản *(Hoàn thành)*
 - [x] Tạo Cargo workspace root + `.gitignore`
@@ -111,11 +111,11 @@ Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** 
 - [x] `app`: Khung giao diện 3 cột GPUI (Sidebar Project, Session Inbox có filter/pin/label + tìm nhanh qua Spotlight `Cmd+K` & ô search trên Mobile PWA, Chat Stream viewer)
 - [x] `app`: Hiển thị lịch sử tin nhắn (user/assistant, khối thinking, tool calls, phân trang tải thêm tin nhắn cũ)
 
-### Chặng 2 — Điều phối Agent (6 Coding Agents) & Tương tác Chat *(Đang triển khai — đã xong Antigravity + Cline + Grok Build (Cursor) + Devin + OpenCode + Codex)*
+### Chặng 2 — Điều phối Agent (6 Coding Agents) & Tương tác Chat *(Hoàn thành)*
 - [x] `core`: Lõi **ACP JSON-RPC over stdio** cho **Antigravity** (`crates/core/src/acp/`)
 - [x] `core`: Mở rộng ACP runner cho **Cline**, **Grok Build (`cursor`)**, **Devin** — *nhịp **2F-1** đã xong nền ACP đa agent + **Cline** đầu-cuối; nhịp **2F-2** đã xong **Grok Build (`cursor`)** + **Devin** ngang Cline (nhận ảnh, đổi model qua config option, Devin khóa chế độ `accept-edits` và từ chối `elicitation/create`, lưu phiên/tin nhắn trong `state.db`, Server + Desktop GPUI + Mobile PWA chọn 4 agent)*
 - [x] `core`: **Antigravity Hooks CLI** (`agent-desk hook [Event]`, `install-hooks`, `uninstall-hooks` ghi key `"agent-desk"` vào `~/.gemini/config/hooks.json`)
-- [x] `core`: **Antigravity Language Server client** *(dừng cascade/steps ở Chặng 4A-2b; permission interaction polling để phần LS mở rộng)*
+- [x] `core`: **Antigravity Language Server client** *(dừng cascade/steps ở Chặng 4A-2b; permission interaction polling & targeted resolution + auto-approve + double-tap 409 guard ở nhịp **2G**)*
 - [x] `core`: Adapter **OpenCode** và **Codex** (CLI/server runner, đồng bộ phiên, stream kết quả, danh sách model) — *nhịp **2F-4** đã xong **OpenCode** ngang Cline (nhận ảnh, đổi model qua config option, lưu phiên/tin nhắn trong `state.db`, Server + Desktop GPUI + Mobile PWA chọn 5 agent); nhịp **2F-5** đã xong **Codex** ngang Cline (app-server JSON-RPC, nhận ảnh, thẻ quyền/câu hỏi, Stop, lưu phiên/tin nhắn trong `state.db`, Server + Desktop GPUI + Mobile PWA chọn 6 agent)*
 - [x] `core` + `server` + `app` + `web`: **Danh mục model đa agent (6 agent)** (`AgentModelCatalog`, làm mới song song có timeout + cache `state.db`, `POST /api/models/refresh`, đồng bộ WS, mở khóa Model Picker + nút `Làm mới` trên Desktop GPUI & Mobile PWA — *nhịp **2F-6***)
 - [x] `core` + `server` + `app` + `web`: Chuyển đổi agent & model giữa phiên (**Cross-agent handoff** giữa 6 agent, delta handoff watermark, `session_agent_meta`/`multi_agent_message` trong `state.db`, peer routing + ẩn peer, Agent switcher & message agent badge trên Desktop GPUI & Mobile PWA) và chuẩn hóa thứ tự tin nhắn (`message_order`) — *nhịp **2F-7***

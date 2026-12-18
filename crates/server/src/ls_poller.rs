@@ -291,7 +291,8 @@ impl LsPermissionManager {
             let mut guard = live
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let stopped: HashSet<String> = guard.active_stopped_subagents(now_ms).into_keys().collect();
+            let stopped: HashSet<String> =
+                guard.active_stopped_subagents(now_ms).into_keys().collect();
             let mut ls_map: HashMap<String, Vec<String>> = HashMap::new();
             let mut non_ls: HashSet<String> = HashSet::new();
             for (id, perm) in &guard.pending_permissions {
@@ -400,13 +401,8 @@ impl LsPermissionManager {
             }
 
             let Some(waiting) = waiting_opt else {
-                let cleared_any = self.clear_matching_ls_except(
-                    live,
-                    ws_tx,
-                    ui_event_tx,
-                    &cand.session_id,
-                    None,
-                );
+                let cleared_any =
+                    self.clear_matching_ls_except(live, ws_tx, ui_event_tx, &cand.session_id, None);
                 stats.cleared = stats.cleared.saturating_add(cleared_any);
                 continue;
             };
@@ -481,7 +477,9 @@ impl LsPermissionManager {
                 if guard.pending_permissions.contains_key(&perm_id) {
                     false
                 } else {
-                    guard.pending_permissions.insert(perm_id.clone(), info.clone());
+                    guard
+                        .pending_permissions
+                        .insert(perm_id.clone(), info.clone());
                     true
                 }
             };
@@ -490,7 +488,10 @@ impl LsPermissionManager {
                 let _ = ws_tx.send(WsServerMessage::AcpEvent {
                     event: AcpEvent::PermissionRequested(info.clone()),
                 });
-                emit_ui_event_to(ui_event_tx, ServerUiEvent::HookPermissionRequested(info.clone()));
+                emit_ui_event_to(
+                    ui_event_tx,
+                    ServerUiEvent::HookPermissionRequested(info.clone()),
+                );
                 if info.parent_session_id.is_some() {
                     emit_metadata_resync_parts(ws_tx, ui_event_tx);
                 }
@@ -567,9 +568,7 @@ impl LsPermissionManager {
         }
 
         let info = {
-            let guard = live
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let guard = live.read().unwrap_or_else(|poisoned| poisoned.into_inner());
             guard
                 .pending_permissions
                 .get(perm_id)
@@ -595,20 +594,17 @@ impl LsPermissionManager {
             perm_id: perm_id.to_string(),
         };
 
-        let cascade_id = load_effective_session_agent_meta(
-            settings_store,
-            &paths.hub_db,
-            &info.session_id,
-        )
-        .ok()
-        .flatten()
-        .and_then(|meta| {
-            meta.peer_sessions
-                .get(AgentType::Antigravity.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| info.session_id.clone());
+        let cascade_id =
+            load_effective_session_agent_meta(settings_store, &paths.hub_db, &info.session_id)
+                .ok()
+                .flatten()
+                .and_then(|meta| {
+                    meta.peer_sessions
+                        .get(AgentType::Antigravity.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| info.session_id.clone());
 
         let selected_opt = filter_default_reason(reason.as_deref());
         let target = parse_ls_permission_id(perm_id);
@@ -659,9 +655,7 @@ impl LsPermissionManager {
         ui_event_tx: &std::sync::Mutex<Vec<std::sync::mpsc::Sender<ServerUiEvent>>>,
     ) -> usize {
         let candidates: Vec<PendingPermissionInfo> = {
-            let guard = live
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let guard = live.read().unwrap_or_else(|poisoned| poisoned.into_inner());
             guard
                 .pending_permissions
                 .iter()
@@ -779,7 +773,9 @@ mod tests {
     #[test]
     fn is_external_permission_id_matches_hooks_and_ls_ids_only() {
         assert!(is_external_permission_id("hook-perm-12"));
-        assert!(is_external_permission_id("perm-conv1-ls-a1b2c3d4-4-runCommand"));
+        assert!(is_external_permission_id(
+            "perm-conv1-ls-a1b2c3d4-4-runCommand"
+        ));
         assert!(!is_external_permission_id("acp-perm-1"));
         assert!(!is_external_permission_id("perm-bad-ls-short-1-run"));
     }

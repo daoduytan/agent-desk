@@ -139,10 +139,16 @@ impl fmt::Display for LsResolveError {
         match self {
             Self::NoLanguageServer => write!(f, "no running Antigravity Language Server found"),
             Self::NoWaitingInteraction => {
-                write!(f, "no waiting interaction found in Antigravity Language Server")
+                write!(
+                    f,
+                    "no waiting interaction found in Antigravity Language Server"
+                )
             }
             Self::DispatchFailed(msg) => {
-                write!(f, "failed to dispatch interaction to Antigravity Language Server: {msg}")
+                write!(
+                    f,
+                    "failed to dispatch interaction to Antigravity Language Server: {msg}"
+                )
             }
             Self::RpcError(msg) => write!(f, "{msg}"),
         }
@@ -1046,7 +1052,10 @@ where
     Ok((traj_id, initial_steps, 0))
 }
 
-fn extract_file_permission_uri(step_map: &serde_json::Map<String, Value>, req_int: Option<&serde_json::Map<String, Value>>) -> String {
+fn extract_file_permission_uri(
+    step_map: &serde_json::Map<String, Value>,
+    req_int: Option<&serde_json::Map<String, Value>>,
+) -> String {
     if let Some(uri) = req_int
         .and_then(|r| r.get("filePermission"))
         .and_then(Value::as_object)
@@ -1081,11 +1090,19 @@ fn extract_step_command_line(step_map: &serde_json::Map<String, Value>) -> Strin
         return String::new();
     };
     for key in ["commandLine", "proposedCommandLine"] {
-        if let Some(cmd) = rc.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(cmd) = rc
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             return cmd.to_string();
         }
     }
-    if let Some(base) = rc.get("command").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(base) = rc
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         let mut parts = vec![base.to_string()];
         if let Some(args) = rc.get("args").and_then(Value::as_array) {
             for arg in args {
@@ -1359,7 +1376,9 @@ pub fn inspect_waiting_interaction_direct(
         },
     );
     if cache.len() > WAITING_CACHE_PRUNE_THRESHOLD {
-        cache.retain(|_, entry| now.saturating_duration_since(entry.checked_at) <= WAITING_CACHE_MAX_AGE);
+        cache.retain(|_, entry| {
+            now.saturating_duration_since(entry.checked_at) <= WAITING_CACHE_MAX_AGE
+        });
     }
     (found, reachable)
 }
@@ -1474,7 +1493,8 @@ fn build_interaction_payload(
             "allow": allow,
             "scope": "PERMISSION_SCOPE_ONCE",
         });
-        if !allow && !sel_opt.is_empty()
+        if !allow
+            && !sel_opt.is_empty()
             && let Some(obj) = perm_payload.as_object_mut()
         {
             obj.insert("userDenyInstruction".to_string(), json!(sel_opt));
@@ -1586,7 +1606,8 @@ fn build_interaction_payload(
             "sendCommandInput",
             "approvalInteraction",
         ];
-        if let Some(key) = req_int.and_then(|r| CONFIRM_KEYS.iter().copied().find(|k| r.contains_key(*k)))
+        if let Some(key) =
+            req_int.and_then(|r| CONFIRM_KEYS.iter().copied().find(|k| r.contains_key(*k)))
         {
             interaction.insert(key.to_string(), json!({ "confirm": allow }));
         } else {
@@ -1643,13 +1664,8 @@ where
             main_traj_id = id.to_string();
         }
 
-        let mut found = extract_waiting_interaction_from_steps(
-            id,
-            &main_traj_id,
-            &steps,
-            base_offset,
-            true,
-        );
+        let mut found =
+            extract_waiting_interaction_from_steps(id, &main_traj_id, &steps, base_offset, true);
         if found.is_none()
             && base_offset > 0
             && let Ok((full_traj_id, full_steps)) =
@@ -1773,6 +1789,8 @@ pub fn resolve_targeted_interaction_direct(
     invalidate_waiting_cache(conversation_id);
     res
 }
+
+/// Cancels a cascade across candidate Language Server endpoints using an injectable RPC caller.
 pub fn cancel_cascade_with_rpc<F>(
     conversation_id: &str,
     servers: &[LsClientConfig],
@@ -2843,9 +2861,8 @@ mod tests {
 
     #[test]
     fn sha256_vectors_and_ls_permission_id_roundtrip() {
-        let hex_of = |b: &[u8]| -> String {
-            sha256_bytes(b).iter().map(|v| format!("{v:02x}")).collect()
-        };
+        let hex_of =
+            |b: &[u8]| -> String { sha256_bytes(b).iter().map(|v| format!("{v:02x}")).collect() };
         assert_eq!(
             hex_of(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -2890,31 +2907,32 @@ mod tests {
             use_https: false,
         };
         let mut saw_offsets = Vec::new();
-        let (waiting, reachable) =
-            inspect_waiting_interaction_with_rpc("conv-tail", &[srv.clone()], |_, method, body| {
-                match method {
-                    "GetCascadeTrajectory" => Ok(json!({
-                        "numTotalSteps": 40,
-                        "trajectory": { "trajectoryId": "main-t", "steps": [{ "status": "CORTEX_STEP_STATUS_DONE" }] }
-                    })),
-                    "GetCascadeTrajectorySteps" => {
-                        if let Some(off) = body.get("stepOffset").and_then(Value::as_u64) {
-                            saw_offsets.push(off);
-                        }
-                        Ok(json!({
-                            "steps": [
-                                {
-                                    "status": "CORTEX_STEP_STATUS_WAITING",
-                                    "metadata": { "sourceTrajectoryStepInfo": { "trajectoryId": "sub-t", "stepIndex": 3 } },
-                                    "runCommand": { "commandLine": "cargo test" },
-                                    "requestedInteraction": { "runCommand": {} }
-                                }
-                            ]
-                        }))
+        let (waiting, reachable) = inspect_waiting_interaction_with_rpc(
+            "conv-tail",
+            std::slice::from_ref(&srv),
+            |_, method, body| match method {
+                "GetCascadeTrajectory" => Ok(json!({
+                    "numTotalSteps": 40,
+                    "trajectory": { "trajectoryId": "main-t", "steps": [{ "status": "CORTEX_STEP_STATUS_DONE" }] }
+                })),
+                "GetCascadeTrajectorySteps" => {
+                    if let Some(off) = body.get("stepOffset").and_then(Value::as_u64) {
+                        saw_offsets.push(off);
                     }
-                    other => Err(CoreError::Ls(format!("unexpected {other}"))),
+                    Ok(json!({
+                        "steps": [
+                            {
+                                "status": "CORTEX_STEP_STATUS_WAITING",
+                                "metadata": { "sourceTrajectoryStepInfo": { "trajectoryId": "sub-t", "stepIndex": 3 } },
+                                "runCommand": { "commandLine": "cargo test" },
+                                "requestedInteraction": { "runCommand": {} }
+                            }
+                        ]
+                    }))
                 }
-            });
+                other => Err(CoreError::Ls(format!("unexpected {other}"))),
+            },
+        );
         assert!(reachable);
         assert_eq!(saw_offsets.first().copied(), Some(15));
         let w = waiting.expect("waiting interaction found");
@@ -2924,26 +2942,34 @@ mod tests {
         assert_eq!(w.summary, "cargo test");
 
         // File permission + askQuestion + mcp fallback
-        let (fp, _) = inspect_waiting_interaction_with_rpc("conv-fp", &[srv.clone()], |_, _, _| {
-            Ok(json!({
-                "numTotalSteps": 1,
-                "trajectory": { "trajectoryId": "t-fp", "steps": [{
-                    "status": "CORTEX_STEP_STATUS_WAITING",
-                    "writeFile": { "filePermissionRequest": { "absolutePathUri": "file:///tmp/secret.txt" } }
-                }]}
-            }))
-        });
+        let (fp, _) = inspect_waiting_interaction_with_rpc(
+            "conv-fp",
+            std::slice::from_ref(&srv),
+            |_, _, _| {
+                Ok(json!({
+                    "numTotalSteps": 1,
+                    "trajectory": { "trajectoryId": "t-fp", "steps": [{
+                        "status": "CORTEX_STEP_STATUS_WAITING",
+                        "writeFile": { "filePermissionRequest": { "absolutePathUri": "file:///tmp/secret.txt" } }
+                    }]}
+                }))
+            },
+        );
         assert_eq!(fp.unwrap().interaction_kind, "filePermission");
 
-        let (mcp, _) = inspect_waiting_interaction_with_rpc("conv-mcp", &[srv.clone()], |_, _, _| {
-            Ok(json!({
-                "numTotalSteps": 1,
-                "trajectory": { "trajectoryId": "t-mcp", "steps": [{
-                    "status": "CORTEX_STEP_STATUS_WAITING",
-                    "requestedInteraction": { "mcp": { "server": "gh" } }
-                }]}
-            }))
-        });
+        let (mcp, _) = inspect_waiting_interaction_with_rpc(
+            "conv-mcp",
+            std::slice::from_ref(&srv),
+            |_, _, _| {
+                Ok(json!({
+                    "numTotalSteps": 1,
+                    "trajectory": { "trajectoryId": "t-mcp", "steps": [{
+                        "status": "CORTEX_STEP_STATUS_WAITING",
+                        "requestedInteraction": { "mcp": { "server": "gh" } }
+                    }]}
+                }))
+            },
+        );
         assert_eq!(mcp.unwrap().interaction_kind, "mcp");
 
         // Page RPC failure MUST return reachable = false (never treat as empty/no waiting!).
@@ -2995,7 +3021,7 @@ mod tests {
             true,
             None,
             Some(&answers),
-            &[srv.clone()],
+            std::slice::from_ref(&srv),
             |_, method, body| match method {
                 "GetCascadeTrajectory" => Ok(json!({
                     "numTotalSteps": 1,
@@ -3042,7 +3068,7 @@ mod tests {
             true,
             None,
             None,
-            &[srv.clone()],
+            std::slice::from_ref(&srv),
             |_, method, _| match method {
                 "GetCascadeTrajectory" => Ok(json!({
                     "numTotalSteps": 1,
@@ -3071,7 +3097,7 @@ mod tests {
             true,
             None,
             None,
-            &[srv.clone()],
+            std::slice::from_ref(&srv),
             |_, method, _| match method {
                 "GetCascadeTrajectory" => Ok(json!({
                     "numTotalSteps": 1,
@@ -3098,7 +3124,7 @@ mod tests {
             false,
             Some("no thanks"),
             None,
-            &[srv.clone()],
+            std::slice::from_ref(&srv),
             |_, method, _| match method {
                 "GetCascadeTrajectory" => Ok(json!({
                     "numTotalSteps": 1,
@@ -3129,7 +3155,9 @@ mod tests {
             |_, _, _| Err(CoreError::Ls("connection refused".into())),
         )
         .unwrap_err();
-        assert!(matches!(rpc_err, LsResolveError::RpcError(msg) if msg.contains("connection refused")));
+        assert!(
+            matches!(rpc_err, LsResolveError::RpcError(msg) if msg.contains("connection refused"))
+        );
     }
 
     #[test]
@@ -3202,7 +3230,11 @@ mod tests {
         let paths = server_thread.join().unwrap();
         res.expect("loopback curl resolution succeeded");
         assert!(paths.iter().any(|p| p.ends_with("/GetCascadeTrajectory")));
-        assert!(paths.iter().any(|p| p.ends_with("/HandleCascadeUserInteraction")));
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.ends_with("/HandleCascadeUserInteraction"))
+        );
         assert!(paths.iter().any(|p| p.ends_with("/SmartFocusConversation")));
     }
 }
