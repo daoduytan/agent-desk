@@ -9,7 +9,7 @@ use agent_desk_core::acp::manager::{
     SessionCreateFailedCallback, SessionCreatedCallback, StartSessionOptions,
 };
 use agent_desk_core::acp::{
-    AcpEvent, AcpManager, PendingPermissionInfo, SendPromptOptions, build_acp_prompt_text,
+    AcpEvent, AgentRuntime, PendingPermissionInfo, SendPromptOptions, build_acp_prompt_text,
 };
 use agent_desk_core::antigravity_ls::cancel_cascade_direct;
 use agent_desk_core::attachments::{
@@ -590,9 +590,19 @@ pub fn new_session_header_subtitle(draft: &NewSessionDraft) -> String {
     }
 }
 
-fn composer_placeholder(draft_mode: bool, eligibility: &ComposerEligibility) -> &'static str {
-    if draft_mode && *eligibility == ComposerEligibility::Enabled {
-        "Nhập prompt để tạo phiên Antigravity mới... (Enter gửi, Shift+Enter xuống dòng)"
+fn composer_placeholder(
+    draft_agent: Option<AgentType>,
+    eligibility: &ComposerEligibility,
+) -> &'static str {
+    if let Some(agent) = draft_agent
+        && *eligibility == ComposerEligibility::Enabled
+    {
+        match agent {
+            AgentType::Cline => {
+                "Nhập prompt để tạo phiên Cline mới... (Enter gửi, Shift+Enter xuống dòng)"
+            }
+            _ => "Nhập prompt để tạo phiên Antigravity mới... (Enter gửi, Shift+Enter xuống dòng)",
+        }
     } else {
         composer_placeholder_for_eligibility(eligibility)
     }
@@ -1798,7 +1808,7 @@ pub(crate) fn empty_state_card(message: &'static str) -> Div {
 pub struct AgentDeskView {
     paths: WorkspacePaths,
     pub(crate) state: WorkspaceState,
-    acp: Arc<AcpManager>,
+    acp: Arc<AgentRuntime>,
     pub(crate) server_handle: Option<Arc<EmbeddedServerHandle>>,
     server_status: ServerRuntimeStatus,
     keep_awake: Arc<KeepAwakeManager>,
@@ -1896,7 +1906,7 @@ impl AgentDeskView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         paths: WorkspacePaths,
-        acp: Arc<AcpManager>,
+        acp: Arc<AgentRuntime>,
         acp_rx: mpsc::Receiver<AcpEvent>,
         server_handle: Option<Arc<EmbeddedServerHandle>>,
         server_status: ServerRuntimeStatus,
@@ -1937,7 +1947,7 @@ impl AgentDeskView {
         let composer = cx.new(|cx| {
             let submit_weak = view_weak.clone();
             let mut input = ComposerView::new(
-                composer_placeholder(false, &ComposerEligibility::Enabled),
+                composer_placeholder(None, &ComposerEligibility::Enabled),
                 move |prompt, window, cx| {
                     let _ = submit_weak.update(cx, |this, cx| {
                         this.submit_prompt(prompt, window, cx);
@@ -4584,8 +4594,12 @@ impl AgentDeskView {
         if disabled {
             self.state.close_composer_pickers();
         }
-        let placeholder =
-            composer_placeholder(self.state.new_session_draft.is_some(), &eligibility);
+        let draft_agent = self
+            .state
+            .new_session_draft
+            .as_ref()
+            .map(|draft| draft.agent_type.clone());
+        let placeholder = composer_placeholder(draft_agent, &eligibility);
         if let Some(draft) = &self.state.new_session_draft {
             let ws = draft.workspace_path.clone();
             self.state.attachments.sync_new_draft_workspace(&ws);
@@ -4631,6 +4645,12 @@ impl AgentDeskView {
         }
 
         let now_ms = now_epoch_ms();
+        if let Some(store) = self.settings_store.as_deref()
+            && let Err(err) =
+                agent_desk_core::agent_store::record_agent_acp_event(store, &event, now_ms)
+        {
+            eprintln!("[agent-desk] warning: failed to persist agent event: {err}");
+        }
         let prev_load_error = self.state.load_error.clone();
         let prev_selected_id_before_event = self.state.selected_session_id.clone();
         // Chips belonging to the draft that just became a session are consumed
@@ -4851,6 +4871,13 @@ impl AgentDeskView {
         self.sync_composer_state(cx);
         self.sync_wizard_input_to_active_step(cx);
         self.sync_subagent_polling(cx);
+        cx.notify();
+    }
+
+    fn handle_set_draft_agent_type(&mut self, agent: AgentType, cx: &mut Context<Self>) {
+        self.state.set_draft_agent_type(agent);
+        self.state.load_error = None;
+        self.sync_composer_state(cx);
         cx.notify();
     }
 
@@ -5194,7 +5221,22 @@ impl AgentDeskView {
             if draft.submitting {
                 return;
             }
-            let model = self.state.effective_model_for_active();
+            if draft.agent_type == AgentType::Cline
+                && ready_attachments.iter().any(|item| item.is_image)
+            {
+                self.report_attachment_error(
+                    "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.".to_string(),
+                );
+                self.restore_composer_prompt_preserving_draft(&prompt, cx);
+                self.sync_composer_state(cx);
+                cx.notify();
+                return;
+            }
+            let model = if draft.agent_type == AgentType::Cline {
+                None
+            } else {
+                self.state.effective_model_for_active()
+            };
 
             if !ready_attachments.is_empty() {
                 self.submit_draft_prompt_with_attachments(
@@ -5425,6 +5467,18 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) {
         if draft.submitting {
+            return;
+        }
+        if draft.agent_type == AgentType::Cline
+            && resolved_attachments
+                .iter()
+                .any(|item| item.attachment.is_image)
+        {
+            self.state.load_error =
+                Some("Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.".to_string());
+            self.restore_composer_prompt_preserving_draft(&prompt, cx);
+            self.sync_composer_state(cx);
+            cx.notify();
             return;
         }
 
@@ -5731,11 +5785,18 @@ impl AgentDeskView {
 
         self.state.mark_draft_submitting();
         self.sync_composer_state(cx);
-        let start_result = self.acp.start_session_with_options(
+        let start_agent = draft.agent_type.clone();
+        let start_model = if start_agent == AgentType::Cline {
+            None
+        } else {
+            model
+        };
+        let start_result = self.acp.start_session_for_agent(
+            start_agent,
             draft.workspace_path,
             prompt.clone(),
             StartSessionOptions {
-                model,
+                model: start_model,
                 dispatched_prompt: None,
                 attachments: resolved_attachments,
                 on_created,
@@ -5790,6 +5851,23 @@ impl AgentDeskView {
             cx.notify();
         }
 
+        let agent = self.state.session_agent_type(&session_id);
+        if agent == AgentType::Cline && attachments.iter().any(|item| item.is_image) {
+            self.state.session_errors.insert(
+                session_id,
+                "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.".to_string(),
+            );
+            let existing = self.composer.read(cx).content().to_string();
+            let restored = WorkspaceState::merge_queued_prompt_into_draft(&existing, &prompt);
+            self.composer.update(cx, |composer, cx| {
+                composer.restore_text(restored, cx);
+            });
+            self.sync_inbox_list(false);
+            self.sync_composer_state(cx);
+            cx.notify();
+            return;
+        }
+
         if !attachments.is_empty() {
             self.dispatch_manual_prompt_with_attachments(
                 session_id,
@@ -5802,11 +5880,21 @@ impl AgentDeskView {
             return;
         }
 
-        if let Err(err) = self.acp.send_prompt_with_model(
+        let dispatch_model = if agent == AgentType::Cline {
+            None
+        } else {
+            dispatch_model
+        };
+        if let Err(err) = self.acp.send_prompt_for_agent(
+            agent,
             session_id.clone(),
             workspace_path,
             prompt.clone(),
-            dispatch_model,
+            SendPromptOptions {
+                model: dispatch_model,
+                dispatched_prompt: None,
+                attachments: Vec::new(),
+            },
         ) {
             self.state
                 .session_errors
@@ -5925,7 +6013,9 @@ impl AgentDeskView {
                         return;
                     }
                 };
-                match view.acp.send_prompt_with_options(
+                let send_agent = view.state.session_agent_type(&session_id);
+                match view.acp.send_prompt_for_agent(
+                    send_agent,
                     session_id.clone(),
                     workspace_path,
                     prompt.clone(),
@@ -6025,11 +6115,22 @@ impl AgentDeskView {
 
         self.state.close_composer_pickers();
         let mut chat_was_reset = false;
-        match self.acp.send_prompt_with_model(
+        let queued_agent = self.state.session_agent_type(&session_id);
+        let queued_model = if queued_agent == AgentType::Cline {
+            None
+        } else {
+            queued.model.clone()
+        };
+        match self.acp.send_prompt_for_agent(
+            queued_agent,
             session_id.clone(),
             workspace_path,
             queued.prompt.clone(),
-            queued.model.clone(),
+            SendPromptOptions {
+                model: queued_model,
+                dispatched_prompt: None,
+                attachments: Vec::new(),
+            },
         ) {
             Ok(()) => {
                 self.state.session_errors.remove(&session_id);
@@ -6081,6 +6182,20 @@ impl AgentDeskView {
         now_ms: i64,
         cx: &mut Context<Self>,
     ) {
+        if self.state.session_agent_type(&session_id) == AgentType::Cline
+            && queued.attachments.iter().any(|item| item.is_image)
+        {
+            self.cleanup_unreferenced_upload_attachments(&queued.attachments, cx);
+            self.state.session_errors.insert(
+                session_id,
+                "Đã bỏ qua tin nhắn chờ: Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh."
+                    .to_string(),
+            );
+            self.sync_inbox_list(false);
+            self.sync_composer_state(cx);
+            cx.notify();
+            return;
+        }
         let Some(workspace_path) = find_session_workspace_path(&self.state, &session_id) else {
             self.state.requeue_prompt_front(&session_id, queued);
             self.sync_queued_sessions_to_server();
@@ -6201,12 +6316,19 @@ impl AgentDeskView {
                         return;
                     }
                 };
-                match view.acp.send_prompt_with_options(
+                let send_agent = view.state.session_agent_type(&session_id);
+                let queued_send_model = if send_agent == AgentType::Cline {
+                    None
+                } else {
+                    queued_model.clone()
+                };
+                match view.acp.send_prompt_for_agent(
+                    send_agent,
                     session_id.clone(),
                     workspace_path,
                     queued_prompt.clone(),
                     SendPromptOptions {
-                        model: queued_model.clone(),
+                        model: queued_send_model,
                         dispatched_prompt: None,
                         attachments: resolved.clone(),
                     },
@@ -7003,8 +7125,22 @@ impl AgentDeskView {
         )
     }
 
+    fn active_composer_agent_type(&self) -> AgentType {
+        if self.state.new_session_draft.is_some() {
+            self.state.draft_agent_type()
+        } else {
+            self.state
+                .selected_session_id
+                .as_deref()
+                .map(|sid| self.state.session_agent_type(sid))
+                .unwrap_or_default()
+        }
+    }
+
     fn handle_toggle_model_picker(&mut self, cx: &mut Context<Self>) {
-        if !self.state.composer_eligibility().is_editable() {
+        if !self.state.composer_eligibility().is_editable()
+            || self.active_composer_agent_type() == AgentType::Cline
+        {
             return;
         }
         self.state.toggle_model_picker();
@@ -9746,17 +9882,24 @@ impl AgentDeskView {
 
     fn render_draft_empty_state(&self, draft: &NewSessionDraft) -> Div {
         let subtitle = new_session_header_subtitle(draft);
-        let heading = if draft.branch_source.is_some() {
-            "Rẽ nhánh hội thoại mới"
-        } else if draft.parent_session_id.is_some() {
-            "Phiên con Antigravity mới"
+        let agent_name = if draft.agent_type == AgentType::Cline {
+            "Cline"
         } else {
-            "Phiên Antigravity mới"
+            "Antigravity"
+        };
+        let heading = if draft.branch_source.is_some() {
+            "Rẽ nhánh hội thoại mới".to_string()
+        } else if draft.parent_session_id.is_some() {
+            "Phiên con Antigravity mới".to_string()
+        } else {
+            format!("Phiên {agent_name} mới")
         };
         let status_note = if draft.submitting {
-            "Đang khởi tạo phiên Antigravity qua agy acp..."
+            format!("Đang khởi tạo phiên {agent_name}...")
+        } else if draft.agent_type == AgentType::Cline {
+            "Nhập prompt bên dưới và nhấn Enter (hoặc Gửi) để bắt đầu phiên Cline mới. Cline chỉ nhận tệp văn bản, không nhận ảnh.".to_string()
         } else {
-            "Nhập prompt bên dưới và nhấn Enter (hoặc Gửi) để bắt đầu phiên Antigravity mới."
+            "Nhập prompt bên dưới và nhấn Enter (hoặc Gửi) để bắt đầu phiên Antigravity mới.".to_string()
         };
         let mut card = div()
             .w_full()
@@ -9855,11 +9998,13 @@ impl AgentDeskView {
 
         if let Some(draft) = draft {
             let draft_heading = if draft.branch_source.is_some() {
-                "Rẽ nhánh hội thoại mới"
+                "Rẽ nhánh hội thoại mới".to_string()
             } else if draft.parent_session_id.is_some() {
-                "Phiên con Antigravity mới"
+                "Phiên con Antigravity mới".to_string()
+            } else if draft.agent_type == AgentType::Cline {
+                "Phiên Cline mới".to_string()
             } else {
-                "Phiên Antigravity mới"
+                "Phiên Antigravity mới".to_string()
             };
             header_left = header_left
                 .child(
@@ -9876,6 +10021,55 @@ impl AgentDeskView {
                         .text_color(rgb(0xa1a1aa))
                         .child(new_session_header_subtitle(draft)),
                 );
+            if draft.branch_source.is_none() && draft.parent_session_id.is_none() {
+                let entity = cx.entity().clone();
+                let make_btn = |label: &'static str, agent: AgentType, active: bool| {
+                    let entity = entity.clone();
+                    div()
+                        .id(if agent == AgentType::Cline {
+                            "new-session-agent-cline"
+                        } else {
+                            "new-session-agent-antigravity"
+                        })
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(rgb(if active { 0x3b82f6 } else { 0x3f3f46 }))
+                        .bg(rgb(if active { 0x1e3a8a } else { 0x18181b }))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(rgb(if active { 0xdbeafe } else { 0xd4d4d8 }))
+                        .child(label)
+                        .on_click(move |_event, _window, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.handle_set_draft_agent_type(agent.clone(), cx);
+                            });
+                        })
+                };
+                header_left = header_left.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .mt(px(2.0))
+                        .child(make_btn(
+                            "Antigravity",
+                            AgentType::Antigravity,
+                            draft.agent_type != AgentType::Cline,
+                        ))
+                        .child(make_btn(
+                            "Cline",
+                            AgentType::Cline,
+                            draft.agent_type == AgentType::Cline,
+                        )),
+                );
+            }
         } else if let ChatViewMode::Subagent {
             parent_session_id,
             subagent_id,
@@ -14773,13 +14967,26 @@ impl AgentDeskView {
                 .as_deref()
                 .is_some_and(|id| self.state.is_local_turn_active(id));
 
-        let model_label = self
-            .state
-            .model_display_label(self.state.effective_model_for_active().as_deref());
-        let model_open = editable && self.state.model_picker_open;
+        let is_cline_target = self.active_composer_agent_type() == AgentType::Cline;
+        let model_label = if is_cline_target {
+            if self.state.new_session_draft.is_some() {
+                "Mặc định Cline".to_string()
+            } else {
+                self.state
+                    .active_session()
+                    .map(|sess| sess.model.trim().to_string())
+                    .filter(|model| !model.is_empty())
+                    .unwrap_or_else(|| "Mặc định Cline".to_string())
+            }
+        } else {
+            self.state
+                .model_display_label(self.state.effective_model_for_active().as_deref())
+        };
+        let model_suffix = if is_cline_target { "" } else { " ▾" };
+        let model_open = editable && !is_cline_target && self.state.model_picker_open;
         let skill_open = editable && self.state.skill_picker_open;
 
-        let model_chip: AnyElement = if editable {
+        let model_chip: AnyElement = if editable && !is_cline_target {
             div()
                 .id("composer-model-picker-btn")
                 .max_w(px(240.0))
@@ -14816,7 +15023,7 @@ impl AgentDeskView {
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.handle_toggle_model_picker(cx);
                 }))
-                .child(format!("Model: {model_label} ▾"))
+                .child(format!("Model: {model_label}{model_suffix}"))
                 .into_any_element()
         } else {
             div()
@@ -14832,7 +15039,7 @@ impl AgentDeskView {
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(0x52525b))
-                .child(format!("Model: {model_label} ▾"))
+                .child(format!("Model: {model_label}{model_suffix}"))
                 .into_any_element()
         };
 
