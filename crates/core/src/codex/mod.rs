@@ -1,6 +1,7 @@
 //! Codex CLI integration over `codex app-server --stdio` (JSON-RPC 2.0).
 
 pub mod client;
+pub mod convert;
 
 pub use client::{
     CODEX_AUTH_REQUIRED_MESSAGE, CODEX_INCOMPATIBLE_PROTOCOL_MESSAGE, CODEX_MISSING_BINARY_MESSAGE,
