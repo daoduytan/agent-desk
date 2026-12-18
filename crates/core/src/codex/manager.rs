@@ -2812,7 +2812,10 @@ mod tests {
                                 &json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "t-m2", "model": "gpt-5-mini" } } }),
                             ),
                             "turn/start" => {
-                                let th = msg["params"]["threadId"].as_str().unwrap_or("t-m1").to_string();
+                                let th = msg["params"]["threadId"]
+                                    .as_str()
+                                    .unwrap_or("t-m1")
+                                    .to_string();
                                 write_json_line(
                                     &mut writer,
                                     &json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn-1" } } }),

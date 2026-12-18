@@ -14425,9 +14425,7 @@ impl AgentDeskView {
                     .child(default_row_label),
             );
         let default_subtitle_id = if default_selected {
-            active_effective
-                .as_deref()
-                .or(agent_default_id.as_deref())
+            active_effective.as_deref().or(agent_default_id.as_deref())
         } else {
             agent_default_id.as_deref()
         };

@@ -1029,8 +1029,10 @@ impl AcpManager {
         let cancel = AtomicBool::new(false);
         match self.inner.cfg.agent_type {
             AgentType::Antigravity => {
-                match discover_antigravity_models(Some(binary_path), DEFAULT_MODEL_DISCOVERY_TIMEOUT)
-                {
+                match discover_antigravity_models(
+                    Some(binary_path),
+                    DEFAULT_MODEL_DISCOVERY_TIMEOUT,
+                ) {
                     Ok(models) if !models.is_empty() => {
                         let mut state = lock_unpoisoned(&self.inner.state);
                         let merged = merge_model_lists(&models, &state.cached_models);
@@ -1087,10 +1089,7 @@ impl AcpManager {
                 }
             }
             AgentType::Devin => {
-                let Some(ws) = probe_workspace
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
+                let Some(ws) = probe_workspace.map(str::trim).filter(|s| !s.is_empty()) else {
                     return Ok(self.cached_models());
                 };
                 let managed = ensure_process(&self.inner, &cancel)?;
@@ -1109,10 +1108,7 @@ impl AcpManager {
                 }
             }
             AgentType::Cline => {
-                let Some(ws) = probe_workspace
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                else {
+                let Some(ws) = probe_workspace.map(str::trim).filter(|s| !s.is_empty()) else {
                     return Ok(self.cached_models());
                 };
                 let managed = ensure_process(&self.inner, &cancel)?;
@@ -8684,7 +8680,10 @@ mod tests {
                         }),
                         _ => json!({}),
                     };
-                    write_json_line(&mut writer, &json!({ "jsonrpc": "2.0", "id": msg["id"], "result": resp }));
+                    write_json_line(
+                        &mut writer,
+                        &json!({ "jsonrpc": "2.0", "id": msg["id"], "result": resp }),
+                    );
                 }
             }))
         });
@@ -8696,11 +8695,18 @@ mod tests {
             agent_type: AgentType::Cursor,
             starter: cursor_starter.clone(),
         });
-        let cursor_models = cursor_mgr.discover_models(Some("/ws")).expect("cursor discover");
+        let cursor_models = cursor_mgr
+            .discover_models(Some("/ws"))
+            .expect("cursor discover");
         assert_eq!(cursor_models.len(), 2);
         assert_eq!(cursor_models[0].id, "default");
         assert!(cursor_models[0].is_default);
-        assert!(!cursor_methods.lock().unwrap().contains(&"session/new".to_string()));
+        assert!(
+            !cursor_methods
+                .lock()
+                .unwrap()
+                .contains(&"session/new".to_string())
+        );
         cursor_mgr.shutdown();
         cursor_starter.join_servers();
 
@@ -8728,7 +8734,10 @@ mod tests {
                         }),
                         _ => json!({}),
                     };
-                    write_json_line(&mut writer, &json!({ "jsonrpc": "2.0", "id": msg["id"], "result": resp }));
+                    write_json_line(
+                        &mut writer,
+                        &json!({ "jsonrpc": "2.0", "id": msg["id"], "result": resp }),
+                    );
                 }
             }))
         });
@@ -8740,11 +8749,18 @@ mod tests {
             agent_type: AgentType::Devin,
             starter: devin_starter.clone(),
         });
-        let devin_models = devin_mgr.discover_models(Some("/ws/de")).expect("devin discover");
+        let devin_models = devin_mgr
+            .discover_models(Some("/ws/de"))
+            .expect("devin discover");
         assert_eq!(devin_models.len(), 2);
         assert_eq!(devin_models[0].provider, "devin");
         assert!(devin_models[0].is_default);
-        assert!(!devin_methods.lock().unwrap().contains(&"session/new".to_string()));
+        assert!(
+            !devin_methods
+                .lock()
+                .unwrap()
+                .contains(&"session/new".to_string())
+        );
         devin_mgr.shutdown();
         devin_starter.join_servers();
 
@@ -8772,7 +8788,10 @@ mod tests {
                         }),
                         _ => json!({}),
                     };
-                    write_json_line(&mut writer, &json!({ "jsonrpc": "2.0", "id": msg["id"], "result": resp }));
+                    write_json_line(
+                        &mut writer,
+                        &json!({ "jsonrpc": "2.0", "id": msg["id"], "result": resp }),
+                    );
                 }
             }))
         });
@@ -8784,11 +8803,15 @@ mod tests {
             agent_type: AgentType::Cline,
             starter: cline_starter.clone(),
         });
-        let cline_models = cline_mgr.discover_models(Some("/ws/cl")).expect("cline discover");
+        let cline_models = cline_mgr
+            .discover_models(Some("/ws/cl"))
+            .expect("cline discover");
         assert_eq!(cline_models.len(), 1);
         assert_eq!(cline_models[0].id, "anthropic/claude-sonnet");
         assert!(cline_calls.lock().unwrap().iter().any(|(m, p)| {
-            m == "session/set_config_option" && p["configId"] == "auto_approve" && p["value"] == false
+            m == "session/set_config_option"
+                && p["configId"] == "auto_approve"
+                && p["value"] == false
         }));
         cline_mgr.shutdown();
         cline_starter.join_servers();

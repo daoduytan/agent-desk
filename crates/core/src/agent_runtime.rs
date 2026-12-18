@@ -470,14 +470,14 @@ impl AgentRuntime {
         let (ag_res, cline_res, cursor_res, devin_res, opencode_res, codex_res) =
             thread::scope(|scope| {
                 let ag_h = scope.spawn(move || ag.discover_models(probe_workspace));
-                let cline_h = cline
-                    .map(|mgr| scope.spawn(move || mgr.discover_models(probe_workspace)));
-                let cursor_h = cursor
-                    .map(|mgr| scope.spawn(move || mgr.discover_models(probe_workspace)));
-                let devin_h = devin
-                    .map(|mgr| scope.spawn(move || mgr.discover_models(probe_workspace)));
-                let opencode_h = opencode
-                    .map(|mgr| scope.spawn(move || mgr.discover_models(probe_workspace)));
+                let cline_h =
+                    cline.map(|mgr| scope.spawn(move || mgr.discover_models(probe_workspace)));
+                let cursor_h =
+                    cursor.map(|mgr| scope.spawn(move || mgr.discover_models(probe_workspace)));
+                let devin_h =
+                    devin.map(|mgr| scope.spawn(move || mgr.discover_models(probe_workspace)));
+                let opencode_h =
+                    opencode.map(|mgr| scope.spawn(move || mgr.discover_models(probe_workspace)));
                 let codex_h = codex.map(|mgr| scope.spawn(move || mgr.discover_models()));
 
                 (
@@ -528,8 +528,7 @@ impl AgentRuntime {
                 (AgentType::OpenCode, opencode_res),
                 (AgentType::Codex, codex_res),
             ] {
-                if !models.is_empty()
-                    && catalog.set_models_for(&agent, models, None, Some(now_ms))
+                if !models.is_empty() && catalog.set_models_for(&agent, models, None, Some(now_ms))
                 {
                     let updated = catalog.models_for(&agent).to_vec();
                     let current_model_id = catalog.default_model_id_for(&agent);

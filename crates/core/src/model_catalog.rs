@@ -190,7 +190,8 @@ pub fn merge_model_lists(
     if primary.is_empty() && secondary.is_empty() {
         return Vec::new();
     }
-    let mut out: Vec<AgentModelInfo> = Vec::with_capacity(primary.len().saturating_add(secondary.len()));
+    let mut out: Vec<AgentModelInfo> =
+        Vec::with_capacity(primary.len().saturating_add(secondary.len()));
     let mut index_by_id: HashMap<String, usize> = HashMap::new();
     let mut has_default = false;
 
@@ -814,7 +815,9 @@ pub fn discover_opencode_models(
     let default_model = home_dir
         .filter(|h| !h.as_os_str().is_empty())
         .and_then(|home| {
-            read_default_opencode_model(&home.join(".config").join("opencode").join("opencode.jsonc"))
+            read_default_opencode_model(
+                &home.join(".config").join("opencode").join("opencode.jsonc"),
+            )
         });
     Ok(parse_opencode_models_output(
         &stdout,
@@ -840,9 +843,8 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "agent-desk-model-catalog-{label}-{nanos}-{seq}"
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("agent-desk-model-catalog-{label}-{nanos}-{seq}"));
             std::fs::create_dir_all(&path).expect("create temp dir");
             Self(path)
         }
@@ -882,7 +884,8 @@ mod tests {
 
     #[test]
     fn strip_ansi_escapes_removes_csi_osc_charset_and_preserves_utf8() {
-        let input = "\x1b[32mXin chào\x1b[0m \x1b]0;title\x07\x1b(B\x1b=\x1b]8;;https://ex\x1b\\OK\x1b>";
+        let input =
+            "\x1b[32mXin chào\x1b[0m \x1b]0;title\x07\x1b(B\x1b=\x1b]8;;https://ex\x1b\\OK\x1b>";
         assert_eq!(strip_ansi_escapes(input), "Xin chào OK");
     }
 
@@ -918,7 +921,10 @@ malformed single space\n\
             read_default_opencode_model(&cfg).as_deref(),
             Some("anthropic/claude-sonnet-4")
         );
-        assert_eq!(read_default_opencode_model(&dir.path().join("missing.jsonc")), None);
+        assert_eq!(
+            read_default_opencode_model(&dir.path().join("missing.jsonc")),
+            None
+        );
     }
 
     #[test]
@@ -933,7 +939,12 @@ trailing-slash/\n";
         assert_eq!(
             parse_opencode_models_output(raw, Some("openai/gpt-5")),
             vec![
-                model("anthropic/claude-sonnet-4", "claude-sonnet-4", "anthropic", false),
+                model(
+                    "anthropic/claude-sonnet-4",
+                    "claude-sonnet-4",
+                    "anthropic",
+                    false
+                ),
                 model("openai/gpt-5", "gpt-5", "openai", true),
             ]
         );
@@ -1037,7 +1048,12 @@ trailing-slash/\n";
             Some("a2"),
             Some(200)
         ));
-        assert_eq!(catalog.default_model_id_for(&AgentType::Antigravity).as_deref(), Some("a1"));
+        assert_eq!(
+            catalog
+                .default_model_id_for(&AgentType::Antigravity)
+                .as_deref(),
+            Some("a1")
+        );
         assert!(catalog.merge_models_for(
             &AgentType::Antigravity,
             vec![model("a2", "A2 New", "", false)],
@@ -1045,11 +1061,19 @@ trailing-slash/\n";
         ));
         assert_eq!(
             catalog.models_for(&AgentType::Antigravity),
-            &[model("a2", "A2 New", "", false), model("a1", "A1", "", true)]
+            &[
+                model("a2", "A2 New", "", false),
+                model("a1", "A1", "", true)
+            ]
         );
 
         let mut seeded = AgentModelCatalog::default();
-        seeded.set_models_for(&AgentType::Codex, vec![model("c1", "C1", "openai", true)], None, Some(400));
+        seeded.set_models_for(
+            &AgentType::Codex,
+            vec![model("c1", "C1", "openai", true)],
+            None,
+            Some(400),
+        );
         let mut target = catalog.clone();
         target.seed_missing_from(seeded);
         assert_eq!(target.models_for(&AgentType::Antigravity).len(), 2);
@@ -1060,7 +1084,10 @@ trailing-slash/\n";
     fn state_db_cache_round_trips_and_tolerates_corrupt_payload() {
         let dir = TempDir::new("db");
         let store = SettingsStore::open(dir.path().join("state.db")).expect("open db");
-        assert_eq!(load_cached_model_catalog(&store), AgentModelCatalog::default());
+        assert_eq!(
+            load_cached_model_catalog(&store),
+            AgentModelCatalog::default()
+        );
 
         let mut catalog = AgentModelCatalog::default();
         catalog.set_models_for(
@@ -1075,7 +1102,10 @@ trailing-slash/\n";
         store
             .set_kv(MODEL_CATALOG_BUCKET, MODEL_CATALOG_KEY, "{not valid json")
             .expect("corrupt payload");
-        assert_eq!(load_cached_model_catalog(&store), AgentModelCatalog::default());
+        assert_eq!(
+            load_cached_model_catalog(&store),
+            AgentModelCatalog::default()
+        );
     }
 
     #[cfg(unix)]
@@ -1087,9 +1117,12 @@ trailing-slash/\n";
             "agy",
             "#!/bin/sh\necho 'ID   Name'\necho 'gemini-2.5-pro   Gemini 2.5 Pro'\n",
         );
-        let agy_models = discover_antigravity_models(Some(&agy), Duration::from_secs(5))
-            .expect("agy discover");
-        assert_eq!(agy_models, vec![model("gemini-2.5-pro", "Gemini 2.5 Pro", "", false)]);
+        let agy_models =
+            discover_antigravity_models(Some(&agy), Duration::from_secs(5)).expect("agy discover");
+        assert_eq!(
+            agy_models,
+            vec![model("gemini-2.5-pro", "Gemini 2.5 Pro", "", false)]
+        );
 
         let home = dir.path().join("home");
         std::fs::create_dir_all(home.join(".config/opencode")).expect("mk oc dir");
@@ -1108,7 +1141,12 @@ trailing-slash/\n";
         assert_eq!(
             oc_models,
             vec![
-                model("anthropic/claude-opus-4", "claude-opus-4", "anthropic", true),
+                model(
+                    "anthropic/claude-opus-4",
+                    "claude-opus-4",
+                    "anthropic",
+                    true
+                ),
                 model("openai/gpt-5", "gpt-5", "openai", false),
             ]
         );
@@ -1116,6 +1154,9 @@ trailing-slash/\n";
         let sleeper = write_script(dir.path(), "slow", "#!/bin/sh\nsleep 5\n");
         let err = run_command_with_timeout(&sleeper, &[], Duration::from_millis(120))
             .expect_err("timeout expected");
-        assert!(err.to_string().contains("timed out"), "unexpected err: {err}");
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected err: {err}"
+        );
     }
 }

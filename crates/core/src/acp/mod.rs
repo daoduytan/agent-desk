@@ -24,6 +24,5 @@ pub use wire::{
     build_session_prompt_params, build_session_prompt_params_with_blocks,
     build_session_set_config_option_params, build_session_set_mode_params,
     build_session_set_model_params, parse_acp_models, parse_config_option_models,
-    parse_permission_request, parse_rpc_line,
-    parse_session_update, select_permission_options,
+    parse_permission_request, parse_rpc_line, parse_session_update, select_permission_options,
 };

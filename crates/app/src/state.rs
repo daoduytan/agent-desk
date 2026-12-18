@@ -2227,12 +2227,11 @@ impl WorkspaceState {
             && !draft.submitting
             && draft.parent_session_id.is_none()
             && draft.branch_source.is_none()
+            && draft.agent_type != agent
         {
-            if draft.agent_type != agent {
-                draft.agent_type = agent;
-                self.draft_selected_model = None;
-                self.model_picker_open = false;
-            }
+            draft.agent_type = agent;
+            self.draft_selected_model = None;
+            self.model_picker_open = false;
         }
     }
 
@@ -3558,15 +3557,13 @@ impl WorkspaceState {
     /// Returns the default model id for `agent` (falling back to legacy
     /// `default_model_id` for Antigravity when absent from `models_catalog`).
     pub fn default_model_id_for_agent(&self, agent: &AgentType) -> Option<String> {
-        self.models_catalog
-            .default_model_id_for(agent)
-            .or_else(|| {
-                if *agent == AgentType::Antigravity {
-                    self.default_model_id.clone()
-                } else {
-                    None
-                }
-            })
+        self.models_catalog.default_model_id_for(agent).or_else(|| {
+            if *agent == AgentType::Antigravity {
+                self.default_model_id.clone()
+            } else {
+                None
+            }
+        })
     }
 
     /// Replaces the per-agent model catalog and mirrors Antigravity's slice into
@@ -12653,7 +12650,9 @@ mod tests {
             codex_models.as_slice()
         );
         assert_eq!(
-            state.default_model_id_for_agent(&AgentType::Codex).as_deref(),
+            state
+                .default_model_id_for_agent(&AgentType::Codex)
+                .as_deref(),
             Some("gpt-5-codex")
         );
         assert_eq!(
