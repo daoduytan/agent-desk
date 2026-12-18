@@ -3745,7 +3745,6 @@ mod tests {
         assert!(can_send_with_attach(ComposerEligibility::QueueWhileBusy));
         for disabled in [
             ComposerEligibility::DisabledNonAntigravity,
-            ComposerEligibility::DisabledMultiAgent,
             ComposerEligibility::DisabledWorkflowLocked,
             ComposerEligibility::DisabledNoWorkspacePath,
             ComposerEligibility::DisabledCreatingSession,

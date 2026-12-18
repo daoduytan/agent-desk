@@ -284,7 +284,12 @@ fn run_gui_app() {
             Some(Arc::clone(&auto_approve)),
         );
         let acp_manager = Arc::new(acp_runtime);
-        if let Some(store) = settings_store.as_deref() {
+        if let Some(store) = settings_store.as_ref() {
+            acp_manager.attach_settings_store(Arc::clone(store));
+            let _ = agent_desk_core::message_order::normalize_loaded_multi_agent_sessions(
+                store,
+                now_epoch_ms(),
+            );
             acp_manager.seed_models_catalog(load_cached_model_catalog(store));
         }
         let resolver_paths = paths.clone();

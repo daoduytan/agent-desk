@@ -192,6 +192,8 @@ pub struct QueuedPrompt {
     pub id: u64,
     pub prompt: String,
     pub model: Option<String>,
+    /// Optional target agent captured when the user queued the prompt mid-turn.
+    pub agent_type: Option<AgentType>,
     /// Attachments stay `Draft` until the queued prompt is actually dispatched.
     pub attachments: Vec<PromptAttachment>,
 }
@@ -201,7 +203,6 @@ pub struct QueuedPrompt {
 pub enum ComposerEligibility {
     Enabled,
     DisabledNonAntigravity,
-    DisabledMultiAgent,
     DisabledWorkflowLocked,
     QueueWhileBusy,
     DisabledNoWorkspacePath,
@@ -578,8 +579,11 @@ pub struct WorkspaceState {
     pub models_refreshing: bool,
     pub models_refresh_error: Option<String>,
     pub selected_model_by_session: HashMap<String, String>,
+    pub selected_model_by_session_agent: HashMap<(String, AgentType), String>,
+    pub selected_agent_by_session: HashMap<String, AgentType>,
     pub draft_selected_model: Option<String>,
     pub installed_skills: Vec<SkillInfo>,
+    pub agent_picker_open: bool,
     pub model_picker_open: bool,
     pub skill_picker_open: bool,
     pub active_modal: ActiveModal,
@@ -663,8 +667,11 @@ impl WorkspaceState {
             models_refreshing: false,
             models_refresh_error: None,
             selected_model_by_session: HashMap::new(),
+            selected_model_by_session_agent: HashMap::new(),
+            selected_agent_by_session: HashMap::new(),
             draft_selected_model: None,
             installed_skills: Vec::new(),
+            agent_picker_open: false,
             model_picker_open: false,
             skill_picker_open: false,
             active_modal: ActiveModal::None,
@@ -733,6 +740,19 @@ impl WorkspaceState {
         self.messages_by_session.clear();
         self.load_error = None;
         self.reconcile_removed_entities();
+        let active_agents_by_id: HashMap<String, AgentType> = self
+            .snapshot
+            .sessions
+            .iter()
+            .map(|sess| (sess.id.clone(), sess.agent_type.clone()))
+            .collect();
+        self.selected_agent_by_session.retain(|sid, chosen| {
+            active_agents_by_id
+                .get(sid)
+                .is_some_and(|current| current != chosen)
+        });
+        self.selected_model_by_session_agent
+            .retain(|(sid, _), _| active_agents_by_id.contains_key(sid));
         self.select_default_session();
     }
 
@@ -836,6 +856,7 @@ impl WorkspaceState {
             || self.queued_prompts.contains_key(session_id)
             || self.session_errors.contains_key(session_id)
             || self.selected_model_by_session.contains_key(session_id)
+            || self.selected_agent_by_session.contains_key(session_id)
             || self.streaming_turns.contains_key(session_id)
             || self
                 .pending_permissions
@@ -2306,8 +2327,6 @@ impl WorkspaceState {
                     | AgentType::Codex
             ) {
                 ComposerEligibility::DisabledNonAntigravity
-            } else if session.is_multi_agent {
-                ComposerEligibility::DisabledMultiAgent
             } else if session.workspace_path.trim().is_empty() {
                 ComposerEligibility::DisabledNoWorkspacePath
             } else if self.is_session_locked_by_workflow(&session.id) {
@@ -3444,6 +3463,28 @@ impl WorkspaceState {
         model: Option<String>,
         attachments: Vec<PromptAttachment>,
     ) -> QueuedPrompt {
+        let target_agent = self
+            .selected_agent_by_session
+            .get(session_id)
+            .cloned();
+        self.enqueue_prompt_for_agent_with_attachments(
+            session_id,
+            prompt,
+            target_agent,
+            model,
+            attachments,
+        )
+    }
+
+    /// Enqueues a follow-up prompt capturing an explicit target agent and attachments.
+    pub fn enqueue_prompt_for_agent_with_attachments(
+        &mut self,
+        session_id: &str,
+        prompt: String,
+        agent_type: Option<AgentType>,
+        model: Option<String>,
+        attachments: Vec<PromptAttachment>,
+    ) -> QueuedPrompt {
         let id = self.next_queue_id;
         self.next_queue_id = self.next_queue_id.saturating_add(1);
         let normalized_model = model
@@ -3453,6 +3494,7 @@ impl WorkspaceState {
             id,
             prompt,
             model: normalized_model,
+            agent_type,
             attachments,
         };
         self.queued_prompts
@@ -3531,16 +3573,56 @@ impl WorkspaceState {
         next
     }
 
-    /// Returns the agent owning the active composer target (draft or selected session).
+    /// Returns the agent owning the active composer target (draft or selected session,
+    /// honoring any mid-session agent switch override).
     pub fn active_composer_agent_type(&self) -> AgentType {
         if self.new_session_draft.is_some() {
             self.draft_agent_type()
         } else {
             self.selected_session_id
                 .as_deref()
-                .map(|sid| self.session_agent_type(sid))
+                .map(|sid| {
+                    self.selected_agent_by_session
+                        .get(sid)
+                        .cloned()
+                        .unwrap_or_else(|| self.session_agent_type(sid))
+                })
                 .unwrap_or_default()
         }
+    }
+
+    /// Switches the pending target agent for `session_id`'s next prompt, restoring any
+    /// remembered model for `(session_id, agent)` without leaking the old agent's model ID.
+    pub fn set_session_target_agent(&mut self, session_id: &str, agent: AgentType) {
+        let current_agent = self.session_agent_type(session_id);
+        let prev_target = self
+            .selected_agent_by_session
+            .get(session_id)
+            .cloned()
+            .unwrap_or_else(|| current_agent.clone());
+        if prev_target != agent
+            && let Some(prev_model) = self.selected_model_by_session.get(session_id).cloned()
+        {
+            self.selected_model_by_session_agent
+                .insert((session_id.to_string(), prev_target), prev_model);
+        }
+        if agent == current_agent {
+            self.selected_agent_by_session.remove(session_id);
+        } else {
+            self.selected_agent_by_session
+                .insert(session_id.to_string(), agent.clone());
+        }
+        if let Some(remembered) = self
+            .selected_model_by_session_agent
+            .get(&(session_id.to_string(), agent))
+            .cloned()
+        {
+            self.selected_model_by_session
+                .insert(session_id.to_string(), remembered);
+        } else {
+            self.selected_model_by_session.remove(session_id);
+        }
+        self.agent_picker_open = false;
     }
 
     /// Returns the discovered model slice for `agent` (falling back to legacy
@@ -3597,6 +3679,11 @@ impl WorkspaceState {
                 .or_else(|| self.default_model_id_for_agent(&draft.agent_type));
         }
         let session = self.active_session()?;
+        let target_agent = self
+            .selected_agent_by_session
+            .get(&session.id)
+            .cloned()
+            .unwrap_or_else(|| session.agent_type.clone());
         if let Some(selected) = self
             .selected_model_by_session
             .get(&session.id)
@@ -3606,11 +3693,13 @@ impl WorkspaceState {
         {
             return Some(selected.to_string());
         }
-        let session_model = session.model.trim();
-        if !session_model.is_empty() {
-            return Some(session_model.to_string());
+        if target_agent == session.agent_type {
+            let session_model = session.model.trim();
+            if !session_model.is_empty() {
+                return Some(session_model.to_string());
+            }
         }
-        self.default_model_id_for_agent(&session.agent_type)
+        self.default_model_id_for_agent(&target_agent)
     }
 
     /// Sets or clears the selected model for the active draft or session and closes the model picker.
@@ -3621,10 +3710,16 @@ impl WorkspaceState {
         if self.new_session_draft.is_some() {
             self.draft_selected_model = normalized;
         } else if let Some(session_id) = self.selected_session_id.clone() {
+            let target_agent = self.active_composer_agent_type();
             if let Some(id) = normalized {
-                self.selected_model_by_session.insert(session_id, id);
+                self.selected_model_by_session
+                    .insert(session_id.clone(), id.clone());
+                self.selected_model_by_session_agent
+                    .insert((session_id, target_agent), id);
             } else {
                 self.selected_model_by_session.remove(&session_id);
+                self.selected_model_by_session_agent
+                    .remove(&(session_id, target_agent));
             }
         }
         self.model_picker_open = false;
@@ -3674,38 +3769,53 @@ impl WorkspaceState {
         skills_for_workspace(&self.installed_skills, workspace_path)
     }
 
-    /// Toggles the model picker popover, closing the skill/attach pickers and header popovers when opening.
+    /// Toggles the agent picker popover, closing overlapping composer and header popovers when opening.
+    pub fn toggle_agent_picker(&mut self) {
+        self.agent_picker_open = !self.agent_picker_open;
+        if self.agent_picker_open {
+            self.model_picker_open = false;
+            self.skill_picker_open = false;
+            self.workflows.attach_popover_open = false;
+            self.active_header_popover = ActiveHeaderPopover::None;
+        }
+    }
+
+    /// Toggles the model picker popover, closing the agent/skill/attach pickers and header popovers when opening.
     pub fn toggle_model_picker(&mut self) {
         self.model_picker_open = !self.model_picker_open;
         if self.model_picker_open {
+            self.agent_picker_open = false;
             self.skill_picker_open = false;
             self.workflows.attach_popover_open = false;
             self.active_header_popover = ActiveHeaderPopover::None;
         }
     }
 
-    /// Toggles the skill picker popover, closing the model/attach pickers and header popovers when opening.
+    /// Toggles the skill picker popover, closing the agent/model/attach pickers and header popovers when opening.
     pub fn toggle_skill_picker(&mut self) {
         self.skill_picker_open = !self.skill_picker_open;
         if self.skill_picker_open {
+            self.agent_picker_open = false;
             self.model_picker_open = false;
             self.workflows.attach_popover_open = false;
             self.active_header_popover = ActiveHeaderPopover::None;
         }
     }
 
-    /// Toggles the workflow attach popover, closing the model/skill pickers and header popovers when opening.
+    /// Toggles the workflow attach popover, closing the agent/model/skill pickers and header popovers when opening.
     pub fn toggle_workflow_attach_popover(&mut self) {
         self.workflows.toggle_attach_popover();
         if self.workflows.attach_popover_open {
+            self.agent_picker_open = false;
             self.model_picker_open = false;
             self.skill_picker_open = false;
             self.active_header_popover = ActiveHeaderPopover::None;
         }
     }
 
-    /// Closes all composer popovers (model, skill, and workflow attach).
+    /// Closes all composer popovers (agent, model, skill, and workflow attach).
     pub fn close_composer_pickers(&mut self) {
+        self.agent_picker_open = false;
         self.model_picker_open = false;
         self.skill_picker_open = false;
         self.workflows.attach_popover_open = false;
@@ -3941,6 +4051,9 @@ impl WorkspaceState {
         self.queued_prompts.remove(sid);
         self.session_errors.remove(sid);
         self.selected_model_by_session.remove(sid);
+        self.selected_agent_by_session.remove(sid);
+        self.selected_model_by_session_agent
+            .retain(|(id, _), _| id != sid);
         self.streaming_turns.remove(sid);
         self.collapsed_parent_ids.remove(sid);
         self.group_form.member_session_ids.remove(sid);
@@ -5412,10 +5525,7 @@ mod tests {
         assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
 
         state.select_session("s-multi".into());
-        assert_eq!(
-            state.composer_eligibility(),
-            ComposerEligibility::DisabledMultiAgent
-        );
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
 
         state.select_session("s-no-ws".into());
         assert_eq!(
@@ -8320,7 +8430,6 @@ mod tests {
         assert!(ComposerEligibility::Enabled.is_editable());
         assert!(ComposerEligibility::QueueWhileBusy.is_editable());
         assert!(!ComposerEligibility::DisabledNonAntigravity.is_editable());
-        assert!(!ComposerEligibility::DisabledMultiAgent.is_editable());
         assert!(!ComposerEligibility::DisabledWorkflowLocked.is_editable());
         assert!(!ComposerEligibility::DisabledNoWorkspacePath.is_editable());
         assert!(!ComposerEligibility::DisabledCreatingSession.is_editable());
@@ -12519,6 +12628,7 @@ mod tests {
                 id: 1,
                 prompt: "later".into(),
                 model: None,
+                agent_type: None,
                 attachments: vec![test_upload_attachment("queued-1")],
             }]),
         );
@@ -12706,5 +12816,85 @@ mod tests {
             state.models_for_agent(&AgentType::OpenCode)[0].id,
             "anthropic/claude-opus-4"
         );
+    }
+
+    #[test]
+    fn mid_session_agent_switch_isolates_models_remembers_per_agent_and_captures_queue_agent() {
+        let mut s = make_session("s-handoff");
+        s.agent_type = AgentType::Antigravity;
+        s.model = "gemini-2.5-pro".into();
+        s.workspace_path = "/ws/app".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![s],
+            ..WorkspaceSnapshot::default()
+        });
+        let mut catalog = AgentModelCatalog::default();
+        catalog.set_models_for(
+            &AgentType::Codex,
+            vec![AgentModelInfo {
+                id: "gpt-5-codex".into(),
+                name: "GPT-5 Codex".into(),
+                provider: "openai".into(),
+                is_default: true,
+            }],
+            None,
+            Some(100),
+        );
+        state.apply_models_catalog(catalog);
+
+        // Toggle pickers mutually exclusively.
+        state.toggle_agent_picker();
+        assert!(state.agent_picker_open);
+        assert!(!state.model_picker_open);
+        state.toggle_model_picker();
+        assert!(!state.agent_picker_open);
+        assert!(state.model_picker_open);
+        state.toggle_agent_picker();
+        assert!(state.agent_picker_open);
+        state.close_composer_pickers();
+        assert!(!state.agent_picker_open);
+
+        // Remember explicit Antigravity model, then switch to Codex: must NOT leak gemini-2.5-pro.
+        state.set_model_for_active(Some("gemini-2.5-flash".into()));
+        state.set_session_target_agent("s-handoff", AgentType::Codex);
+        assert_eq!(state.active_composer_agent_type(), AgentType::Codex);
+        assert_eq!(
+            state.effective_model_for_active().as_deref(),
+            Some("gpt-5-codex")
+        );
+
+        // Queue while switched captures target agent.
+        let queued = state.enqueue_prompt("s-handoff", "run codex".into(), Some("gpt-5-mini".into()));
+        assert_eq!(queued.agent_type, Some(AgentType::Codex));
+        assert_eq!(queued.model.as_deref(), Some("gpt-5-mini"));
+
+        // Pick Codex model, switch back to Antigravity -> restores gemini-2.5-flash.
+        state.set_model_for_active(Some("gpt-5-mini".into()));
+        state.set_session_target_agent("s-handoff", AgentType::Antigravity);
+        assert_eq!(state.active_composer_agent_type(), AgentType::Antigravity);
+        assert_eq!(
+            state.effective_model_for_active().as_deref(),
+            Some("gemini-2.5-flash")
+        );
+
+        // Switch back to Codex -> restores gpt-5-mini.
+        state.set_session_target_agent("s-handoff", AgentType::Codex);
+        assert_eq!(
+            state.effective_model_for_active().as_deref(),
+            Some("gpt-5-mini")
+        );
+
+        // When snapshot updates session.agent_type to Codex, redundant override is pruned.
+        let mut updated = make_session("s-handoff");
+        updated.agent_type = AgentType::Codex;
+        updated.is_multi_agent = true;
+        updated.model = "gpt-5-mini".into();
+        updated.workspace_path = "/ws/app".into();
+        state.replace_snapshot(WorkspaceSnapshot {
+            sessions: vec![updated],
+            ..WorkspaceSnapshot::default()
+        });
+        assert!(!state.selected_agent_by_session.contains_key("s-handoff"));
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
     }
 }
