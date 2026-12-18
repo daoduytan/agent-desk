@@ -251,10 +251,7 @@ fn resolve_named_binaries(
 /// Resolves the Grok Build (Cursor) binary: `grok` then `cursor-agent` across
 /// `~/.local/bin`, `PATH`, `/opt/homebrew/bin`, `/usr/local/bin`. The generic
 /// `agent` binary name is never accepted.
-pub fn resolve_cursor_binary(
-    home_dir: Option<&Path>,
-    path_env: Option<&OsStr>,
-) -> Option<PathBuf> {
+pub fn resolve_cursor_binary(home_dir: Option<&Path>, path_env: Option<&OsStr>) -> Option<PathBuf> {
     resolve_named_binaries(home_dir, path_env, &["grok", "cursor-agent"])
 }
 

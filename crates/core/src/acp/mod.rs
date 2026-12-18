@@ -5,9 +5,9 @@ pub mod wire;
 pub use crate::agent_runtime::AgentRuntime;
 
 pub use client::{
-    AcpProcess, AcpStarter, AcpTransport, DefaultAcpStarter, build_acp_args,
-    build_cursor_acp_args, build_devin_acp_args, resolve_agy_binary, resolve_cline_binary,
-    resolve_cursor_binary, resolve_devin_binary,
+    AcpProcess, AcpStarter, AcpTransport, DefaultAcpStarter, build_acp_args, build_cursor_acp_args,
+    build_devin_acp_args, resolve_agy_binary, resolve_cline_binary, resolve_cursor_binary,
+    resolve_devin_binary,
 };
 pub use manager::{
     AcpConfig, AcpEvent, AcpManager, ResolvedSubagentParent, SendPromptOptions,
@@ -23,6 +23,6 @@ pub use wire::{
     build_session_cancel_params, build_session_load_params, build_session_new_params,
     build_session_prompt_params, build_session_prompt_params_with_blocks,
     build_session_set_config_option_params, build_session_set_mode_params,
-    build_session_set_model_params, parse_acp_models,
-    parse_permission_request, parse_rpc_line, parse_session_update, select_permission_options,
+    build_session_set_model_params, parse_acp_models, parse_permission_request, parse_rpc_line,
+    parse_session_update, select_permission_options,
 };

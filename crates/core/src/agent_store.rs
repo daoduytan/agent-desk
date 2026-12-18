@@ -700,7 +700,11 @@ mod tests {
             200,
         )
         .unwrap();
-        assert!(load_agent_sessions(&store).iter().all(|s| s.id != "cursor-2"));
+        assert!(
+            load_agent_sessions(&store)
+                .iter()
+                .all(|s| s.id != "cursor-2")
+        );
 
         // Blank prompt falls back to the agent display name.
         record_agent_session_created(
@@ -773,8 +777,7 @@ mod tests {
             let msgs = load_agent_messages(&store, sid);
             assert_eq!(msgs.len(), 3, "{sid}");
             assert!(
-                msgs.iter()
-                    .all(|m| m.agent_type == Some(agent.clone())),
+                msgs.iter().all(|m| m.agent_type == Some(agent.clone())),
                 "{sid}: {msgs:?}"
             );
             let session = load_agent_sessions(&store)
@@ -797,10 +800,6 @@ mod tests {
             500,
         )
         .unwrap();
-        assert!(
-            load_agent_sessions(&store)
-                .iter()
-                .all(|s| s.id != "agy-1")
-        );
+        assert!(load_agent_sessions(&store).iter().all(|s| s.id != "agy-1"));
     }
 }

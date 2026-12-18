@@ -1,6 +1,6 @@
 # Stage 2F-2 — Grok Build (Cursor) & Devin ngang Cline — Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Thêm Grok Build (Cursor) và Devin vào ACP đa agent ở mức ngang Cline: tạo phiên, streaming, thẻ quyền, Stop, gửi tiếp, lưu lịch sử `state.db` trên Desktop GPUI và PWA.
 
@@ -205,13 +205,13 @@
 
 ### Task 8: Cổng kiểm tra, docs, hoàn tất nhánh
 
-- [ ] **Step 1:** Cập nhật roadmap (`docs/superpowers/specs/2026-12-04-workspace-init-and-roadmap-design.md`) và `README.md`: đánh dấu 2F-2 xong (Grok Build/Cursor + Devin), còn Codex/OpenCode.
-- [ ] **Step 2:** Chạy đủ cổng:
+- [x] **Step 1:** Cập nhật roadmap (`docs/superpowers/specs/2026-12-04-workspace-init-and-roadmap-design.md`) và `README.md`: đánh dấu 2F-2 xong (Grok Build/Cursor + Devin), còn Codex/OpenCode.
+- [x] **Step 2:** Chạy đủ cổng:
   - `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace`
   - `cargo build --bin agent-desk`
   - `node --test web/tests/*.test.ts`
   - `cd web && npm run typecheck && npm run build`
-- [ ] **Step 3:** Sửa mọi lỗi/cảnh báo, chạy lại tới khi 0 error, 0 warning.
-- [ ] **Step 4:** Commit docs; merge nhánh `feat/stage2f2-cursor-devin` vào `main` (fast-forward) khi xanh toàn bộ, rồi chạy lại `cargo test --workspace` sau merge.
+- [x] **Step 3:** Sửa mọi lỗi/cảnh báo, chạy lại tới khi 0 error, 0 warning.
+- [x] **Step 4:** Commit docs; merge nhánh `feat/stage2f2-cursor-devin` vào `main` (fast-forward) khi xanh toàn bộ, rồi chạy lại `cargo test --workspace` sau merge.
