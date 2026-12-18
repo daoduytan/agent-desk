@@ -7964,10 +7964,7 @@ mod tests {
                         "result": { "sessionId": "raw-om" }
                     }),
                 );
-                loop {
-                    let Some(req) = read_json_line(&mut reader) else {
-                        break;
-                    };
+                while let Some(req) = read_json_line(&mut reader) {
                     seen.lock().expect("seen").push(req.clone());
                     match req["method"].as_str() {
                         Some("session/set_config_option") => write_json_line(
@@ -8053,10 +8050,7 @@ mod tests {
                         "result": { "sessionId": "raw-cm" }
                     }),
                 );
-                loop {
-                    let Some(req) = read_json_line(&mut reader) else {
-                        break;
-                    };
+                while let Some(req) = read_json_line(&mut reader) {
                     seen.lock().expect("seen").push(req.clone());
                     match req["method"].as_str() {
                         Some("session/set_config_option") => {
