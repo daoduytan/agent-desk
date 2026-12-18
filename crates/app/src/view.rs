@@ -590,11 +590,15 @@ pub fn new_session_header_subtitle(draft: &NewSessionDraft) -> String {
     }
 }
 
-/// Returns whether `agent` is an app-managed ACP agent (Cline, Cursor, Devin, OpenCode).
+/// Returns whether `agent` is an app-managed ACP agent (Cline, Cursor, Devin, OpenCode, Codex).
 fn is_app_managed_agent(agent: &AgentType) -> bool {
     matches!(
         agent,
-        AgentType::Cline | AgentType::Cursor | AgentType::Devin | AgentType::OpenCode
+        AgentType::Cline
+            | AgentType::Cursor
+            | AgentType::Devin
+            | AgentType::OpenCode
+            | AgentType::Codex
     )
 }
 
@@ -10077,6 +10081,7 @@ impl AgentDeskView {
                         AgentType::Cursor => "new-session-agent-cursor",
                         AgentType::Devin => "new-session-agent-devin",
                         AgentType::OpenCode => "new-session-agent-opencode",
+                        AgentType::Codex => "new-session-agent-codex",
                         _ => "new-session-agent-antigravity",
                     };
                     div()
@@ -10132,6 +10137,11 @@ impl AgentDeskView {
                             "OpenCode",
                             AgentType::OpenCode,
                             draft.agent_type == AgentType::OpenCode,
+                        ))
+                        .child(make_btn(
+                            "Codex",
+                            AgentType::Codex,
+                            draft.agent_type == AgentType::Codex,
                         )),
                 );
             }
@@ -18458,7 +18468,12 @@ mod tests {
         ));
 
         // Externally running unsupported-agent session (DisabledNonAntigravity) -> hide notice.
-        let non_agy = make_running("s-codex", AgentType::Codex, false, "/tmp/repo");
+        let non_agy = make_running(
+            "s-other",
+            AgentType::Other("unknown".into()),
+            false,
+            "/tmp/repo",
+        );
         let state_non_agy = WorkspaceState::new(WorkspaceSnapshot {
             sessions: vec![non_agy],
             ..Default::default()
