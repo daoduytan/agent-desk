@@ -7,6 +7,10 @@ use agent_desk_core::acp::AcpManager;
 use agent_desk_core::acp::manager::{
     SendPromptOptions, SessionCreateFailedCallback, SessionCreatedCallback, StartSessionOptions,
 };
+use agent_desk_core::attachments::{
+    attach_workflow_uploads_to_session, collect_upload_attachment_ids,
+    record_message_attachment_binding, remove_message_attachment_binding,
+};
 use agent_desk_core::auto_approve::AutoApproveManager;
 use agent_desk_core::metadata::{
     link_new_session_group_raw, link_new_session_parent_raw, set_session_title,
@@ -14,13 +18,15 @@ use agent_desk_core::metadata::{
 use agent_desk_core::models::{AgentType, Session, SessionStatus};
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::workflow::{
-    MAX_PREV_OUTPUT_CHARS, WorkflowError, WorkflowNotifier, WorkflowPushAlert, WorkflowSessionRef,
-    WorkflowSessionRunner, build_dispatched_prompt, extract_latest_assistant_output,
-    is_tool_only_message_content, tail_chars,
+    MAX_PREV_OUTPUT_CHARS, WorkflowError, WorkflowNotifier, WorkflowPushAlert,
+    WorkflowSendPromptParams, WorkflowSessionRef, WorkflowSessionRunner,
+    WorkflowStartSessionParams, build_dispatched_prompt, extract_latest_assistant_output,
+    is_tool_only_message_content, map_attachment_error_to_workflow, tail_chars,
 };
 use agent_desk_core::workspace::{
     WorkspacePaths, load_session_messages_with_store, load_workspace_snapshot_with_store,
 };
+use agent_desk_core::workspace_files::resolve_prompt_attachments;
 use tokio::sync::{broadcast, mpsc as tokio_mpsc, watch};
 
 use crate::hook_bridge::HookBridge;
@@ -239,6 +245,7 @@ impl AcpBridgeSync {
 pub(crate) struct ServerWorkflowRunner {
     pub(crate) paths: WorkspacePaths,
     pub(crate) allowed_roots: Option<Vec<PathBuf>>,
+    pub(crate) home_dir: Option<PathBuf>,
     pub(crate) settings_store: Option<Arc<SettingsStore>>,
     pub(crate) acp: Arc<AcpManager>,
     pub(crate) hook_bridge: Arc<HookBridge>,
@@ -413,17 +420,42 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
         extract_latest_assistant_output(live_output.as_deref(), &messages, &session.summary)
     }
 
+    fn validate_and_normalize_step_attachments(
+        &self,
+        attachments: &[agent_desk_core::models::PromptAttachment],
+        workspace_path: &str,
+        allowed_workflow_run_id: Option<&str>,
+    ) -> Result<Vec<agent_desk_core::models::PromptAttachment>, WorkflowError> {
+        let resolved = resolve_prompt_attachments(
+            self.settings_store.as_deref(),
+            Some(self.paths.hub_db.as_path()),
+            Some(workspace_path),
+            attachments,
+            self.allowed_roots.as_deref(),
+            self.home_dir.as_deref(),
+            None,
+            allowed_workflow_run_id,
+        )
+        .map_err(map_attachment_error_to_workflow)?;
+        Ok(resolved.into_iter().map(|r| r.attachment).collect())
+    }
+
     fn start_new_session(
         &self,
-        agent_type: AgentType,
-        workspace_path: &str,
-        prompt: String,
-        model: Option<String>,
-        hidden_context: Option<String>,
-        session_title: Option<String>,
-        parent_session_id: Option<String>,
-        group_id: Option<String>,
+        params: WorkflowStartSessionParams,
     ) -> Result<String, WorkflowError> {
+        let WorkflowStartSessionParams {
+            workflow_run_id,
+            agent_type,
+            workspace_path,
+            prompt,
+            attachments,
+            model,
+            hidden_context,
+            session_title,
+            parent_session_id,
+            group_id,
+        } = params;
         if agent_type != AgentType::Antigravity {
             return Err(WorkflowError::InvalidInput {
                 code: "unsupported_agent",
@@ -433,22 +465,42 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
                 ),
             });
         }
-        if prompt.trim().is_empty() {
+        if prompt.trim().is_empty() && attachments.is_empty() {
             return Err(WorkflowError::InvalidInput {
                 code: "invalid_prompt",
                 message: "prompt must not be empty".to_string(),
             });
         }
-        let canonical_ws = validate_workspace_dir(workspace_path, self.allowed_roots.as_deref())
+        let canonical_ws = validate_workspace_dir(&workspace_path, self.allowed_roots.as_deref())
             .map_err(|err| WorkflowError::InvalidInput {
-                code: "invalid_workspace",
-                message: err.message,
-            })?;
+            code: "invalid_workspace",
+            message: err.message,
+        })?;
         let clean_ws = canonical_ws.to_string_lossy().into_owned();
         let normalized_model = model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
         let dispatched_prompt = build_dispatched_prompt(hidden_context.as_deref(), &prompt);
+        let resolved = resolve_prompt_attachments(
+            self.settings_store.as_deref(),
+            Some(self.paths.hub_db.as_path()),
+            Some(&clean_ws),
+            &attachments,
+            self.allowed_roots.as_deref(),
+            self.home_dir.as_deref(),
+            None,
+            Some(workflow_run_id.as_str()).filter(|s| !s.trim().is_empty()),
+        )
+        .map_err(map_attachment_error_to_workflow)?;
+        let upload_ids =
+            collect_upload_attachment_ids(&[agent_desk_core::workflow::WorkflowStepSpec {
+                attachments: resolved.iter().map(|r| r.attachment.clone()).collect(),
+                ..Default::default()
+            }]);
+        let dispatched_content = agent_desk_core::acp::build_acp_prompt_text(
+            dispatched_prompt.as_deref().unwrap_or(&prompt),
+            &resolved,
+        );
 
         let clean_title = session_title
             .map(|t| t.trim().to_string())
@@ -470,6 +522,16 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
         let ws_tx = self.ws_tx.clone();
         let ui_event_tx = Arc::clone(&self.ui_event_tx);
         let bridge_sync = Arc::clone(&self.bridge_sync);
+        let workflow_run_id_for_cb = workflow_run_id.clone();
+        let prompt_for_cb = prompt.clone();
+        let dispatched_content_for_cb = dispatched_content.clone();
+        let resolved_for_cb = resolved
+            .iter()
+            .map(|r| r.attachment.clone())
+            .collect::<Vec<_>>();
+        let upload_ids_for_cb = upload_ids.clone();
+        let _paths_for_cb = self.paths.clone();
+        let live_for_cb = Arc::clone(&self.live);
 
         let on_created: SessionCreatedCallback = Box::new(move |new_sid: &str| {
             let mut updated_metadata = false;
@@ -502,10 +564,40 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
                         updated_metadata = true;
                     }
                 }
+                if !resolved_for_cb.is_empty() {
+                    let binding = agent_desk_core::attachments::MessageAttachmentBinding {
+                        id: String::new(),
+                        session_id: new_sid.to_string(),
+                        clean_content: prompt_for_cb.clone(),
+                        dispatched_content: dispatched_content_for_cb.clone(),
+                        normalized_match_keys: Vec::new(),
+                        baseline_user_count: 0,
+                        attachments: resolved_for_cb.clone(),
+                        created_at_ms: now_epoch_ms(),
+                    };
+                    if let Err(err) = record_message_attachment_binding(store, binding) {
+                        eprintln!(
+                            "[agent-desk-server] warning: failed to record workflow attachment binding for {new_sid}: {err}"
+                        );
+                    }
+                    if !workflow_run_id_for_cb.trim().is_empty()
+                        && let Err(err) = attach_workflow_uploads_to_session(
+                            store,
+                            &workflow_run_id_for_cb,
+                            new_sid,
+                            &upload_ids_for_cb,
+                        )
+                    {
+                        eprintln!(
+                            "[agent-desk-server] warning: failed to attach workflow uploads for {new_sid}: {err}"
+                        );
+                    }
+                }
             }
             if updated_metadata {
                 emit_metadata_resync_parts(&ws_tx, &ui_event_tx);
             }
+            let _ = &live_for_cb;
             bridge_sync.mark_pending_workflow_session(new_sid);
             let seq_before = bridge_sync.session_created_seq(new_sid);
             let _ = tx_ok.send(Ok((new_sid.to_string(), seq_before)));
@@ -522,7 +614,7 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
                 StartSessionOptions {
                     model: normalized_model,
                     dispatched_prompt,
-                    attachments: Vec::new(),
+                    attachments: resolved,
                     on_created: Some(on_created),
                     on_create_failed: Some(on_create_failed),
                 },
@@ -566,14 +658,16 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
         }
     }
 
-    fn send_prompt(
-        &self,
-        session_id: &str,
-        workspace_path: &str,
-        prompt: String,
-        model: Option<String>,
-        hidden_context: Option<String>,
-    ) -> Result<(), WorkflowError> {
+    fn send_prompt(&self, params: WorkflowSendPromptParams) -> Result<(), WorkflowError> {
+        let WorkflowSendPromptParams {
+            workflow_run_id,
+            session_id,
+            workspace_path,
+            prompt,
+            attachments,
+            model,
+            hidden_context,
+        } = params;
         let sid = session_id.trim();
         if sid.is_empty() {
             return Err(WorkflowError::InvalidInput {
@@ -581,49 +675,128 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
                 message: "session_id must not be empty".to_string(),
             });
         }
-        if prompt.trim().is_empty() {
+        if prompt.trim().is_empty() && attachments.is_empty() {
             return Err(WorkflowError::InvalidInput {
                 code: "invalid_prompt",
                 message: "prompt must not be empty".to_string(),
             });
         }
-        let canonical_ws = validate_workspace_dir(workspace_path, self.allowed_roots.as_deref())
+        let canonical_ws = validate_workspace_dir(&workspace_path, self.allowed_roots.as_deref())
             .map_err(|err| WorkflowError::InvalidInput {
-                code: "invalid_workspace",
-                message: err.message,
-            })?;
+            code: "invalid_workspace",
+            message: err.message,
+        })?;
         let clean_ws = canonical_ws.to_string_lossy().into_owned();
         let normalized_model = model
             .map(|m| m.trim().to_string())
             .filter(|m| !m.is_empty());
         let dispatched_prompt = build_dispatched_prompt(hidden_context.as_deref(), &prompt);
-        let seq_before = self.bridge_sync.turn_started_seq(sid);
-
-        self.acp
-            .send_prompt_with_options(
-                sid.to_string(),
-                clean_ws,
-                prompt,
-                SendPromptOptions {
-                    model: normalized_model,
-                    dispatched_prompt,
-                    attachments: Vec::new(),
-                },
+        let resolved = resolve_prompt_attachments(
+            self.settings_store.as_deref(),
+            Some(self.paths.hub_db.as_path()),
+            Some(&clean_ws),
+            &attachments,
+            self.allowed_roots.as_deref(),
+            self.home_dir.as_deref(),
+            Some(sid),
+            Some(workflow_run_id.as_str()).filter(|s| !s.trim().is_empty()),
+        )
+        .map_err(map_attachment_error_to_workflow)?;
+        let upload_ids =
+            collect_upload_attachment_ids(&[agent_desk_core::workflow::WorkflowStepSpec {
+                attachments: resolved.iter().map(|r| r.attachment.clone()).collect(),
+                ..Default::default()
+            }]);
+        let dispatched_content = agent_desk_core::acp::build_acp_prompt_text(
+            dispatched_prompt.as_deref().unwrap_or(&prompt),
+            &resolved,
+        );
+        let baseline_user_count = {
+            let merged = load_merged_snapshot_blocking(
+                &self.paths,
+                self.settings_store.as_deref(),
+                &self.live,
+                now_epoch_ms(),
             )
-            .map_err(|err| {
-                let msg = err.to_string();
-                if msg
-                    .to_ascii_lowercase()
-                    .contains("already has an active turn")
-                {
-                    WorkflowError::Conflict {
-                        code: "session_active",
-                        message: msg,
-                    }
+            .map(|(meta, _)| meta)
+            .ok();
+            if let Some(meta) = merged {
+                if let Some(session) = meta.snapshot.sessions.iter().find(|s| s.id == sid) {
+                    load_session_messages_with_store(
+                        &self.paths,
+                        session,
+                        self.settings_store.as_deref(),
+                    )
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|m| m.role == "user" && !m.is_branch_context)
+                    .count()
                 } else {
-                    WorkflowError::RunnerUnavailable(msg)
+                    0
                 }
-            })?;
+            } else {
+                0
+            }
+        };
+        let attachment_attachments: Vec<_> =
+            resolved.iter().map(|r| r.attachment.clone()).collect();
+        let mut binding_id: Option<String> = None;
+        if !attachment_attachments.is_empty()
+            && let Some(store) = self.settings_store.as_ref()
+        {
+            let binding = agent_desk_core::attachments::MessageAttachmentBinding {
+                id: String::new(),
+                session_id: sid.to_string(),
+                clean_content: prompt.clone(),
+                dispatched_content: dispatched_content.clone(),
+                normalized_match_keys: Vec::new(),
+                baseline_user_count,
+                attachments: attachment_attachments.clone(),
+                created_at_ms: now_epoch_ms(),
+            };
+            let bid = record_message_attachment_binding(store.as_ref(), binding)
+                .map_err(map_attachment_error_to_workflow)?;
+            if !bid.is_empty() {
+                binding_id = Some(bid);
+            }
+        }
+
+        let seq_before = self.bridge_sync.turn_started_seq(sid);
+        let send_res = self.acp.send_prompt_with_options(
+            sid.to_string(),
+            clean_ws,
+            prompt,
+            SendPromptOptions {
+                model: normalized_model,
+                dispatched_prompt,
+                attachments: resolved,
+            },
+        );
+        if let Err(err) = send_res {
+            if let (Some(store), Some(bid)) = (self.settings_store.as_ref(), binding_id.as_deref())
+            {
+                let _ = remove_message_attachment_binding(store, sid, bid);
+            }
+            let msg = err.to_string();
+            if msg
+                .to_ascii_lowercase()
+                .contains("already has an active turn")
+            {
+                return Err(WorkflowError::Conflict {
+                    code: "session_active",
+                    message: msg,
+                });
+            }
+            return Err(WorkflowError::RunnerUnavailable(msg));
+        }
+
+        if let Some(store) = self.settings_store.as_ref()
+            && !workflow_run_id.trim().is_empty()
+            && !upload_ids.is_empty()
+        {
+            attach_workflow_uploads_to_session(store, &workflow_run_id, sid, &upload_ids)
+                .map_err(map_attachment_error_to_workflow)?;
+        }
 
         self.bridge_sync.wait_for_turn_started(
             sid,
@@ -722,6 +895,7 @@ mod tests {
         let runner = ServerWorkflowRunner {
             paths,
             allowed_roots: None,
+            home_dir: None,
             settings_store: Some(Arc::clone(&store)),
             acp: Arc::new(acp),
             hook_bridge: Arc::new(HookBridge::new(false)),

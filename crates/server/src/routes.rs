@@ -15,9 +15,10 @@ use agent_desk_core::antigravity_ls::cancel_cascade_direct;
 use agent_desk_core::attachments::{
     ATTACHMENT_KIND_UPLOAD, EMPTY_ATTACHMENT_PROMPT_FALLBACK, MAX_IMAGE_ATTACHMENT_BYTES,
     MessageAttachmentBinding, ResolvedPromptAttachment, bind_attachments_to_session,
-    delete_draft_attachment, detect_raster_image_mime, get_attachment_record_with_hub_fallback,
-    is_supported_raster_image_mime, read_verified_upload_attachment,
-    record_message_attachment_binding, remove_message_attachment_binding, save_uploaded_attachment,
+    collect_upload_attachment_ids, delete_draft_attachment, detect_raster_image_mime,
+    get_attachment_record_with_hub_fallback, is_supported_raster_image_mime,
+    read_verified_upload_attachment, record_message_attachment_binding,
+    remove_message_attachment_binding, save_uploaded_attachment,
 };
 use agent_desk_core::auto_approve::{
     AutoApproveConfig, AutoApproveManager, AutoApproveScope, AutoApproveVerdict,
@@ -2456,6 +2457,30 @@ fn protect_attachment_ids(
     ids
 }
 
+/// Registers upload attachment IDs referenced by workflow step specs as
+/// protected against the orphan sweeper for the duration of a blocking
+/// workflow engine call (run start / step update).
+fn protect_workflow_upload_ids(state: &AppServerState, steps: &[WorkflowStepSpec]) -> Vec<String> {
+    let ids = collect_upload_attachment_ids(steps);
+    if ids.is_empty() {
+        return ids;
+    }
+    match state.protected_attachment_ids.write() {
+        Ok(mut guard) => {
+            for id in &ids {
+                guard.insert(id.clone());
+            }
+        }
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            for id in &ids {
+                guard.insert(id.clone());
+            }
+        }
+    }
+    ids
+}
+
 fn unprotect_attachment_ids(state: &AppServerState, ids: &[String]) {
     if ids.is_empty() {
         return;
@@ -2503,6 +2528,7 @@ async fn resolve_session_prompt_attachments(
             allowed_roots.as_deref(),
             home_dir.as_deref(),
             target.as_deref(),
+            None,
         )
     })
     .await
@@ -4414,6 +4440,12 @@ fn map_workflow_error(err: WorkflowError) -> ApiError {
         WorkflowError::InvalidInput { code, message } => {
             ApiError::with_code(StatusCode::BAD_REQUEST, code, message)
         }
+        WorkflowError::Forbidden { code, message } => {
+            ApiError::with_code(StatusCode::FORBIDDEN, code, message)
+        }
+        WorkflowError::TooLarge { code, message } => {
+            ApiError::with_code(StatusCode::PAYLOAD_TOO_LARGE, code, message)
+        }
         WorkflowError::Conflict { code, message }
         | WorkflowError::InvalidTransition { code, message } => {
             ApiError::with_code(StatusCode::CONFLICT, code, message)
@@ -4866,8 +4898,10 @@ async fn start_workflow_run_handler(
     let engine = require_workflow_engine(&state)?;
     let input: StartRunInput = parse_workflow_json(body)?;
     let now_ms = now_epoch_ms();
-    let run = tokio::task::spawn_blocking(move || engine.start_run(input, now_ms))
-        .await
+    let protected_ids = protect_workflow_upload_ids(&state, &input.steps);
+    let result = tokio::task::spawn_blocking(move || engine.start_run(input, now_ms)).await;
+    unprotect_attachment_ids(&state, &protected_ids);
+    let run = result
         .map_err(|err| ApiError::internal(format!("start run task failed: {err}")))?
         .map_err(map_workflow_error)?;
     Ok((StatusCode::CREATED, Json(run)))
@@ -4921,8 +4955,11 @@ async fn update_workflow_run_steps_handler(
     let engine = require_workflow_engine(&state)?;
     let req: UpdateRunStepsRequest = parse_workflow_json(body)?;
     let now_ms = now_epoch_ms();
-    let run = tokio::task::spawn_blocking(move || engine.update_run_steps(&id, req.steps, now_ms))
-        .await
+    let protected_ids = protect_workflow_upload_ids(&state, &req.steps);
+    let result =
+        tokio::task::spawn_blocking(move || engine.update_run_steps(&id, req.steps, now_ms)).await;
+    unprotect_attachment_ids(&state, &protected_ids);
+    let run = result
         .map_err(|err| ApiError::internal(format!("update run steps task failed: {err}")))?
         .map_err(map_workflow_error)?;
     Ok(Json(run))
