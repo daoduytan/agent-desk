@@ -38,6 +38,7 @@ const CALL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 #[derive(Clone)]
 pub struct CodexConfig {
     pub binary_path: Option<PathBuf>,
+    pub home_dir: Option<PathBuf>,
     pub starter: Arc<dyn AcpStarter>,
     pub decision_timeout: Duration,
 }
@@ -46,6 +47,7 @@ impl fmt::Debug for CodexConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CodexConfig")
             .field("binary_path", &self.binary_path)
+            .field("home_dir", &self.home_dir)
             .field("decision_timeout", &self.decision_timeout)
             .finish_non_exhaustive()
     }
@@ -57,6 +59,7 @@ impl CodexConfig {
     pub fn default_codex(home_dir: Option<&Path>) -> Self {
         Self {
             binary_path: resolve_codex_binary(home_dir, std::env::var_os("PATH").as_deref()),
+            home_dir: home_dir.map(Path::to_path_buf),
             starter: Arc::new(DefaultAcpStarter),
             decision_timeout: DEFAULT_DECISION_TIMEOUT,
         }
@@ -768,6 +771,7 @@ mod tests {
         });
         let cfg = CodexConfig {
             binary_path: Some(PathBuf::from("fake-codex")),
+            home_dir: None,
             starter: starter.clone(),
             decision_timeout: Duration::from_secs(5),
         };
@@ -841,6 +845,7 @@ mod tests {
         });
         let cfg = CodexConfig {
             binary_path: Some(PathBuf::from("fake-codex")),
+            home_dir: None,
             starter,
             decision_timeout: Duration::from_secs(5),
         };

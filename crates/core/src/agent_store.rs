@@ -532,6 +532,7 @@ mod tests {
         record_agent_acp_event(
             &store,
             &AcpEvent::ModelsDiscovered {
+                agent_type: Some(AgentType::Cline),
                 session_id: Some(sid.to_string()),
                 models: Vec::new(),
                 current_model_id: Some("cline-default".to_string()),

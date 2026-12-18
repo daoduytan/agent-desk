@@ -391,6 +391,7 @@ impl AcpStarter for FakeCodexStarter {
 
 fn make_fake_acp(session_id: &str, reply_text: &str) -> Arc<AgentRuntime> {
     let cfg = AcpConfig {
+        home_dir: None,
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
@@ -3154,6 +3155,7 @@ fn make_controllable_acp(
         closed_sessions: Arc::clone(&harness.closed_sessions),
     });
     let cfg = AcpConfig {
+        home_dir: None,
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
@@ -4474,6 +4476,7 @@ fn make_recording_acp(
 ) -> (Arc<AgentRuntime>, RecordedPrompts) {
     let (starter, recorded_prompts) = RecordingAcpStarter::new(session_prefix, reply_text);
     let cfg = AcpConfig {
+        home_dir: None,
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
@@ -7152,6 +7155,7 @@ async fn acp_subagent_permission_wired_by_start_inner_resyncs_on_decide() {
     seed_antigravity_summaries_db(&paths.antigravity_summaries_db, &sql);
 
     let acp_cfg = AcpConfig {
+        home_dir: None,
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
@@ -7268,6 +7272,7 @@ async fn desktop_acp_decide_subagent_permission_emits_resync_and_workspace_metad
     seed_antigravity_summaries_db(&paths.antigravity_summaries_db, &sql);
 
     let acp_cfg = AcpConfig {
+        home_dir: None,
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
@@ -7840,6 +7845,7 @@ async fn workflow_multi_step_advances_on_acp_turn_completed_uses_live_output_and
         "Final step 2 output".to_string(),
     ]));
     let acp_cfg = AcpConfig {
+        home_dir: None,
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
@@ -8556,6 +8562,7 @@ async fn workflow_auto_approve_sweeps_pending_and_inherits_subagent_without_muta
     let store =
         Arc::new(SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap());
     let acp_cfg = AcpConfig {
+        home_dir: None,
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
@@ -8994,6 +9001,7 @@ async fn sweep_auto_approve_acp_subagent_permission_emits_resync() {
     seed_antigravity_summaries_db(&paths.antigravity_summaries_db, &sql);
 
     let acp_cfg = AcpConfig {
+        home_dir: None,
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
@@ -9940,6 +9948,7 @@ fn make_sequential_fake_acp(
 ) -> (Arc<AgentRuntime>, Arc<AtomicUsize>) {
     let counter = Arc::new(AtomicUsize::new(0));
     let cfg = AcpConfig {
+        home_dir: None,
         binary_path: Some(PathBuf::from("fake-agy")),
         app_data_dir: "antigravity".to_string(),
         disable_sandbox: true,
@@ -11104,6 +11113,7 @@ async fn cline_sessions_create_prompt_persist_and_reject_unsupported_requests() 
     let cline_starter = Arc::new(FakeAcpStarter::new("raw-api", "cline reply"));
     let (runtime, _rx) = AgentRuntime::from_configs(
         AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("fake-agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: true,
@@ -11111,6 +11121,7 @@ async fn cline_sessions_create_prompt_persist_and_reject_unsupported_requests() 
             agent_type: AgentType::Antigravity,
         },
         Some(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("fake-cline")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -11368,6 +11379,7 @@ async fn cursor_and_devin_sessions_create_prompt_persist_and_allow_images() {
     let opencode_starter = Arc::new(FakeAcpStarter::new("raw-api-opencode", "opencode reply"));
     let (runtime, _rx) = AgentRuntime::from_all_configs(
         AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("fake-agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: true,
@@ -11375,6 +11387,7 @@ async fn cursor_and_devin_sessions_create_prompt_persist_and_allow_images() {
             agent_type: AgentType::Antigravity,
         },
         Some(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("fake-cline")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -11382,6 +11395,7 @@ async fn cursor_and_devin_sessions_create_prompt_persist_and_allow_images() {
             agent_type: AgentType::Cline,
         }),
         Some(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/grok")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -11389,6 +11403,7 @@ async fn cursor_and_devin_sessions_create_prompt_persist_and_allow_images() {
             agent_type: AgentType::Cursor,
         }),
         Some(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/devin")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -11396,6 +11411,7 @@ async fn cursor_and_devin_sessions_create_prompt_persist_and_allow_images() {
             agent_type: AgentType::Devin,
         }),
         Some(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/opencode")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -11658,6 +11674,7 @@ async fn opencode_sessions_create_prompt_persist_and_allow_images() {
     let opencode_starter = Arc::new(FakeAcpStarter::new("raw-api-oc", "opencode reply"));
     let (runtime, _rx) = AgentRuntime::from_all_configs(
         AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("fake-agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: true,
@@ -11668,6 +11685,7 @@ async fn opencode_sessions_create_prompt_persist_and_allow_images() {
         None,
         None,
         Some(AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("/fake/opencode")),
             app_data_dir: String::new(),
             disable_sandbox: true,
@@ -11850,6 +11868,7 @@ async fn codex_sessions_create_prompt_persist_and_allow_images() {
     let codex_starter = Arc::new(FakeCodexStarter::new("th-api", "codex reply"));
     let (runtime, _rx) = AgentRuntime::from_all_configs(
         AcpConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("fake-agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: true,
@@ -11861,6 +11880,7 @@ async fn codex_sessions_create_prompt_persist_and_allow_images() {
         None,
         None,
         Some(CodexConfig {
+            home_dir: None,
             binary_path: Some(PathBuf::from("fake-codex")),
             starter: codex_starter.clone(),
             decision_timeout: Duration::from_secs(5),

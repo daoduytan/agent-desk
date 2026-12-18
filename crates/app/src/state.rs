@@ -6940,6 +6940,7 @@ mod tests {
             );
 
             let (manager, rx) = AgentRuntime::new(AcpConfig {
+                home_dir: None,
                 binary_path: Some(PathBuf::from("/fake/agy")),
                 app_data_dir: "antigravity".to_string(),
                 disable_sandbox: false,
@@ -7136,6 +7137,7 @@ mod tests {
                 ))
             });
             let (mgr_spawn_fail, rx_spawn_fail) = AgentRuntime::new(AcpConfig {
+                home_dir: None,
                 binary_path: Some(PathBuf::from("/fake/agy")),
                 app_data_dir: "antigravity".to_string(),
                 disable_sandbox: false,
@@ -7213,6 +7215,7 @@ mod tests {
                 }))
             });
             let (mgr_rpc_err, rx_rpc_err) = AgentRuntime::new(AcpConfig {
+                home_dir: None,
                 binary_path: Some(PathBuf::from("/fake/agy")),
                 app_data_dir: "antigravity".to_string(),
                 disable_sandbox: false,
@@ -7462,6 +7465,7 @@ mod tests {
             state.mark_draft_submitting();
 
             let (manager, rx) = AgentRuntime::new(AcpConfig {
+                home_dir: None,
                 binary_path: Some(PathBuf::from("/fake/agy")),
                 app_data_dir: "antigravity".to_string(),
                 disable_sandbox: false,

@@ -17,10 +17,16 @@ use super::convert::{
     ApprovalKind, build_approval_response, build_turn_input, map_update_notification,
     parse_approval_request, parse_turn_completed, thread_id_from_params,
 };
-use crate::acp::{AcpEvent, PendingPermissionInfo, SendPromptOptions, StartSessionOptions};
+use crate::acp::{
+    AcpEvent, AgentModelInfo, PendingPermissionInfo, SendPromptOptions, StartSessionOptions,
+};
 use crate::attachments::ResolvedPromptAttachment;
 use crate::auto_approve::{
     AutoApproveConfig, AutoApproveManager, AutoApproveVerdict, evaluate_auto_approve,
+};
+use crate::model_catalog::{
+    DEFAULT_MODEL_DISCOVERY_TIMEOUT, default_codex_models_cache_path,
+    parse_codex_models_list_response, read_cached_codex_models,
 };
 use crate::models::{AgentType, CoreError};
 use crate::questions::{AskQuestionAnswer, AskQuestionItem};
@@ -51,6 +57,7 @@ struct ManagerState {
     active_turns: HashMap<String, ActiveTurn>,
     startup_cancels: HashMap<u64, Arc<AtomicBool>>,
     pending_permissions: HashMap<String, PendingPermission>,
+    cached_models: Vec<AgentModelInfo>,
     session_projects: HashMap<String, String>,
     worker_handles: Vec<JoinHandle<()>>,
 }
@@ -915,6 +922,55 @@ impl CodexManager {
         write_res
     }
 
+    /// Returns a copy of the latest discovered model catalog cached by this manager.
+    pub fn cached_models(&self) -> Vec<AgentModelInfo> {
+        lock_unpoisoned(&self.inner.state).cached_models.clone()
+    }
+
+    /// Queries live Codex models via `model/list`, falling back to `~/.codex/models_cache.json`.
+    pub fn discover_models(&self) -> Result<Vec<AgentModelInfo>, CoreError> {
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return Err(CoreError::Acp("codex manager closed".to_string()));
+        }
+        let mut live_err: Option<CoreError> = None;
+        if self.inner.cfg.binary_path.is_some() {
+            match self.inner.ensure_process(None) {
+                Ok(client) => match client.call(
+                    "model/list",
+                    json!({ "limit": 100 }),
+                    DEFAULT_MODEL_DISCOVERY_TIMEOUT,
+                ) {
+                    Ok(resp) => {
+                        let models = parse_codex_models_list_response(&resp);
+                        if !models.is_empty() {
+                            lock_unpoisoned(&self.inner.state).cached_models = models.clone();
+                            return Ok(models);
+                        }
+                    }
+                    Err(err) => live_err = Some(err),
+                },
+                Err(err) => live_err = Some(err),
+            }
+        }
+        if let Some(cache_path) =
+            default_codex_models_cache_path(self.inner.cfg.home_dir.as_deref())
+        {
+            let cached_file = read_cached_codex_models(&cache_path);
+            if !cached_file.is_empty() {
+                lock_unpoisoned(&self.inner.state).cached_models = cached_file.clone();
+                return Ok(cached_file);
+            }
+        }
+        let mem = self.cached_models();
+        if !mem.is_empty() {
+            return Ok(mem);
+        }
+        if let Some(err) = live_err {
+            return Err(err);
+        }
+        Ok(Vec::new())
+    }
+
     /// Sweeps pending Codex permissions and auto-approves eligible ones.
     pub fn sweep_auto_approve_pending(
         &self,
@@ -986,8 +1042,8 @@ fn run_start_session_worker(
         let mut state = lock_unpoisoned(&inner.state);
         state.startup_cancels.remove(&startup_id);
     }
-    let (session_id, thread_id) = match created {
-        Ok(pair) => pair,
+    let (session_id, thread_id, active_model) = match created {
+        Ok(tuple) => tuple,
         Err(err) => {
             let err_msg = if cancel_flag.load(Ordering::Acquire) {
                 "codex startup cancelled".to_string()
@@ -1034,6 +1090,14 @@ fn run_start_session_worker(
         prompt,
         attachments: attachment_metadata(&options.attachments),
     });
+    if let Some(model_id) = active_model {
+        inner.emit_event(AcpEvent::ModelsDiscovered {
+            agent_type: Some(AgentType::Codex),
+            session_id: Some(session_id.clone()),
+            models: Vec::new(),
+            current_model_id: Some(model_id),
+        });
+    }
 
     if cancel_flag.load(Ordering::Acquire) {
         inner.finish_turn(&session_id, true, None);
@@ -1061,14 +1125,18 @@ fn create_thread(
     workspace_path: &str,
     model: Option<&str>,
     cancel_flag: &Arc<AtomicBool>,
-) -> Result<(String, String), CoreError> {
+) -> Result<(String, String, Option<String>), CoreError> {
     let client = inner.ensure_process(Some(cancel_flag))?;
     let mut params = json!({
         "cwd": workspace_path,
         "sandbox": "workspace-write",
         "approvalPolicy": "on-request",
     });
-    if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty())
+    let explicit_model = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string);
+    if let Some(model) = &explicit_model
         && let Some(obj) = params.as_object_mut()
     {
         obj.insert("model".to_string(), json!(model));
@@ -1083,8 +1151,16 @@ fn create_thread(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| CoreError::Acp("codex thread/start returned no thread id".to_string()))?
         .to_string();
+    let active_model = response
+        .get("thread")
+        .and_then(|t| t.get("model"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(explicit_model);
     let session_id = format!("{CODEX_SESSION_PREFIX}{thread_id}");
-    Ok((session_id, thread_id))
+    Ok((session_id, thread_id, active_model))
 }
 
 fn start_turn(
@@ -1172,6 +1248,13 @@ fn send_prompt_inner(
     let loaded = lock_unpoisoned(&inner.state)
         .loaded_threads
         .contains(thread_id);
+    let explicit_model = options
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string);
+    let mut active_model: Option<String> = explicit_model.clone();
     if !loaded {
         let mut params = json!({
             "threadId": thread_id,
@@ -1182,21 +1265,33 @@ fn send_prompt_inner(
             if !workspace_path.is_empty() {
                 obj.insert("cwd".to_string(), json!(workspace_path));
             }
-            if let Some(model) = options
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-            {
+            if let Some(model) = &explicit_model {
                 obj.insert("model".to_string(), json!(model));
             }
         }
-        client.call_with_cancel("thread/resume", params, cancel_flag, CODEX_RPC_TIMEOUT)?;
+        let resp =
+            client.call_with_cancel("thread/resume", params, cancel_flag, CODEX_RPC_TIMEOUT)?;
+        active_model = resp
+            .get("thread")
+            .and_then(|t| t.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(explicit_model);
         lock_unpoisoned(&inner.state)
             .loaded_threads
             .insert(thread_id.to_string());
     }
     let session_id = format!("{CODEX_SESSION_PREFIX}{thread_id}");
+    if let Some(model_id) = active_model {
+        inner.emit_event(AcpEvent::ModelsDiscovered {
+            agent_type: Some(AgentType::Codex),
+            session_id: Some(session_id.clone()),
+            models: Vec::new(),
+            current_model_id: Some(model_id),
+        });
+    }
     start_turn(
         inner,
         &session_id,
@@ -1449,6 +1544,7 @@ mod tests {
     fn cfg_with(starter: Arc<ScriptedCodexStarter>) -> CodexConfig {
         CodexConfig {
             binary_path: Some(PathBuf::from("fake-codex")),
+            home_dir: None,
             starter,
             decision_timeout: Duration::from_secs(5),
         }
@@ -1457,6 +1553,7 @@ mod tests {
     fn cfg_with_timeout(starter: Arc<ScriptedCodexStarter>, timeout: Duration) -> CodexConfig {
         CodexConfig {
             binary_path: Some(PathBuf::from("fake-codex")),
+            home_dir: None,
             starter,
             decision_timeout: timeout,
         }
@@ -1776,6 +1873,7 @@ mod tests {
         });
         let (mgr, rx) = CodexManager::new(CodexConfig {
             binary_path: None,
+            home_dir: None,
             starter: missing_starter.clone(),
             decision_timeout: Duration::from_secs(5),
         });
@@ -2608,6 +2706,152 @@ mod tests {
         assert!(events.iter().any(
             |ev| matches!(ev, AcpEvent::PermissionResolved { perm_id: id, .. } if id == &perm_id)
         ));
+        mgr.shutdown();
+    }
+
+    #[test]
+    fn discover_models_uses_model_list_and_falls_back_to_cache_file() {
+        let live_starter = ScriptedCodexStarter::new(|_idx, calls| {
+            Ok(Box::new(move |_idx, mut reader, mut writer| {
+                while let Some(msg) = read_json_line(&mut reader) {
+                    let method = msg["method"].as_str().unwrap_or("");
+                    if let Some(id) = msg.get("id") {
+                        calls.lock().unwrap().push((
+                            method.to_string(),
+                            msg.get("params").cloned().unwrap_or(Value::Null),
+                        ));
+                        match method {
+                            "initialize" => write_json_line(
+                                &mut writer,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                            ),
+                            "model/list" => write_json_line(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "data": [
+                                            { "model": "gpt-5-codex", "displayName": "GPT-5 Codex", "isDefault": true },
+                                            { "model": "hidden", "hidden": true }
+                                        ]
+                                    }
+                                }),
+                            ),
+                            _ => write_json_line(
+                                &mut writer,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                            ),
+                        }
+                    }
+                }
+            }))
+        });
+        let (mgr, _rx) = CodexManager::new(cfg_with(live_starter));
+        let models = mgr.discover_models().expect("live discover");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "gpt-5-codex");
+        assert_eq!(models[0].provider, "openai");
+        assert!(models[0].is_default);
+        mgr.shutdown();
+
+        // Fallback to ~/.codex/models_cache.json when RPC fails.
+        let temp = TempDir::new("codex-cache-fallback");
+        let codex_dir = temp.path().join(".codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(
+            codex_dir.join("models_cache.json"),
+            json!({
+                "models": [
+                    { "slug": "o3-mini", "display_name": "o3 Mini", "visibility": "list", "priority": 2 },
+                    { "slug": "gpt-5-cached", "display_name": "GPT-5 Cached", "visibility": "list", "priority": 1 }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let failing_starter = ScriptedCodexStarter::new(|_idx, _calls| {
+            Err(CoreError::Acp("rpc unavailable".to_string()))
+        });
+        let (fallback_mgr, _rx) = CodexManager::new(CodexConfig {
+            binary_path: Some(PathBuf::from("fake-codex")),
+            home_dir: Some(temp.path().to_path_buf()),
+            starter: failing_starter,
+            decision_timeout: Duration::from_secs(5),
+        });
+        let cached = fallback_mgr.discover_models().expect("fallback discover");
+        assert_eq!(cached.len(), 2);
+        assert_eq!(cached[0].id, "gpt-5-cached");
+        assert!(cached[0].is_default);
+        fallback_mgr.shutdown();
+    }
+
+    #[test]
+    fn start_and_resume_emit_models_discovered_for_codex_session_model() {
+        let temp = TempDir::new("codex-model-ev");
+        let ws = temp.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.display().to_string();
+
+        let starter = ScriptedCodexStarter::new(|_idx, _calls| {
+            Ok(Box::new(move |_idx, mut reader, mut writer| {
+                while let Some(msg) = read_json_line(&mut reader) {
+                    let method = msg["method"].as_str().unwrap_or("");
+                    if let Some(id) = msg.get("id") {
+                        match method {
+                            "initialize" => write_json_line(
+                                &mut writer,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                            ),
+                            "thread/start" => write_json_line(
+                                &mut writer,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "t-m1", "model": "gpt-5-codex" } } }),
+                            ),
+                            "thread/resume" => write_json_line(
+                                &mut writer,
+                                &json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "t-m2", "model": "gpt-5-mini" } } }),
+                            ),
+                            "turn/start" => {
+                                let th = msg["params"]["threadId"].as_str().unwrap_or("t-m1").to_string();
+                                write_json_line(
+                                    &mut writer,
+                                    &json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn-1" } } }),
+                                );
+                                write_json_line(
+                                    &mut writer,
+                                    &json!({ "jsonrpc": "2.0", "method": "turn/completed", "params": { "threadId": th, "turn": { "id": "turn-1", "status": "completed" } } }),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }))
+        });
+        let (mgr, rx) = CodexManager::new(cfg_with(starter));
+        mgr.start_session_with_options(ws_str.clone(), "hi".into(), StartSessionOptions::default())
+            .expect("start");
+        let evs = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(evs.contains(&AcpEvent::ModelsDiscovered {
+            agent_type: Some(AgentType::Codex),
+            session_id: Some("codex-t-m1".to_string()),
+            models: Vec::new(),
+            current_model_id: Some("gpt-5-codex".to_string()),
+        }));
+
+        mgr.send_prompt("codex-t-m2".to_string(), ws_str, "resume".into())
+            .expect("resume");
+        let evs2 = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(evs2.contains(&AcpEvent::ModelsDiscovered {
+            agent_type: Some(AgentType::Codex),
+            session_id: Some("codex-t-m2".to_string()),
+            models: Vec::new(),
+            current_model_id: Some("gpt-5-mini".to_string()),
+        }));
         mgr.shutdown();
     }
 }
