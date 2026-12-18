@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildCreateSessionAgentFields,
+  canBranchOrCreateSubSession,
   CLINE_IMAGE_UNSUPPORTED_MESSAGE,
   fileAcceptForAgent,
   hasImageAttachment,
@@ -16,6 +17,12 @@ function makeFile(name: string, sizeBytes: number, type: string): File {
   Object.defineProperty(file, "size", { value: sizeBytes, configurable: true });
   return file;
 }
+
+test("canBranchOrCreateSubSession allows only Antigravity", () => {
+  assert.equal(canBranchOrCreateSubSession("antigravity"), true);
+  assert.equal(canBranchOrCreateSubSession("cline"), false);
+  assert.equal(canBranchOrCreateSubSession("codex"), false);
+});
 
 test("isPromptCapableAgent allows Antigravity and Cline only", () => {
   assert.equal(isPromptCapableAgent("antigravity"), true);

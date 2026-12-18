@@ -39,6 +39,7 @@ import {
   type ComposerAttachmentItem,
 } from "../lib/attachments";
 import {
+  canBranchOrCreateSubSession,
   CLINE_IMAGE_UNSUPPORTED_MESSAGE,
   fileAcceptForAgent,
   hasImageAttachment,
@@ -803,11 +804,13 @@ export function SessionDetail({
   }, [rootSession.groupId, eligibleGroups, groups]);
 
   const canBranchFromSession =
+    canBranchOrCreateSubSession(session.agentType) &&
     session.workspacePath.trim().length > 0 &&
     !session.workspacePath.includes("\0");
   const canCreateSubSession =
-    rootSession.workspacePath.trim().length > 0 ||
-    session.workspacePath.trim().length > 0;
+    canBranchOrCreateSubSession(rootSession.agentType) &&
+    (rootSession.workspacePath.trim().length > 0 ||
+      session.workspacePath.trim().length > 0);
 
   const branchSourceId = session.branchOrigin?.sourceSessionId?.trim() ?? "";
   const branchSourceSession = branchSourceId

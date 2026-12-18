@@ -15,6 +15,11 @@ const IMAGE_ACCEPT_TOKENS = new Set([
   ".gif",
 ]);
 
+/** Reports whether branching / sub-session creation is allowed from the agent's sessions. */
+export function canBranchOrCreateSubSession(agentType: AgentType): boolean {
+  return agentType === "antigravity";
+}
+
 /** Returns true for agents the composer can send prompts to. */
 export function isPromptCapableAgent(agentType: AgentType): boolean {
   return agentType === "antigravity" || agentType === "cline";
