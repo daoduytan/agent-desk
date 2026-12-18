@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{Shutdown, SocketAddr, TcpListener};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -19,6 +20,7 @@ use agent_desk_core::attachments::{
 };
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use agent_desk_core::branch::{build_branch_handoff_prompt, filter_messages_up_to_step};
+use agent_desk_core::codex::CodexConfig;
 use agent_desk_core::keepawake::{KeepAwakeManager, SleepInhibitor};
 use agent_desk_core::models::{AgentType, ChatMessage, CoreError, PromptAttachment};
 use agent_desk_core::settings_store::SettingsStore;
@@ -252,6 +254,136 @@ impl AcpStarter for FakeAcpStarter {
                 if let Ok(mut guard) = shutdown_guard_for_cb.lock() {
                     guard.take();
                 }
+            }),
+        })
+    }
+}
+
+struct FakeCodexStarter {
+    thread_id: String,
+    reply_text: String,
+    methods: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeCodexStarter {
+    fn new(thread_id: &str, reply_text: &str) -> Self {
+        Self {
+            thread_id: thread_id.to_string(),
+            reply_text: reply_text.to_string(),
+            methods: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn methods(&self) -> Vec<String> {
+        self.methods
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+impl AcpStarter for FakeCodexStarter {
+    fn start(&self, _binary: &str, _args: &[String]) -> Result<AcpTransport, CoreError> {
+        let (client_in, server_in) = UnixStream::pair()
+            .map_err(|err| CoreError::Acp(format!("fake codex stdin pair: {err}")))?;
+        let (server_out, client_out) = UnixStream::pair()
+            .map_err(|err| CoreError::Acp(format!("fake codex stdout pair: {err}")))?;
+        let in_shutdown = client_in
+            .try_clone()
+            .map_err(|err| CoreError::Acp(format!("fake codex stdin clone: {err}")))?;
+        let out_shutdown = client_out
+            .try_clone()
+            .map_err(|err| CoreError::Acp(format!("fake codex stdout clone: {err}")))?;
+        let thread_id = self.thread_id.clone();
+        let reply_text = self.reply_text.clone();
+        let methods = Arc::clone(&self.methods);
+
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(server_in);
+            let mut writer = server_out;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = msg.get("id").cloned();
+                if !method.is_empty() {
+                    methods
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(method.to_string());
+                }
+                let mut send = |value: Value| {
+                    let _ = writer.write_all(format!("{value}\n").as_bytes());
+                    let _ = writer.flush();
+                };
+                match method {
+                    "initialize" => {
+                        if let Some(id) = id {
+                            send(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "userAgent": "fake/1" }
+                            }));
+                        }
+                    }
+                    "thread/start" | "thread/resume" => {
+                        if let Some(id) = id {
+                            send(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "thread": { "id": thread_id } }
+                            }));
+                        }
+                    }
+                    "turn/start" => {
+                        if let Some(id) = id {
+                            send(json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "turn": { "id": "turn-1" } }
+                            }));
+                        }
+                        send(json!({
+                            "jsonrpc": "2.0",
+                            "method": "item/agentMessage/delta",
+                            "params": { "threadId": thread_id, "delta": reply_text }
+                        }));
+                        send(json!({
+                            "jsonrpc": "2.0",
+                            "method": "turn/completed",
+                            "params": {
+                                "threadId": thread_id,
+                                "turn": { "id": "turn-1", "status": "completed" }
+                            }
+                        }));
+                    }
+                    _ => {
+                        if let Some(id) = id {
+                            send(json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(AcpTransport {
+            stdin: Box::new(client_in),
+            stdout: Box::new(client_out),
+            stderr: None,
+            shutdown: Box::new(move || {
+                let _ = in_shutdown.shutdown(Shutdown::Both);
+                let _ = out_shutdown.shutdown(Shutdown::Both);
             }),
         })
     }
@@ -5160,8 +5292,8 @@ async fn create_session_supports_subconversation_group_and_branching_with_state_
         Some(
             &json!({
                 "workspacePath": proj_a.display().to_string(),
-                "prompt": "Try codex",
-                "agentType": "codex"
+                "prompt": "Try bogus",
+                "agentType": "bogus"
             })
             .to_string(),
         ),
@@ -11021,7 +11153,7 @@ async fn cline_sessions_create_prompt_persist_and_reject_unsupported_requests() 
             &json!({
                 "workspacePath": ws_str,
                 "prompt": "hi",
-                "agentType": "codex"
+                "agentType": "bogus"
             })
             .to_string(),
         ),
@@ -11689,6 +11821,195 @@ async fn opencode_sessions_create_prompt_persist_and_allow_images() {
     }
 
     // Unknown agent type is rejected.
+    let bogus = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[json_ct],
+        Some(&json!({ "workspacePath": ws_str, "prompt": "hi", "agentType": "bogus" }).to_string()),
+    )
+    .await;
+    assert_eq!(bogus.status, 400);
+    assert_eq!(bogus.json()["code"], "unsupported_agent");
+
+    handle.shutdown();
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn codex_sessions_create_prompt_persist_and_allow_images() {
+    let temp = TempDir::new("codex-api");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj = temp.path().join("repos").join("CodexProj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+    let ag_starter = Arc::new(FakeAcpStarter::new("s-ag", "agy reply"));
+    let codex_starter = Arc::new(FakeCodexStarter::new("th-api", "codex reply"));
+    let (runtime, _rx) = AgentRuntime::from_all_configs(
+        AcpConfig {
+            binary_path: Some(PathBuf::from("fake-agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: true,
+            starter: ag_starter,
+            agent_type: AgentType::Antigravity,
+        },
+        None,
+        None,
+        None,
+        None,
+        Some(CodexConfig {
+            binary_path: Some(PathBuf::from("fake-codex")),
+            starter: codex_starter.clone(),
+            decision_timeout: Duration::from_secs(5),
+        }),
+        Some(make_default_auto_approve()),
+    );
+    let runtime = Arc::new(runtime);
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: None,
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths.clone(),
+        Arc::clone(&runtime),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let json_ct = ("Content-Type", "application/json");
+    let ws_str = proj.display().to_string();
+
+    let att_resp =
+        upload_attachment_http(addr, "bnd-codex", "filename=\"pixel.png\"", &png_fixture()).await;
+    assert_eq!(att_resp.status, 201, "body: {}", att_resp.body);
+    let att_json = att_resp.json();
+    assert_eq!(att_json["isImage"], true);
+    let att_id = att_json["id"].as_str().expect("attachment id").to_string();
+
+    // Branching / sub-sessions are rejected for Codex.
+    for field in ["parentSessionId", "branchFromSessionId"] {
+        let body = json!({
+            "workspacePath": ws_str,
+            "prompt": "hi",
+            "agentType": "codex",
+            field: "some-session"
+        });
+        let resp = send_http(
+            addr,
+            "POST",
+            "/api/sessions",
+            &[json_ct],
+            Some(&body.to_string()),
+        )
+        .await;
+        assert_eq!(resp.status, 400, "{field}: {}", resp.body);
+        assert_eq!(resp.json()["code"], "unsupported_agent", "{field}");
+    }
+
+    let create_body = json!({
+        "workspacePath": ws_str,
+        "prompt": "hello codex",
+        "agentType": "codex",
+        "attachments": [{ "id": att_id, "name": "pixel.png", "isImage": true, "kind": "upload" }]
+    });
+    let create = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[json_ct],
+        Some(&create_body.to_string()),
+    )
+    .await;
+    assert_eq!(create.status, 202, "body: {}", create.body);
+    let codex_id = "codex-th-api";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let resp = send_http(
+            addr,
+            "GET",
+            &format!("/api/sessions/{codex_id}/messages"),
+            &[],
+            None,
+        )
+        .await;
+        if resp.status == 200 {
+            let msgs = resp.json()["messages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if msgs
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["content"] == "codex reply")
+            {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for codex turn"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let state_json = send_http(addr, "GET", "/api/state", &[], None).await.json();
+    let codex_sess = state_json["sessions"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|s| s["id"] == codex_id))
+        .unwrap_or_else(|| panic!("codex session missing in /api/state: {state_json}"));
+    assert_eq!(codex_sess["agentType"], "codex");
+    assert_eq!(codex_sess["title"], "hello codex");
+
+    let follow = send_http(
+        addr,
+        "POST",
+        &format!("/api/sessions/{codex_id}/prompt"),
+        &[json_ct],
+        Some(&json!({ "prompt": "second codex" }).to_string()),
+    )
+    .await;
+    assert_eq!(follow.status, 202, "body: {}", follow.body);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let resp = send_http(
+            addr,
+            "GET",
+            &format!("/api/sessions/{codex_id}/messages"),
+            &[],
+            None,
+        )
+        .await;
+        if resp.status == 200 {
+            let msgs = resp.json()["messages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if msgs
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"] == "second codex")
+            {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for codex follow-up"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let methods = codex_starter.methods();
+    assert!(methods.iter().any(|m| m == "thread/start"), "{methods:?}");
+    assert!(methods.iter().any(|m| m == "turn/start"), "{methods:?}");
+
     let bogus = send_http(
         addr,
         "POST",
