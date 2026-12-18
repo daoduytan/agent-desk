@@ -423,6 +423,9 @@ pub struct StartSessionOptions {
     pub attachments: Vec<ResolvedPromptAttachment>,
     pub on_created: Option<SessionCreatedCallback>,
     pub on_create_failed: Option<SessionCreateFailedCallback>,
+    /// When `true`, suppresses global `AcpEvent::SessionCreateFailed` emission so
+    /// peer startup failures do not disturb `new_session_draft` UI state.
+    pub suppress_create_failed_event: bool,
 }
 
 impl fmt::Debug for StartSessionOptions {
@@ -433,6 +436,10 @@ impl fmt::Debug for StartSessionOptions {
             .field("attachments", &self.attachments.len())
             .field("has_on_created", &self.on_created.is_some())
             .field("has_on_create_failed", &self.on_create_failed.is_some())
+            .field(
+                "suppress_create_failed_event",
+                &self.suppress_create_failed_event,
+            )
             .finish()
     }
 }
@@ -1289,7 +1296,8 @@ fn run_start_session_worker(
             if let Some(on_create_failed) = options.on_create_failed {
                 on_create_failed(err_msg.clone());
             }
-            if !inner.shutting_down.load(Ordering::Acquire) {
+            if !options.suppress_create_failed_event && !inner.shutting_down.load(Ordering::Acquire)
+            {
                 inner.emit_event(AcpEvent::SessionCreateFailed {
                     workspace_path,
                     prompt,

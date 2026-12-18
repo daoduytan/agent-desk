@@ -97,6 +97,10 @@ pub fn load_workspace_snapshot_with_meta(
     } else {
         StateOverrides::default()
     };
+    let state_agent_metas = store
+        .map(crate::handoff::load_all_session_agent_meta)
+        .unwrap_or_default();
+    let state_peer_owners = crate::handoff::collect_peer_owners_from_map(&state_agent_metas);
 
     let labels = merge_effective_labels(std::mem::take(&mut hub_data.labels), &local_overrides);
     let valid_label_ids: HashSet<String> = labels.iter().map(|l| l.id.clone()).collect();
@@ -117,15 +121,20 @@ pub fn load_workspace_snapshot_with_meta(
     let mut merged = merge_sessions(
         &hub_data,
         &local_overrides.deleted_sessions,
+        &state_peer_owners,
         bundle.top_level,
         summaries_available,
     );
-    // Append app-managed agent sessions (Cline, Cursor, Devin) stored in `state.db`
-    // without overriding hub/Antigravity sessions that share an id, and honoring tombstones.
+    // Append app-managed agent sessions (Cline, Cursor, Devin, OpenCode, Codex) stored in `state.db`
+    // without overriding hub/Antigravity sessions that share an id, and honoring tombstones and peer ownership.
     if let Some(store) = store {
         for mut sess in crate::agent_store::load_agent_sessions(store) {
             let id = sess.id.trim().to_string();
-            if id.is_empty() || local_overrides.deleted_sessions.contains(&id) {
+            if id.is_empty()
+                || local_overrides.deleted_sessions.contains(&id)
+                || hub_data.peer_owner.contains_key(&id)
+                || state_peer_owners.contains_key(&id)
+            {
                 continue;
             }
             if merged.contains_key(&id) {
@@ -143,6 +152,9 @@ pub fn load_workspace_snapshot_with_meta(
         let base_title = sess.title.clone();
         apply_session_overlays(sess, &hub_data);
         apply_state_overrides_to_session(sess, &base_title, &local_overrides, &valid_label_ids);
+        if let Some(meta) = state_agent_metas.get(&sess.id) {
+            apply_state_agent_meta_overlay(sess, meta);
+        }
     }
 
     let visible: Vec<Session> = merged
@@ -199,6 +211,7 @@ pub fn load_workspace_snapshot_with_meta(
         paths,
         &hub_data,
         &local_overrides.deleted_sessions,
+        &state_peer_owners,
         &bundle.subagents,
         &top_level_ids,
         &base_statuses,
@@ -605,14 +618,23 @@ pub fn load_session_messages_with_store(
     Ok(messages)
 }
 
-fn load_session_messages_raw(
+pub(crate) fn load_session_messages_raw(
     paths: &WorkspacePaths,
     session: &Session,
     store: Option<&SettingsStore>,
 ) -> Result<Vec<ChatMessage>, CoreError> {
     let sid = session.id.trim();
 
-    if session.is_multi_agent {
+    let state_meta_is_multi = store
+        .and_then(|s| crate::handoff::load_session_agent_meta(s, sid).ok().flatten())
+        .is_some_and(|meta| meta.is_multi_agent());
+    if session.is_multi_agent || state_meta_is_multi {
+        if let Some(store) = store {
+            let ledger = crate::handoff::load_multi_agent_messages(store, sid);
+            if !ledger.is_empty() {
+                return Ok(ledger);
+            }
+        }
         return load_hub_messages(&paths.hub_db, sid);
     }
 
@@ -698,6 +720,7 @@ fn attach_discovered_subagents(
     paths: &WorkspacePaths,
     hub_data: &HubData,
     local_deleted: &HashSet<String>,
+    state_peer_owners: &HashMap<String, String>,
     raw_subagents: &[RawSubagentSummary],
     top_level_ids: &HashSet<String>,
     base_statuses: &HashMap<String, SessionStatus>,
@@ -745,7 +768,8 @@ fn attach_discovered_subagents(
 
     let mut grouped: HashMap<String, Vec<&RawSubagentSummary>> = HashMap::new();
     for raw in raw_subagents {
-        if is_excluded_session_id(hub_data, local_deleted, &raw.conversation_id) {
+        if is_excluded_session_id(hub_data, local_deleted, state_peer_owners, &raw.conversation_id)
+        {
             continue;
         }
         let Some(root_id) =
@@ -829,13 +853,14 @@ fn attach_discovered_subagents(
 fn merge_sessions(
     hub_data: &HubData,
     local_deleted: &HashSet<String>,
+    state_peer_owners: &HashMap<String, String>,
     summaries: Vec<ConversationSummary>,
     summaries_available: bool,
 ) -> HashMap<String, Session> {
     let mut merged = HashMap::new();
 
     for (id, sess) in &hub_data.sessions {
-        if is_excluded_session_id(hub_data, local_deleted, id) {
+        if is_excluded_session_id(hub_data, local_deleted, state_peer_owners, id) {
             continue;
         }
         if sess.agent_type == AgentType::Antigravity
@@ -848,7 +873,12 @@ fn merge_sessions(
     }
 
     for summary in summaries {
-        if is_excluded_session_id(hub_data, local_deleted, &summary.conversation_id) {
+        if is_excluded_session_id(
+            hub_data,
+            local_deleted,
+            state_peer_owners,
+            &summary.conversation_id,
+        ) {
             continue;
         }
         if let Some(existing) = merged.get_mut(&summary.conversation_id) {
@@ -878,11 +908,35 @@ fn merge_sessions(
 fn is_excluded_session_id(
     hub_data: &HubData,
     local_deleted: &HashSet<String>,
+    state_peer_owners: &HashMap<String, String>,
     session_id: &str,
 ) -> bool {
     hub_data.deleted_sessions.contains(session_id)
         || local_deleted.contains(session_id)
         || hub_data.peer_owner.contains_key(session_id)
+        || state_peer_owners.contains_key(session_id)
+}
+
+fn apply_state_agent_meta_overlay(
+    sess: &mut Session,
+    meta: &crate::handoff::SessionAgentMeta,
+) {
+    if meta.is_multi_agent() {
+        sess.is_multi_agent = true;
+    }
+    if let Some(active_agent) = &meta.active_agent {
+        sess.agent_type = active_agent.clone();
+    }
+    if let Some(agent_model) = meta.model_for_agent(&sess.agent_type) {
+        sess.model = agent_model;
+    } else if !meta.model.trim().is_empty() {
+        sess.model = meta.model.trim().to_string();
+    } else if meta.is_multi_agent() {
+        sess.model.clear();
+    }
+    if meta.updated_at_ms > sess.updated_at_ms {
+        sess.updated_at_ms = meta.updated_at_ms;
+    }
 }
 
 fn backfill_session_from_summary(sess: &mut Session, summary: &ConversationSummary) {
@@ -3311,5 +3365,107 @@ mod tests {
             assert_eq!(msgs.len(), 1);
             assert_eq!(msgs[0].agent_type, Some(agent));
         }
+    }
+
+    #[test]
+    fn state_agent_meta_overlays_primary_hides_all_peers_and_loads_ledger() {
+        let home = TempHome::new("state-handoff");
+        let paths = WorkspacePaths::from_home(home.path());
+        let store = SettingsStore::open(home.path().join("state.db")).unwrap();
+
+        {
+            let conn = create_summaries_db(&paths.antigravity_summaries_db);
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                (
+                    "agy-primary",
+                    "Primary AGY",
+                    r#"["file:///ws/app"]"#,
+                    "CASCADE_RUN_STATUS_IDLE",
+                    "",
+                    "",
+                    0i64,
+                    0i64,
+                    0i64,
+                    "2026-12-19T01:00:00Z",
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                (
+                    "agy-peer-hidden",
+                    "Hidden AGY Peer",
+                    r#"["file:///ws/app"]"#,
+                    "CASCADE_RUN_STATUS_IDLE",
+                    "",
+                    "",
+                    0i64,
+                    0i64,
+                    0i64,
+                    "2026-12-19T01:01:00Z",
+                ),
+            )
+            .unwrap();
+        }
+
+        crate::agent_store::save_agent_session(
+            &store,
+            &Session {
+                id: "codex-peer-hidden".to_string(),
+                agent_type: AgentType::Codex,
+                workspace_path: "/ws/app".to_string(),
+                project_name: "app".to_string(),
+                title: "Hidden Codex Peer".to_string(),
+                ..Session::default()
+            },
+        )
+        .unwrap();
+
+        let mut meta = crate::handoff::SessionAgentMeta {
+            primary_backend_agent: Some(AgentType::Antigravity),
+            active_agent: Some(AgentType::Codex),
+            model: "gpt-5".to_string(),
+            updated_at_ms: 1_797_645_000_000,
+            ..Default::default()
+        };
+        meta.model_by_agent.insert("codex".to_string(), "gpt-5".to_string());
+        meta.peer_sessions
+            .insert("codex".to_string(), "codex-peer-hidden".to_string());
+        meta.peer_sessions
+            .insert("opencode".to_string(), "agy-peer-hidden".to_string());
+        crate::handoff::save_session_agent_meta(&store, "agy-primary", &meta).unwrap();
+        crate::handoff::save_multi_agent_message(
+            &store,
+            &ChatMessage {
+                id: "agy-primary:0".to_string(),
+                session_id: "agy-primary".to_string(),
+                step_index: 0,
+                role: "user".to_string(),
+                content: "from ledger".to_string(),
+                agent_type: Some(AgentType::Codex),
+                backend_session_id: "codex-peer-hidden".to_string(),
+                created_at_ms: 1_797_645_000_000,
+                ..ChatMessage::default()
+            },
+        )
+        .unwrap();
+
+        let snap =
+            load_workspace_snapshot_with_store(&paths, Some(&store), 1_797_645_000_100).unwrap();
+        let ids: Vec<&str> = snap.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert!(ids.contains(&"agy-primary"));
+        assert!(!ids.contains(&"codex-peer-hidden"));
+        assert!(!ids.contains(&"agy-peer-hidden"));
+
+        let primary = snap.sessions.iter().find(|s| s.id == "agy-primary").unwrap();
+        assert!(primary.is_multi_agent);
+        assert_eq!(primary.agent_type, AgentType::Codex);
+        assert_eq!(primary.model, "gpt-5");
+
+        let msgs = load_session_messages_with_store(&paths, primary, Some(&store)).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, "from ledger");
+        assert_eq!(msgs[0].backend_session_id, "codex-peer-hidden");
     }
 }
