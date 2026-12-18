@@ -2480,7 +2480,7 @@ mod tests {
                 prompt: "Inspect files".into(),
                 attachments: vec![PromptAttachment {
                     id: "att-1".into(),
-                    kind: "file".into(),
+                    kind: "workspace".into(),
                     name: "spec.md".into(),
                     rel_path: "docs/spec.md".into(),
                     mime_type: "text/markdown".into(),
@@ -2503,7 +2503,12 @@ mod tests {
             .expect("round-trip input valid");
         assert_eq!(round_trip_input.default_agent, Some(AgentType::Antigravity));
         assert_eq!(round_trip_input.steps[0].attachments.len(), 1);
-        assert_eq!(round_trip_input.steps[0].attachments[0].id, "att-1");
+        // Workspace attachments carry no upload id; rel_path is the identity.
+        assert_eq!(round_trip_input.steps[0].attachments[0].kind, "workspace");
+        assert_eq!(
+            round_trip_input.steps[0].attachments[0].rel_path,
+            "docs/spec.md"
+        );
         assert_eq!(round_trip_input.steps[0].subagent_id, "sub-role-1");
         assert_eq!(
             round_trip_input.steps[0].agent_type,

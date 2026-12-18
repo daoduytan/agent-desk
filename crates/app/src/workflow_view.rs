@@ -6612,25 +6612,14 @@ mod tests {
 
             fn start_new_session(
                 &self,
-                _agent_type: AgentType,
-                _workspace_path: &str,
-                _prompt: String,
-                _model: Option<String>,
-                _hidden_context: Option<String>,
-                _session_title: Option<String>,
-                _parent_session_id: Option<String>,
-                _group_id: Option<String>,
+                _params: agent_desk_core::workflow::WorkflowStartSessionParams,
             ) -> Result<String, WorkflowError> {
                 Ok("sess-new".into())
             }
 
             fn send_prompt(
                 &self,
-                _session_id: &str,
-                _workspace_path: &str,
-                _prompt: String,
-                _model: Option<String>,
-                _hidden_context: Option<String>,
+                _params: agent_desk_core::workflow::WorkflowSendPromptParams,
             ) -> Result<(), WorkflowError> {
                 Ok(())
             }
