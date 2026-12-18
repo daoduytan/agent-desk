@@ -14,10 +14,14 @@ use crate::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use crate::models::{AgentType, CoreError};
 
 const CLINE_SESSION_PREFIX: &str = "cline-";
+const CURSOR_SESSION_PREFIX: &str = "cursor-";
+const DEVIN_SESSION_PREFIX: &str = "devin-";
 
 struct RuntimeInner {
     antigravity: Arc<AcpManager>,
     cline: Option<Arc<AcpManager>>,
+    cursor: Option<Arc<AcpManager>>,
+    devin: Option<Arc<AcpManager>>,
     subscribers: Mutex<Vec<mpsc::Sender<AcpEvent>>>,
     forwarders: Mutex<Vec<JoinHandle<()>>>,
     shutting_down: AtomicBool,
@@ -45,6 +49,8 @@ impl fmt::Debug for AgentRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AgentRuntime")
             .field("has_cline", &self.inner.cline.is_some())
+            .field("has_cursor", &self.inner.cursor.is_some())
+            .field("has_devin", &self.inner.devin.is_some())
             .field(
                 "shutting_down",
                 &self.inner.shutting_down.load(Ordering::Acquire),
@@ -73,29 +79,47 @@ impl AgentRuntime {
         cline_cfg: Option<AcpConfig>,
         auto_approve: Option<Arc<AutoApproveManager>>,
     ) -> (Self, mpsc::Receiver<AcpEvent>) {
+        Self::from_all_configs(antigravity_cfg, cline_cfg, None, None, auto_approve)
+    }
+
+    /// Creates a runtime from Antigravity and optional Cline/Cursor/Devin configs.
+    pub fn from_all_configs(
+        antigravity_cfg: AcpConfig,
+        cline_cfg: Option<AcpConfig>,
+        cursor_cfg: Option<AcpConfig>,
+        devin_cfg: Option<AcpConfig>,
+        auto_approve: Option<Arc<AutoApproveManager>>,
+    ) -> (Self, mpsc::Receiver<AcpEvent>) {
         let (antigravity, _ag_initial_rx) =
             AcpManager::with_auto_approve(antigravity_cfg, auto_approve.clone());
         let antigravity = Arc::new(antigravity);
-        let cline = cline_cfg.map(|cfg| {
-            let (mgr, _initial_rx) = AcpManager::with_auto_approve(cfg, auto_approve);
+        let mut build_manager = |cfg: AcpConfig| {
+            let (mgr, _initial_rx) = AcpManager::with_auto_approve(cfg, auto_approve.clone());
             Arc::new(mgr)
-        });
-        Self::build(antigravity, cline)
+        };
+        let cline = cline_cfg.map(&mut build_manager);
+        let cursor = cursor_cfg.map(&mut build_manager);
+        let devin = devin_cfg.map(build_manager);
+        Self::build(antigravity, cline, cursor, devin)
     }
 
     /// Wraps an existing Antigravity manager (used by tests and legacy callers).
     pub fn from_manager(antigravity: Arc<AcpManager>) -> (Self, mpsc::Receiver<AcpEvent>) {
-        Self::build(antigravity, None)
+        Self::build(antigravity, None, None, None)
     }
 
     fn build(
         antigravity: Arc<AcpManager>,
         cline: Option<Arc<AcpManager>>,
+        cursor: Option<Arc<AcpManager>>,
+        devin: Option<Arc<AcpManager>>,
     ) -> (Self, mpsc::Receiver<AcpEvent>) {
         let (event_tx, event_rx) = mpsc::channel();
         let inner = Arc::new(RuntimeInner {
             antigravity,
             cline,
+            cursor,
+            devin,
             subscribers: Mutex::new(vec![event_tx]),
             forwarders: Mutex::new(Vec::new()),
             shutting_down: AtomicBool::new(false),
@@ -106,7 +130,13 @@ impl AgentRuntime {
         let ag_handle = spawn_forwarder(weak.clone(), ag_rx);
         let mut handles = vec![ag_handle];
         if let Some(cline_mgr) = &inner.cline {
-            handles.push(spawn_forwarder(weak, cline_mgr.subscribe()));
+            handles.push(spawn_forwarder(weak.clone(), cline_mgr.subscribe()));
+        }
+        if let Some(cursor_mgr) = &inner.cursor {
+            handles.push(spawn_forwarder(weak.clone(), cursor_mgr.subscribe()));
+        }
+        if let Some(devin_mgr) = &inner.devin {
+            handles.push(spawn_forwarder(weak, devin_mgr.subscribe()));
         }
         *lock_unpoisoned(&inner.forwarders) = handles;
 
@@ -130,22 +160,35 @@ impl AgentRuntime {
         match agent {
             AgentType::Antigravity => Some(Arc::clone(&self.inner.antigravity)),
             AgentType::Cline => self.inner.cline.as_ref().map(Arc::clone),
+            AgentType::Cursor => self.inner.cursor.as_ref().map(Arc::clone),
+            AgentType::Devin => self.inner.devin.as_ref().map(Arc::clone),
             _ => None,
         }
     }
 
-    /// Returns an ordered list of enabled managers (Antigravity first, then Cline).
+    /// Returns an ordered list of enabled managers (Antigravity, Cline, Cursor, Devin).
     fn managers(&self) -> Vec<Arc<AcpManager>> {
         let mut out = vec![Arc::clone(&self.inner.antigravity)];
         if let Some(cline) = &self.inner.cline {
             out.push(Arc::clone(cline));
         }
+        if let Some(cursor) = &self.inner.cursor {
+            out.push(Arc::clone(cursor));
+        }
+        if let Some(devin) = &self.inner.devin {
+            out.push(Arc::clone(devin));
+        }
         out
     }
 
     fn manager_for_session(&self, session_id: &str) -> Option<Arc<AcpManager>> {
-        if session_id.trim().starts_with(CLINE_SESSION_PREFIX) {
+        let id = session_id.trim();
+        if id.starts_with(CLINE_SESSION_PREFIX) {
             self.inner.cline.as_ref().map(Arc::clone)
+        } else if id.starts_with(CURSOR_SESSION_PREFIX) {
+            self.inner.cursor.as_ref().map(Arc::clone)
+        } else if id.starts_with(DEVIN_SESSION_PREFIX) {
+            self.inner.devin.as_ref().map(Arc::clone)
         } else {
             Some(Arc::clone(&self.inner.antigravity))
         }
@@ -412,6 +455,26 @@ mod tests {
         }
     }
 
+    fn cursor_cfg(starter: Arc<FailingStarter>) -> AcpConfig {
+        AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/grok")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            starter,
+            agent_type: AgentType::Cursor,
+        }
+    }
+
+    fn devin_cfg(starter: Arc<FailingStarter>) -> AcpConfig {
+        AcpConfig {
+            binary_path: Some(PathBuf::from("fake-devin")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            starter,
+            agent_type: AgentType::Devin,
+        }
+    }
+
     fn recv_until<F>(rx: &mpsc::Receiver<AcpEvent>, timeout: Duration, mut pred: F) -> Vec<AcpEvent>
     where
         F: FnMut(&AcpEvent) -> bool,
@@ -529,6 +592,106 @@ mod tests {
         // Both fan-in forwarders stopped and all subscribers closed.
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_err());
         assert!(other_rx.recv_timeout(Duration::from_secs(2)).is_err());
+    }
+
+    #[test]
+    fn from_all_configs_routes_start_for_cursor_and_devin() {
+        let temp = TempDir::new("route-cd");
+        let ag_starter = FailingStarter::new();
+        let cursor_starter = FailingStarter::new();
+        let devin_starter = FailingStarter::new();
+        let (runtime, rx) = AgentRuntime::from_all_configs(
+            antigravity_cfg(ag_starter.clone()),
+            None,
+            Some(cursor_cfg(cursor_starter.clone())),
+            Some(devin_cfg(devin_starter.clone())),
+            None,
+        );
+        let ws = temp.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.to_string_lossy().to_string();
+
+        for (agent, starter, binary, args) in [
+            (
+                AgentType::Cursor,
+                cursor_starter.clone(),
+                "/fake/grok",
+                vec!["agent".to_string(), "stdio".to_string()],
+            ),
+            (
+                AgentType::Devin,
+                devin_starter.clone(),
+                "fake-devin",
+                vec![
+                    "acp".to_string(),
+                    "--process-model".to_string(),
+                    "in-process".to_string(),
+                ],
+            ),
+        ] {
+            runtime
+                .start_session_for_agent(
+                    agent,
+                    ws_str.clone(),
+                    "hello".to_string(),
+                    StartSessionOptions::default(),
+                )
+                .expect("dispatch accepted");
+            let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+                matches!(ev, AcpEvent::SessionCreateFailed { .. })
+            });
+            assert!(matches!(&events[0], AcpEvent::SessionCreateFailed { .. }));
+            let calls = starter.calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, binary);
+            assert_eq!(calls[0].1, args);
+        }
+        assert!(ag_starter.calls().is_empty());
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn cancel_routes_for_all_four_agents_and_disabled_errors() {
+        let (runtime, rx) = AgentRuntime::from_all_configs(
+            antigravity_cfg(FailingStarter::new()),
+            Some(cline_cfg(FailingStarter::new())),
+            Some(cursor_cfg(FailingStarter::new())),
+            Some(devin_cfg(FailingStarter::new())),
+            None,
+        );
+        runtime.cancel_session("agy-1").expect("antigravity cancel");
+        runtime.cancel_session("cline-abc").expect("cline cancel");
+        runtime.cancel_session("cursor-abc").expect("cursor cancel");
+        runtime.cancel_session("devin-abc").expect("devin cancel");
+        assert!(runtime.manager_for(&AgentType::Cursor).is_some());
+        assert!(runtime.manager_for(&AgentType::Devin).is_some());
+        runtime.shutdown();
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_err());
+
+        // Two-agent runtime keeps Cursor/Devin disabled.
+        let (legacy, _rx) = AgentRuntime::from_configs(
+            antigravity_cfg(FailingStarter::new()),
+            Some(cline_cfg(FailingStarter::new())),
+            None,
+        );
+        let err = legacy
+            .cancel_session("cursor-abc")
+            .expect_err("cursor not enabled");
+        assert!(err.to_string().contains("not enabled"));
+        let err = legacy
+            .cancel_session("devin-abc")
+            .expect_err("devin not enabled");
+        assert!(err.to_string().contains("not enabled"));
+        let err = legacy
+            .start_session_for_agent(
+                AgentType::Cursor,
+                "/tmp".to_string(),
+                "hi".to_string(),
+                StartSessionOptions::default(),
+            )
+            .expect_err("cursor not enabled");
+        assert!(err.to_string().contains("not enabled"));
+        legacy.shutdown();
     }
 
     #[test]
