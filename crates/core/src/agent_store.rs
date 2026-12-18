@@ -1,4 +1,4 @@
-//! Persistence for agent sessions created by the app (Cline, Cursor/Grok Build, Devin) in `state.db`.
+//! Persistence for agent sessions created by the app (Cline, Cursor/Grok Build, Devin, OpenCode) in `state.db`.
 //!
 //! Uses the existing `kv_records` table via [`SettingsStore`]:
 //! - bucket `agent_session`, id = app session id (`<prefix><base>`), payload = JSON [`Session`].
@@ -22,6 +22,8 @@ pub const CLINE_SESSION_PREFIX: &str = "cline-";
 pub const CURSOR_SESSION_PREFIX: &str = "cursor-";
 /// App-facing session id prefix for Devin sessions.
 pub const DEVIN_SESSION_PREFIX: &str = "devin-";
+/// App-facing session id prefix for OpenCode sessions.
+pub const OPENCODE_SESSION_PREFIX: &str = "opencode-";
 
 /// Derives the agent that owns an app-managed session id from its prefix.
 pub fn agent_type_from_session_id(session_id: &str) -> Option<AgentType> {
@@ -32,6 +34,8 @@ pub fn agent_type_from_session_id(session_id: &str) -> Option<AgentType> {
         Some(AgentType::Cursor)
     } else if id.starts_with(DEVIN_SESSION_PREFIX) {
         Some(AgentType::Devin)
+    } else if id.starts_with(OPENCODE_SESSION_PREFIX) {
+        Some(AgentType::OpenCode)
     } else {
         None
     }
@@ -662,6 +666,10 @@ mod tests {
             agent_type_from_session_id("devin-1"),
             Some(AgentType::Devin)
         );
+        assert_eq!(
+            agent_type_from_session_id("opencode-1"),
+            Some(AgentType::OpenCode)
+        );
         assert_eq!(agent_type_from_session_id("agy-1"), None);
     }
 
@@ -731,6 +739,7 @@ mod tests {
         for (sid, agent) in [
             ("cursor-x", AgentType::Cursor),
             ("devin-x", AgentType::Devin),
+            ("opencode-x", AgentType::OpenCode),
         ] {
             record_agent_acp_event(
                 &store,
@@ -801,5 +810,68 @@ mod tests {
         )
         .unwrap();
         assert!(load_agent_sessions(&store).iter().all(|s| s.id != "agy-1"));
+    }
+
+    #[test]
+    fn record_agent_session_created_supports_opencode_and_delete_cleans_messages() {
+        let (_dir, store) = temp_store("created-oc");
+        record_agent_session_created(
+            &store,
+            &AgentType::OpenCode,
+            "opencode-1",
+            "/ws/opencode-proj",
+            "opencode-proj",
+            "   ",
+            100,
+        )
+        .unwrap();
+        let opencode = load_agent_sessions(&store)
+            .into_iter()
+            .find(|s| s.id == "opencode-1")
+            .expect("opencode session");
+        assert_eq!(opencode.agent_type, AgentType::OpenCode);
+        assert_eq!(opencode.title, "Phiên OpenCode");
+        assert_eq!(opencode.workspace_path, "/ws/opencode-proj");
+        assert_eq!(opencode.project_name, "opencode-proj");
+
+        // Prefix/agent mismatch is ignored.
+        record_agent_session_created(
+            &store,
+            &AgentType::OpenCode,
+            "cursor-9",
+            "/ws/x",
+            "x",
+            "hi",
+            200,
+        )
+        .unwrap();
+        assert!(
+            load_agent_sessions(&store)
+                .iter()
+                .all(|s| s.id != "cursor-9")
+        );
+
+        save_agent_message(
+            &store,
+            &ChatMessage {
+                id: "opencode-1:msg-0".to_string(),
+                session_id: "opencode-1".to_string(),
+                step_index: 0,
+                role: "user".to_string(),
+                content: "hello".to_string(),
+                agent_type: Some(AgentType::OpenCode),
+                created_at_ms: 1,
+                ..ChatMessage::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(load_agent_messages(&store, "opencode-1").len(), 1);
+        delete_agent_session(&store, "opencode-1").unwrap();
+        assert!(load_agent_messages(&store, "opencode-1").is_empty());
+        assert!(
+            load_agent_sessions(&store)
+                .iter()
+                .all(|s| s.id != "opencode-1")
+        );
     }
 }

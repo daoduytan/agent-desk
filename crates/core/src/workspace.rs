@@ -3220,6 +3220,7 @@ mod tests {
         for (id, agent, title) in [
             ("cursor-raw-1", AgentType::Cursor, "Cursor title"),
             ("devin-raw-1", AgentType::Devin, "Devin title"),
+            ("opencode-raw-1", AgentType::OpenCode, "OpenCode title"),
         ] {
             let sess = Session {
                 id: id.to_string(),
@@ -3262,12 +3263,27 @@ mod tests {
             },
         )
         .unwrap();
+        crate::agent_store::save_agent_message(
+            &store,
+            &ChatMessage {
+                id: "opencode-raw-1:msg-0".to_string(),
+                session_id: "opencode-raw-1".to_string(),
+                step_index: 0,
+                role: "user".to_string(),
+                content: "hello opencode".to_string(),
+                agent_type: Some(AgentType::OpenCode),
+                created_at_ms: 10,
+                ..ChatMessage::default()
+            },
+        )
+        .unwrap();
 
         let snap =
             load_workspace_snapshot_with_store(&paths, Some(&store), 1_700_000_000_100).unwrap();
         for (id, agent) in [
             ("cursor-raw-1", AgentType::Cursor),
             ("devin-raw-1", AgentType::Devin),
+            ("opencode-raw-1", AgentType::OpenCode),
         ] {
             let merged = snap
                 .sessions
