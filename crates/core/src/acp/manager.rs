@@ -10,8 +10,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::acp::client::{
-    AcpProcess, AcpStarter, AcpTransport, DefaultAcpStarter, build_acp_args, resolve_agy_binary,
-    resolve_cline_binary,
+    AcpProcess, AcpStarter, AcpTransport, DefaultAcpStarter, build_acp_args,
+    build_cursor_acp_args, build_devin_acp_args, resolve_agy_binary, resolve_cline_binary,
+    resolve_cursor_binary, resolve_devin_binary,
 };
 use crate::acp::wire::{
     AcpUpdateKind, AgentModelInfo, CLINE_IMAGE_UNSUPPORTED_CODE, ParsedAcpModels,
@@ -19,8 +20,8 @@ use crate::acp::wire::{
     build_initialize_params, build_permission_cancelled_result, build_permission_selected_result,
     build_session_cancel_params, build_session_load_params, build_session_new_params,
     build_session_prompt_params_with_blocks, build_session_set_config_option_params,
-    build_session_set_model_params, parse_acp_models, parse_permission_request,
-    parse_session_update,
+    build_session_set_mode_params, build_session_set_model_params, parse_acp_models,
+    parse_permission_request, parse_session_update,
 };
 use crate::attachments::ResolvedPromptAttachment;
 use crate::auto_approve::{
@@ -37,11 +38,23 @@ const ACP_CLOSING_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const RPC_ERR_METHOD_NOT_FOUND: i64 = -32601;
 const RPC_ERR_INVALID_PARAMS: i64 = -32602;
 const CLINE_SESSION_PREFIX: &str = "cline-";
+const CURSOR_SESSION_PREFIX: &str = "cursor-";
+const DEVIN_SESSION_PREFIX: &str = "devin-";
 const CLINE_MISSING_BINARY_MESSAGE: &str =
     "Không tìm thấy cline CLI. Cài bằng `npm install -g cline` rồi chạy `cline auth`.";
 const CLINE_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Cline CLI không tương thích ACP";
 const CLINE_AUTH_REQUIRED_MESSAGE: &str =
     "Cline chưa đăng nhập. Chạy `cline auth` trong terminal rồi thử lại.";
+const CURSOR_MISSING_BINARY_MESSAGE: &str =
+    "Không tìm thấy Grok Build/Cursor CLI. Cài `grok` (hoặc `cursor-agent`) rồi chạy `grok login`.";
+const CURSOR_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Grok Build/Cursor CLI không tương thích ACP";
+const CURSOR_AUTH_REQUIRED_MESSAGE: &str =
+    "Grok Build chưa đăng nhập. Chạy `grok login` (hoặc `cursor-agent login`) trong terminal rồi thử lại.";
+const DEVIN_MISSING_BINARY_MESSAGE: &str =
+    "Không tìm thấy Devin CLI. Cài `devin` rồi chạy `devin auth login`.";
+const DEVIN_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Devin CLI không tương thích ACP";
+const DEVIN_AUTH_REQUIRED_MESSAGE: &str =
+    "Devin chưa đăng nhập. Chạy `devin auth login` trong terminal rồi thử lại.";
 
 /// Configuration for [`AcpManager`].
 #[derive(Clone)]
@@ -89,11 +102,49 @@ impl AcpConfig {
         }
     }
 
+    /// Builds the default Grok Build (Cursor) ACP configuration, resolving `grok` or
+    /// `cursor-agent` from `home_dir`, `PATH`, and standard macOS install locations.
+    pub fn default_cursor(home_dir: Option<&Path>) -> Self {
+        Self {
+            binary_path: resolve_cursor_binary(home_dir, std::env::var_os("PATH").as_deref()),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            starter: Arc::new(DefaultAcpStarter),
+            agent_type: AgentType::Cursor,
+        }
+    }
+
+    /// Builds the default Devin ACP configuration, resolving `devin` from `home_dir`,
+    /// `PATH`, and standard macOS install locations.
+    pub fn default_devin(home_dir: Option<&Path>) -> Self {
+        Self {
+            binary_path: resolve_devin_binary(home_dir, std::env::var_os("PATH").as_deref()),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            starter: Arc::new(DefaultAcpStarter),
+            agent_type: AgentType::Devin,
+        }
+    }
+
     /// Returns the CLI arguments used to start the ACP subprocess for this agent.
     pub fn acp_args(&self) -> Vec<String> {
         match self.agent_type {
             AgentType::Cline => vec!["--acp".to_string()],
+            AgentType::Cursor => self
+                .binary_path
+                .as_deref()
+                .map(build_cursor_acp_args)
+                .unwrap_or_else(|| vec!["acp".to_string()]),
+            AgentType::Devin => build_devin_acp_args(),
             _ => build_acp_args(&self.app_data_dir, self.disable_sandbox),
+        }
+    }
+
+    /// Returns extra environment variables passed to the ACP subprocess for this agent.
+    pub fn extra_env(&self) -> Vec<(String, String)> {
+        match self.agent_type {
+            AgentType::Cursor => vec![("NO_OPEN_BROWSER".to_string(), "1".to_string())],
+            _ => Vec::new(),
         }
     }
 
@@ -109,12 +160,20 @@ impl AcpConfig {
 
     /// Returns whether model selection uses `session/set_config_option configId:\"model\"`.
     pub fn uses_config_option_model(&self) -> bool {
-        self.agent_type == AgentType::Cline
+        matches!(
+            self.agent_type,
+            AgentType::Cline | AgentType::Cursor | AgentType::Devin
+        )
     }
 
     /// Returns the app-facing session id prefix for this agent (if any).
     pub fn session_id_prefix(&self) -> Option<&'static str> {
-        (self.agent_type == AgentType::Cline).then_some(CLINE_SESSION_PREFIX)
+        match self.agent_type {
+            AgentType::Cline => Some(CLINE_SESSION_PREFIX),
+            AgentType::Cursor => Some(CURSOR_SESSION_PREFIX),
+            AgentType::Devin => Some(DEVIN_SESSION_PREFIX),
+            _ => None,
+        }
     }
 }
 
@@ -227,11 +286,11 @@ struct ManagerInner {
 }
 
 impl ManagerInner {
-    /// Translates an app-facing session id (`cline-<base>`) to the ACP wire id.
+    /// Translates an app-facing session id (`<prefix><base>`) to the ACP wire id.
     fn to_wire_session_id(&self, app_session_id: &str) -> String {
-        if self.cfg.agent_type == AgentType::Cline {
+        if let Some(prefix) = self.cfg.session_id_prefix() {
             app_session_id
-                .strip_prefix(CLINE_SESSION_PREFIX)
+                .strip_prefix(prefix)
                 .unwrap_or(app_session_id)
                 .to_string()
         } else {
@@ -241,11 +300,11 @@ impl ManagerInner {
 
     /// Translates an ACP wire session id to the app-facing session id.
     fn to_app_session_id(&self, wire_session_id: &str) -> String {
-        if self.cfg.agent_type == AgentType::Cline {
-            if wire_session_id.starts_with(CLINE_SESSION_PREFIX) {
+        if let Some(prefix) = self.cfg.session_id_prefix() {
+            if wire_session_id.starts_with(prefix) {
                 wire_session_id.to_string()
             } else {
-                format!("{CLINE_SESSION_PREFIX}{wire_session_id}")
+                format!("{prefix}{wire_session_id}")
             }
         } else {
             wire_session_id.to_string()
@@ -254,14 +313,42 @@ impl ManagerInner {
 
     /// Maps an agent error text into a user-facing message for that agent.
     fn map_agent_error_text(&self, detail: &str) -> String {
-        if self.cfg.agent_type != AgentType::Cline {
+        if !matches!(
+            self.cfg.agent_type,
+            AgentType::Cline | AgentType::Cursor | AgentType::Devin
+        ) {
             return detail.to_string();
         }
         let lower = detail.to_ascii_lowercase();
-        if lower.contains("authrequired") || lower.contains("not logged in") {
-            return CLINE_AUTH_REQUIRED_MESSAGE.to_string();
+        let is_auth = lower.contains("authrequired")
+            || lower.contains("not logged in")
+            || lower.contains("please log in")
+            || lower.contains("/login")
+            || (self.cfg.agent_type == AgentType::Devin && lower.contains("-32000"));
+        if is_auth {
+            let message = match self.cfg.agent_type {
+                AgentType::Cline => CLINE_AUTH_REQUIRED_MESSAGE,
+                AgentType::Cursor => CURSOR_AUTH_REQUIRED_MESSAGE,
+                AgentType::Devin => DEVIN_AUTH_REQUIRED_MESSAGE,
+                _ => return detail.to_string(),
+            };
+            return message.to_string();
         }
         detail.to_string()
+    }
+
+    /// Maps an `initialize` failure into a user-facing message for this agent.
+    fn map_init_error_text(&self, detail: &str) -> String {
+        let mapped = self.map_agent_error_text(detail);
+        if mapped != detail {
+            return mapped;
+        }
+        match self.cfg.agent_type {
+            AgentType::Cline => format!("{CLINE_INCOMPATIBLE_PROTOCOL_MESSAGE}: {detail}"),
+            AgentType::Cursor => format!("{CURSOR_INCOMPATIBLE_PROTOCOL_MESSAGE}: {detail}"),
+            AgentType::Devin => format!("{DEVIN_INCOMPATIBLE_PROTOCOL_MESSAGE}: {detail}"),
+            _ => format!("acp initialize: {detail}"),
+        }
     }
 
     fn emit_event(&self, event: AcpEvent) {
@@ -643,9 +730,14 @@ impl AcpManager {
 
     /// Returns `true` when this manager's agent owns `session_id` (by id prefix).
     pub fn owns_session(&self, session_id: &str) -> bool {
+        let id = session_id.trim();
         match self.inner.cfg.session_id_prefix() {
-            Some(prefix) => session_id.trim().starts_with(prefix),
-            None => !session_id.trim().starts_with(CLINE_SESSION_PREFIX),
+            Some(prefix) => id.starts_with(prefix),
+            None => {
+                !id.starts_with(CLINE_SESSION_PREFIX)
+                    && !id.starts_with(CURSOR_SESSION_PREFIX)
+                    && !id.starts_with(DEVIN_SESSION_PREFIX)
+            }
         }
     }
 
@@ -1118,6 +1210,7 @@ fn create_session_and_register(
                 )))
             })?;
     }
+    enforce_devin_safe_mode(inner, &managed, &wire_session_id, &new_res, cancel_flag)?;
 
     let turn_id = inner.next_seq.fetch_add(1, Ordering::Relaxed);
     let mut state = lock_unpoisoned(&inner.state);
@@ -1268,6 +1361,7 @@ fn prepare_session_for_prompt(
                     )))
                 })?;
         }
+        enforce_devin_safe_mode(inner, &managed, &wire_sid, &load_res, cancel_flag)?;
         let parsed_models = parse_acp_models(&load_res);
 
         {
@@ -1351,25 +1445,45 @@ fn ensure_session_model(
 
     if inner.cfg.uses_config_option_model() {
         let wire_sid = inner.to_wire_session_id(session_id);
-        managed
-            .proc
-            .call_with_cancel(
-                "session/set_config_option",
-                build_session_set_config_option_params(
-                    &wire_sid,
-                    "model",
-                    Value::String(target.to_string()),
-                ),
-                cancel_flag,
-                ACP_HANDSHAKE_TIMEOUT,
-            )
-            .map_err(|err| {
-                CoreError::Acp(
-                    inner.map_agent_error_text(&format!(
-                        "acp session/set_config_option model: {err}"
-                    )),
-                )
-            })?;
+        let first = managed.proc.call_with_cancel(
+            "session/set_config_option",
+            build_session_set_config_option_params(
+                &wire_sid,
+                "model",
+                Value::String(target.to_string()),
+            ),
+            cancel_flag,
+            ACP_HANDSHAKE_TIMEOUT,
+        );
+        if let Err(err) = first {
+            let detail = err.to_string();
+            let can_retry_object = inner.cfg.agent_type == AgentType::Cursor
+                && (detail.contains("-32602")
+                    || detail.to_ascii_lowercase().contains("invalid params"));
+            if can_retry_object {
+                managed
+                    .proc
+                    .call_with_cancel(
+                        "session/set_config_option",
+                        build_session_set_config_option_params(
+                            &wire_sid,
+                            "model",
+                            json!({ "value": target }),
+                        ),
+                        cancel_flag,
+                        ACP_HANDSHAKE_TIMEOUT,
+                    )
+                    .map_err(|err| {
+                        CoreError::Acp(inner.map_agent_error_text(&format!(
+                            "acp session/set_config_option model: {err}"
+                        )))
+                    })?;
+            } else {
+                return Err(CoreError::Acp(inner.map_agent_error_text(&format!(
+                    "acp session/set_config_option model: {err}"
+                ))));
+            }
+        }
     } else {
         managed
             .proc
@@ -1495,7 +1609,10 @@ fn ensure_process(
 
     let binary = resolve_binary_str(inner.cfg.binary_path.as_deref(), &inner.cfg.agent_type)?;
     let args = inner.cfg.acp_args();
-    let transport = inner.cfg.starter.start(&binary, &args)?;
+    let transport = inner
+        .cfg
+        .starter
+        .start_with_env(&binary, &args, &inner.cfg.extra_env())?;
     let proc_seq = inner.next_seq.fetch_add(1, Ordering::Relaxed);
 
     let proc = spawn_managed_process(inner, proc_seq, transport);
@@ -1533,13 +1650,7 @@ fn ensure_process(
 
         if let Err(err) = init_res {
             close_after_unlock = true;
-            if inner.cfg.agent_type == AgentType::Cline {
-                Err(CoreError::Acp(format!(
-                    "{CLINE_INCOMPATIBLE_PROTOCOL_MESSAGE}: {err}"
-                )))
-            } else {
-                Err(CoreError::Acp(format!("acp initialize: {err}")))
-            }
+            Err(CoreError::Acp(inner.map_init_error_text(&err.to_string())))
         } else if state.closed || inner.shutting_down.load(Ordering::Acquire) {
             close_after_unlock = true;
             Err(CoreError::Acp("acp manager closed".to_string()))
@@ -1644,6 +1755,10 @@ fn handle_server_request(
     method: String,
     params: Value,
 ) {
+    if method == "elicitation/create" {
+        let _ = proc.respond_result(id, json!({ "action": "decline" }));
+        return;
+    }
     if method != "session/request_permission" {
         let _ = proc.respond_error(
             id,
@@ -1907,18 +2022,58 @@ fn cancel_and_emit_permissions(inner: &Arc<ManagerInner>, perms: Vec<(String, Pe
     }
 }
 
+fn enforce_devin_safe_mode(
+    inner: &Arc<ManagerInner>,
+    managed: &ManagedProcess,
+    wire_session_id: &str,
+    response: &Value,
+    cancel_flag: &AtomicBool,
+) -> Result<(), CoreError> {
+    if inner.cfg.agent_type != AgentType::Devin {
+        return Ok(());
+    }
+    let current = response
+        .pointer("/modes/currentModeId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(current.as_str(), "bypass" | "smart" | "ask") {
+        return Ok(());
+    }
+    managed
+        .proc
+        .call_with_cancel(
+            "session/set_mode",
+            build_session_set_mode_params(wire_session_id, "accept-edits"),
+            cancel_flag,
+            ACP_HANDSHAKE_TIMEOUT,
+        )
+        .map_err(|err| {
+            CoreError::Acp(inner.map_agent_error_text(&format!(
+                "Devin safe mode switch failed: {err}"
+            )))
+        })?;
+    Ok(())
+}
+
 fn resolve_binary_str(
     binary_path: Option<&Path>,
     agent_type: &AgentType,
 ) -> Result<String, CoreError> {
     let Some(path) = binary_path else {
-        if *agent_type == AgentType::Cline {
-            return Err(CoreError::Acp(CLINE_MISSING_BINARY_MESSAGE.to_string()));
-        }
-        return Err(CoreError::Acp(
-            "`agy` binary not found in ~/.local/bin, PATH, /opt/homebrew/bin, or /usr/local/bin"
-                .to_string(),
-        ));
+        let missing = match agent_type {
+            AgentType::Cline => CLINE_MISSING_BINARY_MESSAGE,
+            AgentType::Cursor => CURSOR_MISSING_BINARY_MESSAGE,
+            AgentType::Devin => DEVIN_MISSING_BINARY_MESSAGE,
+            _ => {
+                return Err(CoreError::Acp(
+                    "`agy` binary not found in ~/.local/bin, PATH, /opt/homebrew/bin, or /usr/local/bin"
+                        .to_string(),
+                ));
+            }
+        };
+        return Err(CoreError::Acp(missing.to_string()));
     };
     let text = path.to_string_lossy();
     let trimmed = text.trim();
@@ -7212,5 +7367,676 @@ mod tests {
         }
         auth_mgr.shutdown();
         auth_starter.join_servers();
+    }
+
+    #[test]
+    fn default_cursor_and_devin_configs_set_expected_flags() {
+        let temp = TempDir::new("default-cd-cfg");
+        let bin_dir = temp.path().join(".local/bin");
+        fs::create_dir_all(&bin_dir).expect("create bin dir");
+        let grok_bin = bin_dir.join("grok");
+        let devin_bin = bin_dir.join("devin");
+        for path in [&grok_bin, &devin_bin] {
+            fs::write(path, b"#!/bin/sh\nexit 0\n").expect("write fake bin");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+                    .expect("set executable permission");
+            }
+        }
+
+        let cursor = AcpConfig::default_cursor(Some(temp.path()));
+        assert_eq!(cursor.binary_path, Some(grok_bin));
+        assert_eq!(cursor.agent_type, AgentType::Cursor);
+        assert_eq!(
+            cursor.acp_args(),
+            vec!["agent".to_string(), "stdio".to_string()]
+        );
+        assert!(cursor.supports_images());
+        assert!(!cursor.forces_auto_approve_off());
+        assert!(cursor.uses_config_option_model());
+        assert_eq!(cursor.session_id_prefix(), Some("cursor-"));
+        assert_eq!(
+            cursor.extra_env(),
+            vec![("NO_OPEN_BROWSER".to_string(), "1".to_string())]
+        );
+
+        let devin = AcpConfig::default_devin(Some(temp.path()));
+        assert_eq!(devin.binary_path, Some(devin_bin));
+        assert_eq!(devin.agent_type, AgentType::Devin);
+        assert_eq!(
+            devin.acp_args(),
+            vec![
+                "acp".to_string(),
+                "--process-model".to_string(),
+                "in-process".to_string()
+            ]
+        );
+        assert!(devin.supports_images());
+        assert!(devin.uses_config_option_model());
+        assert_eq!(devin.session_id_prefix(), Some("devin-"));
+        assert!(devin.extra_env().is_empty());
+    }
+
+    #[test]
+    fn cursor_and_devin_flows_map_prefixes_args_and_accept_images() {
+        use crate::attachments::{ATTACHMENT_KIND_UPLOAD, ResolvedPromptAttachment};
+        use crate::models::PromptAttachment;
+
+        let img_dir = TempDir::new("cd-img-att");
+        let png_path = img_dir.path().join("pixel.png");
+        let png_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
+        fs::write(&png_path, png_bytes).expect("write png");
+        let image_att = ResolvedPromptAttachment {
+            attachment: PromptAttachment {
+                id: "att-img".to_string(),
+                kind: ATTACHMENT_KIND_UPLOAD.to_string(),
+                name: "pixel.png".to_string(),
+                rel_path: String::new(),
+                mime_type: "image/png".to_string(),
+                size_bytes: png_bytes.len() as i64,
+                is_image: true,
+            },
+            abs_path: png_path,
+        };
+
+        for (agent, binary, raw_id, app_id) in [
+            (AgentType::Cursor, "/fake/grok", "raw-c1", "cursor-raw-c1"),
+            (AgentType::Devin, "/fake/devin", "raw-d1", "devin-raw-d1"),
+        ] {
+            let seen_prompt: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+            let seen_for_handler = Arc::clone(&seen_prompt);
+            let raw_id_owned = raw_id.to_string();
+            let starter = ScriptedAcpStarter::new(move |_| {
+                let seen = Arc::clone(&seen_for_handler);
+                let raw_id = raw_id_owned.clone();
+                Ok(Box::new(move |_, mut reader, mut writer| {
+                    let init_req = read_json_line(&mut reader).expect("init");
+                    write_json_line(
+                        &mut writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": init_req["id"],
+                            "result": { "protocolVersion": 1 }
+                        }),
+                    );
+                    let new_req = read_json_line(&mut reader).expect("new");
+                    write_json_line(
+                        &mut writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": new_req["id"],
+                            "result": { "sessionId": raw_id.clone() }
+                        }),
+                    );
+                    let prompt_req = read_json_line(&mut reader).expect("prompt");
+                    assert_eq!(prompt_req["method"], "session/prompt");
+                    assert_eq!(prompt_req["params"]["sessionId"], raw_id.as_str());
+                    seen.lock().expect("seen").push(prompt_req["params"].clone());
+                    write_json_line(
+                        &mut writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": prompt_req["id"],
+                            "result": { "stopReason": "end_turn" }
+                        }),
+                    );
+                    while read_json_line(&mut reader).is_some() {}
+                }))
+            });
+            let (manager, rx) = AcpManager::new(AcpConfig {
+                binary_path: Some(PathBuf::from(binary)),
+                app_data_dir: String::new(),
+                disable_sandbox: true,
+                agent_type: agent.clone(),
+                starter: starter.clone(),
+            });
+            manager
+                .start_session_with_options(
+                    "/ws/cd".to_string(),
+                    "look".to_string(),
+                    StartSessionOptions {
+                        attachments: vec![image_att.clone()],
+                        ..Default::default()
+                    },
+                )
+                .expect("start session with image");
+            let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+                matches!(ev, AcpEvent::TurnCompleted { .. })
+            });
+            assert!(events.iter().any(|ev| matches!(
+                ev,
+                AcpEvent::SessionCreated { session_id, .. } if session_id == app_id
+            )));
+            let params = seen_prompt.lock().expect("seen").clone();
+            assert_eq!(params.len(), 1);
+            let blocks = params[0]["prompt"].as_array().expect("blocks");
+            assert!(blocks.iter().any(|b| b["type"] == "image"), "{blocks:?}");
+            let invocations = starter.invocations();
+            let expected_args: Vec<String> = if agent == AgentType::Cursor {
+                vec!["agent".to_string(), "stdio".to_string()]
+            } else {
+                vec![
+                    "acp".to_string(),
+                    "--process-model".to_string(),
+                    "in-process".to_string(),
+                ]
+            };
+            assert_eq!(invocations[0], (binary.to_string(), expected_args));
+            manager.shutdown();
+            starter.join_servers();
+        }
+    }
+
+    #[test]
+    fn cursor_and_devin_map_missing_binary_auth_and_incompatible_errors() {
+        let idle = ScriptedAcpStarter::new(|_| Ok(Box::new(|_, _, _| {})));
+
+        for (agent, missing_needle) in [
+            (AgentType::Cursor, "Không tìm thấy Grok Build/Cursor CLI"),
+            (AgentType::Devin, "Không tìm thấy Devin CLI"),
+        ] {
+            let (mgr, rx) = AcpManager::new(AcpConfig {
+                binary_path: None,
+                app_data_dir: String::new(),
+                disable_sandbox: true,
+                agent_type: agent,
+                starter: idle.clone(),
+            });
+            mgr.start_session("/ws/cd".to_string(), "hi".to_string())
+                .expect("dispatch");
+            let ev = recv_until(&rx, Duration::from_secs(3), |ev| {
+                matches!(ev, AcpEvent::SessionCreateFailed { .. })
+            })
+            .pop()
+            .expect("event");
+            match ev {
+                AcpEvent::SessionCreateFailed { error, .. } => {
+                    assert!(error.contains(missing_needle), "{error}");
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+            mgr.shutdown();
+        }
+
+        // Cursor auth error during initialize.
+        let cursor_auth = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("init");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "error": { "code": -32000, "message": "authRequired" }
+                    }),
+                );
+            }))
+        });
+        let (mgr, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/grok")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::Cursor,
+            starter: cursor_auth.clone(),
+        });
+        mgr.start_session("/ws/cd".to_string(), "hi".to_string())
+            .expect("dispatch");
+        let ev = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::SessionCreateFailed { .. })
+        })
+        .pop()
+        .expect("event");
+        match ev {
+            AcpEvent::SessionCreateFailed { error, .. } => {
+                assert!(error.contains("Grok Build chưa đăng nhập"), "{error}");
+                assert!(error.contains("grok login"), "{error}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        mgr.shutdown();
+        cursor_auth.join_servers();
+
+        // Devin non-auth initialize error maps to incompatible protocol.
+        let devin_bad = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("init");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "error": { "code": -32600, "message": "bad protocol" }
+                    }),
+                );
+            }))
+        });
+        let (mgr, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/devin")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::Devin,
+            starter: devin_bad.clone(),
+        });
+        mgr.start_session("/ws/cd".to_string(), "hi".to_string())
+            .expect("dispatch");
+        let ev = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::SessionCreateFailed { .. })
+        })
+        .pop()
+        .expect("event");
+        match ev {
+            AcpEvent::SessionCreateFailed { error, .. } => {
+                assert!(error.contains("Devin CLI không tương thích ACP"), "{error}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        mgr.shutdown();
+        devin_bad.join_servers();
+
+        // Devin "please log in" on session/new maps to the auth message.
+        let devin_auth = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("init");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+                let new_req = read_json_line(&mut reader).expect("new");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "error": { "code": -32000, "message": "please log in" }
+                    }),
+                );
+            }))
+        });
+        let (mgr, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/devin")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::Devin,
+            starter: devin_auth.clone(),
+        });
+        mgr.start_session("/ws/cd".to_string(), "hi".to_string())
+            .expect("dispatch");
+        let ev = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::SessionCreateFailed { .. })
+        })
+        .pop()
+        .expect("event");
+        match ev {
+            AcpEvent::SessionCreateFailed { error, .. } => {
+                assert!(error.contains("Devin chưa đăng nhập"), "{error}");
+                assert!(error.contains("devin auth login"), "{error}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        mgr.shutdown();
+        devin_auth.join_servers();
+    }
+
+    #[test]
+    fn cursor_model_option_retries_object_value_on_invalid_params() {
+        let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_handler = Arc::clone(&seen);
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let seen = Arc::clone(&seen_for_handler);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("init");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+                let new_req = read_json_line(&mut reader).expect("new");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "result": { "sessionId": "raw-cm" }
+                    }),
+                );
+                loop {
+                    let Some(req) = read_json_line(&mut reader) else {
+                        break;
+                    };
+                    seen.lock().expect("seen").push(req.clone());
+                    match req["method"].as_str() {
+                        Some("session/set_config_option") => {
+                            if req["params"]["value"].is_string() {
+                                write_json_line(
+                                    &mut writer,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "error": { "code": -32602, "message": "Invalid params" }
+                                    }),
+                                );
+                            } else {
+                                write_json_line(
+                                    &mut writer,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "result": {}
+                                    }),
+                                );
+                            }
+                        }
+                        Some("session/prompt") => {
+                            write_json_line(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req["id"],
+                                    "result": { "stopReason": "end_turn" }
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }))
+        });
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/grok")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::Cursor,
+            starter: starter.clone(),
+        });
+        manager
+            .start_session_with_options(
+                "/ws/cm".to_string(),
+                "hi".to_string(),
+                StartSessionOptions {
+                    model: Some("m2".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("dispatch");
+        let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AcpEvent::TurnCompleted { error: None, .. }
+        )));
+        let seen = seen.lock().expect("seen").clone();
+        let model_reqs: Vec<&Value> = seen
+            .iter()
+            .filter(|r| r["method"] == "session/set_config_option")
+            .collect();
+        assert_eq!(model_reqs.len(), 2);
+        assert_eq!(model_reqs[0]["params"]["value"], json!("m2"));
+        assert_eq!(model_reqs[1]["params"]["value"], json!({ "value": "m2" }));
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn devin_switches_unsafe_mode_before_prompt() {
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_handler = Arc::clone(&seen);
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let seen = Arc::clone(&seen_for_handler);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                while let Some(req) = read_json_line(&mut reader) {
+                    let method = req["method"].as_str().unwrap_or("").to_string();
+                    seen.lock().expect("seen").push(method.clone());
+                    match method.as_str() {
+                        "initialize" => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": { "protocolVersion": 1 }
+                            }),
+                        ),
+                        "session/new" => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {
+                                    "sessionId": "raw-dm",
+                                    "modes": { "currentModeId": "smart" }
+                                }
+                            }),
+                        ),
+                        "session/set_mode" => {
+                            assert_eq!(
+                                req["params"],
+                                json!({ "sessionId": "raw-dm", "modeId": "accept-edits" })
+                            );
+                            write_json_line(
+                                &mut writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req["id"],
+                                    "result": {}
+                                }),
+                            );
+                        }
+                        "session/prompt" => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": { "stopReason": "end_turn" }
+                            }),
+                        ),
+                        _ => {}
+                    }
+                }
+            }))
+        });
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/devin")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::Devin,
+            starter: starter.clone(),
+        });
+        manager
+            .start_session("/ws/dm".to_string(), "hi".to_string())
+            .expect("dispatch");
+        let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AcpEvent::SessionCreated { session_id, .. } if session_id == "devin-raw-dm"
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AcpEvent::TurnCompleted { error: None, .. }
+        )));
+        let seen = seen.lock().expect("seen").clone();
+        let set_mode_idx = seen.iter().position(|m| m == "session/set_mode").expect("set_mode");
+        let prompt_idx = seen.iter().position(|m| m == "session/prompt").expect("prompt");
+        assert!(set_mode_idx < prompt_idx, "{seen:?}");
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn devin_aborts_turn_when_mode_switch_fails() {
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_handler = Arc::clone(&seen);
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let seen = Arc::clone(&seen_for_handler);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                while let Some(req) = read_json_line(&mut reader) {
+                    let method = req["method"].as_str().unwrap_or("").to_string();
+                    seen.lock().expect("seen").push(method.clone());
+                    match method.as_str() {
+                        "initialize" => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": { "protocolVersion": 1 }
+                            }),
+                        ),
+                        "session/new" => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {
+                                    "sessionId": "raw-df",
+                                    "modes": { "currentModeId": "bypass" }
+                                }
+                            }),
+                        ),
+                        "session/set_mode" => write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "error": { "code": -32602, "message": "unknown mode" }
+                            }),
+                        ),
+                        _ => {}
+                    }
+                }
+            }))
+        });
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/devin")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::Devin,
+            starter: starter.clone(),
+        });
+        manager
+            .start_session("/ws/df".to_string(), "hi".to_string())
+            .expect("dispatch");
+        let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::SessionCreateFailed { .. })
+        });
+        match events.last() {
+            Some(AcpEvent::SessionCreateFailed { error, .. }) => {
+                assert!(error.contains("Devin safe mode switch failed"), "{error}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, AcpEvent::SessionCreated { .. }))
+        );
+        manager.shutdown();
+        starter.join_servers();
+        let seen = seen.lock().expect("seen").clone();
+        assert!(!seen.iter().any(|m| m == "session/prompt"), "{seen:?}");
+    }
+
+    #[test]
+    fn devin_declines_elicitation_without_stalling_turn() {
+        let elicitation_result: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let elicitation_for_handler = Arc::clone(&elicitation_result);
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let elicitation = Arc::clone(&elicitation_for_handler);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("init");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+                let new_req = read_json_line(&mut reader).expect("new");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "result": {
+                            "sessionId": "raw-de",
+                            "modes": { "currentModeId": "accept-edits" }
+                        }
+                    }),
+                );
+                let prompt_req = read_json_line(&mut reader).expect("prompt");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "raw-de",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "Need input" }
+                            }
+                        }
+                    }),
+                );
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 91,
+                        "method": "elicitation/create",
+                        "params": { "sessionId": "raw-de", "message": "Pick one" }
+                    }),
+                );
+                while let Some(msg) = read_json_line(&mut reader) {
+                    if msg.get("id") == Some(&json!(91)) {
+                        *elicitation.lock().expect("elicitation") = Some(msg["result"].clone());
+                        break;
+                    }
+                }
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt_req["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/devin")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::Devin,
+            starter: starter.clone(),
+        });
+        manager
+            .start_session("/ws/de".to_string(), "hi".to_string())
+            .expect("dispatch");
+        let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AcpEvent::TurnCompleted { error: None, .. }
+        )));
+        assert!(!events.iter().any(|ev| matches!(ev, AcpEvent::PermissionRequested(_))));
+        assert_eq!(
+            elicitation_result.lock().expect("elicitation").clone(),
+            Some(json!({ "action": "decline" }))
+        );
+        manager.shutdown();
+        starter.join_servers();
     }
 }
