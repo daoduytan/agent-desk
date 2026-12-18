@@ -1,7 +1,14 @@
 use std::collections::HashMap;
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::Arc;
 
+use agent_desk_core::attachments::{
+    ATTACHMENT_KIND_UPLOAD, MAX_IMAGE_ATTACHMENT_BYTES, MAX_PROMPT_ATTACHMENTS,
+    save_uploaded_attachment,
+};
 use agent_desk_core::automation::MAX_AUTOMATION_FOLLOW_UP_STEPS;
-use agent_desk_core::models::{AgentType, Session, WorkspaceSnapshot};
+use agent_desk_core::models::{AgentType, PromptAttachment, Session, WorkspaceSnapshot};
 use agent_desk_core::workflow::{
     CancelRunInput, CheckpointDecisionAction, CheckpointDecisionInput,
     MAX_FINISHED_WORKFLOW_RUNS_IN_STATE, ResumeRunAction, ResumeRunInput, StartRunInput,
@@ -9,23 +16,31 @@ use agent_desk_core::workflow::{
     WorkflowRunStatus, WorkflowSessionMode, WorkflowStepKind, WorkflowStepSpec, WorkflowStepStatus,
     WorkflowTemplate,
 };
+use agent_desk_core::workspace_files::list_workspace_files;
 use gpui::{
-    AnyElement, Context, Div, ElementId, FontWeight, SharedString, Stateful, Window, div,
-    prelude::*, px, rgb,
+    AnyElement, Context, Div, ElementId, ExternalPaths, FontWeight, Image, ImageFormat, ObjectFit,
+    PathPromptOptions, SharedString, Stateful, Window, div, img, prelude::*, px, rgb,
 };
 
+use crate::attachment_state::{
+    AttachmentStateError, apply_at_mention_selection, extract_active_at_mention_query,
+    format_attachment_size, is_base_query_char, is_valid_preceding_boundary,
+    workspace_attachment_for_entry,
+};
 use crate::state::{
     ActiveModal, ChatViewMode, WorkspaceState, normalize_project_key, project_name_from_path,
 };
 use crate::view::{
-    AgentDeskView, empty_state_card, header_button, metadata_error_banner,
+    AgentDeskView, attachment_display_name, composer_workspace_path, empty_state_card,
+    find_session_workspace_path, header_button, metadata_error_banner,
     normalize_project_path_for_compare, now_epoch_ms, rgb_alpha, truncate_chars,
 };
 use crate::workflow_state::{
     RunEditorSaveOp, WORKFLOW_TEMPLATE_VARIABLES, WorkflowAttachCombineMode, WorkflowAttachDraft,
     WorkflowRunFilter, WorkflowRunLauncherDraft, WorkflowRunLauncherMode,
-    WorkflowRunStepsEditorDraft, WorkflowStepDraft, WorkflowStepEditorTarget, WorkflowTab,
-    WorkflowTemplateEditorDraft, WorkflowUiState, run_editor_save_plan, step_display_title,
+    WorkflowRunStepsEditorDraft, WorkflowStepAttachmentMode, WorkflowStepDraft,
+    WorkflowStepEditorTarget, WorkflowTab, WorkflowTemplateEditorDraft, WorkflowUiState,
+    resolve_step_effective_workspace, run_editor_save_plan, step_display_title,
     workflow_run_status_label, workflow_session_mode_label, workflow_step_status_label,
 };
 
@@ -686,6 +701,13 @@ pub(crate) fn execute_run_editor_save_blocking(
     }
 }
 
+/// Payload source for a workflow step-editor upload (picked file vs pasted
+/// clipboard image bytes).
+enum WfStepUploadSource {
+    File(PathBuf),
+    Bytes(Vec<u8>),
+}
+
 impl AgentDeskView {
     /// Replaces cached templates and runs while reconciling any open `run_editor` step inputs.
     pub(crate) fn apply_replaced_workflows(
@@ -917,6 +939,9 @@ impl AgentDeskView {
     }
 
     pub(crate) fn sync_workflow_step_inputs_to_active_step(&mut self, cx: &mut Context<Self>) {
+        // Step switches restore prompt text — any open `@` mention popup is
+        // stale and must be dismissed (spec §4.2.3).
+        self.dismiss_wf_step_mention_popup(cx);
         let Some(target) = self.active_step_editor_target() else {
             return;
         };
@@ -1348,6 +1373,751 @@ impl AgentDeskView {
         }
     }
 
+    // ---------- Step editor attachments & `@` workspace mentions (Stage 2E-2) ----------
+
+    /// Returns `(steps, active_index, locked_prefix_len)` for a step editor
+    /// target — the same triple rendered by `render_workflow_step_editor_section`.
+    fn wf_step_editor_steps(
+        &self,
+        target: WorkflowStepEditorTarget,
+    ) -> (&[WorkflowStepDraft], usize, usize) {
+        match target {
+            WorkflowStepEditorTarget::Template => (
+                &self.state.workflows.template_editor.steps,
+                self.state.workflows.template_editor.active_step_index,
+                0,
+            ),
+            WorkflowStepEditorTarget::CustomRun => (
+                &self.state.workflows.run_launcher.custom_steps,
+                self.state.workflows.run_launcher.active_custom_step_index,
+                0,
+            ),
+            WorkflowStepEditorTarget::Attach => match self.state.workflows.attach.as_ref() {
+                Some(attach) => (&attach.steps, attach.active_step_index, 0),
+                None => (&[], 0, 0),
+            },
+            WorkflowStepEditorTarget::RunEditor => match self.state.workflows.run_editor.as_ref() {
+                Some(editor) => (
+                    &editor.steps,
+                    editor.active_step_index,
+                    editor.locked_steps.len(),
+                ),
+                None => (&[], 0, 0),
+            },
+            WorkflowStepEditorTarget::AutomationFollowUp => {
+                match self.state.automations.editor.as_ref() {
+                    Some(editor) => (
+                        &editor.follow_up_steps,
+                        editor.active_follow_up_step_index,
+                        0,
+                    ),
+                    None => (&[], 0, 0),
+                }
+            }
+        }
+    }
+
+    /// Mutable access to the step draft at `step_idx` for `target`, honoring
+    /// each editor's `submitting` guard.
+    fn wf_step_draft_mut(
+        &mut self,
+        target: WorkflowStepEditorTarget,
+        step_idx: usize,
+    ) -> Option<&mut WorkflowStepDraft> {
+        match target {
+            WorkflowStepEditorTarget::Template => {
+                self.state.workflows.template_editor.steps.get_mut(step_idx)
+            }
+            WorkflowStepEditorTarget::CustomRun => self
+                .state
+                .workflows
+                .run_launcher
+                .custom_steps
+                .get_mut(step_idx),
+            WorkflowStepEditorTarget::Attach => self
+                .state
+                .workflows
+                .attach
+                .as_mut()?
+                .steps
+                .get_mut(step_idx),
+            WorkflowStepEditorTarget::RunEditor => {
+                let ed = self.state.workflows.run_editor.as_mut()?;
+                if ed.submitting {
+                    return None;
+                }
+                ed.steps.get_mut(step_idx)
+            }
+            WorkflowStepEditorTarget::AutomationFollowUp => {
+                let ed = self.state.automations.editor.as_mut()?;
+                if ed.submitting {
+                    return None;
+                }
+                ed.follow_up_steps.get_mut(step_idx)
+            }
+        }
+    }
+
+    /// `true` while the given step editor target has a submit/action in flight.
+    fn wf_step_editor_submitting(&self, target: WorkflowStepEditorTarget) -> bool {
+        if self.state.workflows.action_pending {
+            return true;
+        }
+        match target {
+            WorkflowStepEditorTarget::Template => self.state.workflows.template_editor.submitting,
+            WorkflowStepEditorTarget::CustomRun => self.state.workflows.run_launcher.submitting,
+            WorkflowStepEditorTarget::Attach => self.wf_attach_submit_in_flight,
+            WorkflowStepEditorTarget::RunEditor => self
+                .state
+                .workflows
+                .run_editor
+                .as_ref()
+                .is_some_and(|ed| ed.submitting),
+            WorkflowStepEditorTarget::AutomationFollowUp => self
+                .state
+                .automations
+                .editor
+                .as_ref()
+                .is_some_and(|ed| ed.submitting),
+        }
+    }
+
+    /// Modal/run workspace that `New`/`NewSub` steps dispatch into — also the
+    /// fallback for `Existing` steps whose target session cannot be resolved.
+    fn wf_step_base_workspace(&self, target: WorkflowStepEditorTarget) -> String {
+        match target {
+            WorkflowStepEditorTarget::Template => {
+                let name = self
+                    .state
+                    .workflows
+                    .template_editor
+                    .default_project_name
+                    .trim();
+                if !name.is_empty() {
+                    let key = normalize_project_key(name);
+                    let matched = collect_workflow_project_options(
+                        &self.state.snapshot,
+                        &self.state.synthetic_sessions,
+                    )
+                    .into_iter()
+                    .find(|opt| normalize_project_key(&opt.project_name) == key);
+                    if let Some(opt) = matched {
+                        return opt.workspace_path;
+                    }
+                }
+                composer_workspace_path(&self.state).unwrap_or_default()
+            }
+            WorkflowStepEditorTarget::CustomRun => self
+                .state
+                .workflows
+                .run_launcher
+                .workspace_path
+                .trim()
+                .to_string(),
+            WorkflowStepEditorTarget::Attach => self
+                .state
+                .attach_run_target()
+                .map(|target| target.workspace_path.to_string())
+                .unwrap_or_default(),
+            WorkflowStepEditorTarget::RunEditor => {
+                // The core engine chains off the persisted run workspace, not
+                // the possibly-dirty editor value.
+                let persisted = self
+                    .state
+                    .workflows
+                    .run_editor
+                    .as_ref()
+                    .and_then(|ed| {
+                        self.state
+                            .workflows
+                            .runs
+                            .iter()
+                            .find(|run| run.id == ed.run_id)
+                    })
+                    .map(|run| run.workspace_path.trim().to_string());
+                persisted
+                    .or_else(|| {
+                        self.state
+                            .workflows
+                            .run_editor
+                            .as_ref()
+                            .map(|ed| ed.workspace_path.trim().to_string())
+                    })
+                    .unwrap_or_default()
+            }
+            WorkflowStepEditorTarget::AutomationFollowUp => String::new(),
+        }
+    }
+
+    /// Effective workspace for `@` mentions and workspace-attachment
+    /// validation of the step at `step_idx` inside `target`'s editor:
+    /// `Existing` resolves the target session's workspace, chained `Continue`
+    /// inherits the running chain, and `New`/`NewSub` use the modal/run
+    /// workspace (see `resolve_step_effective_workspace`).
+    fn wf_step_effective_workspace(
+        &self,
+        target: WorkflowStepEditorTarget,
+        step_idx: usize,
+    ) -> Option<String> {
+        let state = &self.state;
+        let (prior, steps): (&[WorkflowStepDraft], &[WorkflowStepDraft]) = match target {
+            WorkflowStepEditorTarget::RunEditor => match state.workflows.run_editor.as_ref() {
+                Some(ed) => (&ed.locked_steps, &ed.steps),
+                None => return None,
+            },
+            _ => {
+                let (steps, _, _) = self.wf_step_editor_steps(target);
+                (&[][..], steps)
+            }
+        };
+        let base = self.wf_step_base_workspace(target);
+        let ws = resolve_step_effective_workspace(prior, steps, step_idx, &base, |sid| {
+            find_session_workspace_path(state, sid)
+        });
+        let trimmed = ws.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    /// Resolves `(target, active_step_idx)` when the active step editor accepts
+    /// `Full` uploads: mode is `Full`, the step is an `agent_prompt`, and no
+    /// submit is in flight.
+    fn wf_step_upload_target(&self) -> Option<(WorkflowStepEditorTarget, usize)> {
+        let target = self.active_step_editor_target()?;
+        if target.attachment_mode() != WorkflowStepAttachmentMode::Full {
+            return None;
+        }
+        let (steps, idx, _) = self.wf_step_editor_steps(target);
+        if !steps
+            .get(idx)
+            .is_some_and(|step| step.kind == WorkflowStepKind::AgentPrompt)
+        {
+            return None;
+        }
+        if self.wf_step_editor_submitting(target) {
+            return None;
+        }
+        Some((target, idx))
+    }
+
+    /// Recomputes the step-editor `@` mention popup from the live prompt input
+    /// cursor position. Dismisses (and releases key capture) unless the active
+    /// step editor target supports attachments and the active step is an
+    /// `agent_prompt`.
+    pub(crate) fn sync_wf_step_mention_popup(&mut self, cx: &mut Context<Self>) {
+        let target = self.active_step_editor_target();
+        let supports_mention = target.is_some_and(|t| {
+            t.attachment_mode() != WorkflowStepAttachmentMode::None
+                && self
+                    .wf_step_editor_steps(t)
+                    .0
+                    .get(self.wf_step_editor_steps(t).1)
+                    .is_some_and(|step| step.kind == WorkflowStepKind::AgentPrompt)
+        });
+        let (content, cursor) = {
+            let input = self.wf_step_prompt_input.read(cx);
+            (input.content().to_string(), input.cursor_offset())
+        };
+
+        let mut fetch_seq: Option<u64> = None;
+        let mut capture = false;
+        {
+            let popup = &mut self.state.workflows.step_attachment_ui.mention_popup;
+            let query = if supports_mention {
+                extract_active_at_mention_query(&content, cursor)
+            } else {
+                None
+            };
+            match query {
+                Some(query) => {
+                    let query_text = query.query.clone();
+                    let same_query = popup.query.as_ref().map(|prev| prev.query.as_str())
+                        == Some(query_text.as_str());
+                    popup.query = Some(query);
+                    capture = true;
+                    if !(same_query
+                        && (popup.loading || !popup.items.is_empty() || popup.error.is_some()))
+                    {
+                        popup.loading = true;
+                        popup.error = None;
+                        popup.request_seq = popup.request_seq.saturating_add(1);
+                        fetch_seq = Some(popup.request_seq);
+                    }
+                }
+                None => {
+                    if popup.query.is_some() {
+                        popup.dismiss();
+                    }
+                }
+            }
+        }
+        self.wf_step_prompt_input.update(cx, |input, _cx| {
+            input.set_popup_capture(capture);
+        });
+        if let Some(seq) = fetch_seq {
+            self.fetch_wf_step_mention_files(seq, cx);
+        }
+        cx.notify();
+    }
+
+    /// Runs `list_workspace_files` on the background pool for the active step
+    /// `@` query against the step's effective workspace; stale responses are
+    /// dropped via `request_seq`.
+    fn fetch_wf_step_mention_files(&mut self, seq: u64, cx: &mut Context<Self>) {
+        let Some(target) = self.active_step_editor_target() else {
+            return;
+        };
+        let (_, step_idx, _) = self.wf_step_editor_steps(target);
+        let Some(workspace_path) = self.wf_step_effective_workspace(target, step_idx) else {
+            let popup = &mut self.state.workflows.step_attachment_ui.mention_popup;
+            if popup.request_seq == seq {
+                popup.loading = false;
+                popup.error = Some("Không có workspace hợp lệ để liệt kê tệp.".to_string());
+            }
+            cx.notify();
+            return;
+        };
+        let query_text = self
+            .state
+            .workflows
+            .step_attachment_ui
+            .mention_popup
+            .query
+            .as_ref()
+            .map(|q| q.query.clone())
+            .unwrap_or_default();
+        let cache = Arc::clone(&self.workspace_file_cache);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn({
+                    let cache = Arc::clone(&cache);
+                    let workspace_path = workspace_path.clone();
+                    let query_text = query_text.clone();
+                    async move {
+                        list_workspace_files(&cache, &workspace_path, &query_text, 30, None, None)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let popup = &mut view.state.workflows.step_attachment_ui.mention_popup;
+                let still_current = popup.request_seq == seq
+                    && popup.query.as_ref().map(|q| q.query.as_str()) == Some(query_text.as_str());
+                if !still_current {
+                    return;
+                }
+                popup.loading = false;
+                match result {
+                    Ok(resp) => {
+                        popup.items = resp.files;
+                        popup.truncated = resp.truncated;
+                        popup.selected_index = 0;
+                        popup.error = None;
+                    }
+                    Err(err) => {
+                        popup.items.clear();
+                        popup.truncated = false;
+                        popup.error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Up/Down inside the step `@` popup (routed via prompt-input capture).
+    pub(crate) fn handle_wf_step_mention_navigate(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.state
+            .workflows
+            .step_attachment_ui
+            .mention_popup
+            .move_selection(delta);
+        cx.notify();
+    }
+
+    /// Closes the step `@` popup and releases prompt-input key capture.
+    pub(crate) fn dismiss_wf_step_mention_popup(&mut self, cx: &mut Context<Self>) {
+        self.state
+            .workflows
+            .step_attachment_ui
+            .mention_popup
+            .dismiss();
+        self.wf_step_prompt_input.update(cx, |input, _cx| {
+            input.set_popup_capture(false);
+        });
+        cx.notify();
+    }
+
+    /// Enter/Tab/click inside the step `@` popup: replaces `@query` with
+    /// `@relPath ` and attaches the workspace file to the active step.
+    pub(crate) fn handle_wf_step_mention_confirm(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self
+            .state
+            .workflows
+            .step_attachment_ui
+            .mention_popup
+            .query
+            .clone();
+        let entry = self
+            .state
+            .workflows
+            .step_attachment_ui
+            .mention_popup
+            .selected_entry()
+            .cloned();
+        let (Some(query), Some(entry)) = (active, entry) else {
+            self.dismiss_wf_step_mention_popup(cx);
+            return;
+        };
+
+        let content = self.wf_step_prompt_input.read(cx).content().to_string();
+        let (new_text, new_cursor) = apply_at_mention_selection(&content, &query, &entry.rel_path);
+        let old_len = content.len();
+        self.wf_step_prompt_input.update(cx, |input, cx| {
+            input.replace_byte_range(0..old_len, &new_text, Some(new_cursor), cx);
+        });
+
+        if let Some(target) = self.active_step_editor_target() {
+            let (_, step_idx, _) = self.wf_step_editor_steps(target);
+            if let Some(step) = self.wf_step_draft_mut(target, step_idx)
+                && step.kind == WorkflowStepKind::AgentPrompt
+            {
+                let att = workspace_attachment_for_entry(&entry);
+                if let Err(err) = step.add_attachment(att) {
+                    self.state.workflows.step_attachment_ui.error = Some(err.to_string());
+                }
+            }
+        }
+
+        self.dismiss_wf_step_mention_popup(cx);
+        self.sync_protected_attachment_ids();
+        cx.notify();
+    }
+
+    /// `@ Tệp` button: inserts `@` at the step prompt cursor (same boundary
+    /// spacing rules as the main composer trigger).
+    pub(crate) fn handle_wf_step_insert_at_trigger(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.active_step_editor_target() else {
+            return;
+        };
+        if target.attachment_mode() == WorkflowStepAttachmentMode::None {
+            return;
+        }
+        let (content, cursor) = {
+            let input = self.wf_step_prompt_input.read(cx);
+            (input.content().to_string(), input.cursor_offset())
+        };
+        let mut cursor = cursor.min(content.len());
+        while cursor > 0 && !content.is_char_boundary(cursor) {
+            cursor = cursor.saturating_sub(1);
+        }
+        let needs_space_before = !is_valid_preceding_boundary(&content, cursor);
+        let needs_space_after = content[cursor..]
+            .chars()
+            .next()
+            .is_some_and(is_base_query_char);
+        let mut insertion = String::with_capacity(3);
+        if needs_space_before {
+            insertion.push(' ');
+        }
+        insertion.push('@');
+        let new_cursor = cursor.saturating_add(insertion.len());
+        if needs_space_after {
+            insertion.push(' ');
+        }
+        self.wf_step_prompt_input.update(cx, |input, cx| {
+            input.replace_byte_range(cursor..cursor, &insertion, Some(new_cursor), cx);
+        });
+        let focus_handle = self.wf_step_prompt_input.read(cx).focus_handle().clone();
+        window.focus(&focus_handle);
+        cx.notify();
+    }
+
+    /// `+ Tệp` / `📷 Ảnh` picker for the active step editor: opens the native
+    /// file dialog and queues selections as draft uploads.
+    pub(crate) fn handle_wf_step_pick_files(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.wf_step_upload_target().is_none() {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Chọn tệp đính kèm".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = cx.background_executor().spawn(rx).await;
+            let _ = this.update_in(cx, |view, _window, cx| match picked {
+                Ok(Ok(Some(paths))) => view.queue_wf_step_uploads(paths, cx),
+                Ok(Err(err)) => {
+                    view.state.workflows.step_attachment_ui.error =
+                        Some(format!("Không thể mở hộp thoại chọn tệp: {err}"));
+                    cx.notify();
+                }
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    /// Queues picked/dropped local files for upload into the active step's
+    /// attachments (`Full` mode only).
+    fn queue_wf_step_uploads(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some((target, step_idx)) = self.wf_step_upload_target() else {
+            return;
+        };
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
+            let file_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| "attachment".to_string());
+            self.queue_wf_step_upload(
+                target,
+                step_idx,
+                file_name,
+                WfStepUploadSource::File(path),
+                cx,
+            );
+        }
+    }
+
+    /// Drag-and-drop of files onto the step prompt card.
+    pub(crate) fn handle_wf_step_file_drop(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        match self
+            .active_step_editor_target()
+            .map(|target| target.attachment_mode())
+        {
+            Some(WorkflowStepAttachmentMode::Full) => self.queue_wf_step_uploads(paths, cx),
+            Some(WorkflowStepAttachmentMode::WorkspaceOnly) => {
+                self.state.workflows.step_attachment_ui.notice = Some(
+                    "Template chỉ hỗ trợ đính kèm tệp @ trong workspace — kéo thả tệp sẽ không được tải lên."
+                        .to_string(),
+                );
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// Clipboard image paste on `wf_step_prompt_input` (`Cmd+V` with image
+    /// data). `WorkspaceOnly` surfaces a notice; `None` ignores silently.
+    pub(crate) fn handle_wf_step_paste_image(
+        &mut self,
+        image: Image,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.active_step_editor_target() else {
+            return;
+        };
+        let mode = target.attachment_mode();
+        if mode == WorkflowStepAttachmentMode::None {
+            return;
+        }
+        let file_name = match image.format {
+            ImageFormat::Png => "clipboard-image.png",
+            ImageFormat::Jpeg => "clipboard-image.jpg",
+            ImageFormat::Webp => "clipboard-image.webp",
+            ImageFormat::Gif => "clipboard-image.gif",
+            _ => {
+                self.state.workflows.step_attachment_ui.error = Some(
+                    "Định dạng ảnh trong clipboard không được hỗ trợ (chỉ PNG/JPEG/WebP/GIF)."
+                        .to_string(),
+                );
+                cx.notify();
+                return;
+            }
+        };
+        if mode == WorkflowStepAttachmentMode::WorkspaceOnly {
+            self.state.workflows.step_attachment_ui.notice = Some(
+                "Template chỉ hỗ trợ đính kèm tệp @ trong workspace — ảnh dán sẽ không được tải lên."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some((_, step_idx)) = self.wf_step_upload_target() else {
+            return;
+        };
+        self.queue_wf_step_upload(
+            target,
+            step_idx,
+            file_name.to_string(),
+            WfStepUploadSource::Bytes(image.bytes),
+            cx,
+        );
+    }
+
+    /// Reads (for files) + saves one upload as a `Draft` attachment on the
+    /// background pool, then attaches it to the active step draft on success.
+    fn queue_wf_step_upload(
+        &mut self,
+        target: WorkflowStepEditorTarget,
+        step_idx: usize,
+        file_name: String,
+        source: WfStepUploadSource,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.settings_store.clone() else {
+            self.state.workflows.step_attachment_ui.error =
+                Some("Kho lưu trữ đính kèm không khả dụng.".to_string());
+            cx.notify();
+            return;
+        };
+        let at_capacity = self
+            .wf_step_editor_steps(target)
+            .0
+            .get(step_idx)
+            .is_some_and(|step| step.attachments.len() >= MAX_PROMPT_ATTACHMENTS);
+        if at_capacity {
+            self.state.workflows.step_attachment_ui.error =
+                Some(AttachmentStateError::TooManyAttachments.to_string());
+            cx.notify();
+            return;
+        }
+        let ui = &mut self.state.workflows.step_attachment_ui;
+        ui.uploading_count = ui.uploading_count.saturating_add(1);
+        ui.error = None;
+        ui.notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn({
+                    let store = Arc::clone(&store);
+                    let file_name = file_name.clone();
+                    async move {
+                        let bytes = match &source {
+                            WfStepUploadSource::File(path) => {
+                                let file = std::fs::File::open(path).map_err(|err| {
+                                    format!("Không thể đọc tệp {:?}: {err}", path.display())
+                                })?;
+                                let mut buf = Vec::new();
+                                file.take(MAX_IMAGE_ATTACHMENT_BYTES as u64 + 1)
+                                    .read_to_end(&mut buf)
+                                    .map_err(|err| {
+                                        format!("Không thể đọc tệp {:?}: {err}", path.display())
+                                    })?;
+                                buf
+                            }
+                            WfStepUploadSource::Bytes(bytes) => bytes.clone(),
+                        };
+                        save_uploaded_attachment(&store, &file_name, &bytes, now_epoch_ms())
+                            .map_err(|err| err.to_string())
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.workflows.step_attachment_ui.uploading_count = view
+                    .state
+                    .workflows
+                    .step_attachment_ui
+                    .uploading_count
+                    .saturating_sub(1);
+                match result {
+                    Ok(rec) => {
+                        let att = rec.attachment.clone();
+                        let upload_id = att.id.clone();
+                        let is_upload = att.kind == ATTACHMENT_KIND_UPLOAD;
+                        let outcome = view
+                            .wf_step_draft_mut(target, step_idx)
+                            .map(|step| step.add_attachment(att));
+                        match outcome {
+                            Some(Ok(_)) => {
+                                if is_upload && !upload_id.is_empty() {
+                                    view.state
+                                        .workflows
+                                        .step_attachment_ui
+                                        .created_draft_upload_ids
+                                        .insert(upload_id);
+                                }
+                                view.sync_protected_attachment_ids();
+                            }
+                            Some(Err(err)) => {
+                                view.state.workflows.step_attachment_ui.error =
+                                    Some(err.to_string());
+                                // The saved Draft is now unreferenced — clean it up.
+                                view.cleanup_unreferenced_step_upload_ids(&[upload_id], cx);
+                            }
+                            None => {
+                                view.cleanup_unreferenced_step_upload_ids(&[upload_id], cx);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        view.state.workflows.step_attachment_ui.error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// `✕` on a step attachment chip: removes it and best-effort deletes the
+    /// upload record only when it is tracked as a created draft AND no live
+    /// holder / in-flight submit still references it.
+    pub(crate) fn handle_wf_step_remove_attachment(
+        &mut self,
+        target: WorkflowStepEditorTarget,
+        step_idx: usize,
+        att_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.wf_step_editor_submitting(target) {
+            return;
+        }
+        let removed = self
+            .wf_step_draft_mut(target, step_idx)
+            .and_then(|step| step.remove_attachment(att_idx));
+        let Some(att) = removed else {
+            return;
+        };
+        if att.kind == ATTACHMENT_KIND_UPLOAD && !att.id.is_empty() {
+            let id = att.id.clone();
+            let tracked = self
+                .state
+                .workflows
+                .step_attachment_ui
+                .created_draft_upload_ids
+                .contains(&id);
+            if tracked {
+                let referenced = self.state.referenced_attachment_upload_ids();
+                let in_flight = self.state.workflows.in_flight_upload_ids.contains(&id);
+                if !referenced.contains(&id) && !in_flight {
+                    self.state
+                        .workflows
+                        .step_attachment_ui
+                        .created_draft_upload_ids
+                        .remove(&id);
+                    self.cleanup_unreferenced_step_upload_ids(&[id], cx);
+                }
+            }
+        }
+        self.sync_protected_attachment_ids();
+        cx.notify();
+    }
+
     fn open_workflow_template_modal_with_draft(
         &mut self,
         draft: WorkflowTemplateEditorDraft,
@@ -1488,6 +2258,22 @@ impl AgentDeskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Escape priority: independent image lightbox -> step `@` mention
+        // popup -> run editor / active modal.
+        if self.state.image_lightbox.is_some() {
+            self.close_image_lightbox(window, cx);
+            return;
+        }
+        if self
+            .state
+            .workflows
+            .step_attachment_ui
+            .mention_popup
+            .should_capture_keys()
+        {
+            self.dismiss_wf_step_mention_popup(cx);
+            return;
+        }
         if self.state.active_modal != ActiveModal::None {
             self.close_active_modal(window, cx);
         } else if self.active_step_editor_target() == Some(WorkflowStepEditorTarget::RunEditor) {
@@ -1568,6 +2354,7 @@ impl AgentDeskView {
             return;
         }
         self.state.workflows.close_run_editor();
+        self.cleanup_step_attachment_draft_uploads(cx);
         self.wf_run_editor_workspace_input
             .update(cx, |input, cx| input.restore_text(String::new(), cx));
         if self.state.active_modal == ActiveModal::None {
@@ -1600,6 +2387,7 @@ impl AgentDeskView {
         let matched_project = self.resolve_project_name_for_workspace(&text);
         if let Some(ed) = self.state.workflows.run_editor.as_mut() {
             ed.set_workspace(text, matched_project);
+            self.dismiss_wf_step_mention_popup(cx);
             cx.notify();
         }
     }
@@ -1625,6 +2413,7 @@ impl AgentDeskView {
         }
         self.wf_run_editor_workspace_input
             .update(cx, |input, cx| input.restore_text(workspace_path, cx));
+        self.dismiss_wf_step_mention_popup(cx);
         cx.notify();
     }
 
@@ -1710,6 +2499,27 @@ impl AgentDeskView {
             ed.error = None;
         }
         self.state.workflows.action_pending = true;
+        // Protect step-editor draft uploads until `update_run_steps` binds
+        // them to the run (or fails and the drafts stay editable).
+        let in_flight_upload_ids: Vec<String> = self
+            .state
+            .workflows
+            .run_editor
+            .as_ref()
+            .map(|ed| {
+                ed.steps
+                    .iter()
+                    .flat_map(|step| step.attachments.iter())
+                    .filter(|att| att.kind == ATTACHMENT_KIND_UPLOAD && !att.id.is_empty())
+                    .map(|att| att.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.state
+            .workflows
+            .in_flight_upload_ids
+            .extend(in_flight_upload_ids.iter().cloned());
+        self.sync_protected_attachment_ids();
         self.workflow_refresh_generation = self.workflow_refresh_generation.saturating_add(1);
         cx.notify();
 
@@ -1734,6 +2544,9 @@ impl AgentDeskView {
                 if let Some(ed) = view.state.workflows.run_editor.as_mut() {
                     ed.submitting = false;
                 }
+                for id in &in_flight_upload_ids {
+                    view.state.workflows.in_flight_upload_ids.remove(id);
+                }
                 match outcome {
                     RunEditorSaveOutcome::Saved {
                         run_id,
@@ -1744,6 +2557,14 @@ impl AgentDeskView {
                             view.workflow_refresh_generation.saturating_add(1);
                         view.apply_replaced_workflows(templates, runs, cx);
                         view.state.workflows.close_run_editor();
+                        // Submitted step drafts are Bound now — stop tracking
+                        // them, then sweep any remaining unreferenced drafts.
+                        view.state
+                            .workflows
+                            .step_attachment_ui
+                            .created_draft_upload_ids
+                            .retain(|id| !in_flight_upload_ids.contains(id));
+                        view.cleanup_step_attachment_draft_uploads(cx);
                         view.state.workflows.select_run(Some(run_id));
                         view.wf_run_editor_workspace_input
                             .update(cx, |input, cx| input.restore_text(String::new(), cx));
@@ -1779,6 +2600,12 @@ impl AgentDeskView {
                     } => {
                         let msg = format_workflow_error(&error);
                         let should_refresh = should_refresh_workflows_on_error(&error);
+                        // Steps were persisted — their uploads are Bound.
+                        view.state
+                            .workflows
+                            .step_attachment_ui
+                            .created_draft_upload_ids
+                            .retain(|id| !in_flight_upload_ids.contains(id));
                         if let Some(saved) = saved_run.as_deref()
                             && let Some(ed) = view.state.workflows.run_editor.as_mut()
                         {
@@ -2143,6 +2970,9 @@ impl AgentDeskView {
                 .is_some_and(|ed| ed.set_follow_up_step_mode(step_idx, mode)),
         };
         if updated {
+            // Session-mode changes can move the effective `@` workspace —
+            // drop stale mention suggestions (spec §4.2.3).
+            self.dismiss_wf_step_mention_popup(cx);
             cx.notify();
         }
     }
@@ -2186,6 +3016,8 @@ impl AgentDeskView {
             WorkflowStepEditorTarget::Template | WorkflowStepEditorTarget::CustomRun => false,
         };
         if updated {
+            // Target-session changes move the effective `@` workspace.
+            self.dismiss_wf_step_mention_popup(cx);
             cx.notify();
         }
     }
@@ -2413,6 +3245,22 @@ impl AgentDeskView {
         self.state.workflows.run_launcher.submitting = true;
         self.state.workflows.run_launcher.error = None;
         self.state.workflows.action_pending = true;
+        // Protect custom-step draft uploads until `start_run` binds them.
+        let in_flight_upload_ids: Vec<String> = self
+            .state
+            .workflows
+            .run_launcher
+            .custom_steps
+            .iter()
+            .flat_map(|step| step.attachments.iter())
+            .filter(|att| att.kind == ATTACHMENT_KIND_UPLOAD && !att.id.is_empty())
+            .map(|att| att.id.clone())
+            .collect();
+        self.state
+            .workflows
+            .in_flight_upload_ids
+            .extend(in_flight_upload_ids.iter().cloned());
+        self.sync_protected_attachment_ids();
         self.workflow_refresh_generation = self.workflow_refresh_generation.saturating_add(1);
         cx.notify();
 
@@ -2426,11 +3274,20 @@ impl AgentDeskView {
             let _ = this.update_in(cx, |view, window, cx| {
                 view.state.workflows.run_launcher.submitting = false;
                 view.state.workflows.action_pending = false;
+                for id in &in_flight_upload_ids {
+                    view.state.workflows.in_flight_upload_ids.remove(id);
+                }
                 match result {
                     Ok((run_id, templates, runs)) => {
                         view.workflow_refresh_generation =
                             view.workflow_refresh_generation.saturating_add(1);
                         view.apply_replaced_workflows(templates, runs, cx);
+                        // Submitted step drafts are Bound to the new run.
+                        view.state
+                            .workflows
+                            .step_attachment_ui
+                            .created_draft_upload_ids
+                            .retain(|id| !in_flight_upload_ids.contains(id));
                         if should_close_workflow_modal_on_submit(&view.state.active_modal, false) {
                             view.state.open_workflows(WorkflowTab::Runs, Some(run_id));
                             view.sync_workflow_checkpoint_note_input(cx);
@@ -3578,6 +4435,28 @@ impl AgentDeskView {
             if !step.error_message.trim().is_empty() {
                 step_card = step_card.child(metadata_error_banner(&step.error_message));
             }
+            if !step.spec.attachments.is_empty() {
+                // Workspace-kind attachments resolve against the step's
+                // dispatched session workspace, falling back to the run's.
+                let step_ws =
+                    find_session_workspace_path(&self.state, &step.session_id).or_else(|| {
+                        let ws = run.workspace_path.trim();
+                        (!ws.is_empty()).then(|| ws.to_string())
+                    });
+                let view_entity = cx.entity();
+                step_card = step_card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(div().text_xs().text_color(rgb(0xa1a1aa)).child("Đính kèm:"))
+                        .child(self.render_message_attachments(
+                            &step.spec.attachments,
+                            step_ws.as_deref(),
+                            &view_entity,
+                        )),
+                );
+            }
 
             let has_rendered = !step.rendered_prompt.trim().is_empty();
             let has_output = !step.output_summary.trim().is_empty();
@@ -4422,6 +5301,7 @@ impl AgentDeskView {
                     .template_editor
                     .default_project_name
                     .clear();
+                this.dismiss_wf_step_mention_popup(cx);
                 cx.notify();
             })),
         );
@@ -4438,6 +5318,7 @@ impl AgentDeskView {
                 header_button(("wf-tpl-proj", idx), opt.project_name.clone(), is_picked).on_click(
                     cx.listener(move |this, _event, _window, cx| {
                         this.state.workflows.template_editor.default_project_name = name.clone();
+                        this.dismiss_wf_step_mention_popup(cx);
                         cx.notify();
                     }),
                 ),
@@ -4450,6 +5331,7 @@ impl AgentDeskView {
                     cx.listener(move |this, _event, _window, cx| {
                         this.state.workflows.template_editor.default_project_name =
                             current_name.clone();
+                        this.dismiss_wf_step_mention_popup(cx);
                         cx.notify();
                     }),
                 ),
@@ -5394,43 +6276,7 @@ impl AgentDeskView {
         submitting: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let (steps, active_idx, step_number_offset): (&[WorkflowStepDraft], usize, usize) =
-            match target {
-                WorkflowStepEditorTarget::Template => (
-                    &self.state.workflows.template_editor.steps,
-                    self.state.workflows.template_editor.active_step_index,
-                    0,
-                ),
-                WorkflowStepEditorTarget::CustomRun => (
-                    &self.state.workflows.run_launcher.custom_steps,
-                    self.state.workflows.run_launcher.active_custom_step_index,
-                    0,
-                ),
-                WorkflowStepEditorTarget::Attach => match self.state.workflows.attach.as_ref() {
-                    Some(attach) => (&attach.steps, attach.active_step_index, 0),
-                    None => (&[], 0, 0),
-                },
-                WorkflowStepEditorTarget::RunEditor => {
-                    match self.state.workflows.run_editor.as_ref() {
-                        Some(editor) => (
-                            &editor.steps,
-                            editor.active_step_index,
-                            editor.locked_steps.len(),
-                        ),
-                        None => (&[], 0, 0),
-                    }
-                }
-                WorkflowStepEditorTarget::AutomationFollowUp => {
-                    match self.state.automations.editor.as_ref() {
-                        Some(editor) => (
-                            &editor.follow_up_steps,
-                            editor.active_follow_up_step_index,
-                            0,
-                        ),
-                        None => (&[], 0, 0),
-                    }
-                }
-            };
+        let (steps, active_idx, step_number_offset) = self.wf_step_editor_steps(target);
         let can_remove = steps.len() > 1
             || (target == WorkflowStepEditorTarget::RunEditor
                 && step_number_offset > 0
@@ -6035,8 +6881,8 @@ impl AgentDeskView {
                         model_chips
                     })
                     .child(var_chips)
-                    .child(
-                        div()
+                    .child({
+                        let mut prompt_box = div()
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
@@ -6046,7 +6892,27 @@ impl AgentDeskView {
                                     .text_color(rgb(0xa1a1aa))
                                     .child("Prompt cho Agent *"),
                             )
-                            .child(self.wf_step_prompt_input.clone()),
+                            .child(self.wf_step_prompt_input.clone());
+                        // Stage 2E-2: file/image drag-and-drop onto the step
+                        // prompt card (`Full` uploads, `WorkspaceOnly` notice).
+                        if target.attachment_mode() != WorkflowStepAttachmentMode::None
+                            && !submitting
+                        {
+                            prompt_box = prompt_box.on_drop(cx.listener(
+                                |this, paths: &ExternalPaths, _window, cx| {
+                                    this.handle_wf_step_file_drop(paths.paths().to_vec(), cx);
+                                },
+                            ));
+                        }
+                        prompt_box
+                    })
+                    .when_some(
+                        self.render_wf_step_mention_popup(cx),
+                        |el, popup| el.child(popup),
+                    )
+                    .when_some(
+                        self.render_wf_step_attachment_section(target, cx),
+                        |el, section| el.child(section),
                     );
             } else {
                 inspector = inspector.child(
@@ -6061,6 +6927,360 @@ impl AgentDeskView {
         }
 
         section
+    }
+
+    /// `@` mention popup for the shared step prompt input — mirrors the main
+    /// composer popup but reads `step_attachment_ui.mention_popup`.
+    fn render_wf_step_mention_popup(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let popup = &self.state.workflows.step_attachment_ui.mention_popup;
+        if !popup.should_capture_keys() {
+            return None;
+        }
+        let query = popup.query.as_ref()?;
+        let mut box_el = div()
+            .id("wf-step-at-mention-popup")
+            .w_full()
+            .max_h(px(220.0))
+            .overflow_y_scroll()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(0x3f3f46))
+            .bg(rgb(0x141417))
+            .flex()
+            .flex_col();
+        if popup.loading {
+            box_el = box_el.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .child("Đang tải tệp…"),
+            );
+        } else if let Some(err) = &popup.error {
+            box_el = box_el.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_xs()
+                    .text_color(rgb(0xf87171))
+                    .child(err.clone()),
+            );
+        } else if popup.items.is_empty() {
+            box_el = box_el.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .child(format!("Không có tệp phù hợp với \"@{}\"", query.query)),
+            );
+        } else {
+            for (ix, entry) in popup.items.iter().enumerate() {
+                let selected = ix == popup.selected_index;
+                let name = entry.name.clone();
+                let rel_path = entry.rel_path.clone();
+                box_el = box_el.child(
+                    div()
+                        .id(SharedString::from(format!("wf-step-at-mention-item-{ix}")))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .bg(if selected {
+                            rgb_alpha(0x2563eb, 0x33)
+                        } else {
+                            rgb(0x141417)
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.state
+                                .workflows
+                                .step_attachment_ui
+                                .mention_popup
+                                .selected_index = ix;
+                            this.handle_wf_step_mention_confirm(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_xs()
+                                .text_color(if selected {
+                                    rgb(0xbfdbfe)
+                                } else {
+                                    rgb(0xe4e4e7)
+                                })
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(260.0))
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(0x71717a))
+                                .child(rel_path),
+                        ),
+                );
+            }
+            if popup.truncated {
+                box_el = box_el.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .text_xs()
+                        .text_color(rgb(0x71717a))
+                        .child("Kết quả bị cắt bớt — gõ thêm để lọc."),
+                );
+            }
+        }
+        Some(box_el)
+    }
+
+    /// Attachment controls + chips strip for the active step editor, rendered
+    /// per [`WorkflowStepAttachmentMode`] (spec §4.2.3).
+    fn render_wf_step_attachment_section(
+        &self,
+        target: WorkflowStepEditorTarget,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let mode = target.attachment_mode();
+        if mode == WorkflowStepAttachmentMode::None {
+            return None;
+        }
+        let (steps, active_idx, _) = self.wf_step_editor_steps(target);
+        let step = steps.get(active_idx)?;
+        if step.kind != WorkflowStepKind::AgentPrompt {
+            return None;
+        }
+        let attachments = step.attachments.clone();
+        let workspace = self.wf_step_effective_workspace(target, active_idx);
+        let busy = self.wf_step_editor_submitting(target);
+        let uploading = self.state.workflows.step_attachment_ui.uploading_count;
+        let error = self.state.workflows.step_attachment_ui.error.clone();
+        let notice = self.state.workflows.step_attachment_ui.notice.clone();
+
+        let mut section = div().flex().flex_col().gap(px(6.0)).pt(px(2.0));
+
+        // Action buttons row.
+        let mut buttons = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(div().text_xs().text_color(rgb(0xa1a1aa)).child("Đính kèm:"));
+        if mode == WorkflowStepAttachmentMode::Full {
+            let file_disabled = busy;
+            let image_disabled = busy;
+            buttons = buttons
+                .child(
+                    workflow_action_button(
+                        "wf-step-attach-file",
+                        "+ Tệp",
+                        0x1e3a8a,
+                        0x1d4ed8,
+                        0xdbeafe,
+                        file_disabled,
+                    )
+                    .when(!file_disabled, |btn| {
+                        btn.on_click(cx.listener(|this, _event, window, cx| {
+                            this.handle_wf_step_pick_files(window, cx);
+                        }))
+                    }),
+                )
+                .child(
+                    workflow_action_button(
+                        "wf-step-attach-image",
+                        "📷 Ảnh",
+                        0x1e3a8a,
+                        0x1d4ed8,
+                        0xdbeafe,
+                        image_disabled,
+                    )
+                    .when(!image_disabled, |btn| {
+                        btn.on_click(cx.listener(|this, _event, window, cx| {
+                            this.handle_wf_step_pick_files(window, cx);
+                        }))
+                    }),
+                );
+        }
+        let at_disabled = busy || workspace.is_none();
+        buttons = buttons.child(
+            workflow_action_button(
+                "wf-step-attach-at",
+                "@ Tệp",
+                0x14532d,
+                0x166534,
+                0xbbf7d0,
+                at_disabled,
+            )
+            .when(!at_disabled, |btn| {
+                btn.on_click(cx.listener(|this, _event, window, cx| {
+                    this.handle_wf_step_insert_at_trigger(window, cx);
+                }))
+            }),
+        );
+        if mode == WorkflowStepAttachmentMode::WorkspaceOnly && workspace.is_none() {
+            buttons = buttons.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x71717a))
+                    .child("Chọn project để gợi ý @ tệp"),
+            );
+        }
+        section = section.child(buttons);
+
+        if uploading > 0 {
+            section = section.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .child(format!("Đang tải lên… ({uploading})")),
+            );
+        }
+        if let Some(err) = error {
+            section = section.child(div().text_xs().text_color(rgb(0xfca5a5)).child(err));
+        }
+        if let Some(note) = notice {
+            section = section.child(div().text_xs().text_color(rgb(0xfbbf24)).child(note));
+        }
+
+        if !attachments.is_empty() {
+            let mut chips = div().flex().flex_wrap().items_center().gap(px(6.0));
+            for (att_idx, att) in attachments.iter().enumerate() {
+                chips = chips.child(self.render_wf_step_attachment_chip(
+                    (target, active_idx),
+                    att_idx,
+                    att,
+                    workspace.as_deref(),
+                    busy,
+                    cx,
+                ));
+            }
+            section = section.child(chips);
+        }
+
+        Some(section)
+    }
+
+    /// One step-attachment chip: 48×48 image thumbnail (opens the independent
+    /// lightbox) or a file chip, plus name/size and a `✕` remove button —
+    /// same visual language as the composer `AttachmentStrip`.
+    fn render_wf_step_attachment_chip(
+        &self,
+        editor: (WorkflowStepEditorTarget, usize),
+        att_idx: usize,
+        att: &PromptAttachment,
+        workspace_path: Option<&str>,
+        busy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (target, step_idx) = editor;
+        let name = attachment_display_name(att).to_string();
+        let size_label = format_attachment_size(att.size_bytes);
+        let thumb_path = if att.is_image {
+            self.local_image_path_for(att, workspace_path)
+        } else {
+            None
+        };
+
+        let thumb: AnyElement = if let Some(path) = thumb_path {
+            let lightbox_path = path.clone();
+            let lightbox_name = name.clone();
+            div()
+                .id(SharedString::from(format!("wf-step-att-thumb-{att_idx}")))
+                .w(px(48.0))
+                .h(px(48.0))
+                .flex_shrink_0()
+                .rounded(px(6.0))
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgb(0x3f3f46))
+                .cursor_pointer()
+                .child(
+                    img(path)
+                        .w(px(48.0))
+                        .h(px(48.0))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.open_image_lightbox(
+                        lightbox_path.clone(),
+                        lightbox_name.clone(),
+                        window,
+                        cx,
+                    );
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .w(px(48.0))
+                .h(px(48.0))
+                .flex_shrink_0()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(0x3f3f46))
+                .bg(rgb(0x18181b))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(0xa1a1aa))
+                .text_size(px(18.0))
+                .child(if att.is_image { "🖼" } else { "📄" })
+                .into_any_element()
+        };
+
+        let mut name_col = div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(1.0));
+        name_col = name_col.child(
+            div()
+                .truncate()
+                .text_xs()
+                .text_color(rgb(0xe4e4e7))
+                .child(name),
+        );
+        if !size_label.is_empty() {
+            name_col = name_col.child(div().text_xs().text_color(rgb(0x71717a)).child(size_label));
+        }
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .max_w(px(280.0))
+            .px(px(6.0))
+            .py(px(4.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(0x3f3f46))
+            .bg(rgb(0x18181b))
+            .child(thumb)
+            .child(name_col)
+            .child(
+                div()
+                    .id(SharedString::from(format!("wf-step-att-remove-{att_idx}")))
+                    .flex_shrink_0()
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(if busy { rgb(0x52525b) } else { rgb(0xa1a1aa) })
+                    .when(!busy, |el| {
+                        el.hover(|style| style.bg(rgb(0x3f3f46)).text_color(rgb(0xf4f4f5)))
+                            .cursor_pointer()
+                    })
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        this.handle_wf_step_remove_attachment(target, step_idx, att_idx, cx);
+                    }))
+                    .child("×"),
+            )
+            .into_any_element()
     }
 
     fn session_exists_in_state(&self, session_id: &str) -> bool {

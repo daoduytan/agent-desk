@@ -664,7 +664,10 @@ fn collect_skill_workspace_paths(state: &WorkspaceState) -> Vec<PathBuf> {
     paths
 }
 
-fn find_session_workspace_path(state: &WorkspaceState, session_id: &str) -> Option<String> {
+pub(crate) fn find_session_workspace_path(
+    state: &WorkspaceState,
+    session_id: &str,
+) -> Option<String> {
     state
         .snapshot
         .sessions
@@ -844,7 +847,7 @@ fn role_display_name(role: &str) -> &str {
     }
 }
 
-fn attachment_display_name(att: &PromptAttachment) -> &str {
+pub(crate) fn attachment_display_name(att: &PromptAttachment) -> &str {
     let name = att.name.trim();
     if !name.is_empty() {
         return name;
@@ -881,7 +884,7 @@ fn composer_draft_context(state: &WorkspaceState) -> Option<ComposerDraftContext
 
 /// Workspace path used to resolve `workspace`-kind attachments for the active
 /// composer surface (draft workspace or the selected session's workspace).
-fn composer_workspace_path(state: &WorkspaceState) -> Option<String> {
+pub(crate) fn composer_workspace_path(state: &WorkspaceState) -> Option<String> {
     if let Some(draft) = &state.new_session_draft {
         let ws = draft.workspace_path.trim();
         return (!ws.is_empty()).then(|| ws.to_string());
@@ -1799,7 +1802,7 @@ pub struct AgentDeskView {
     pub(crate) server_handle: Option<Arc<EmbeddedServerHandle>>,
     server_status: ServerRuntimeStatus,
     keep_awake: Arc<KeepAwakeManager>,
-    settings_store: Option<Arc<SettingsStore>>,
+    pub(crate) settings_store: Option<Arc<SettingsStore>>,
     auto_approve: Arc<AutoApproveManager>,
     access_urls: Vec<AccessEndpoint>,
     pub(crate) keep_awake_enabled: bool,
@@ -1880,11 +1883,11 @@ pub struct AgentDeskView {
     _subagent_poll_task: Option<Task<()>>,
     wf_prompt_guard_in_flight: HashSet<String>,
     wf_queue_guard_in_flight: HashSet<String>,
-    wf_attach_submit_in_flight: bool,
+    pub(crate) wf_attach_submit_in_flight: bool,
     pub(crate) workflow_refresh_generation: u64,
     pub(crate) automation_refresh_generation: u64,
     /// TTL cache shared with the embedded server for `@` mention file listing.
-    workspace_file_cache: Arc<WorkspaceFileCache>,
+    pub(crate) workspace_file_cache: Arc<WorkspaceFileCache>,
 }
 
 impl AgentDeskView {
@@ -2128,6 +2131,35 @@ impl AgentDeskView {
             false,
             cx,
         );
+        {
+            // Stage 2E-2: the shared step prompt input also hosts clipboard
+            // image paste and the `@` workspace mention popup (routed to the
+            // active step editor target inside workflow_view.rs).
+            let paste_weak = cx.entity().downgrade();
+            wf_step_prompt_input.update(cx, |input, _cx| {
+                input.set_on_paste_image(move |image, window, cx| {
+                    let _ = paste_weak.update(cx, |this, cx| {
+                        this.handle_wf_step_paste_image(image, window, cx);
+                    });
+                });
+            });
+            let confirm_weak = cx.entity().downgrade();
+            wf_step_prompt_input.update(cx, |input, _cx| {
+                input.set_on_popup_confirm(move |window, cx| {
+                    let _ = confirm_weak.update(cx, |this, cx| {
+                        this.handle_wf_step_mention_confirm(window, cx);
+                    });
+                });
+            });
+            let navigate_weak = cx.entity().downgrade();
+            wf_step_prompt_input.update(cx, |input, _cx| {
+                input.set_on_navigate(move |delta, _window, cx| {
+                    let _ = navigate_weak.update(cx, |this, cx| {
+                        this.handle_wf_step_mention_navigate(delta, cx);
+                    });
+                });
+            });
+        }
         let wf_run_editor_workspace_input = {
             let esc_weak = cx.entity().downgrade();
             cx.new(|cx| {
@@ -2202,6 +2234,7 @@ impl AgentDeskView {
             cx.observe(&wf_step_prompt_input, |this, input, cx| {
                 let text = input.read(cx).content().to_string();
                 this.handle_wf_step_prompt_changed(text, cx);
+                this.sync_wf_step_mention_popup(cx);
             }),
             cx.observe(&wf_run_editor_workspace_input, |this, input, cx| {
                 let text = input.read(cx).content().to_string();
@@ -3169,6 +3202,7 @@ impl AgentDeskView {
             return;
         }
         self.state.close_modal();
+        self.cleanup_step_attachment_draft_uploads(cx);
         self.spotlight_input.update(cx, |input, cx| {
             input.restore_text(String::new(), cx);
         });
@@ -4210,6 +4244,21 @@ impl AgentDeskView {
                 cx.stop_propagation();
                 return;
             }
+            // Then the workflow step `@` mention popup (only reachable when the
+            // step prompt input is not focused — it routes Escape itself via
+            // `handle_wf_escape_or_close_modal`).
+            if self
+                .state
+                .workflows
+                .step_attachment_ui
+                .mention_popup
+                .should_capture_keys()
+                && !focused_composing
+            {
+                self.dismiss_wf_step_mention_popup(cx);
+                cx.stop_propagation();
+                return;
+            }
             match resolve_root_escape_action(
                 focused_composing,
                 &self.state.active_modal,
@@ -4554,7 +4603,7 @@ impl AgentDeskView {
     /// Pushes the set of upload attachment IDs referenced by composer drafts,
     /// queued prompts, workflow step drafts, and in-flight workflow submits to
     /// the embedded server so the orphan sweeper never deletes them.
-    fn sync_protected_attachment_ids(&self) {
+    pub(crate) fn sync_protected_attachment_ids(&self) {
         let Some(handle) = &self.server_handle else {
             return;
         };
@@ -4982,11 +5031,22 @@ impl AgentDeskView {
         // (`Append` -> Step 0, `TemplateVars` -> first agent_prompt step).
         let composer_attachments =
             ready_prompt_attachments(&composer_attachment_items(&self.state));
-        let in_flight_upload_ids: Vec<String> = composer_attachments
+        let mut in_flight_upload_ids: Vec<String> = composer_attachments
             .iter()
             .filter(|att| att.kind == ATTACHMENT_KIND_UPLOAD && !att.id.is_empty())
             .map(|att| att.id.clone())
             .collect();
+        // Step-editor draft uploads inside the attach draft are bound by this
+        // submit too — protect them until the engine call finishes.
+        if let Some(attach) = self.state.workflows.attach.as_ref() {
+            for step in &attach.steps {
+                for att in &step.attachments {
+                    if att.kind == ATTACHMENT_KIND_UPLOAD && !att.id.is_empty() {
+                        in_flight_upload_ids.push(att.id.clone());
+                    }
+                }
+            }
+        }
 
         let input = match prepare_attach_start_run(&self.state, &prompt, &composer_attachments) {
             Ok(input) => input,
@@ -5054,6 +5114,13 @@ impl AgentDeskView {
                             view.workflow_refresh_generation.saturating_add(1);
                         view.apply_replaced_workflows(templates, runs, cx);
                         view.state.workflows.set_attach(None);
+                        // Submitted step-editor drafts are now Bound to the run;
+                        // stop tracking them as created drafts.
+                        view.state
+                            .workflows
+                            .step_attachment_ui
+                            .created_draft_upload_ids
+                            .retain(|id| !in_flight_upload_ids.contains(id));
                         view.state.workflows.select_run(Some(run_id.clone()));
                         view.state.open_workflows(WorkflowTab::Runs, Some(run_id));
                         if same_attach_context {
@@ -6422,6 +6489,85 @@ impl AgentDeskView {
             .detach();
     }
 
+    /// Deletes the subset of `candidate_ids` that no live attachment holder
+    /// (composer chips, queued prompts, workflow step drafts) and no in-flight
+    /// workflow submit still references. Used when a step-editor attachment
+    /// chip is removed.
+    pub(crate) fn cleanup_unreferenced_step_upload_ids(
+        &self,
+        candidate_ids: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if candidate_ids.is_empty() {
+            return;
+        }
+        let referenced = self.state.referenced_attachment_upload_ids();
+        let in_flight = &self.state.workflows.in_flight_upload_ids;
+        let ids: Vec<String> = candidate_ids
+            .iter()
+            .filter(|id| !id.is_empty() && !referenced.contains(*id) && !in_flight.contains(*id))
+            .cloned()
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let Some(store) = self.settings_store.clone() else {
+            return;
+        };
+        cx.background_executor()
+            .spawn(async move {
+                for id in ids {
+                    let _ = delete_draft_attachment(&store, &id);
+                }
+            })
+            .detach();
+    }
+
+    /// Best-effort deletes `Draft` uploads created inside workflow step
+    /// editors (`created_draft_upload_ids`) that are no longer referenced by
+    /// any live holder — invoked on modal close/cancel and run-editor close.
+    /// IDs still referenced elsewhere stay tracked for a later cleanup pass.
+    pub(crate) fn cleanup_step_attachment_draft_uploads(&mut self, cx: &mut Context<Self>) {
+        if self
+            .state
+            .workflows
+            .step_attachment_ui
+            .created_draft_upload_ids
+            .is_empty()
+        {
+            return;
+        }
+        let referenced = self.state.referenced_attachment_upload_ids();
+        let in_flight = self.state.workflows.in_flight_upload_ids.clone();
+        let mut deletable = Vec::new();
+        self.state
+            .workflows
+            .step_attachment_ui
+            .created_draft_upload_ids
+            .retain(|id| {
+                if referenced.contains(id) || in_flight.contains(id) {
+                    true
+                } else {
+                    deletable.push(id.clone());
+                    false
+                }
+            });
+        if deletable.is_empty() {
+            return;
+        }
+        let Some(store) = self.settings_store.clone() else {
+            return;
+        };
+        cx.background_executor()
+            .spawn(async move {
+                for id in deletable {
+                    let _ = delete_draft_attachment(&store, &id);
+                }
+            })
+            .detach();
+        self.sync_protected_attachment_ids();
+    }
+
     /// Removes one composer attachment chip; draft uploads are deleted from
     /// `state.db` when no other chip/queue entry still references them.
     fn handle_remove_attachment_chip(&mut self, client_id: u64, cx: &mut Context<Self>) {
@@ -6818,7 +6964,7 @@ impl AgentDeskView {
 
     /// Opens the independent image lightbox overlay for a resolved local image
     /// path. Unlike a modal, it never closes `active_modal` or the run editor.
-    fn open_image_lightbox(
+    pub(crate) fn open_image_lightbox(
         &mut self,
         path: PathBuf,
         name: String,
@@ -6831,7 +6977,7 @@ impl AgentDeskView {
     }
 
     /// Dismisses only the image lightbox overlay (Escape / backdrop / close).
-    fn close_image_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close_image_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.image_lightbox.is_none() {
             return;
         }
@@ -6842,7 +6988,7 @@ impl AgentDeskView {
 
     /// Resolves the local image path for an attachment chip/message thumbnail
     /// using the active composer/session workspace.
-    fn local_image_path_for(
+    pub(crate) fn local_image_path_for(
         &self,
         att: &PromptAttachment,
         workspace_path: Option<&str>,
@@ -14551,7 +14697,7 @@ impl AgentDeskView {
 
     /// Message/streaming attachment row: 96×96 image thumbnails that open the
     /// lightbox, or `[file] name` chips for non-images.
-    fn render_message_attachments(
+    pub(crate) fn render_message_attachments(
         &self,
         attachments: &[PromptAttachment],
         workspace_path: Option<&str>,

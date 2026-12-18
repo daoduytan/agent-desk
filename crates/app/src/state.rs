@@ -3585,10 +3585,12 @@ impl WorkspaceState {
         self.image_lightbox = None;
     }
 
-    /// Upload attachment IDs that must stay protected from the orphan-draft
-    /// sweeper: composer draft chips, queued prompts, workflow step drafts
-    /// (attach / run launcher / run editor), and in-flight workflow submits.
-    pub fn protected_attachment_upload_ids(&self) -> HashSet<String> {
+    /// Upload attachment IDs referenced by live attachment holders only:
+    /// composer draft chips, queued prompts, and workflow step drafts
+    /// (template / attach / run launcher / run editor). Excludes the
+    /// `created_draft_upload_ids` tracking set and `in_flight_upload_ids` so
+    /// callers can tell whether a tracked draft ID is still held somewhere.
+    pub fn referenced_attachment_upload_ids(&self) -> HashSet<String> {
         let mut extra: Vec<&PromptAttachment> = Vec::new();
         for queued in self.queued_prompts.values() {
             for prompt in queued.iter() {
@@ -3596,6 +3598,9 @@ impl WorkspaceState {
             }
         }
         let workflows = &self.workflows;
+        for step in workflows.template_editor.steps.iter() {
+            extra.extend(step.attachments.iter());
+        }
         if let Some(attach) = workflows.attach.as_ref() {
             for step in &attach.steps {
                 extra.extend(step.attachments.iter());
@@ -3609,7 +3614,15 @@ impl WorkspaceState {
                 extra.extend(step.attachments.iter());
             }
         }
-        let mut ids = self.attachments.collect_protected_upload_ids(extra);
+        self.attachments.collect_protected_upload_ids(extra)
+    }
+
+    /// Upload attachment IDs that must stay protected from the orphan-draft
+    /// sweeper: composer draft chips, queued prompts, workflow step drafts
+    /// (attach / run launcher / run editor), and in-flight workflow submits.
+    pub fn protected_attachment_upload_ids(&self) -> HashSet<String> {
+        let workflows = &self.workflows;
+        let mut ids = self.referenced_attachment_upload_ids();
         // Draft uploads created inside workflow step editors stay protected too.
         ids.extend(
             workflows
