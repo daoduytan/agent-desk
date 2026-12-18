@@ -97,6 +97,7 @@ use crate::auth::{
 };
 use crate::hook_bridge::{HookBridge, HookDecision};
 use crate::live::{ServerLiveState, ServerStreamingTurn, WsServerMessage};
+use crate::ls_poller::{LsDecideError, LsPermissionManager, is_external_permission_id};
 use crate::push::{PushPayload, PushService, PushSubscription};
 use crate::static_ui;
 
@@ -145,6 +146,7 @@ pub struct AppServerState {
     /// Upload attachment IDs currently claimed by in-flight session creations so
     /// the orphan sweeper does not delete them mid-dispatch.
     pub protected_attachment_ids: Arc<RwLock<HashSet<String>>>,
+    pub ls_permissions: Arc<LsPermissionManager>,
 }
 
 impl AppServerState {
@@ -594,6 +596,24 @@ async fn set_auto_approve(
             &effective_cfg,
             &session_projects,
         );
+        let ls_permissions = Arc::clone(&state.ls_permissions);
+        let paths_for_ls = state.paths.clone();
+        let settings_store_for_ls = state.settings_store.clone();
+        let live_for_ls = Arc::clone(&state.live);
+        let ws_tx_for_ls = state.ws_tx.clone();
+        let ui_tx_for_ls = Arc::clone(&state.ui_event_tx);
+        let _ = tokio::task::spawn_blocking(move || {
+            ls_permissions.sweep_auto_approve_pending(
+                &effective_cfg,
+                &session_projects,
+                &paths_for_ls,
+                settings_store_for_ls.as_deref(),
+                &live_for_ls,
+                &ws_tx_for_ls,
+                &ui_tx_for_ls,
+            )
+        })
+        .await;
     }
 
     let _ = state.ws_tx.send(WsServerMessage::AutoApproveChanged {
@@ -662,8 +682,7 @@ pub(crate) fn sweep_pending_permissions_for_auto_approve(
             .pending_permissions
             .iter()
             .filter(|(id, perm)| {
-                !id.starts_with(crate::hook_bridge::HOOK_PERM_ID_PREFIX)
-                    && perm.parent_session_id.is_some()
+                !is_external_permission_id(id) && perm.parent_session_id.is_some()
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -3084,6 +3103,12 @@ async fn stop_subagent_handler(
         ));
     }
 
+    state.ls_permissions.clear_session_ls_permissions(
+        &state.live,
+        &state.ws_tx,
+        &state.ui_event_tx,
+        &sub_id,
+    );
     record_stop_and_deny_subagent_hooks(
         &state.live,
         &state.hook_bridge,
@@ -3140,7 +3165,18 @@ async fn stop_session_coordinated(
     let settings_store = state.settings_store.clone();
     let sid_for_stop = sid.clone();
 
+    let ls_permissions = Arc::clone(&state.ls_permissions);
+    let sid_for_ls_clear = sid.clone();
+    let live_for_ls_clear = Arc::clone(&state.live);
+    let ws_tx_for_ls_clear = state.ws_tx.clone();
+    let ui_tx_for_ls_clear = Arc::clone(&state.ui_event_tx);
     tokio::task::spawn_blocking(move || {
+        ls_permissions.clear_session_ls_permissions(
+            &live_for_ls_clear,
+            &ws_tx_for_ls_clear,
+            &ui_tx_for_ls_clear,
+            &sid_for_ls_clear,
+        );
         stop_session_coordinated_blocking(
             &acp,
             &hook_bridge,
@@ -3317,8 +3353,8 @@ async fn decide_permission(
             &perm_id,
             HookDecision {
                 allow: body.allow,
-                reason: body.reason,
-                answers: body.answers,
+                reason: body.reason.clone(),
+                answers: body.answers.clone(),
             },
         ) {
             resolve_hook_permission_in_live(
@@ -3335,6 +3371,43 @@ async fn decide_permission(
     };
     if hook_resolved {
         return Ok(Json(json!({ "ok": true })));
+    }
+
+    if agent_desk_core::antigravity_ls::is_ls_permission_id(&perm_id) {
+        let ls_permissions = Arc::clone(&state.ls_permissions);
+        let paths = state.paths.clone();
+        let settings_store = state.settings_store.clone();
+        let live = Arc::clone(&state.live);
+        let ws_tx = state.ws_tx.clone();
+        let ui_event_tx = Arc::clone(&state.ui_event_tx);
+        let perm_id_bg = perm_id.clone();
+        let allow = body.allow;
+        let reason = body.reason;
+        let answers = body.answers;
+        let ls_res = tokio::task::spawn_blocking(move || {
+            ls_permissions.decide_permission_blocking(
+                &perm_id_bg,
+                allow,
+                reason,
+                answers,
+                &paths,
+                settings_store.as_deref(),
+                &live,
+                &ws_tx,
+                &ui_event_tx,
+            )
+        })
+        .await
+        .map_err(|err| ApiError::internal(format!("LS permission decision task failed: {err}")))?;
+        match ls_res {
+            Ok(true) => return Ok(Json(json!({ "ok": true }))),
+            Ok(false) => {}
+            Err(LsDecideError::NotFound(msg)) => return Err(ApiError::not_found(msg)),
+            Err(LsDecideError::Conflict(msg)) => return Err(ApiError::conflict(msg)),
+            Err(LsDecideError::UpstreamFailed(msg)) => {
+                return Err(ApiError::new(StatusCode::BAD_GATEWAY, msg));
+            }
+        }
     }
 
     let had_parent_subagent = {

@@ -29,8 +29,12 @@ use agent_desk_core::workspace::{
 use agent_desk_core::workspace_files::WorkspaceFileCache;
 use tokio::sync::{broadcast, mpsc as tokio_mpsc, watch};
 
-use crate::hook_bridge::{HOOK_PERM_ID_PREFIX, HookBridge, HookDecision};
+use crate::hook_bridge::{HookBridge, HookDecision};
 use crate::live::{ServerLiveState, WsServerMessage};
+use crate::ls_poller::{
+    LsPermissionHooks, LsPermissionManager, LsPollStats, MIN_LS_POLL_INTERVAL_MS,
+    is_external_permission_id,
+};
 use crate::push::{DEFAULT_VAPID_SUBJECT, PushPayload, PushService};
 use crate::routes::{
     AppServerState, ServerUiEvent, StopSubagentOutcome, build_permission_push_payload,
@@ -56,6 +60,7 @@ pub struct EmbeddedServerHandle {
     acp: Arc<AgentRuntime>,
     auto_approve: Arc<AutoApproveManager>,
     hook_bridge: Arc<HookBridge>,
+    ls_permissions: Arc<LsPermissionManager>,
     live: Arc<RwLock<ServerLiveState>>,
     queued_sessions: Arc<RwLock<HashSet<String>>>,
     paths: WorkspacePaths,
@@ -161,6 +166,51 @@ impl EmbeddedServerHandle {
         Ok(())
     }
 
+    /// Resolves a pending Antigravity LS permission card via targeted RPC.
+    pub fn decide_ls_permission(
+        &self,
+        perm_id: &str,
+        allow: bool,
+        reason: Option<String>,
+        answers: Option<Vec<AskQuestionAnswer>>,
+    ) -> Result<(), String> {
+        match self.ls_permissions.decide_permission_blocking(
+            perm_id,
+            allow,
+            reason,
+            answers,
+            &self.paths,
+            self.settings_store.as_deref(),
+            &self.live,
+            &self.ws_tx,
+            &self.ui_event_tx,
+        ) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!("'{perm_id}' is not an LS permission")),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    /// Replaces the Language Server inspection/resolution hooks (intended for tests).
+    pub fn set_ls_permission_hooks(&self, hooks: LsPermissionHooks) {
+        self.ls_permissions.set_hooks(hooks);
+    }
+
+    /// Runs one synchronous Antigravity LS permission polling pass (intended for tests).
+    pub fn poll_ls_permissions_once(&self) -> LsPollStats {
+        self.ls_permissions.poll_once(
+            &self.paths,
+            self.settings_store.as_deref(),
+            &self.live,
+            &self.hook_bridge,
+            &self.auto_approve,
+            &self.ws_tx,
+            &self.ui_event_tx,
+            None,
+            now_epoch_ms(),
+        )
+    }
+
     /// Broadcasts a desktop-initiated Auto-Approve config update to all connected WebSocket clients.
     pub fn broadcast_auto_approve(&self, cfg: AutoApproveConfig) {
         let _ = self
@@ -243,7 +293,7 @@ impl EmbeddedServerHandle {
         cfg: &AutoApproveConfig,
         session_projects: &HashMap<String, String>,
     ) -> usize {
-        sweep_pending_permissions_for_auto_approve(
+        let base = sweep_pending_permissions_for_auto_approve(
             &self.acp,
             &self.hook_bridge,
             &self.live,
@@ -251,7 +301,17 @@ impl EmbeddedServerHandle {
             &self.ui_event_tx,
             cfg,
             session_projects,
-        )
+        );
+        let ls = self.ls_permissions.sweep_auto_approve_pending(
+            cfg,
+            session_projects,
+            &self.paths,
+            self.settings_store.as_deref(),
+            &self.live,
+            &self.ws_tx,
+            &self.ui_event_tx,
+        );
+        base.saturating_add(ls)
     }
 
     /// Returns active optimistic subagent stop guards (within `SUBAGENT_STOP_GUARD_MS`),
@@ -298,6 +358,12 @@ impl EmbeddedServerHandle {
             return Err("subagent not found".to_string());
         }
 
+        self.ls_permissions.clear_session_ls_permissions(
+            &self.live,
+            &self.ws_tx,
+            &self.ui_event_tx,
+            sub_id,
+        );
         record_stop_and_deny_subagent_hooks(
             &self.live,
             &self.hook_bridge,
@@ -333,6 +399,12 @@ impl EmbeddedServerHandle {
     /// the parent session itself, and notifies the workflow engine.
     pub fn stop_session(&self, session_id: &str) -> Result<(), String> {
         let sid = session_id.trim();
+        self.ls_permissions.clear_session_ls_permissions(
+            &self.live,
+            &self.ws_tx,
+            &self.ui_event_tx,
+            sid,
+        );
         stop_session_coordinated_blocking(
             &self.acp,
             &self.hook_bridge,
@@ -528,6 +600,8 @@ fn start_inner(
     let handle_acp = Arc::clone(&acp);
     let handle_auto_approve = Arc::clone(&auto_approve);
     let handle_hook_bridge = Arc::clone(&hook_bridge);
+    let ls_permissions = Arc::new(LsPermissionManager::new());
+    let handle_ls_permissions = Arc::clone(&ls_permissions);
     let handle_live = Arc::clone(&live);
     let handle_paths = paths.clone();
     let handle_settings_store = settings_store.clone();
@@ -584,9 +658,12 @@ fn start_inner(
     automation_engine.reconcile_on_startup();
     automation_engine.start();
 
+    let enable_ls_poll = config.enable_ls_permission_poller;
+    let ls_poll_interval =
+        std::time::Duration::from_millis(config.ls_poll_interval_ms.max(MIN_LS_POLL_INTERVAL_MS));
     let state = Arc::new(AppServerState {
         config,
-        paths,
+        paths: paths.clone(),
         acp,
         app_info,
         live: Arc::clone(&live),
@@ -598,20 +675,21 @@ fn start_inner(
         ui_event_tx: Arc::clone(&ui_event_tx),
         push: push.clone(),
         push_tx: push_tx.clone(),
-        hook_bridge,
-        auto_approve,
+        hook_bridge: Arc::clone(&hook_bridge),
+        auto_approve: Arc::clone(&auto_approve),
         queued_sessions: Arc::clone(&queued_sessions),
         workflow_engine: Some(Arc::clone(&workflow_engine)),
         automation_engine: Some(Arc::clone(&automation_engine)),
         workspace_file_cache,
         protected_attachment_ids: Arc::clone(&protected_attachment_ids),
+        ls_permissions: Arc::clone(&ls_permissions),
     });
 
     let bridge_live = Arc::clone(&live);
     let bridge_ws_tx = ws_tx.clone();
     let bridge_ui_event_tx = Arc::clone(&ui_event_tx);
     let bridge_shutdown_rx = shutdown_rx.clone();
-    let bridge_push_tx = push_tx;
+    let bridge_push_tx = push_tx.clone();
     let bridge_workflow_engine = Arc::clone(&workflow_engine);
     let bridge_automation_engine = Arc::clone(&automation_engine);
     let bridge_sync_thread = Arc::clone(&bridge_sync);
@@ -645,6 +723,16 @@ fn start_inner(
     let mut serve_shutdown_rx = shutdown_rx.clone();
     let mut push_shutdown_rx = shutdown_rx.clone();
     let mut sweep_shutdown_rx = shutdown_rx.clone();
+    let mut ls_poll_shutdown_rx = shutdown_rx.clone();
+    let ls_poll_paths = paths.clone();
+    let ls_poll_store = handle_settings_store.clone();
+    let ls_poll_live = Arc::clone(&live);
+    let ls_poll_hooks = Arc::clone(&hook_bridge);
+    let ls_poll_auto_approve = Arc::clone(&auto_approve);
+    let ls_poll_ws_tx = ws_tx.clone();
+    let ls_poll_ui_tx = Arc::clone(&ui_event_tx);
+    let ls_poll_push_tx = push_tx.clone();
+    let ls_poll_mgr = Arc::clone(&ls_permissions);
     let sweep_store = handle_settings_store.clone();
     let sweep_protected_ids = Arc::clone(&protected_attachment_ids);
     let sweep_composer_protected_ids = Arc::clone(&composer_protected_attachment_ids);
@@ -732,6 +820,42 @@ fn start_inner(
                     });
                 }
 
+                let ls_poll_worker = if enable_ls_poll {
+                    Some(tokio::spawn(async move {
+                        loop {
+                            let mgr = Arc::clone(&ls_poll_mgr);
+                            let paths_bg = ls_poll_paths.clone();
+                            let store_bg = ls_poll_store.clone();
+                            let live_bg = Arc::clone(&ls_poll_live);
+                            let hooks_bg = Arc::clone(&ls_poll_hooks);
+                            let aa_bg = Arc::clone(&ls_poll_auto_approve);
+                            let ws_bg = ls_poll_ws_tx.clone();
+                            let ui_bg = Arc::clone(&ls_poll_ui_tx);
+                            let push_bg = ls_poll_push_tx.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                mgr.poll_once(
+                                    &paths_bg,
+                                    store_bg.as_deref(),
+                                    &live_bg,
+                                    &hooks_bg,
+                                    &aa_bg,
+                                    &ws_bg,
+                                    &ui_bg,
+                                    push_bg.as_ref(),
+                                    now_epoch_ms(),
+                                );
+                            })
+                            .await;
+                            tokio::select! {
+                                _ = tokio::time::sleep(ls_poll_interval) => {}
+                                _ = wait_for_shutdown(&mut ls_poll_shutdown_rx) => break,
+                            }
+                        }
+                    }))
+                } else {
+                    None
+                };
+
                 let router = build_router(state);
                 let _ = ready_tx.send(Ok(()));
 
@@ -744,6 +868,9 @@ fn start_inner(
                 })
                 .await;
 
+                if let Some(worker) = ls_poll_worker {
+                    worker.abort();
+                }
                 if let Some(worker) = push_worker {
                     worker.abort();
                 }
@@ -794,6 +921,7 @@ fn start_inner(
                 acp: handle_acp,
                 auto_approve: handle_auto_approve,
                 hook_bridge: handle_hook_bridge,
+                ls_permissions: handle_ls_permissions,
                 live: handle_live,
                 queued_sessions,
                 paths: handle_paths,
@@ -877,7 +1005,7 @@ fn acp_event_clears_subagent_permission(live: &ServerLiveState, event: &AcpEvent
             .is_some_and(is_subagent_permission),
         AcpEvent::TurnCompleted { session_id, .. } => {
             live.pending_permissions.iter().any(|(id, perm)| {
-                !id.starts_with(HOOK_PERM_ID_PREFIX)
+                !is_external_permission_id(id)
                     && perm.belongs_to_session(session_id)
                     && is_subagent_permission(perm)
             })
@@ -1015,6 +1143,7 @@ fn push_payload_for_acp_event(event: &AcpEvent) -> Option<PushPayload> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hook_bridge::HOOK_PERM_ID_PREFIX;
     use agent_desk_core::acp::AcpConfig;
     use agent_desk_core::keepawake::SleepInhibitor;
     use agent_desk_core::models::Session;

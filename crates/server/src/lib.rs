@@ -3,6 +3,7 @@ pub mod auth;
 mod automation_bridge;
 pub mod hook_bridge;
 pub mod live;
+pub mod ls_poller;
 pub mod push;
 pub mod routes;
 pub mod runtime;
@@ -16,6 +17,11 @@ use agent_desk_core::AppInfo;
 pub use hook_bridge::{
     DEFAULT_HOOK_DECISION_TIMEOUT, HOOK_PERM_ID_PREFIX, HookBridge, HookDecision,
 };
+pub use ls_poller::{
+    DEFAULT_LS_POLL_INTERVAL_MS, LsPermissionHooks, LsPermissionManager, LsPollStats,
+    is_external_permission_id,
+};
+pub use agent_desk_core::antigravity_ls::is_ls_permission_id;
 pub use push::{
     DEFAULT_VAPID_SUBJECT, PushPayload, PushSendReport, PushService, PushSubscription,
     PushSubscriptionKeys, VapidKeyPair,
@@ -36,6 +42,8 @@ pub struct ServerConfig {
     pub access_token: Option<String>,
     pub allowed_roots: Option<Vec<PathBuf>>,
     pub home_dir: Option<PathBuf>,
+    pub enable_ls_permission_poller: bool,
+    pub ls_poll_interval_ms: u64,
 }
 
 impl Default for ServerConfig {
@@ -46,6 +54,8 @@ impl Default for ServerConfig {
             access_token: None,
             allowed_roots: None,
             home_dir: None,
+            enable_ls_permission_poller: false,
+            ls_poll_interval_ms: DEFAULT_LS_POLL_INTERVAL_MS,
         }
     }
 }
@@ -98,6 +108,16 @@ impl ServerConfig {
                 cfg.home_dir = Some(PathBuf::from(trimmed));
             }
         }
+
+        cfg.enable_ls_permission_poller = match get("AGENT_DESK_LS_POLL")
+            .as_deref()
+            .map(str::trim)
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("0" | "false" | "no" | "off") => false,
+            _ => true,
+        };
 
         cfg
     }
@@ -369,5 +389,24 @@ mod tests {
         };
         let failed = ServerRuntimeStatus::Failed("address in use".to_string());
         assert_ne!(running, failed);
+    }
+
+    #[test]
+    fn ls_permission_poller_defaults_off_and_env_toggle_works() {
+        assert!(!ServerConfig::default().enable_ls_permission_poller);
+        assert!(ServerConfig::from_env_lookup(|_| None).enable_ls_permission_poller);
+        for val in ["0", "false", "FALSE", "no", "off", " 0 "] {
+            let cfg = ServerConfig::from_env_lookup(|k| {
+                (k == "AGENT_DESK_LS_POLL").then(|| val.to_string())
+            });
+            assert!(
+                !cfg.enable_ls_permission_poller,
+                "expected AGENT_DESK_LS_POLL={val:?} to disable poller"
+            );
+        }
+        let enabled = ServerConfig::from_env_lookup(|k| {
+            (k == "AGENT_DESK_LS_POLL").then(|| "1".to_string())
+        });
+        assert!(enabled.enable_ls_permission_poller);
     }
 }
