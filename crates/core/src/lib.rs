@@ -7,6 +7,7 @@ pub mod attachments;
 pub mod auto_approve;
 pub mod automation;
 pub mod branch;
+pub mod codex;
 pub mod gitdiff;
 pub mod hooks;
 pub mod hub_reader;

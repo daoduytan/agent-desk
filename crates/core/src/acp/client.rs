@@ -213,7 +213,7 @@ pub fn resolve_cline_binary(home_dir: Option<&Path>, path_env: Option<&OsStr>) -
 
 const FALLBACK_BIN_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 
-fn resolve_named_binaries(
+pub(crate) fn resolve_named_binaries(
     home_dir: Option<&Path>,
     path_env: Option<&OsStr>,
     names: &[&str],
