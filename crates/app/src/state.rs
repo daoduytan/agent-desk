@@ -26,7 +26,7 @@ use agent_desk_core::workflow::{WorkflowRun, WorkflowRunStatus, WorkflowTemplate
 use agent_desk_core::workspace::{
     SUBAGENT_STOP_GUARD_MS, WorkspaceSnapshotWithMeta, apply_live_subagent_overlay,
 };
-use agent_desk_server::HOOK_PERM_ID_PREFIX;
+use agent_desk_server::is_external_permission_id;
 
 use crate::attachment_state::AttachmentUiState;
 use crate::automation_state::{AutomationUiState, automation_action_summary};
@@ -2779,7 +2779,7 @@ impl WorkspaceState {
             } => {
                 self.streaming_turns.remove(&session_id);
                 self.pending_permissions.retain(|id, perm| {
-                    id.starts_with(HOOK_PERM_ID_PREFIX) || !perm.belongs_to_session(&session_id)
+                    is_external_permission_id(id) || !perm.belongs_to_session(&session_id)
                 });
                 self.question_drafts
                     .retain(|id, _| self.pending_permissions.contains_key(id));
@@ -2878,7 +2878,7 @@ impl WorkspaceState {
                 let has_acp_pending = self
                     .pending_permissions
                     .keys()
-                    .any(|id| !id.starts_with(HOOK_PERM_ID_PREFIX));
+                    .any(|id| !is_external_permission_id(id));
                 if !self.streaming_turns.is_empty() || has_acp_pending {
                     let interrupted_ids: Vec<String> =
                         self.streaming_turns.keys().cloned().collect();
@@ -2889,7 +2889,7 @@ impl WorkspaceState {
                     self.load_error = Some(reason);
                     self.streaming_turns.clear();
                     self.pending_permissions
-                        .retain(|id, _| id.starts_with(HOOK_PERM_ID_PREFIX));
+                        .retain(|id, _| is_external_permission_id(id));
                     self.question_drafts
                         .retain(|id, _| self.pending_permissions.contains_key(id));
                     self.restore_resolved_subagent_baselines();
@@ -9467,6 +9467,42 @@ mod tests {
         state.apply_hook_permission_resolved("hook-perm-1");
         assert!(!state.pending_permissions.contains_key("hook-perm-1"));
         assert!(!state.question_drafts.contains_key("hook-perm-1"));
+
+        // External LS permissions and their drafts survive ACP TurnCompleted & ProcessExited.
+        let ls_perm_id = "perm-s-known-ls-a1b2c3d4-5-runCommand";
+        state
+            .pending_permissions
+            .insert(ls_perm_id.into(), make_perm(ls_perm_id, "s-known"));
+        state.toggle_question_option(ls_perm_id, 0, "Opt LS", false);
+        state
+            .pending_permissions
+            .insert("acp-perm-ls-check".into(), make_perm("acp-perm-ls-check", "s-known"));
+        let _ = state.apply_acp_event(
+            AcpEvent::TurnCompleted {
+                session_id: "s-known".into(),
+                cancelled: false,
+                error: None,
+            },
+            2250,
+        );
+        assert!(state.pending_permissions.contains_key(ls_perm_id));
+        assert!(state.question_drafts.contains_key(ls_perm_id));
+        assert!(!state.pending_permissions.contains_key("acp-perm-ls-check"));
+        state
+            .pending_permissions
+            .insert("acp-perm-ls-exit".into(), make_perm("acp-perm-ls-exit", "s-known"));
+        let _ = state.apply_acp_event(
+            AcpEvent::ProcessExited {
+                reason: "exited".into(),
+            },
+            2260,
+        );
+        assert!(state.pending_permissions.contains_key(ls_perm_id));
+        assert!(state.question_drafts.contains_key(ls_perm_id));
+        assert!(!state.pending_permissions.contains_key("acp-perm-ls-exit"));
+        state.apply_hook_permission_resolved(ls_perm_id);
+        assert!(!state.pending_permissions.contains_key(ls_perm_id));
+        assert!(!state.question_drafts.contains_key(ls_perm_id));
 
         // PermissionResolved cleans up question_drafts too.
         state

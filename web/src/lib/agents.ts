@@ -281,3 +281,11 @@ export function permissionToolLabel(toolName: string): string {
   const normalized = trimmed.toLowerCase().replace(/[\s-]+/g, "_");
   return CLINE_PERMISSION_TOOL_LABELS[normalized] ?? trimmed;
 }
+
+/** Returns true when `permId` belongs to an external permission source (Hook bridge or Antigravity LS). */
+export function isExternalPermissionId(permId: string): boolean {
+  return (
+    permId.startsWith("hook-perm-") ||
+    /-ls-[0-9a-fA-F]{8}-\d+-.+$/.test(permId)
+  );
+}
