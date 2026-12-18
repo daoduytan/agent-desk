@@ -4107,6 +4107,11 @@ mod tests {
         engine_slot: Option<WorkflowEngine>,
         reentrant_probe: bool,
         reentrant_probe_calls: usize,
+        /// When true, `validate_and_normalize_step_attachments` performs real
+        /// workspace/upload resolution like `ServerWorkflowRunner` does.
+        resolve_step_attachments: bool,
+        /// `(workspace_path, allowed_workflow_run_id)` observed by validation.
+        attachment_validate_calls: Vec<(String, Option<String>)>,
     }
 
     #[derive(Clone, Default)]
@@ -4234,6 +4239,14 @@ mod tests {
         fn stop_calls(&self) -> Vec<String> {
             self.inner.lock().unwrap().stop_calls.clone()
         }
+
+        fn set_resolve_step_attachments(&self, enabled: bool) {
+            self.inner.lock().unwrap().resolve_step_attachments = enabled;
+        }
+
+        fn attachment_validate_calls(&self) -> Vec<(String, Option<String>)> {
+            self.inner.lock().unwrap().attachment_validate_calls.clone()
+        }
     }
 
     impl WorkflowSessionRunner for FakeRunner {
@@ -4294,6 +4307,42 @@ mod tests {
                 cb(session_id, &engine);
             }
             out
+        }
+
+        fn validate_and_normalize_step_attachments(
+            &self,
+            attachments: &[crate::models::PromptAttachment],
+            workspace_path: &str,
+            allowed_workflow_run_id: Option<&str>,
+        ) -> Result<Vec<crate::models::PromptAttachment>, WorkflowError> {
+            let enabled = {
+                let mut g = self.inner.lock().unwrap();
+                let enabled = g.resolve_step_attachments;
+                if enabled {
+                    g.attachment_validate_calls.push((
+                        workspace_path.to_string(),
+                        allowed_workflow_run_id.map(str::to_string),
+                    ));
+                }
+                enabled
+            };
+            if !enabled {
+                return Ok(attachments.to_vec());
+            }
+            // Mirror `ServerWorkflowRunner`: resolve against the workspace the
+            // engine selected for this step (run ws or target session ws).
+            let resolved = crate::workspace_files::resolve_prompt_attachments(
+                None,
+                None,
+                Some(workspace_path),
+                attachments,
+                None,
+                None,
+                None,
+                allowed_workflow_run_id,
+            )
+            .map_err(crate::workflow::map_attachment_error_to_workflow)?;
+            Ok(resolved.into_iter().map(|r| r.attachment).collect())
         }
 
         fn start_new_session(
@@ -6840,6 +6889,14 @@ mod tests {
         }
     }
 
+    fn workspace_step_attachment(rel_path: &str) -> crate::models::PromptAttachment {
+        crate::models::PromptAttachment {
+            kind: crate::attachments::ATTACHMENT_KIND_WORKSPACE.to_string(),
+            rel_path: rel_path.to_string(),
+            ..Default::default()
+        }
+    }
+
     fn attachment_record(
         store: &SettingsStore,
         att_id: &str,
@@ -7152,6 +7209,146 @@ mod tests {
         let rec = attachment_record(&env.store, &att_id).expect("record kept");
         assert_eq!(rec.workflow_run_id, run.id);
         assert_eq!(rec.status, crate::attachments::AttachmentStatus::Bound);
+
+        engine.shutdown();
+    }
+
+    fn insert_idle_session(runner: &FakeRunner, id: &str, workspace_path: &str) {
+        runner.insert_session(WorkflowSessionRef {
+            id: id.to_string(),
+            workspace_path: workspace_path.to_string(),
+            project_name: path_basename(workspace_path),
+            title: id.to_string(),
+            summary: String::new(),
+            agent_type: AgentType::Antigravity,
+            status: SessionStatus::Idle,
+            is_local_busy: false,
+            is_external_busy: false,
+            has_queued_prompts: false,
+            parent_session_id: String::new(),
+            group_id: String::new(),
+        });
+    }
+
+    fn existing_step_with_workspace_attachment(
+        target_session_id: &str,
+        rel_path: &str,
+    ) -> WorkflowStepSpec {
+        WorkflowStepSpec {
+            kind: WorkflowStepKind::AgentPrompt,
+            prompt: "review the attached file".into(),
+            session_mode: Some(WorkflowSessionMode::Existing),
+            target_session_id: target_session_id.to_string(),
+            attachments: vec![workspace_step_attachment(rel_path)],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn workflow_existing_step_workspace_attachment_resolves_against_target_workspace() {
+        let env = TestEnv::new("cross-ws-attach");
+        let runner = Arc::new(FakeRunner::new());
+        runner.set_resolve_step_attachments(true);
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier);
+
+        // W1 = run workspace, W2 = target session workspace. The referenced
+        // file exists ONLY under W2, so resolution can only succeed via W2.
+        let w1 = env.dir.join("w1");
+        let w2 = env.dir.join("w2");
+        std::fs::create_dir_all(w2.join("docs")).unwrap();
+        std::fs::write(w2.join("docs/spec.md"), "spec-from-w2").unwrap();
+        std::fs::create_dir_all(&w1).unwrap();
+        let w1_str = w1.to_string_lossy().into_owned();
+        let w2_str = w2.to_string_lossy().into_owned();
+
+        insert_idle_session(&runner, "s-ext", &w2_str);
+
+        let run = engine
+            .start_run(
+                StartRunInput {
+                    name: "Cross WS".into(),
+                    workspace_path: w1_str.clone(),
+                    steps: vec![existing_step_with_workspace_attachment(
+                        "s-ext",
+                        "docs/spec.md",
+                    )],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        engine.wait_dispatches_for_test();
+
+        // Attachment validation ran against W2 (target session ws), not W1.
+        let calls = runner.attachment_validate_calls();
+        assert!(
+            calls.iter().any(|(ws, _)| ws == &w2_str),
+            "expected validation against {w2_str}, got {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|(ws, _)| ws == &w1_str),
+            "validation must not use run workspace {w1_str}: {calls:?}"
+        );
+
+        // Dispatch continued into s-ext carrying the target session workspace.
+        let send = runner.send_calls();
+        assert_eq!(send.len(), 1);
+        assert_eq!(send[0].session_id, "s-ext");
+        assert_eq!(send[0].workspace_path, w2_str);
+        assert_eq!(send[0].workflow_run_id, run.id);
+        assert_eq!(send[0].attachments.len(), 1);
+        assert_eq!(send[0].attachments[0].rel_path, "docs/spec.md");
+
+        engine.shutdown();
+    }
+
+    #[test]
+    fn workflow_existing_step_workspace_attachment_missing_file_fails_cleanly() {
+        let env = TestEnv::new("cross-ws-attach-missing");
+        let runner = Arc::new(FakeRunner::new());
+        runner.set_resolve_step_attachments(true);
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner.clone(), notifier);
+
+        // File exists only under W1 (run workspace) — a stale @mention left
+        // over from before the session moved projects. Resolution against the
+        // target session workspace W2 must fail instead of silently using W1.
+        let w1 = env.dir.join("w1");
+        let w2 = env.dir.join("w2");
+        std::fs::create_dir_all(w1.join("docs")).unwrap();
+        std::fs::write(w1.join("docs/spec.md"), "spec-from-w1").unwrap();
+        std::fs::create_dir_all(&w2).unwrap();
+        let w1_str = w1.to_string_lossy().into_owned();
+        let w2_str = w2.to_string_lossy().into_owned();
+
+        insert_idle_session(&runner, "s-ext", &w2_str);
+
+        let err = engine
+            .start_run(
+                StartRunInput {
+                    name: "Cross WS Missing".into(),
+                    workspace_path: w1_str.clone(),
+                    steps: vec![existing_step_with_workspace_attachment(
+                        "s-ext",
+                        "docs/spec.md",
+                    )],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), Some("attachment_not_found"));
+
+        // Validation targeted W2 and nothing was persisted or dispatched.
+        let calls = runner.attachment_validate_calls();
+        assert!(
+            calls.iter().any(|(ws, _)| ws == &w2_str),
+            "expected validation against {w2_str}, got {calls:?}"
+        );
+        assert!(engine.list_runs(None, None, None).unwrap().is_empty());
+        assert!(runner.send_calls().is_empty());
+        assert!(runner.start_calls().is_empty());
 
         engine.shutdown();
     }
