@@ -10,7 +10,7 @@ use agent_desk_core::acp::{
     AcpEvent, AgentModelInfo, AgentRuntime, CLINE_IMAGE_UNSUPPORTED_CODE, PendingPermissionInfo,
     SendPromptOptions, build_acp_prompt_text,
 };
-use agent_desk_core::agent_store::{delete_agent_session, record_cline_session_created};
+use agent_desk_core::agent_store::{delete_agent_session, record_agent_session_created};
 use agent_desk_core::antigravity::resolve_subagent_lineage;
 use agent_desk_core::antigravity_ls::cancel_cascade_direct;
 use agent_desk_core::attachments::{
@@ -1701,11 +1701,15 @@ async fn create_session(
         None => AgentType::Antigravity,
         Some(raw) if raw.eq_ignore_ascii_case("antigravity") => AgentType::Antigravity,
         Some(raw) if raw.eq_ignore_ascii_case("cline") => AgentType::Cline,
+        Some(raw) if raw.eq_ignore_ascii_case("cursor") => AgentType::Cursor,
+        Some(raw) if raw.eq_ignore_ascii_case("devin") => AgentType::Devin,
         Some(raw) => {
             return Err(ApiError::with_code(
                 StatusCode::BAD_REQUEST,
                 "unsupported_agent",
-                format!("Agent '{raw}' is not supported; only Antigravity and Cline are supported"),
+                format!(
+                    "Agent '{raw}' is not supported; only Antigravity, Cline, Grok Build and Devin are supported"
+                ),
             ));
         }
     };
@@ -1722,21 +1726,22 @@ async fn create_session(
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
 
-    if agent == AgentType::Cline {
-        if clean_branch_from.is_some() || has_parent {
-            return Err(ApiError::with_code(
-                StatusCode::BAD_REQUEST,
-                "unsupported_agent",
-                "Cline does not support branching or sub-sessions yet",
-            ));
-        }
-        if body.attachments.iter().any(|a| a.is_image) {
-            return Err(ApiError::with_code(
-                StatusCode::BAD_REQUEST,
-                CLINE_IMAGE_UNSUPPORTED_CODE,
-                "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.",
-            ));
-        }
+    if agent != AgentType::Antigravity && (clean_branch_from.is_some() || has_parent) {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "unsupported_agent",
+            format!(
+                "{} does not support branching or sub-sessions yet",
+                agent.display_name()
+            ),
+        ));
+    }
+    if agent == AgentType::Cline && body.attachments.iter().any(|a| a.is_image) {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            CLINE_IMAGE_UNSUPPORTED_CODE,
+            "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.",
+        ));
     }
 
     let normalized_model = body
@@ -1765,9 +1770,12 @@ async fn create_session(
         ));
     }
 
-    if agent == AgentType::Cline
-        && let Some(store) = state.settings_store.clone()
+    if matches!(
+        agent,
+        AgentType::Cline | AgentType::Cursor | AgentType::Devin
+    ) && let Some(store) = state.settings_store.clone()
     {
+        let record_agent = agent.clone();
         let inner_on_created = launch.options.on_created.take();
         let ws_for_cb = launch.workspace_path.clone();
         let prompt_for_cb = launch.display_prompt.clone();
@@ -1777,8 +1785,9 @@ async fn create_session(
             .unwrap_or("workspace")
             .to_string();
         launch.options.on_created = Some(Box::new(move |new_sid: &str| {
-            if let Err(err) = record_cline_session_created(
+            if let Err(err) = record_agent_session_created(
                 &store,
+                &record_agent,
                 new_sid,
                 &ws_for_cb,
                 &project_for_cb,
@@ -1786,7 +1795,8 @@ async fn create_session(
                 now_epoch_ms(),
             ) {
                 eprintln!(
-                    "[agent-desk-server] warning: failed to save Cline session {new_sid}: {err}"
+                    "[agent-desk-server] warning: failed to save {} session {new_sid}: {err}",
+                    record_agent.display_name()
                 );
             }
             if let Some(cb) = inner_on_created {
@@ -2634,12 +2644,12 @@ async fn send_session_prompt(
     ensure_session_not_locked_by_workflow(&state, &session.id).await?;
     if !matches!(
         session.agent_type,
-        AgentType::Antigravity | AgentType::Cline
+        AgentType::Antigravity | AgentType::Cline | AgentType::Cursor | AgentType::Devin
     ) || session.is_multi_agent
         || session.workspace_path.trim().is_empty()
     {
         return Err(ApiError::bad_request(
-            "only single-agent Antigravity or Cline sessions with a workspace path support prompts",
+            "only single-agent Antigravity, Cline, Grok Build or Devin sessions with a workspace path support prompts",
         ));
     }
     if session.agent_type == AgentType::Cline && body.attachments.iter().any(|a| a.is_image) {
