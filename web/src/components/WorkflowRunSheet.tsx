@@ -554,6 +554,8 @@ export function WorkflowRunSheet({
               defaultModelId={defaultModelId}
               disabled={submitting}
               idPrefix="wf-run-custom"
+              attachmentMode="full"
+              workspacePath={workspacePath}
             />
           )}
 

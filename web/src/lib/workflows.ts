@@ -7,6 +7,7 @@ import {
   type CheckpointDecisionAction,
   type CheckpointDecisionInput,
   type Project,
+  type PromptAttachment,
   type ServerStreamingTurn,
   type Session,
   type StartWorkflowRunInput,
@@ -20,10 +21,16 @@ import {
   type WorkflowTemplate,
   type WorkflowTemplateInput,
 } from "../types.ts";
-import type { ComposerAttachmentItem } from "./attachments.ts";
+import {
+  MAX_PROMPT_ATTACHMENTS,
+  type ComposerAttachmentItem,
+} from "./attachments.ts";
 
 export type WorkflowTab = "runs" | "templates" | "schedules";
 export type WorkflowRunFilter = "active" | "all";
+
+/** Attachment capability exposed by a workflow step editor (Stage 2E-2). */
+export type WorkflowStepAttachmentMode = "none" | "workspace_only" | "full";
 
 export interface ParsedWorkflowRoute {
   isWorkflows: boolean;
@@ -470,28 +477,48 @@ export function makeDefaultStepSpec(
   };
 }
 
-export function sanitizeStepsForTemplate(
+function isUploadAttachment(att: PromptAttachment): boolean {
+  return (att.kind ?? "").trim().toLowerCase() === "upload";
+}
+
+/**
+ * Strips `upload` attachments from workflow steps for template persistence.
+ * Reusable templates only keep `workspace` (`@`) attachments; uploaded files
+ * are client-side drafts that cannot be shared across projects/runs.
+ */
+export function stripUploadAttachmentsFromSteps(
   steps: readonly WorkflowStepSpec[] | null | undefined
-): WorkflowStepSpec[] {
+): { steps: WorkflowStepSpec[]; strippedUploadCount: number } {
   if (!Array.isArray(steps) || steps.length === 0) {
-    return [makeDefaultStepSpec("agent_prompt")];
+    return {
+      steps: [makeDefaultStepSpec("agent_prompt")],
+      strippedUploadCount: 0,
+    };
   }
-  return steps.map((step) => {
+  let strippedUploadCount = 0;
+  const cleaned = steps.map((step) => {
     if (step.kind === "checkpoint") {
       return {
         id: step.id ?? "",
         title: step.title ?? "",
-        kind: "checkpoint",
+        kind: "checkpoint" as const,
       };
     }
     if (step.kind === "update_task_status") {
       return {
         id: step.id ?? "",
         title: step.title ?? "",
-        kind: "update_task_status",
+        kind: "update_task_status" as const,
         targetStatus: step.targetStatus ?? "review",
       };
     }
+    const kept = (step.attachments ?? []).filter((att: PromptAttachment) => {
+      if (isUploadAttachment(att)) {
+        strippedUploadCount += 1;
+        return false;
+      }
+      return true;
+    });
     const mode: WorkflowSessionMode =
       step.sessionMode === "new" || step.sessionMode === "new_sub"
         ? step.sessionMode
@@ -499,15 +526,25 @@ export function sanitizeStepsForTemplate(
     return {
       id: step.id ?? "",
       title: step.title ?? "",
-      kind: "agent_prompt",
+      kind: "agent_prompt" as const,
       sessionMode: mode,
       prompt: step.prompt ?? "",
       model: step.model ?? "",
       hiddenContext: step.hiddenContext,
       subagentId: step.subagentId,
-      attachments: step.attachments,
+      attachments:
+        kept.length > 0
+          ? kept.map((att: PromptAttachment) => ({ ...att }))
+          : undefined,
     };
   });
+  return { steps: cleaned, strippedUploadCount };
+}
+
+export function sanitizeStepsForTemplate(
+  steps: readonly WorkflowStepSpec[] | null | undefined
+): WorkflowStepSpec[] {
+  return stripUploadAttachmentsFromSteps(steps).steps;
 }
 
 export function cleanStepSpecForSubmit(
@@ -537,6 +574,10 @@ export function cleanStepSpecForSubmit(
   const model = mode !== "existing" ? step.model?.trim() ?? "" : "";
   const targetSessionId =
     mode === "existing" ? step.targetSessionId?.trim() ?? "" : "";
+  // Templates persist only workspace (`@`) attachments — uploads are stripped.
+  const submitAttachments = isTemplate
+    ? (step.attachments ?? []).filter((att) => !isUploadAttachment(att))
+    : step.attachments;
   return {
     ...(step.id?.trim() ? { id: step.id.trim() } : {}),
     ...(cleanTitle ? { title: cleanTitle } : {}),
@@ -549,10 +590,56 @@ export function cleanStepSpecForSubmit(
       ? { hiddenContext: step.hiddenContext.trim() }
       : {}),
     ...(step.subagentId?.trim() ? { subagentId: step.subagentId.trim() } : {}),
-    ...(step.attachments && step.attachments.length > 0
-      ? { attachments: step.attachments }
+    ...(submitAttachments && submitAttachments.length > 0
+      ? { attachments: submitAttachments }
       : {}),
   };
+}
+
+function isValidWorkspaceAttachmentPath(relPath: string): boolean {
+  const rel = relPath.trim().replace(/\\/g, "/");
+  if (!rel || rel.startsWith("/") || rel.startsWith("~")) return false;
+  if (/^[A-Za-z]:\//.test(rel)) return false;
+  return !rel.split("/").includes("..");
+}
+
+/** Mirrors core `validate_workflow_step_specs` attachment rules (Stage 2E-2). */
+function validateStepAttachments(
+  attachments: readonly PromptAttachment[] | undefined,
+  stepNum: number,
+  isTemplate: boolean
+): string | null {
+  if (!attachments || attachments.length === 0) return null;
+  if (attachments.length > MAX_PROMPT_ATTACHMENTS) {
+    return `Bước ${stepNum} tối đa ${MAX_PROMPT_ATTACHMENTS} tệp đính kèm.`;
+  }
+  for (let i = 0; i < attachments.length; i += 1) {
+    const att = attachments[i];
+    const attNum = i + 1;
+    const kind = (att.kind ?? "").trim().toLowerCase();
+    if (kind !== "upload" && kind !== "workspace") {
+      return `Bước ${stepNum} tệp đính kèm ${attNum} có loại không hợp lệ.`;
+    }
+    if (
+      (att.id ?? "").includes("\0") ||
+      (att.name ?? "").includes("\0") ||
+      (att.relPath ?? "").includes("\0") ||
+      (att.mimeType ?? "").includes("\0")
+    ) {
+      return `Bước ${stepNum} tệp đính kèm ${attNum} chứa ký tự rỗng (NUL) không hợp lệ.`;
+    }
+    if (kind === "upload") {
+      if (isTemplate) {
+        return `Bước ${stepNum}: template không hỗ trợ tệp tải lên — chỉ dùng @ tệp workspace.`;
+      }
+      if (!(att.id ?? "").trim()) {
+        return `Bước ${stepNum} tệp đính kèm ${attNum} thiếu id.`;
+      }
+    } else if (!isValidWorkspaceAttachmentPath(att.relPath ?? "")) {
+      return `Bước ${stepNum} tệp đính kèm ${attNum} có đường dẫn workspace không hợp lệ.`;
+    }
+  }
+  return null;
 }
 
 export function validateWorkflowSteps(
@@ -568,26 +655,35 @@ export function validateWorkflowSteps(
     const num = i + 1;
     const title = step.title ?? "";
     const prompt = step.prompt ?? "";
+    const attachments = step.attachments ?? [];
     if (title.includes("\0") || prompt.includes("\0")) {
       return `Bước ${num} chứa ký tự rỗng (NUL) không hợp lệ.`;
     }
     if (countUnicodeChars(title.trim()) > MAX_WORKFLOW_STEP_TITLE_CHARS) {
       return `Tiêu đề Bước ${num} tối đa ${MAX_WORKFLOW_STEP_TITLE_CHARS} ký tự.`;
     }
-    if (step.kind === "agent_prompt") {
-      if (prompt.trim().length === 0) {
-        return `Bước ${num} (Agent) cần có nội dung prompt.`;
+    if (step.kind !== "agent_prompt") {
+      if (attachments.length > 0) {
+        return `Bước ${num} chỉ hỗ trợ tệp đính kèm cho bước Agent.`;
       }
-      if (isTemplate && step.sessionMode === "existing") {
-        return `Bước ${num} không thể dùng chế độ 'existing' trong template tái sử dụng.`;
-      }
-      if (
-        !isTemplate &&
-        step.sessionMode === "existing" &&
-        !(step.targetSessionId?.trim())
-      ) {
-        return `Bước ${num} cần chọn phiên đích.`;
-      }
+      continue;
+    }
+    if (prompt.trim().length === 0 && attachments.length === 0) {
+      return `Bước ${num} (Agent) cần có nội dung prompt hoặc tệp đính kèm.`;
+    }
+    const attError = validateStepAttachments(attachments, num, isTemplate);
+    if (attError) {
+      return attError;
+    }
+    if (isTemplate && step.sessionMode === "existing") {
+      return `Bước ${num} không thể dùng chế độ 'existing' trong template tái sử dụng.`;
+    }
+    if (
+      !isTemplate &&
+      step.sessionMode === "existing" &&
+      !(step.targetSessionId?.trim())
+    ) {
+      return `Bước ${num} cần chọn phiên đích.`;
     }
   }
   return null;
@@ -783,6 +879,8 @@ export interface BuildAttachedWorkflowRunParams {
   defaultAgent?: AgentType | null;
   autoApprove?: boolean;
   firstStepSessionMode?: WorkflowSessionMode;
+  /** Ready composer attachments merged into the run (Stage 2E-2). */
+  attachments?: readonly PromptAttachment[];
 }
 
 function truncateUnicodeChars(text: string, maxChars: number): string {
@@ -915,10 +1013,6 @@ export function canSubmitComposer({
   if (items.some((item) => item.status === "uploading" || item.status === "error")) {
     return false;
   }
-  // Workflow chain-step attach and composer file attachments are mutually exclusive (2E-2).
-  if (attachDraft !== null && items.length > 0) {
-    return false;
-  }
   const hasReadyAttachment = items.some(
     (item) => item.status === "ready" && Boolean(item.attachment)
   );
@@ -960,15 +1054,42 @@ export function resolveComposerSubmitMode({
 
 export function formatAttachedWorkflowPreviewSteps(
   draft: WorkflowAttachDraft,
-  prompt: string
+  prompt: string,
+  hasComposerAttachments = false
 ): string[] {
   const baseSteps = (draft.steps ?? []).map((step, index) =>
     workflowStepDisplayTitle(step, index)
   );
-  if (draft.combineMode === "append" && prompt.trim().length > 0) {
+  if (
+    draft.combineMode === "append" &&
+    (prompt.trim().length > 0 || hasComposerAttachments)
+  ) {
     return ["Yêu cầu của bạn", ...baseSteps];
   }
   return baseSteps;
+}
+
+function attachmentDedupeKey(att: PromptAttachment): string {
+  const kind = (att.kind ?? "").trim().toLowerCase();
+  if (kind === "upload") {
+    return `upload:${(att.id ?? "").trim()}`;
+  }
+  return `workspace:${(att.relPath ?? "").trim().replace(/\\/g, "/")}`;
+}
+
+/** Dedupes attachments preserving order (mirrors core step normalization). */
+function dedupePromptAttachments(
+  list: readonly PromptAttachment[]
+): PromptAttachment[] {
+  const seen = new Set<string>();
+  const out: PromptAttachment[] = [];
+  for (const att of list) {
+    const key = attachmentDedupeKey(att);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(att);
+  }
+  return out;
 }
 
 export function buildAttachedWorkflowRunInput(
@@ -980,15 +1101,40 @@ export function buildAttachedWorkflowRunInput(
   }
 
   const promptText = params.prompt.trim();
+  const composerAttachments = (params.attachments ?? []).map((att) => ({
+    ...att,
+  }));
   let steps: WorkflowStepSpec[] = (params.draft.steps ?? []).map((step) => ({
     ...step,
   }));
-  if (params.draft.combineMode === "append" && promptText.length > 0) {
-    steps.unshift({
-      title: firstNonEmptyLine(promptText, 60),
-      kind: "agent_prompt",
-      prompt: promptText,
-      sessionMode: params.firstStepSessionMode ?? "continue",
+  if (params.draft.combineMode === "append") {
+    if (promptText.length > 0 || composerAttachments.length > 0) {
+      steps.unshift({
+        title: firstNonEmptyLine(promptText, 60),
+        kind: "agent_prompt",
+        prompt: promptText,
+        sessionMode: params.firstStepSessionMode ?? "continue",
+        ...(composerAttachments.length > 0
+          ? { attachments: composerAttachments }
+          : {}),
+      });
+    }
+  } else if (composerAttachments.length > 0) {
+    // template_vars: merge composer attachments into the first agent_prompt step.
+    const targetIdx = steps.findIndex((step) => step.kind === "agent_prompt");
+    if (targetIdx < 0) {
+      return {
+        error:
+          "Chuỗi workflow không có bước Agent nào để nhận tệp đính kèm từ Composer.",
+      };
+    }
+    steps = steps.map((step, idx) => {
+      if (idx !== targetIdx) return step;
+      const merged = dedupePromptAttachments([
+        ...(step.attachments ?? []),
+        ...composerAttachments,
+      ]);
+      return { ...step, attachments: merged };
     });
   }
   steps = forceFirstStepSessionMode(steps, params.firstStepSessionMode);
