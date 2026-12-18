@@ -2288,7 +2288,11 @@ impl WorkspaceState {
         } else if let Some(session) = self.active_session() {
             if !matches!(
                 session.agent_type,
-                AgentType::Antigravity | AgentType::Cline | AgentType::Cursor | AgentType::Devin
+                AgentType::Antigravity
+                    | AgentType::Cline
+                    | AgentType::Cursor
+                    | AgentType::Devin
+                    | AgentType::OpenCode
             ) {
                 ComposerEligibility::DisabledNonAntigravity
             } else if session.is_multi_agent {
@@ -5293,12 +5297,9 @@ mod tests {
         );
         assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
 
-        // Non-Antigravity, multi-agent, and missing workspace path lock Composer.
+        // OpenCode is supported, while multi-agent and missing workspace path lock Composer.
         state.select_session("s-opencode".into());
-        assert_eq!(
-            state.composer_eligibility(),
-            ComposerEligibility::DisabledNonAntigravity
-        );
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
 
         state.select_session("s-multi".into());
         assert_eq!(
@@ -8400,6 +8401,69 @@ mod tests {
         assert!(!state.begin_sub_session_draft("devin-root"));
         assert!(!state.begin_branch_session_draft("devin-root", 1, "p".into(), 2));
         assert!(state.new_session_draft.is_none());
+    }
+
+    #[test]
+    fn session_agent_type_derives_opencode_from_prefix() {
+        let state = WorkspaceState::new(WorkspaceSnapshot::default());
+        assert_eq!(
+            state.session_agent_type("opencode-unknown"),
+            AgentType::OpenCode
+        );
+    }
+
+    #[test]
+    fn composer_eligibility_allows_opencode_sessions() {
+        let mut opencode = make_session("opencode-1");
+        opencode.agent_type = AgentType::OpenCode;
+        opencode.workspace_path = "/tmp/opencode-ws".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![opencode],
+            ..WorkspaceSnapshot::default()
+        });
+        state.select_session("opencode-1".into());
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+    }
+
+    #[test]
+    fn draft_agent_type_accepts_opencode_selection() {
+        let mut state_seed = make_session("s-open");
+        state_seed.workspace_path = "/tmp/ws-open".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![state_seed],
+            ..WorkspaceSnapshot::default()
+        });
+        assert!(state.begin_new_session_draft().is_ok());
+        state.set_draft_agent_type(AgentType::OpenCode);
+        assert_eq!(state.draft_agent_type(), AgentType::OpenCode);
+    }
+
+    #[test]
+    fn session_created_for_opencode_prefix_creates_matching_synthetic_session() {
+        let mut seed = make_session("ag-seed");
+        seed.workspace_path = "/tmp/ws".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![seed],
+            ..WorkspaceSnapshot::default()
+        });
+        let sid = "opencode-abc";
+        let _ = state.apply_acp_event(
+            AcpEvent::SessionCreated {
+                session_id: sid.into(),
+                workspace_path: "/tmp/ws".into(),
+                project_name: "Proj".into(),
+                prompt: "hello".into(),
+                attachments: Vec::new(),
+            },
+            100,
+        );
+        let sess = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .expect("synthetic session recorded");
+        assert_eq!(sess.agent_type, AgentType::OpenCode);
     }
 
     #[test]
