@@ -1345,6 +1345,12 @@ button:disabled {
   color: #dbeafe;
 }
 
+.composer-pill--handoff {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(217, 119, 6, 0.16);
+  color: #fde68a;
+}
+
 .composer-pill span {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2492,6 +2498,18 @@ button:disabled {
   background: #27272a;
   border: 1px solid var(--border-hairline);
   color: var(--text-secondary);
+}
+
+.msg-agent-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fde68a;
 }
 
 .msg-branch-btn {
