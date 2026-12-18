@@ -62,7 +62,7 @@ use agent_desk_core::workspace_files::{
 };
 use agent_desk_server::{
     EmbeddedServerHandle, HOOK_PERM_ID_PREFIX, ServerRuntimeStatus, ServerUiEvent,
-    StopSubagentOutcome,
+    StopSubagentOutcome, is_external_permission_id, is_ls_permission_id,
 };
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, ExternalPaths, FocusHandle,
@@ -1875,6 +1875,7 @@ pub struct AgentDeskView {
     synced_wizard_target: Option<(String, usize)>,
     pub(crate) synced_wf_checkpoint_key: Option<(String, isize)>,
     expanded_perm_args: HashSet<String>,
+    deciding_ls_perm_ids: HashSet<String>,
     _wizard_observe_subscription: Subscription,
     _spotlight_observe_subscription: Subscription,
     _wf_observe_subscriptions: Vec<Subscription>,
@@ -2449,6 +2450,7 @@ impl AgentDeskView {
             synced_wizard_target: None,
             synced_wf_checkpoint_key: None,
             expanded_perm_args: HashSet::new(),
+            deciding_ls_perm_ids: HashSet::new(),
             _wizard_observe_subscription: wizard_observe_subscription,
             _spotlight_observe_subscription: spotlight_observe_subscription,
             _wf_observe_subscriptions: wf_observe_subscriptions,
@@ -2798,6 +2800,7 @@ impl AgentDeskView {
             ServerUiEvent::HookPermissionResolved { perm_id, .. } => {
                 self.state.apply_hook_permission_resolved(&perm_id);
                 self.expanded_perm_args.remove(&perm_id);
+                self.deciding_ls_perm_ids.remove(&perm_id);
                 self.sync_inbox_list(false);
                 self.sync_wizard_input_to_active_step(cx);
                 self.sync_subagent_polling(cx);
@@ -2929,8 +2932,16 @@ impl AgentDeskView {
                         }
                         if next_enabled {
                             let session_projects = collect_session_projects(&view.state);
-                            if let Some(handle) = &view.server_handle {
-                                let _ = handle.sweep_auto_approve_pending(&cfg, &session_projects);
+                            if let Some(handle) = view.server_handle.clone() {
+                                let cfg_bg = cfg.clone();
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let _ = handle.sweep_auto_approve_pending(
+                                            &cfg_bg,
+                                            &session_projects,
+                                        );
+                                    })
+                                    .detach();
                             } else {
                                 let _ =
                                     view.acp.sweep_auto_approve_pending(&cfg, &session_projects);
@@ -4676,7 +4687,7 @@ impl AgentDeskView {
             }
             AcpEvent::ProcessExited { .. } => {
                 self.expanded_perm_args
-                    .retain(|id| id.starts_with(HOOK_PERM_ID_PREFIX));
+                    .retain(|id| is_external_permission_id(id));
             }
             _ => {}
         }
@@ -8044,6 +8055,51 @@ impl AgentDeskView {
         }
     }
 
+    fn send_ls_permission_decision(
+        &mut self,
+        perm_id: &str,
+        allow: bool,
+        reason: Option<String>,
+        answers: Option<Vec<AskQuestionAnswer>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = self.server_handle.clone() else {
+            self.state.load_error = Some(
+                "Server nội bộ chưa sẵn sàng để phản hồi yêu cầu Language Server.".to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        if !self.deciding_ls_perm_ids.insert(perm_id.to_string()) {
+            return;
+        }
+        let perm_id_owned = perm_id.to_string();
+        let perm_id_bg = perm_id_owned.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { handle.decide_ls_permission(&perm_id_bg, allow, reason, answers) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.deciding_ls_perm_ids.remove(&perm_id_owned);
+                match result {
+                    Ok(()) => {
+                        view.state.apply_hook_permission_resolved(&perm_id_owned);
+                        view.expanded_perm_args.remove(&perm_id_owned);
+                        view.sync_inbox_list(false);
+                        view.sync_wizard_input_to_active_step(cx);
+                        view.sync_subagent_polling(cx);
+                    }
+                    Err(err) => {
+                        view.state.load_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn handle_submit_question_answers(&mut self, perm_id: &str, cx: &mut Context<Self>) {
         self.flush_wizard_input_to_draft(cx);
         let Some(questions) = self
@@ -8061,6 +8117,11 @@ impl AgentDeskView {
             self.send_hook_permission_decision(perm_id, true, reason, Some(answers), cx);
             return;
         }
+        if is_ls_permission_id(perm_id) {
+            let reason = (!summary.trim().is_empty()).then_some(summary);
+            self.send_ls_permission_decision(perm_id, true, reason, Some(answers), cx);
+            return;
+        }
 
         if let Err(err) = self.acp.decide_permission(perm_id, true) {
             self.state.load_error = Some(err.to_string());
@@ -8071,6 +8132,10 @@ impl AgentDeskView {
     fn handle_permission_decision(&mut self, perm_id: &str, allow: bool, cx: &mut Context<Self>) {
         if perm_id.starts_with(HOOK_PERM_ID_PREFIX) {
             self.send_hook_permission_decision(perm_id, allow, None, None, cx);
+            return;
+        }
+        if is_ls_permission_id(perm_id) {
+            self.send_ls_permission_decision(perm_id, allow, None, None, cx);
             return;
         }
 

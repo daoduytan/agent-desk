@@ -36,6 +36,7 @@ import {
 } from "./lib/subagents";
 import {
   inferAgentTypeFromSessionId,
+  isExternalPermissionId,
   mergeDiscoveredModelsIntoCatalog,
 } from "./lib/agents";
 import {
@@ -665,7 +666,7 @@ export function App() {
           }
           const nextPerms = pendingPermissionsRef.current.filter(
             (p) =>
-              p.id.startsWith("hook-perm-") ||
+              isExternalPermissionId(p.id) ||
               !permissionBelongsToSession(p, sessionId)
           );
           pendingPermissionsRef.current = nextPerms;
@@ -717,7 +718,7 @@ export function App() {
           streamingTurnsRef.current = {};
           setStreamingTurns({});
           const nextPerms = pendingPermissionsRef.current.filter((p) =>
-            p.id.startsWith("hook-perm-")
+            isExternalPermissionId(p.id)
           );
           pendingPermissionsRef.current = nextPerms;
           setPendingPermissions(nextPerms);

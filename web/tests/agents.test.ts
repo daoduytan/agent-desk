@@ -10,6 +10,7 @@ import {
   formatModelOptionLabel,
   hasImageAttachment,
   inferAgentTypeFromSessionId,
+  isExternalPermissionId,
   isModelReadOnlyAgent,
   isPromptCapableAgent,
   mergeDiscoveredModelsIntoCatalog,
@@ -241,4 +242,21 @@ test("resolveSessionModelForTargetAgent never leaks old agent model across agent
     resolveSessionModelForTargetAgent(catalog, session, "opencode", ""),
     ""
   );
+});
+
+test("isExternalPermissionId matches hook and Antigravity LS permission ids only", () => {
+  assert.equal(isExternalPermissionId("hook-perm-1"), true);
+  assert.equal(
+    isExternalPermissionId("perm-conv-1-ls-a1b2c3d4-4-runCommand"),
+    true
+  );
+  assert.equal(
+    isExternalPermissionId("perm-conv-1-ls-A1B2C3D4-12-askQuestion"),
+    true
+  );
+  assert.equal(isExternalPermissionId("acp-perm-1"), false);
+  assert.equal(isExternalPermissionId("perm-conv-1-ls-short-4-run"), false);
+  assert.equal(isExternalPermissionId("perm-conv-1-ls-a1b2c3d4-abc-run"), false);
+  assert.equal(isExternalPermissionId("perm-conv-1-ls-a1b2c3d4-4-"), false);
+  assert.equal(isExternalPermissionId(""), false);
 });
