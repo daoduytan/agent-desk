@@ -522,11 +522,22 @@ pub(crate) fn is_workflow_attach_disabled(state: &WorkspaceState) -> bool {
     if !state.composer_eligibility().is_editable() || state.workflows.offline_unavailable {
         return true;
     }
-    state.new_session_draft.is_none()
-        && state
+    if state.new_session_draft.is_none() {
+        if state.active_composer_agent_type() != AgentType::Antigravity {
+            return true;
+        }
+        if state
+            .active_session()
+            .is_some_and(|sess| sess.is_multi_agent)
+        {
+            return true;
+        }
+        return state
             .selected_session_id
             .as_deref()
-            .is_some_and(|sid| state.has_active_workflow_for_session(sid))
+            .is_some_and(|sid| state.has_active_workflow_for_session(sid));
+    }
+    false
 }
 
 /// Returns the workspace path used to prioritize attachable/target sessions in Composer attach UI.

@@ -9,8 +9,9 @@ use agent_desk_core::acp::manager::{
     SessionCreateFailedCallback, SessionCreatedCallback, StartSessionOptions,
 };
 use agent_desk_core::acp::{
-    AcpEvent, AgentRuntime, PendingPermissionInfo, SendPromptOptions, build_acp_prompt_text,
+    AcpEvent, AgentRuntime, PendingPermissionInfo, build_acp_prompt_text,
 };
+use agent_desk_core::agent_store::delete_agent_session;
 use agent_desk_core::antigravity_ls::cancel_cascade_direct;
 use agent_desk_core::attachments::{
     ATTACHMENT_KIND_UPLOAD, ATTACHMENT_KIND_WORKSPACE, AttachmentError,
@@ -26,6 +27,9 @@ use agent_desk_core::branch::{
 use agent_desk_core::gitdiff::{
     DiffFileStatus, DiffLineType, DiffSource, collect_session_diff_scope,
     compute_workspace_diff_summary, compute_workspace_file_diff,
+};
+use agent_desk_core::handoff::{
+    HandoffDispatchRequest, delete_multi_agent_session_data, dispatch_session_prompt,
 };
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::metadata::{
@@ -550,9 +554,6 @@ pub fn composer_disabled_hint(eligibility: &ComposerEligibility) -> Option<&'sta
         ComposerEligibility::Enabled | ComposerEligibility::QueueWhileBusy => None,
         ComposerEligibility::DisabledNonAntigravity => {
             Some("Chỉ hỗ trợ gửi tin nhắn trực tiếp cho phiên Antigravity.")
-        }
-        ComposerEligibility::DisabledMultiAgent => {
-            Some("Chưa hỗ trợ gửi tin nhắn trực tiếp cho phiên Multi-Agent.")
         }
         ComposerEligibility::DisabledWorkflowLocked => Some(
             "Workflow đang chạy bước trên phiên này — hãy Tạm dừng workflow trước khi gửi tin nhắn tay.",
@@ -4163,6 +4164,13 @@ impl AgentDeskView {
                         });
                     }
                     delete_session(&store, &sid, false, now_ms)?;
+                    let _ = delete_agent_session(&store, &sid);
+                    let peer_ids =
+                        delete_multi_agent_session_data(&store, &sid, now_ms).unwrap_or_default();
+                    acp.unregister_primary_peers(&sid);
+                    for peer_id in peer_ids {
+                        let _ = acp.invalidate_idle_session(&peer_id);
+                    }
                     let auto_approve_update = if auto_approve.snapshot().sessions.contains_key(&sid)
                     {
                         auto_approve
@@ -4676,12 +4684,6 @@ impl AgentDeskView {
         }
 
         let now_ms = now_epoch_ms();
-        if let Some(store) = self.settings_store.as_deref()
-            && let Err(err) =
-                agent_desk_core::agent_store::record_agent_acp_event(store, &event, now_ms)
-        {
-            eprintln!("[agent-desk] warning: failed to persist agent event: {err}");
-        }
         let prev_load_error = self.state.load_error.clone();
         let prev_selected_id_before_event = self.state.selected_session_id.clone();
         // Chips belonging to the draft that just became a session are consumed
@@ -5695,6 +5697,7 @@ impl AgentDeskView {
                                 attachments: resolved_for_bg,
                                 on_created,
                                 on_create_failed,
+                                suppress_create_failed_event: false,
                             },
                         );
                         if start_result.is_err() {
@@ -5859,6 +5862,7 @@ impl AgentDeskView {
                 attachments: resolved_attachments,
                 on_created,
                 on_create_failed,
+                suppress_create_failed_event: false,
             },
         );
         if start_result.is_err() {
@@ -5909,8 +5913,8 @@ impl AgentDeskView {
             cx.notify();
         }
 
-        let agent = self.state.session_agent_type(&session_id);
-        if !agent_supports_images(&agent) && attachments.iter().any(|item| item.is_image) {
+        let target_agent = self.state.active_composer_agent_type();
+        if !agent_supports_images(&target_agent) && attachments.iter().any(|item| item.is_image) {
             self.state.session_errors.insert(
                 session_id,
                 "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.".to_string(),
@@ -5938,34 +5942,79 @@ impl AgentDeskView {
             return;
         }
 
-        let dispatch_model = if agent_model_locked(&agent) {
+        let dispatch_model = if agent_model_locked(&target_agent) {
             None
         } else {
             dispatch_model
         };
-        if let Err(err) = self.acp.send_prompt_for_agent(
-            agent,
-            session_id.clone(),
-            workspace_path,
-            prompt.clone(),
-            SendPromptOptions {
-                model: dispatch_model,
-                dispatched_prompt: None,
-                attachments: Vec::new(),
-            },
-        ) {
+        let Some(session_obj) = self
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .chain(self.state.synthetic_sessions.values())
+            .find(|sess| sess.id == session_id)
+            .cloned()
+        else {
             self.state
                 .session_errors
-                .insert(session_id, err.to_string());
-            let existing = self.composer.read(cx).content().to_string();
-            let restored = WorkspaceState::merge_queued_prompt_into_draft(&existing, &prompt);
-            self.composer.update(cx, |composer, cx| {
-                composer.restore_text(restored, cx);
-            });
-            self.sync_inbox_list(false);
-            self.sync_composer_state(cx);
+                .insert(session_id, "Không tìm thấy phiên làm việc.".to_string());
+            self.restore_composer_prompt_preserving_draft(&prompt, cx);
             cx.notify();
-        }
+            return;
+        };
+        let acp = Arc::clone(&self.acp);
+        let paths = self.paths.clone();
+        let store = self.settings_store.clone();
+        let now_ms = now_epoch_ms();
+        let sid_bg = session_id.clone();
+        let prompt_bg = prompt.clone();
+        let model_bg = dispatch_model;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    dispatch_session_prompt(
+                        &acp,
+                        &paths,
+                        store.as_ref(),
+                        HandoffDispatchRequest {
+                            session: session_obj,
+                            target_agent,
+                            prompt: prompt_bg,
+                            model: model_bg,
+                            attachments: Vec::new(),
+                            now_ms,
+                            on_peer_create_failed: None,
+                        },
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(outcome) => {
+                    view.state.session_errors.remove(&sid_bg);
+                    if outcome.is_multi_agent {
+                        if let Some(handle) = &view.server_handle {
+                            handle.broadcast_resync();
+                        }
+                        view.reload(cx);
+                    }
+                    view.sync_inbox_list(false);
+                    view.sync_composer_state(cx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    view.state
+                        .session_errors
+                        .insert(sid_bg, err.to_string());
+                    view.restore_composer_prompt_preserving_draft(&prompt, cx);
+                    view.sync_inbox_list(false);
+                    view.sync_composer_state(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Attachment-carrying variant of [`Self::dispatch_manual_prompt_to_acp`]:
@@ -6071,73 +6120,123 @@ impl AgentDeskView {
                         return;
                     }
                 };
-                let send_agent = view.state.session_agent_type(&session_id);
-                match view.acp.send_prompt_for_agent(
-                    send_agent,
-                    session_id.clone(),
-                    workspace_path,
-                    prompt.clone(),
-                    SendPromptOptions {
-                        model: dispatch_model,
-                        dispatched_prompt: None,
-                        attachments: resolved.clone(),
-                    },
-                ) {
-                    Ok(()) => {
-                        view.state.session_errors.remove(&session_id);
-                        if let Some(key) = draft_key.as_deref() {
-                            view.state.attachments.clear_key(key);
-                        }
-                        let store_for_bind = view.settings_store.clone();
-                        let sid_for_bind = session_id.clone();
-                        let upload_ids: Vec<String> = resolved
-                            .iter()
-                            .filter(|item| item.attachment.kind == ATTACHMENT_KIND_UPLOAD)
-                            .map(|item| item.attachment.id.clone())
-                            .collect();
-                        if !upload_ids.is_empty()
-                            && let Some(store) = store_for_bind
-                        {
-                            cx.background_executor()
-                                .spawn(async move {
-                                    let _ = bind_attachments_to_session(
-                                        &store,
-                                        &sid_for_bind,
-                                        &upload_ids,
-                                    );
-                                })
-                                .detach();
-                        }
-                        view.sync_inbox_list(false);
-                        view.sync_composer_state(cx);
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        if !binding_id.is_empty() {
-                            let store_for_rollback = view.settings_store.clone();
-                            let sid_for_rollback = session_id.clone();
-                            let bid = binding_id.clone();
-                            if let Some(store) = store_for_rollback {
+                let send_agent = view.state.active_composer_agent_type();
+                let Some(session_obj) = session_for_load.clone() else {
+                    view.restore_composer_prompt_preserving_draft(&prompt, cx);
+                    view.state
+                        .session_errors
+                        .insert(session_id, "Không tìm thấy phiên làm việc.".to_string());
+                    view.sync_inbox_list(false);
+                    view.sync_composer_state(cx);
+                    cx.notify();
+                    return;
+                };
+                let acp = Arc::clone(&view.acp);
+                let paths = view.paths.clone();
+                let store_opt = view.settings_store.clone();
+                let rollback_store = store_opt.clone();
+                let rollback_sid = session_id.clone();
+                let rollback_bid = binding_id.clone();
+                let on_peer_create_failed = if !rollback_bid.is_empty() {
+                    rollback_store.map(|store_cb| {
+                        Box::new(move |_err: String| {
+                            let _ = remove_message_attachment_binding(
+                                &store_cb,
+                                &rollback_sid,
+                                &rollback_bid,
+                            );
+                        }) as Box<dyn FnOnce(String) + Send>
+                    })
+                } else {
+                    None
+                };
+                let prompt_bg = prompt.clone();
+                let resolved_bg = resolved.clone();
+                let now_ms = now_epoch_ms();
+                let draft_key_bg = draft_key.clone();
+                let sid_done = session_id.clone();
+                let bid_done = binding_id.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            dispatch_session_prompt(
+                                &acp,
+                                &paths,
+                                store_opt.as_ref(),
+                                HandoffDispatchRequest {
+                                    session: session_obj,
+                                    target_agent: send_agent,
+                                    prompt: prompt_bg,
+                                    model: dispatch_model,
+                                    attachments: resolved_bg,
+                                    now_ms,
+                                    on_peer_create_failed,
+                                },
+                            )
+                        })
+                        .await;
+                    let _ = this.update(cx, |view, cx| match res {
+                        Ok(outcome) => {
+                            view.state.session_errors.remove(&sid_done);
+                            if let Some(key) = draft_key_bg.as_deref() {
+                                view.state.attachments.clear_key(key);
+                            }
+                            let store_for_bind = view.settings_store.clone();
+                            let sid_for_bind = sid_done.clone();
+                            let upload_ids: Vec<String> = resolved
+                                .iter()
+                                .filter(|item| item.attachment.kind == ATTACHMENT_KIND_UPLOAD)
+                                .map(|item| item.attachment.id.clone())
+                                .collect();
+                            if !upload_ids.is_empty()
+                                && let Some(store) = store_for_bind
+                            {
                                 cx.background_executor()
                                     .spawn(async move {
-                                        let _ = remove_message_attachment_binding(
+                                        let _ = bind_attachments_to_session(
                                             &store,
-                                            &sid_for_rollback,
-                                            &bid,
+                                            &sid_for_bind,
+                                            &upload_ids,
                                         );
                                     })
                                     .detach();
                             }
+                            if outcome.is_multi_agent {
+                                if let Some(handle) = &view.server_handle {
+                                    handle.broadcast_resync();
+                                }
+                                view.reload(cx);
+                            }
+                            view.sync_inbox_list(false);
+                            view.sync_composer_state(cx);
+                            cx.notify();
                         }
-                        view.state
-                            .session_errors
-                            .insert(session_id, format!("Không thể gửi tin nhắn: {err}"));
-                        view.restore_composer_prompt_preserving_draft(&prompt, cx);
-                        view.sync_inbox_list(false);
-                        view.sync_composer_state(cx);
-                        cx.notify();
-                    }
-                }
+                        Err(err) => {
+                            if !bid_done.is_empty()
+                                && let Some(store) = view.settings_store.clone()
+                            {
+                                let sid_rb = sid_done.clone();
+                                let bid_rb = bid_done.clone();
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let _ = remove_message_attachment_binding(
+                                            &store, &sid_rb, &bid_rb,
+                                        );
+                                    })
+                                    .detach();
+                            }
+                            view.state
+                                .session_errors
+                                .insert(sid_done, format!("Không thể gửi tin nhắn: {err}"));
+                            view.restore_composer_prompt_preserving_draft(&prompt, cx);
+                            view.sync_inbox_list(false);
+                            view.sync_composer_state(cx);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
             });
         })
         .detach();
@@ -6172,62 +6271,106 @@ impl AgentDeskView {
         };
 
         self.state.close_composer_pickers();
-        let mut chat_was_reset = false;
-        let queued_agent = self.state.session_agent_type(&session_id);
+        let queued_agent = queued
+            .agent_type
+            .clone()
+            .unwrap_or_else(|| self.state.session_agent_type(&session_id));
         let queued_model = if agent_model_locked(&queued_agent) {
             None
         } else {
             queued.model.clone()
         };
-        match self.acp.send_prompt_for_agent(
-            queued_agent,
-            session_id.clone(),
-            workspace_path,
-            queued.prompt.clone(),
-            SendPromptOptions {
-                model: queued_model,
-                dispatched_prompt: None,
-                attachments: Vec::new(),
-            },
-        ) {
-            Ok(()) => {
-                self.state.session_errors.remove(&session_id);
-                self.state.streaming_turns.insert(
-                    session_id.clone(),
-                    StreamingTurn {
-                        user_prompt: queued.prompt,
-                        assistant_text: String::new(),
-                        thinking_text: String::new(),
-                        activity: String::new(),
-                        started_at_ms: now_ms,
-                        attachments: Vec::new(),
-                    },
-                );
-                if self.state.new_session_draft.is_none()
-                    && self.state.selected_session_id.as_deref() == Some(session_id.as_str())
-                {
-                    if self.state.chat_view_mode == ChatViewMode::Diff {
-                        self.state.set_chat_view_mode(ChatViewMode::Chat);
+        let Some(session_obj) = self
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .chain(self.state.synthetic_sessions.values())
+            .find(|sess| sess.id == session_id)
+            .cloned()
+        else {
+            self.state.requeue_prompt_front(&session_id, queued);
+            self.sync_queued_sessions_to_server();
+            self.state
+                .session_errors
+                .insert(session_id, "Không tìm thấy phiên làm việc.".to_string());
+            self.sync_inbox_list(false);
+            cx.notify();
+            return false;
+        };
+        let _ = workspace_path;
+        let acp = Arc::clone(&self.acp);
+        let paths = self.paths.clone();
+        let store = self.settings_store.clone();
+        let sid_bg = session_id.clone();
+        let prompt_bg = queued.prompt.clone();
+        let queued_on_err = queued;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    dispatch_session_prompt(
+                        &acp,
+                        &paths,
+                        store.as_ref(),
+                        HandoffDispatchRequest {
+                            session: session_obj,
+                            target_agent: queued_agent,
+                            prompt: prompt_bg,
+                            model: queued_model,
+                            attachments: Vec::new(),
+                            now_ms,
+                            on_peer_create_failed: None,
+                        },
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| match res {
+                Ok(outcome) => {
+                    view.state.session_errors.remove(&sid_bg);
+                    view.state.streaming_turns.insert(
+                        sid_bg.clone(),
+                        StreamingTurn {
+                            user_prompt: queued_on_err.prompt,
+                            assistant_text: String::new(),
+                            thinking_text: String::new(),
+                            activity: String::new(),
+                            started_at_ms: now_ms,
+                            attachments: Vec::new(),
+                        },
+                    );
+                    if view.state.new_session_draft.is_none()
+                        && view.state.selected_session_id.as_deref() == Some(sid_bg.as_str())
+                    {
+                        if view.state.chat_view_mode == ChatViewMode::Diff {
+                            view.state.set_chat_view_mode(ChatViewMode::Chat);
+                        }
+                        view.sync_chat_list_reset();
                     }
-                    self.sync_chat_list_reset();
-                    chat_was_reset = true;
+                    if outcome.is_multi_agent {
+                        if let Some(handle) = &view.server_handle {
+                            handle.broadcast_resync();
+                        }
+                        view.reload(cx);
+                    }
+                    view.sync_inbox_list(false);
+                    view.sync_composer_state(cx);
+                    view.sync_queued_sessions_to_server();
+                    cx.notify();
                 }
-                self.sync_inbox_list(false);
-                self.sync_composer_state(cx);
-                self.sync_queued_sessions_to_server();
-                cx.notify();
-            }
-            Err(err) => {
-                self.state.requeue_prompt_front(&session_id, queued);
-                self.sync_queued_sessions_to_server();
-                self.state
-                    .session_errors
-                    .insert(session_id, format!("Không thể gửi tin nhắn chờ: {err}"));
-                self.sync_inbox_list(false);
-                cx.notify();
-            }
-        }
-        chat_was_reset
+                Err(err) => {
+                    view.state.requeue_prompt_front(&sid_bg, queued_on_err);
+                    view.sync_queued_sessions_to_server();
+                    view.state
+                        .session_errors
+                        .insert(sid_bg, format!("Không thể gửi tin nhắn chờ: {err}"));
+                    view.sync_inbox_list(false);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        false
     }
 
     /// Attachment-carrying queued dispatch: resolves + binds on the background
@@ -6240,7 +6383,11 @@ impl AgentDeskView {
         now_ms: i64,
         cx: &mut Context<Self>,
     ) {
-        if !agent_supports_images(&self.state.session_agent_type(&session_id))
+        let queued_target_agent = queued
+            .agent_type
+            .clone()
+            .unwrap_or_else(|| self.state.session_agent_type(&session_id));
+        if !agent_supports_images(&queued_target_agent)
             && queued.attachments.iter().any(|item| item.is_image)
         {
             self.cleanup_unreferenced_upload_attachments(&queued.attachments, cx);
@@ -6374,100 +6521,152 @@ impl AgentDeskView {
                         return;
                     }
                 };
-                let send_agent = view.state.session_agent_type(&session_id);
+                let send_agent = queued
+                    .agent_type
+                    .clone()
+                    .unwrap_or_else(|| view.state.session_agent_type(&session_id));
                 let queued_send_model = if agent_model_locked(&send_agent) {
                     None
                 } else {
                     queued_model.clone()
                 };
-                match view.acp.send_prompt_for_agent(
-                    send_agent,
-                    session_id.clone(),
-                    workspace_path,
-                    queued_prompt.clone(),
-                    SendPromptOptions {
-                        model: queued_send_model,
-                        dispatched_prompt: None,
-                        attachments: resolved.clone(),
-                    },
-                ) {
-                    Ok(()) => {
-                        view.state.session_errors.remove(&session_id);
-                        view.state.streaming_turns.insert(
-                            session_id.clone(),
-                            StreamingTurn {
-                                user_prompt: queued_prompt.clone(),
-                                assistant_text: String::new(),
-                                thinking_text: String::new(),
-                                activity: String::new(),
-                                started_at_ms: now_ms,
-                                attachments: resolved
-                                    .iter()
-                                    .map(|item| item.attachment.clone())
-                                    .collect(),
-                            },
-                        );
-                        let store_for_bind = view.settings_store.clone();
-                        let sid_for_bind = session_id.clone();
-                        let upload_ids: Vec<String> = resolved
-                            .iter()
-                            .filter(|item| item.attachment.kind == ATTACHMENT_KIND_UPLOAD)
-                            .map(|item| item.attachment.id.clone())
-                            .collect();
-                        if !upload_ids.is_empty()
-                            && let Some(store) = store_for_bind
-                        {
-                            cx.background_executor()
-                                .spawn(async move {
-                                    let _ = bind_attachments_to_session(
-                                        &store,
-                                        &sid_for_bind,
-                                        &upload_ids,
-                                    );
-                                })
-                                .detach();
-                        }
-                        if view.state.new_session_draft.is_none()
-                            && view.state.selected_session_id.as_deref()
-                                == Some(session_id.as_str())
-                        {
-                            if view.state.chat_view_mode == ChatViewMode::Diff {
-                                view.state.set_chat_view_mode(ChatViewMode::Chat);
-                            }
-                            view.sync_chat_list_reset();
-                        }
-                        view.sync_inbox_list(false);
-                        view.sync_composer_state(cx);
-                        view.sync_queued_sessions_to_server();
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        if !binding_id.is_empty() {
-                            let store_for_rollback = view.settings_store.clone();
-                            let sid_for_rollback = session_id.clone();
-                            let bid = binding_id.clone();
-                            if let Some(store) = store_for_rollback {
+                let Some(session_obj) = session_for_load.clone() else {
+                    view.state.requeue_prompt_front(&session_id, queued);
+                    view.sync_queued_sessions_to_server();
+                    view.state
+                        .session_errors
+                        .insert(session_id, "Không tìm thấy phiên làm việc.".to_string());
+                    view.sync_inbox_list(false);
+                    view.sync_composer_state(cx);
+                    cx.notify();
+                    return;
+                };
+                let acp = Arc::clone(&view.acp);
+                let paths = view.paths.clone();
+                let store_opt = view.settings_store.clone();
+                let rollback_store = store_opt.clone();
+                let rollback_sid = session_id.clone();
+                let rollback_bid = binding_id.clone();
+                let on_peer_create_failed = if !rollback_bid.is_empty() {
+                    rollback_store.map(|store_cb| {
+                        Box::new(move |_err: String| {
+                            let _ = remove_message_attachment_binding(
+                                &store_cb,
+                                &rollback_sid,
+                                &rollback_bid,
+                            );
+                        }) as Box<dyn FnOnce(String) + Send>
+                    })
+                } else {
+                    None
+                };
+                let prompt_bg = queued_prompt.clone();
+                let resolved_bg = resolved.clone();
+                let sid_done = session_id.clone();
+                let bid_done = binding_id.clone();
+                cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            dispatch_session_prompt(
+                                &acp,
+                                &paths,
+                                store_opt.as_ref(),
+                                HandoffDispatchRequest {
+                                    session: session_obj,
+                                    target_agent: send_agent,
+                                    prompt: prompt_bg,
+                                    model: queued_send_model,
+                                    attachments: resolved_bg,
+                                    now_ms,
+                                    on_peer_create_failed,
+                                },
+                            )
+                        })
+                        .await;
+                    let _ = this.update(cx, |view, cx| match res {
+                        Ok(outcome) => {
+                            view.state.session_errors.remove(&sid_done);
+                            view.state.streaming_turns.insert(
+                                sid_done.clone(),
+                                StreamingTurn {
+                                    user_prompt: queued_prompt.clone(),
+                                    assistant_text: String::new(),
+                                    thinking_text: String::new(),
+                                    activity: String::new(),
+                                    started_at_ms: now_ms,
+                                    attachments: resolved
+                                        .iter()
+                                        .map(|item| item.attachment.clone())
+                                        .collect(),
+                                },
+                            );
+                            let store_for_bind = view.settings_store.clone();
+                            let sid_for_bind = sid_done.clone();
+                            let upload_ids: Vec<String> = resolved
+                                .iter()
+                                .filter(|item| item.attachment.kind == ATTACHMENT_KIND_UPLOAD)
+                                .map(|item| item.attachment.id.clone())
+                                .collect();
+                            if !upload_ids.is_empty()
+                                && let Some(store) = store_for_bind
+                            {
                                 cx.background_executor()
                                     .spawn(async move {
-                                        let _ = remove_message_attachment_binding(
+                                        let _ = bind_attachments_to_session(
                                             &store,
-                                            &sid_for_rollback,
-                                            &bid,
+                                            &sid_for_bind,
+                                            &upload_ids,
                                         );
                                     })
                                     .detach();
                             }
+                            if view.state.new_session_draft.is_none()
+                                && view.state.selected_session_id.as_deref()
+                                    == Some(sid_done.as_str())
+                            {
+                                if view.state.chat_view_mode == ChatViewMode::Diff {
+                                    view.state.set_chat_view_mode(ChatViewMode::Chat);
+                                }
+                                view.sync_chat_list_reset();
+                            }
+                            if outcome.is_multi_agent {
+                                if let Some(handle) = &view.server_handle {
+                                    handle.broadcast_resync();
+                                }
+                                view.reload(cx);
+                            }
+                            view.sync_inbox_list(false);
+                            view.sync_composer_state(cx);
+                            view.sync_queued_sessions_to_server();
+                            cx.notify();
                         }
-                        view.state.requeue_prompt_front(&session_id, queued);
-                        view.sync_queued_sessions_to_server();
-                        view.state
-                            .session_errors
-                            .insert(session_id, format!("Không thể gửi tin nhắn chờ: {err}"));
-                        view.sync_inbox_list(false);
-                        view.sync_composer_state(cx);
-                        cx.notify();
-                    }
-                }
+                        Err(err) => {
+                            if !bid_done.is_empty()
+                                && let Some(store) = view.settings_store.clone()
+                            {
+                                let sid_rb = sid_done.clone();
+                                let bid_rb = bid_done.clone();
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let _ = remove_message_attachment_binding(
+                                            &store, &sid_rb, &bid_rb,
+                                        );
+                                    })
+                                    .detach();
+                            }
+                            view.state.requeue_prompt_front(&sid_done, queued);
+                            view.sync_queued_sessions_to_server();
+                            view.state
+                                .session_errors
+                                .insert(sid_done, format!("Không thể gửi tin nhắn chờ: {err}"));
+                            view.sync_inbox_list(false);
+                            view.sync_composer_state(cx);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
             });
         })
         .detach();
@@ -7185,6 +7384,24 @@ impl AgentDeskView {
 
     fn active_composer_agent_type(&self) -> AgentType {
         self.state.active_composer_agent_type()
+    }
+
+    fn handle_toggle_agent_picker(&mut self, cx: &mut Context<Self>) {
+        if !self.state.composer_eligibility().is_editable() || self.state.new_session_draft.is_some()
+        {
+            return;
+        }
+        self.state.toggle_agent_picker();
+        cx.notify();
+    }
+
+    fn handle_set_session_target_agent(&mut self, agent: AgentType, cx: &mut Context<Self>) {
+        let Some(sid) = self.state.selected_session_id.clone() else {
+            return;
+        };
+        self.state.set_session_target_agent(&sid, agent);
+        self.sync_composer_state(cx);
+        cx.notify();
     }
 
     fn handle_toggle_model_picker(&mut self, cx: &mut Context<Self>) {
@@ -13717,13 +13934,153 @@ impl AgentDeskView {
         if !self.state.composer_eligibility().is_editable() {
             return None;
         }
-        if self.state.model_picker_open {
+        if self.state.agent_picker_open && self.state.new_session_draft.is_none() {
+            Some(self.render_agent_picker_popover(cx))
+        } else if self.state.model_picker_open {
             Some(self.render_model_picker_popover(cx))
         } else if self.state.skill_picker_open {
             Some(self.render_skill_picker_popover(cx))
         } else {
             self.render_composer_attach_popover(cx)
         }
+    }
+
+    fn render_agent_picker_popover(&self, cx: &mut Context<Self>) -> Div {
+        let current_agent = self
+            .state
+            .active_session()
+            .map(|sess| sess.agent_type.clone())
+            .unwrap_or(AgentType::Antigravity);
+        let target_agent = self.state.active_composer_agent_type();
+
+        let header = div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xe4e4e7))
+                    .child("Chọn Agent cho lượt gửi này"),
+            )
+            .child(
+                div()
+                    .id("agent-picker-close-btn")
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(0x18181b))
+                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_close_composer_pickers(cx);
+                    }))
+                    .child("Đóng"),
+            );
+
+        let mut list = div().p(px(6.0)).flex().flex_col().gap(px(3.0));
+        for agent in [
+            AgentType::Antigravity,
+            AgentType::Cline,
+            AgentType::Cursor,
+            AgentType::Devin,
+            AgentType::OpenCode,
+            AgentType::Codex,
+        ] {
+            let is_selected = agent == target_agent;
+            let is_current = agent == current_agent;
+            let row_id = match agent {
+                AgentType::Antigravity => "agent-picker-row-antigravity",
+                AgentType::Cline => "agent-picker-row-cline",
+                AgentType::Cursor => "agent-picker-row-cursor",
+                AgentType::Devin => "agent-picker-row-devin",
+                AgentType::OpenCode => "agent-picker-row-opencode",
+                AgentType::Codex => "agent-picker-row-codex",
+                _ => "agent-picker-row-other",
+            };
+            let label = agent.display_name().to_string();
+            let chosen = agent.clone();
+            let mut row = div()
+                .id(row_id)
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .bg(if is_selected {
+                    rgb(0x1e3a8a)
+                } else {
+                    rgb(0x18181b)
+                })
+                .hover(move |style| {
+                    style.bg(if is_selected {
+                        rgb(0x1d4ed8)
+                    } else {
+                        rgb(0x27272a)
+                    })
+                })
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.handle_set_session_target_agent(chosen.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if is_selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_selected {
+                            rgb(0xdbeafe)
+                        } else {
+                            rgb(0xe4e4e7)
+                        })
+                        .child(label),
+                );
+            if is_current {
+                row = row.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(rgb(0x93c5fd))
+                        .child("Hiện tại"),
+                );
+            }
+            list = list.child(row);
+        }
+
+        let hint = div()
+            .px(px(10.0))
+            .py(px(5.0))
+            .border_t_1()
+            .border_color(rgb(0x27272a))
+            .text_size(px(10.0))
+            .text_color(rgb(0xa1a1aa))
+            .child("Chuyển agent sẽ tự động bàn giao ngữ cảnh delta ở lượt gửi này.");
+
+        div().w_full().px(px(16.0)).pb(px(4.0)).child(
+            div()
+                .w_full()
+                .max_w(px(340.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgb(0x27272a))
+                .bg(rgb(0x111113))
+                .flex()
+                .flex_col()
+                .child(header)
+                .child(list)
+                .child(hint),
+        )
     }
 
     fn render_composer_attach_popover(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -15473,11 +15830,72 @@ impl AgentDeskView {
                 .into_any_element()
         };
 
-        let toolbar_row = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
+        let mut toolbar_row = div().w_full().flex().items_center().gap(px(8.0));
+        if self.state.new_session_draft.is_none()
+            && let Some(sess) = self.state.active_session()
+        {
+            let is_handoff = active_agent != sess.agent_type;
+            let agent_open = editable && self.state.agent_picker_open;
+            let agent_label = active_agent.display_name().to_string();
+            let agent_chip: AnyElement = if editable {
+                div()
+                    .id("composer-agent-picker-btn")
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if agent_open || is_handoff {
+                        rgb(0xf59e0b)
+                    } else {
+                        rgb(0x3f3f46)
+                    })
+                    .bg(if agent_open {
+                        rgb_alpha(0xd97706, 0x33)
+                    } else if is_handoff {
+                        rgb_alpha(0xd97706, 0x1c)
+                    } else {
+                        rgb(0x18181b)
+                    })
+                    .hover(move |style| {
+                        style.bg(if agent_open {
+                            rgb_alpha(0xd97706, 0x44)
+                        } else {
+                            rgb(0x27272a)
+                        })
+                    })
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if agent_open || is_handoff {
+                        rgb(0xfde68a)
+                    } else {
+                        rgb(0xd4d4d8)
+                    })
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_toggle_agent_picker(cx);
+                    }))
+                    .child(format!("Agent: {agent_label} ▾"))
+                    .into_any_element()
+            } else {
+                div()
+                    .id("composer-agent-picker-btn-disabled")
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(0x27272a))
+                    .bg(rgb(0x141417))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0x52525b))
+                    .child(format!("Agent: {agent_label} ▾"))
+                    .into_any_element()
+            };
+            toolbar_row = toolbar_row.child(agent_chip);
+        }
+        toolbar_row = toolbar_row
             .child(model_chip)
             .child(skill_btn)
             .child(file_btn)
@@ -15793,6 +16211,25 @@ impl AgentDeskView {
                     .child("Nhiệm vụ hệ thống"),
             );
         }
+        let show_agent_badge = msg.agent_type.as_ref().is_some_and(|msg_agent| {
+            self.state.active_session().is_some_and(|sess| {
+                sess.is_multi_agent || *msg_agent != sess.agent_type
+            })
+        });
+        if show_agent_badge && let Some(msg_agent) = &msg.agent_type {
+            meta_left = meta_left.child(
+                div()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0xf59e0b, 0x44))
+                    .bg(rgb_alpha(0xf59e0b, 0x18))
+                    .text_size(px(10.0))
+                    .text_color(rgb(0xfde68a))
+                    .child(msg_agent.display_name().to_string()),
+            );
+        }
         if !msg.model.trim().is_empty() {
             meta_left = meta_left.child(
                 div()
@@ -15821,7 +16258,7 @@ impl AgentDeskView {
             .unwrap_or_else(|| msg.session_id.clone());
         let can_branch_workspace = !is_subagent_mode
             && self.state.active_session().is_some_and(|sess| {
-                if sess.agent_type != AgentType::Antigravity {
+                if sess.agent_type != AgentType::Antigravity || sess.is_multi_agent {
                     return false;
                 }
                 let ws = sess.workspace_path.trim();
@@ -18443,7 +18880,6 @@ mod tests {
 
         let disabled_cases = [
             ComposerEligibility::DisabledNonAntigravity,
-            ComposerEligibility::DisabledMultiAgent,
             ComposerEligibility::DisabledWorkflowLocked,
             ComposerEligibility::DisabledNoWorkspacePath,
             ComposerEligibility::DisabledCreatingSession,
@@ -18455,7 +18891,7 @@ mod tests {
             assert!(!hint.trim().is_empty(), "empty hint for {reason:?}");
             assert!(seen.insert(hint), "duplicate hint for {reason:?}: {hint}");
         }
-        assert_eq!(seen.len(), 5);
+        assert_eq!(seen.len(), 4);
     }
 
     #[test]
@@ -18473,7 +18909,6 @@ mod tests {
 
         for reason in [
             ComposerEligibility::DisabledNonAntigravity,
-            ComposerEligibility::DisabledMultiAgent,
             ComposerEligibility::DisabledWorkflowLocked,
             ComposerEligibility::DisabledNoWorkspacePath,
             ComposerEligibility::DisabledCreatingSession,
@@ -18607,13 +19042,13 @@ mod tests {
             state_non_agy.active_session()
         ));
 
-        // Externally running multi-agent Antigravity session (DisabledMultiAgent) -> hide notice.
+        // Externally running multi-agent Antigravity session is now editable -> show notice.
         let multi = make_running("s-multi", AgentType::Antigravity, true, "/tmp/repo");
         let state_multi = WorkspaceState::new(WorkspaceSnapshot {
             sessions: vec![multi],
             ..Default::default()
         });
-        assert!(!should_show_external_running_notice(
+        assert!(should_show_external_running_notice(
             &state_multi,
             state_multi.active_session()
         ));
@@ -20307,7 +20742,6 @@ mod tests {
         ));
         for disabled in [
             ComposerEligibility::DisabledNonAntigravity,
-            ComposerEligibility::DisabledMultiAgent,
             ComposerEligibility::DisabledWorkflowLocked,
             ComposerEligibility::DisabledNoWorkspacePath,
             ComposerEligibility::DisabledCreatingSession,
@@ -20704,6 +21138,7 @@ mod tests {
                 id: 2,
                 prompt: "keep".to_string(),
                 model: None,
+                agent_type: None,
                 attachments: vec![test_upload_attachment("att-shared")],
             }]),
         );
