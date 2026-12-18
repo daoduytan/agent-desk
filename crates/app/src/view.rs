@@ -590,21 +590,42 @@ pub fn new_session_header_subtitle(draft: &NewSessionDraft) -> String {
     }
 }
 
+/// Returns whether `agent` is an app-managed ACP agent (Cline, Cursor, Devin).
+fn is_app_managed_agent(agent: &AgentType) -> bool {
+    matches!(
+        agent,
+        AgentType::Cline | AgentType::Cursor | AgentType::Devin
+    )
+}
+
+/// Returns whether `agent` accepts raster image attachments (all except Cline).
+fn agent_supports_images(agent: &AgentType) -> bool {
+    *agent != AgentType::Cline
+}
+
+/// Returns whether the model picker is locked for `agent` (Cline/Cursor/Devin).
+fn agent_model_locked(agent: &AgentType) -> bool {
+    is_app_managed_agent(agent)
+}
+
+/// Returns the default read-only model label for an app-managed agent.
+fn agent_default_model_label(agent: &AgentType) -> String {
+    format!("Mặc định {}", agent.display_name())
+}
+
 fn composer_placeholder(
     draft_agent: Option<AgentType>,
     eligibility: &ComposerEligibility,
-) -> &'static str {
+) -> String {
     if let Some(agent) = draft_agent
         && *eligibility == ComposerEligibility::Enabled
     {
-        match agent {
-            AgentType::Cline => {
-                "Nhập prompt để tạo phiên Cline mới... (Enter gửi, Shift+Enter xuống dòng)"
-            }
-            _ => "Nhập prompt để tạo phiên Antigravity mới... (Enter gửi, Shift+Enter xuống dòng)",
-        }
+        format!(
+            "Nhập prompt để tạo phiên {} mới... (Enter gửi, Shift+Enter xuống dòng)",
+            agent.display_name()
+        )
     } else {
-        composer_placeholder_for_eligibility(eligibility)
+        composer_placeholder_for_eligibility(eligibility).to_string()
     }
 }
 
@@ -4875,7 +4896,36 @@ impl AgentDeskView {
     }
 
     fn handle_set_draft_agent_type(&mut self, agent: AgentType, cx: &mut Context<Self>) {
+        let supported = agent_supports_images(&agent);
+        let model_locked = agent_model_locked(&agent);
         self.state.set_draft_agent_type(agent);
+        if model_locked {
+            self.state.draft_selected_model = None;
+            self.state.model_picker_open = false;
+        }
+        if !supported
+            && let Some(key) = current_attachment_draft_key(&self.state)
+        {
+            let image_ids: Vec<u64> = self
+                .state
+                .attachments
+                .items_for_key(&key)
+                .iter()
+                .filter(|item| item.is_image)
+                .map(|item| item.client_id)
+                .collect();
+            let mut removed = Vec::new();
+            for id in image_ids {
+                if let Some(item) = self.state.attachments.remove_item(&key, id)
+                    && let Some(att) = item.attachment
+                {
+                    removed.push(att);
+                }
+            }
+            if !removed.is_empty() {
+                self.cleanup_unreferenced_upload_attachments(&removed, cx);
+            }
+        }
         self.state.load_error = None;
         self.sync_composer_state(cx);
         cx.notify();
@@ -5221,7 +5271,7 @@ impl AgentDeskView {
             if draft.submitting {
                 return;
             }
-            if draft.agent_type == AgentType::Cline
+            if !agent_supports_images(&draft.agent_type)
                 && ready_attachments.iter().any(|item| item.is_image)
             {
                 self.report_attachment_error(
@@ -5232,7 +5282,7 @@ impl AgentDeskView {
                 cx.notify();
                 return;
             }
-            let model = if draft.agent_type == AgentType::Cline {
+            let model = if agent_model_locked(&draft.agent_type) {
                 None
             } else {
                 self.state.effective_model_for_active()
@@ -5469,7 +5519,7 @@ impl AgentDeskView {
         if draft.submitting {
             return;
         }
-        if draft.agent_type == AgentType::Cline
+        if !agent_supports_images(&draft.agent_type)
             && resolved_attachments
                 .iter()
                 .any(|item| item.attachment.is_image)
@@ -5786,7 +5836,7 @@ impl AgentDeskView {
         self.state.mark_draft_submitting();
         self.sync_composer_state(cx);
         let start_agent = draft.agent_type.clone();
-        let start_model = if start_agent == AgentType::Cline {
+        let start_model = if agent_model_locked(&start_agent) {
             None
         } else {
             model
@@ -5852,7 +5902,7 @@ impl AgentDeskView {
         }
 
         let agent = self.state.session_agent_type(&session_id);
-        if agent == AgentType::Cline && attachments.iter().any(|item| item.is_image) {
+        if !agent_supports_images(&agent) && attachments.iter().any(|item| item.is_image) {
             self.state.session_errors.insert(
                 session_id,
                 "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.".to_string(),
@@ -5880,7 +5930,7 @@ impl AgentDeskView {
             return;
         }
 
-        let dispatch_model = if agent == AgentType::Cline {
+        let dispatch_model = if agent_model_locked(&agent) {
             None
         } else {
             dispatch_model
@@ -6116,7 +6166,7 @@ impl AgentDeskView {
         self.state.close_composer_pickers();
         let mut chat_was_reset = false;
         let queued_agent = self.state.session_agent_type(&session_id);
-        let queued_model = if queued_agent == AgentType::Cline {
+        let queued_model = if agent_model_locked(&queued_agent) {
             None
         } else {
             queued.model.clone()
@@ -6182,7 +6232,7 @@ impl AgentDeskView {
         now_ms: i64,
         cx: &mut Context<Self>,
     ) {
-        if self.state.session_agent_type(&session_id) == AgentType::Cline
+        if !agent_supports_images(&self.state.session_agent_type(&session_id))
             && queued.attachments.iter().any(|item| item.is_image)
         {
             self.cleanup_unreferenced_upload_attachments(&queued.attachments, cx);
@@ -6317,7 +6367,7 @@ impl AgentDeskView {
                     }
                 };
                 let send_agent = view.state.session_agent_type(&session_id);
-                let queued_send_model = if send_agent == AgentType::Cline {
+                let queued_send_model = if agent_model_locked(&send_agent) {
                     None
                 } else {
                     queued_model.clone()
@@ -7139,7 +7189,7 @@ impl AgentDeskView {
 
     fn handle_toggle_model_picker(&mut self, cx: &mut Context<Self>) {
         if !self.state.composer_eligibility().is_editable()
-            || self.active_composer_agent_type() == AgentType::Cline
+            || agent_model_locked(&self.active_composer_agent_type())
         {
             return;
         }
@@ -9882,11 +9932,7 @@ impl AgentDeskView {
 
     fn render_draft_empty_state(&self, draft: &NewSessionDraft) -> Div {
         let subtitle = new_session_header_subtitle(draft);
-        let agent_name = if draft.agent_type == AgentType::Cline {
-            "Cline"
-        } else {
-            "Antigravity"
-        };
+        let agent_name = draft.agent_type.display_name();
         let heading = if draft.branch_source.is_some() {
             "Rẽ nhánh hội thoại mới".to_string()
         } else if draft.parent_session_id.is_some() {
@@ -9898,6 +9944,10 @@ impl AgentDeskView {
             format!("Đang khởi tạo phiên {agent_name}...")
         } else if draft.agent_type == AgentType::Cline {
             "Nhập prompt bên dưới và nhấn Enter (hoặc Gửi) để bắt đầu phiên Cline mới. Cline chỉ nhận tệp văn bản, không nhận ảnh.".to_string()
+        } else if is_app_managed_agent(&draft.agent_type) {
+            format!(
+                "Nhập prompt bên dưới và nhấn Enter (hoặc Gửi) để bắt đầu phiên {agent_name} mới. Model dùng mặc định của {agent_name}."
+            )
         } else {
             "Nhập prompt bên dưới và nhấn Enter (hoặc Gửi) để bắt đầu phiên Antigravity mới."
                 .to_string()
@@ -10002,10 +10052,8 @@ impl AgentDeskView {
                 "Rẽ nhánh hội thoại mới".to_string()
             } else if draft.parent_session_id.is_some() {
                 "Phiên con Antigravity mới".to_string()
-            } else if draft.agent_type == AgentType::Cline {
-                "Phiên Cline mới".to_string()
             } else {
-                "Phiên Antigravity mới".to_string()
+                format!("Phiên {} mới", draft.agent_type.display_name())
             };
             header_left = header_left
                 .child(
@@ -10026,12 +10074,14 @@ impl AgentDeskView {
                 let entity = cx.entity().clone();
                 let make_btn = |label: &'static str, agent: AgentType, active: bool| {
                     let entity = entity.clone();
+                    let element_id = match agent {
+                        AgentType::Cline => "new-session-agent-cline",
+                        AgentType::Cursor => "new-session-agent-cursor",
+                        AgentType::Devin => "new-session-agent-devin",
+                        _ => "new-session-agent-antigravity",
+                    };
                     div()
-                        .id(if agent == AgentType::Cline {
-                            "new-session-agent-cline"
-                        } else {
-                            "new-session-agent-antigravity"
-                        })
+                        .id(element_id)
                         .px(px(10.0))
                         .py(px(4.0))
                         .rounded(px(6.0))
@@ -10062,12 +10112,22 @@ impl AgentDeskView {
                         .child(make_btn(
                             "Antigravity",
                             AgentType::Antigravity,
-                            draft.agent_type != AgentType::Cline,
+                            draft.agent_type == AgentType::Antigravity,
                         ))
                         .child(make_btn(
                             "Cline",
                             AgentType::Cline,
                             draft.agent_type == AgentType::Cline,
+                        ))
+                        .child(make_btn(
+                            "Grok Build",
+                            AgentType::Cursor,
+                            draft.agent_type == AgentType::Cursor,
+                        ))
+                        .child(make_btn(
+                            "Devin",
+                            AgentType::Devin,
+                            draft.agent_type == AgentType::Devin,
                         )),
                 );
             }
@@ -14969,16 +15029,18 @@ impl AgentDeskView {
                 .as_deref()
                 .is_some_and(|id| self.state.is_local_turn_active(id));
 
-        let is_cline_target = self.active_composer_agent_type() == AgentType::Cline;
+        let active_agent = self.active_composer_agent_type();
+        let is_cline_target = agent_model_locked(&active_agent);
+        let default_label = agent_default_model_label(&active_agent);
         let model_label = if is_cline_target {
             if self.state.new_session_draft.is_some() {
-                "Mặc định Cline".to_string()
+                default_label
             } else {
                 self.state
                     .active_session()
                     .map(|sess| sess.model.trim().to_string())
                     .filter(|model| !model.is_empty())
-                    .unwrap_or_else(|| "Mặc định Cline".to_string())
+                    .unwrap_or(default_label)
             }
         } else {
             self.state
@@ -18391,8 +18453,8 @@ mod tests {
             state_eligible.active_session()
         ));
 
-        // Externally running non-Antigravity session (DisabledNonAntigravity) -> hide notice.
-        let non_agy = make_running("s-cur", AgentType::Cursor, false, "/tmp/repo");
+        // Externally running unsupported-agent session (DisabledNonAntigravity) -> hide notice.
+        let non_agy = make_running("s-codex", AgentType::Codex, false, "/tmp/repo");
         let state_non_agy = WorkspaceState::new(WorkspaceSnapshot {
             sessions: vec![non_agy],
             ..Default::default()
