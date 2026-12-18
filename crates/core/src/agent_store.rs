@@ -1,7 +1,7 @@
-//! Persistence for agent sessions created by the app (Cline) in `state.db`.
+//! Persistence for agent sessions created by the app (Cline, Cursor/Grok Build, Devin) in `state.db`.
 //!
 //! Uses the existing `kv_records` table via [`SettingsStore`]:
-//! - bucket `agent_session`, id = app session id (`cline-<base>`), payload = JSON [`Session`].
+//! - bucket `agent_session`, id = app session id (`<prefix><base>`), payload = JSON [`Session`].
 //! - bucket `agent_session_message`, id = `<session_id>:<step zero-padded>`, payload = JSON [`ChatMessage`].
 
 use crate::acp::{AcpEvent, AcpUpdateKind};
@@ -18,19 +18,37 @@ pub const AGENT_MESSAGE_BUCKET: &str = "agent_session_message";
 
 /// App-facing session id prefix for Cline sessions.
 pub const CLINE_SESSION_PREFIX: &str = "cline-";
+/// App-facing session id prefix for Grok Build (Cursor) sessions.
+pub const CURSOR_SESSION_PREFIX: &str = "cursor-";
+/// App-facing session id prefix for Devin sessions.
+pub const DEVIN_SESSION_PREFIX: &str = "devin-";
+
+/// Derives the agent that owns an app-managed session id from its prefix.
+pub fn agent_type_from_session_id(session_id: &str) -> Option<AgentType> {
+    let id = session_id.trim();
+    if id.starts_with(CLINE_SESSION_PREFIX) {
+        Some(AgentType::Cline)
+    } else if id.starts_with(CURSOR_SESSION_PREFIX) {
+        Some(AgentType::Cursor)
+    } else if id.starts_with(DEVIN_SESSION_PREFIX) {
+        Some(AgentType::Devin)
+    } else {
+        None
+    }
+}
 
 fn message_key(session_id: &str, step_index: i64) -> String {
     format!("{session_id}:{:010}", step_index.max(0))
 }
 
-fn title_from_prompt(prompt: &str) -> String {
+fn title_from_prompt(prompt: &str, agent_type: &AgentType) -> String {
     let first_line = prompt
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or("");
     if first_line.is_empty() {
-        return "Phiên Cline".to_string();
+        return format!("Phiên {}", agent_type.display_name());
     }
     let mut title: String = first_line.chars().take(80).collect();
     if first_line.chars().count() > 80 {
@@ -157,32 +175,34 @@ fn current_assistant_step(messages: &[ChatMessage]) -> i64 {
         .unwrap_or(0)
 }
 
-/// Builds or updates the stored session metadata for a newly created Cline session.
+/// Builds or updates the stored session metadata for a newly created app-managed session.
 ///
 /// Called from `on_created` callbacks before `SessionCreated` is emitted so the
-/// session is visible in snapshots right away. Non-Cline ids are ignored.
-pub fn record_cline_session_created(
+/// session is visible in snapshots right away. Ids whose prefix does not match
+/// `agent_type` are ignored.
+pub fn record_agent_session_created(
     store: &SettingsStore,
+    agent_type: &AgentType,
     session_id: &str,
     workspace_path: &str,
     project_name: &str,
     prompt: &str,
     now_ms: i64,
 ) -> Result<(), CoreError> {
-    if !session_id.starts_with(CLINE_SESSION_PREFIX) {
+    if agent_type_from_session_id(session_id).as_ref() != Some(agent_type) {
         return Ok(());
     }
     let mut session = load_session_opt(store, session_id).unwrap_or_else(|| Session {
         id: session_id.to_string(),
-        agent_type: AgentType::Cline,
-        title: title_from_prompt(prompt),
+        agent_type: agent_type.clone(),
+        title: title_from_prompt(prompt, agent_type),
         lifecycle_state: SessionLifecycleState::Active,
         ..Session::default()
     });
     if session.title.trim().is_empty() {
-        session.title = title_from_prompt(prompt);
+        session.title = title_from_prompt(prompt, agent_type);
     }
-    session.agent_type = AgentType::Cline;
+    session.agent_type = agent_type.clone();
     session.workspace_path = workspace_path.to_string();
     if session.project_name.trim().is_empty() {
         session.project_name = project_name.to_string();
@@ -192,7 +212,27 @@ pub fn record_cline_session_created(
     save_agent_session(store, &session)
 }
 
-/// Persists one ACP event for an app-created Cline session into `state.db`.
+/// Backwards-compatible wrapper for Cline session creation.
+pub fn record_cline_session_created(
+    store: &SettingsStore,
+    session_id: &str,
+    workspace_path: &str,
+    project_name: &str,
+    prompt: &str,
+    now_ms: i64,
+) -> Result<(), CoreError> {
+    record_agent_session_created(
+        store,
+        &AgentType::Cline,
+        session_id,
+        workspace_path,
+        project_name,
+        prompt,
+        now_ms,
+    )
+}
+
+/// Persists one ACP event for an app-managed session (Cline, Cursor, Devin) into `state.db`.
 ///
 /// Events for other session ids (Antigravity) are ignored. Errors are returned so
 /// callers can log without breaking the chat flow.
@@ -209,11 +249,12 @@ pub fn record_agent_acp_event(
             prompt,
             attachments,
         } => {
-            if !session_id.starts_with(CLINE_SESSION_PREFIX) {
+            let Some(agent_type) = agent_type_from_session_id(session_id) else {
                 return Ok(());
-            }
-            record_cline_session_created(
+            };
+            record_agent_session_created(
                 store,
+                &agent_type,
                 session_id,
                 workspace_path,
                 project_name,
@@ -231,7 +272,7 @@ pub fn record_agent_acp_event(
                     role: "user".to_string(),
                     content: prompt.clone(),
                     attachments: attachments.clone(),
-                    agent_type: Some(AgentType::Cline),
+                    agent_type: Some(agent_type),
                     created_at_ms: now_ms,
                     ..ChatMessage::default()
                 };
@@ -243,7 +284,7 @@ pub fn record_agent_acp_event(
             session_id: Some(session_id),
             current_model_id: Some(model_id),
             ..
-        } if session_id.starts_with(CLINE_SESSION_PREFIX) => {
+        } if agent_type_from_session_id(session_id).is_some() => {
             let Some(mut session) = load_session_opt(store, session_id) else {
                 return Ok(());
             };
@@ -259,9 +300,9 @@ pub fn record_agent_acp_event(
             prompt,
             attachments,
         } => {
-            if !session_id.starts_with(CLINE_SESSION_PREFIX) {
+            let Some(agent_type) = agent_type_from_session_id(session_id) else {
                 return Ok(());
-            }
+            };
             let mut messages = load_agent_messages(store, session_id);
             // Skip duplicate user message when SessionCreated already recorded the
             // same initial prompt (no assistant reply exists after it yet).
@@ -284,7 +325,7 @@ pub fn record_agent_acp_event(
                 role: "user".to_string(),
                 content: prompt.clone(),
                 attachments: attachments.clone(),
-                agent_type: Some(AgentType::Cline),
+                agent_type: Some(agent_type.clone()),
                 created_at_ms: now_ms,
                 ..ChatMessage::default()
             };
@@ -292,7 +333,7 @@ pub fn record_agent_acp_event(
             messages.push(user_msg);
             if let Some(mut session) = load_session_opt(store, session_id) {
                 if session.title.trim().is_empty() {
-                    session.title = title_from_prompt(prompt);
+                    session.title = title_from_prompt(prompt, &agent_type);
                 }
                 session.status = SessionStatus::Running;
                 session.updated_at_ms = now_ms;
@@ -305,9 +346,9 @@ pub fn record_agent_acp_event(
             kind,
             text,
         } => {
-            if !session_id.starts_with(CLINE_SESSION_PREFIX) {
+            let Some(agent_type) = agent_type_from_session_id(session_id) else {
                 return Ok(());
-            }
+            };
             let messages = load_agent_messages(store, session_id);
             let step = current_assistant_step(&messages);
             let mut assistant = messages
@@ -319,7 +360,7 @@ pub fn record_agent_acp_event(
                     session_id: session_id.clone(),
                     step_index: step,
                     role: "assistant".to_string(),
-                    agent_type: Some(AgentType::Cline),
+                    agent_type: Some(agent_type),
                     created_at_ms: now_ms,
                     ..ChatMessage::default()
                 });
@@ -335,7 +376,7 @@ pub fn record_agent_acp_event(
         AcpEvent::TurnCompleted {
             session_id, error, ..
         } => {
-            if !session_id.starts_with(CLINE_SESSION_PREFIX) {
+            if agent_type_from_session_id(session_id).is_none() {
                 return Ok(());
             }
             if let Some(mut session) = load_session_opt(store, session_id) {
@@ -625,5 +666,161 @@ mod tests {
         )
         .unwrap();
         assert_eq!(load_agent_sessions(&store).len(), 1);
+    }
+
+    #[test]
+    fn agent_type_from_session_id_maps_app_prefixes() {
+        assert_eq!(
+            agent_type_from_session_id("cline-1"),
+            Some(AgentType::Cline)
+        );
+        assert_eq!(
+            agent_type_from_session_id("cursor-1"),
+            Some(AgentType::Cursor)
+        );
+        assert_eq!(
+            agent_type_from_session_id("devin-1"),
+            Some(AgentType::Devin)
+        );
+        assert_eq!(agent_type_from_session_id("agy-1"), None);
+    }
+
+    #[test]
+    fn record_agent_session_created_supports_cursor_and_devin() {
+        let (_dir, store) = temp_store("created-cd");
+        record_agent_session_created(
+            &store,
+            &AgentType::Cursor,
+            "cursor-1",
+            "/ws/cursor-proj",
+            "cursor-proj",
+            "first line\nsecond line",
+            100,
+        )
+        .unwrap();
+        let sessions = load_agent_sessions(&store);
+        let cursor = sessions
+            .iter()
+            .find(|s| s.id == "cursor-1")
+            .expect("cursor session");
+        assert_eq!(cursor.agent_type, AgentType::Cursor);
+        assert_eq!(cursor.title, "first line");
+        assert_eq!(cursor.workspace_path, "/ws/cursor-proj");
+        assert_eq!(cursor.project_name, "cursor-proj");
+        assert_eq!(cursor.status, SessionStatus::Running);
+
+        // Prefix/agent mismatch is ignored.
+        record_agent_session_created(
+            &store,
+            &AgentType::Devin,
+            "cursor-2",
+            "/ws/x",
+            "x",
+            "hi",
+            200,
+        )
+        .unwrap();
+        assert!(load_agent_sessions(&store).iter().all(|s| s.id != "cursor-2"));
+
+        // Blank prompt falls back to the agent display name.
+        record_agent_session_created(
+            &store,
+            &AgentType::Devin,
+            "devin-1",
+            "/ws/devin-proj",
+            "devin-proj",
+            "   ",
+            300,
+        )
+        .unwrap();
+        let devin = load_agent_sessions(&store)
+            .into_iter()
+            .find(|s| s.id == "devin-1")
+            .expect("devin session");
+        assert_eq!(devin.agent_type, AgentType::Devin);
+        assert_eq!(devin.title, "Phiên Devin");
+    }
+
+    #[test]
+    fn record_agent_acp_event_persists_cursor_and_devin_turns() {
+        let (_dir, store) = temp_store("events-cd");
+        for (sid, agent) in [
+            ("cursor-x", AgentType::Cursor),
+            ("devin-x", AgentType::Devin),
+        ] {
+            record_agent_acp_event(
+                &store,
+                &AcpEvent::SessionCreated {
+                    session_id: sid.to_string(),
+                    workspace_path: "/ws/p".to_string(),
+                    project_name: "p".to_string(),
+                    prompt: "hello".to_string(),
+                    attachments: Vec::new(),
+                },
+                100,
+            )
+            .unwrap();
+            record_agent_acp_event(
+                &store,
+                &AcpEvent::TurnStarted {
+                    session_id: sid.to_string(),
+                    prompt: "next".to_string(),
+                    attachments: Vec::new(),
+                },
+                200,
+            )
+            .unwrap();
+            record_agent_acp_event(
+                &store,
+                &AcpEvent::Update {
+                    session_id: sid.to_string(),
+                    kind: AcpUpdateKind::AgentMessageChunk,
+                    text: "reply".to_string(),
+                },
+                300,
+            )
+            .unwrap();
+            record_agent_acp_event(
+                &store,
+                &AcpEvent::TurnCompleted {
+                    session_id: sid.to_string(),
+                    cancelled: false,
+                    error: None,
+                },
+                400,
+            )
+            .unwrap();
+            let msgs = load_agent_messages(&store, sid);
+            assert_eq!(msgs.len(), 3, "{sid}");
+            assert!(
+                msgs.iter()
+                    .all(|m| m.agent_type == Some(agent.clone())),
+                "{sid}: {msgs:?}"
+            );
+            let session = load_agent_sessions(&store)
+                .into_iter()
+                .find(|s| s.id == sid)
+                .expect("session");
+            assert_eq!(session.agent_type, agent);
+            assert_eq!(session.status, SessionStatus::Idle);
+        }
+        // Non app-managed ids are ignored.
+        record_agent_acp_event(
+            &store,
+            &AcpEvent::SessionCreated {
+                session_id: "agy-1".to_string(),
+                workspace_path: "/ws/p".to_string(),
+                project_name: "p".to_string(),
+                prompt: "ignored".to_string(),
+                attachments: Vec::new(),
+            },
+            500,
+        )
+        .unwrap();
+        assert!(
+            load_agent_sessions(&store)
+                .iter()
+                .all(|s| s.id != "agy-1")
+        );
     }
 }

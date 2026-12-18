@@ -120,8 +120,8 @@ pub fn load_workspace_snapshot_with_meta(
         bundle.top_level,
         summaries_available,
     );
-    // Append app-managed agent sessions (e.g. Cline) stored in `state.db` without
-    // overriding hub/Antigravity sessions that share an id, and honoring tombstones.
+    // Append app-managed agent sessions (Cline, Cursor, Devin) stored in `state.db`
+    // without overriding hub/Antigravity sessions that share an id, and honoring tombstones.
     if let Some(store) = store {
         for mut sess in crate::agent_store::load_agent_sessions(store) {
             let id = sess.id.trim().to_string();
@@ -131,8 +131,10 @@ pub fn load_workspace_snapshot_with_meta(
             if merged.contains_key(&id) {
                 continue;
             }
-            if sess.agent_type == AgentType::Antigravity {
-                sess.agent_type = AgentType::Cline;
+            if sess.agent_type == AgentType::Antigravity
+                && let Some(derived) = crate::agent_store::agent_type_from_session_id(&id)
+            {
+                sess.agent_type = derived;
             }
             merged.insert(id, sess);
         }
@@ -614,7 +616,10 @@ fn load_session_messages_raw(
         return load_hub_messages(&paths.hub_db, sid);
     }
 
-    if session.agent_type == AgentType::Cline {
+    if matches!(
+        session.agent_type,
+        AgentType::Cline | AgentType::Cursor | AgentType::Devin
+    ) {
         return Ok(match store {
             Some(store) => crate::agent_store::load_agent_messages(store, sid),
             None => Vec::new(),
@@ -3200,5 +3205,77 @@ mod tests {
         // Without a store, Cline messages are empty (no hub fallback).
         let no_store = load_session_messages_with_store(&paths, merged, None).unwrap();
         assert!(no_store.is_empty());
+    }
+
+    #[test]
+    fn snapshot_and_messages_support_cursor_and_devin_sessions() {
+        let home = TempHome::new("app-agent-merge");
+        let paths = WorkspacePaths::from_home(home.path());
+        let hub = create_hub_db(&paths.hub_db);
+        drop(hub);
+        let store =
+            SettingsStore::open(crate::settings_store::default_state_db_path(home.path())).unwrap();
+
+        for (id, agent, title) in [
+            ("cursor-raw-1", AgentType::Cursor, "Cursor title"),
+            ("devin-raw-1", AgentType::Devin, "Devin title"),
+        ] {
+            let sess = Session {
+                id: id.to_string(),
+                agent_type: agent.clone(),
+                workspace_path: "/ws/p".to_string(),
+                project_name: "p".to_string(),
+                title: title.to_string(),
+                status: SessionStatus::Idle,
+                lifecycle_state: SessionLifecycleState::Active,
+                updated_at_ms: 1_700_000_000_000,
+                ..Session::default()
+            };
+            crate::agent_store::save_agent_session(&store, &sess).unwrap();
+        }
+        crate::agent_store::save_agent_message(
+            &store,
+            &ChatMessage {
+                id: "cursor-raw-1:msg-0".to_string(),
+                session_id: "cursor-raw-1".to_string(),
+                step_index: 0,
+                role: "user".to_string(),
+                content: "hello cursor".to_string(),
+                agent_type: Some(AgentType::Cursor),
+                created_at_ms: 10,
+                ..ChatMessage::default()
+            },
+        )
+        .unwrap();
+        crate::agent_store::save_agent_message(
+            &store,
+            &ChatMessage {
+                id: "devin-raw-1:msg-0".to_string(),
+                session_id: "devin-raw-1".to_string(),
+                step_index: 0,
+                role: "user".to_string(),
+                content: "hello devin".to_string(),
+                agent_type: Some(AgentType::Devin),
+                created_at_ms: 10,
+                ..ChatMessage::default()
+            },
+        )
+        .unwrap();
+
+        let snap = load_workspace_snapshot_with_store(&paths, Some(&store), 1_700_000_000_100).unwrap();
+        for (id, agent) in [
+            ("cursor-raw-1", AgentType::Cursor),
+            ("devin-raw-1", AgentType::Devin),
+        ] {
+            let merged = snap
+                .sessions
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(merged.agent_type, agent);
+            let msgs = load_session_messages_with_store(&paths, merged, Some(&store)).unwrap();
+            assert_eq!(msgs.len(), 1);
+            assert_eq!(msgs[0].agent_type, Some(agent));
+        }
     }
 }
