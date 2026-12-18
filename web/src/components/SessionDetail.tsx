@@ -554,7 +554,7 @@ export function SessionDetail({
 
   const composerMention = useFileMentionPicker({
     sessionId: session.id,
-    enabled: attachDraft === null && canSendPrompt,
+    enabled: canSendPrompt,
     onError: (msg) => setLocalError(msg),
   });
   const branchMention = useFileMentionPicker({
@@ -1242,10 +1242,9 @@ export function SessionDetail({
   const handleComposerFilesPicked = useCallback(
     async (fileList: FileList | null) => {
       if (!fileList || fileList.length === 0) return;
-      if (attachDraft !== null) return;
       await composerAtt.addDeviceFiles(fileList);
     },
-    [attachDraft, composerAtt]
+    [composerAtt]
   );
 
   const handleBranchFilesPicked = useCallback(
@@ -1258,13 +1257,12 @@ export function SessionDetail({
 
   const handleComposerPaste = useCallback(
     (e: React.ClipboardEvent) => {
-      if (attachDraft !== null) return;
       const files = extractClipboardFiles(e.clipboardData);
       if (files.length === 0) return;
       e.preventDefault();
       void composerAtt.addDeviceFiles(files);
     },
-    [attachDraft, composerAtt]
+    [composerAtt]
   );
 
   const handleBranchPaste = useCallback(
@@ -1279,24 +1277,24 @@ export function SessionDetail({
 
   const handleComposerDragOver = useCallback(
     (e: React.DragEvent) => {
-      if (attachDraft !== null || !canSendPrompt) return;
+      if (!canSendPrompt) return;
       if (hasTransferFiles(e.dataTransfer)) {
         e.preventDefault();
         e.dataTransfer.dropEffect = "copy";
       }
     },
-    [attachDraft, canSendPrompt]
+    [canSendPrompt]
   );
 
   const handleComposerDrop = useCallback(
     (e: React.DragEvent) => {
-      if (attachDraft !== null || !canSendPrompt) return;
+      if (!canSendPrompt) return;
       const files = Array.from(e.dataTransfer?.files ?? []);
       if (files.length === 0) return;
       e.preventDefault();
       void composerAtt.addDeviceFiles(files);
     },
-    [attachDraft, canSendPrompt, composerAtt]
+    [canSendPrompt, composerAtt]
   );
 
   const handleBranchDragOver = useCallback((e: React.DragEvent) => {
@@ -1397,6 +1395,40 @@ export function SessionDetail({
     });
   }, [branchPrompt, branchMention]);
 
+  // Detaching a workflow draft best-effort deletes draft uploads referenced
+  // only by that draft (never composer attachments or bound uploads).
+  const handleAttachDraftChange = useCallback(
+    (next: WorkflowAttachDraft | null) => {
+      setAttachDraft((prev) => {
+        if (prev && next === null) {
+          const composerIds = new Set(
+            composerAtt.readyAttachments
+              .filter((att) => (att.kind ?? "").toLowerCase() === "upload")
+              .map((att) => (att.id ?? "").trim())
+          );
+          const orphanIds = new Set<string>();
+          for (const step of prev.steps ?? []) {
+            for (const att of step.attachments ?? []) {
+              const id = (att.id ?? "").trim();
+              if (
+                (att.kind ?? "").toLowerCase() === "upload" &&
+                id &&
+                !composerIds.has(id)
+              ) {
+                orphanIds.add(id);
+              }
+            }
+          }
+          for (const id of orphanIds) {
+            void Promise.resolve(deleteAttachment(id)).catch(() => {});
+          }
+        }
+        return next;
+      });
+    },
+    [composerAtt.readyAttachments]
+  );
+
   const openPreviewForAttachment = useCallback(
     (image: { src: string; name: string }) => {
       setLightboxImage(image);
@@ -1423,7 +1455,7 @@ export function SessionDetail({
       hasActiveWorkflow,
     });
     if (submitMode === "attach_conflict") {
-      setAttachDraft(null);
+      handleAttachDraftChange(null);
       setAttachMenuOpen(false);
       setLocalError("Phiên đang gắn với một workflow khác.");
       return;
@@ -1438,6 +1470,7 @@ export function SessionDetail({
         nodeId: session.nodeId,
         attachSessionId: session.id,
         defaultAgent: session.agentType,
+        attachments: composerAtt.readyAttachments,
       });
       if (built.error || !built.input) {
         setLocalError(built.error ?? "Dữ liệu chuỗi workflow không hợp lệ.");
@@ -1452,6 +1485,9 @@ export function SessionDetail({
         setAttachDraft(null);
         setAttachMenuOpen(false);
         setDraft("");
+        // Composer attachments were bound to the run server-side — clear chips
+        // without deleting the underlying drafts. Kept intact on error.
+        composerAtt.clearAttachments();
         await onMetadataUpdated();
       } catch (err) {
         setLocalError(formatApiError(err, "Không thể chạy chuỗi workflow."));
@@ -2233,25 +2269,15 @@ export function SessionDetail({
                       sending ||
                       workflowLocked ||
                       !canSendPrompt ||
-                      hasActiveWorkflow ||
-                      composerAttItems.length > 0
-                    }
-                    title={
-                      composerAttItems.length > 0
-                        ? "Gỡ các tệp đính kèm để dùng chuỗi workflow (tính năng gắn tệp vào bước workflow sẽ có ở giai đoạn sau)"
-                        : undefined
+                      hasActiveWorkflow
                     }
                     onClick={() => setAttachMenuOpen((prev) => !prev)}
                   />
                   <button
                     type="button"
                     className="composer-pill"
-                    disabled={sending || attachDraft !== null}
-                    title={
-                      attachDraft !== null
-                        ? "Gỡ chuỗi workflow để đính kèm tệp"
-                        : "Đính kèm ảnh hoặc tệp"
-                    }
+                    disabled={sending}
+                    title="Đính kèm ảnh hoặc tệp"
                     onClick={() => composerFileInputRef.current?.click()}
                   >
                     <span>📎 Ảnh/Tệp</span>
@@ -2259,12 +2285,8 @@ export function SessionDetail({
                   <button
                     type="button"
                     className="composer-pill"
-                    disabled={sending || attachDraft !== null}
-                    title={
-                      attachDraft !== null
-                        ? "Gỡ chuỗi workflow để dùng @ mention tệp"
-                        : "Chèn tham chiếu tệp workspace (@)"
-                    }
+                    disabled={sending}
+                    title="Chèn tham chiếu tệp workspace (@)"
                     onClick={insertComposerAtTrigger}
                   >
                     <span>@ File</span>
@@ -2296,8 +2318,9 @@ export function SessionDetail({
                     !canSendPrompt ||
                     hasActiveWorkflow
                   }
-                  onChange={setAttachDraft}
+                  onChange={handleAttachDraftChange}
                   prompt={draft}
+                  composerAttachmentCount={composerAtt.readyAttachments.length}
                   availableModels={availableModels}
                   defaultModelId={defaultModelId}
                   projects={projects}
