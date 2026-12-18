@@ -224,7 +224,7 @@ impl ServerLiveState {
                     }
                 }
                 self.pending_permissions.retain(|id, perm| {
-                    id.starts_with(crate::hook_bridge::HOOK_PERM_ID_PREFIX)
+                    crate::ls_poller::is_external_permission_id(id)
                         || !perm.belongs_to_session(session_id)
                 });
 
@@ -286,7 +286,7 @@ impl ServerLiveState {
                 let has_acp_permissions = self
                     .pending_permissions
                     .keys()
-                    .any(|id| !id.starts_with(crate::hook_bridge::HOOK_PERM_ID_PREFIX));
+                    .any(|id| !crate::ls_poller::is_external_permission_id(id));
                 if !self.streaming_turns.is_empty() || has_acp_permissions {
                     let interrupted_ids: Vec<String> =
                         self.streaming_turns.keys().cloned().collect();
@@ -296,7 +296,7 @@ impl ServerLiveState {
                     }
                     self.streaming_turns.clear();
                     self.pending_permissions
-                        .retain(|id, _| id.starts_with(crate::hook_bridge::HOOK_PERM_ID_PREFIX));
+                        .retain(|id, _| crate::ls_poller::is_external_permission_id(id));
                 }
             }
         }
@@ -1373,5 +1373,45 @@ mod tests {
                 .map(|s| s.model.as_str()),
             Some("gpt-5-mini")
         );
+    }
+
+    #[test]
+    fn external_ls_and_hook_permissions_survive_turn_completed_and_process_exited() {
+        let mut live = ServerLiveState::default();
+
+        let ls_id = "perm-s1-ls-a1b2c3d4-4-runCommand";
+        let hook_id = "hook-perm-1";
+        let acp_id = "acp-perm-1";
+
+        live.pending_permissions
+            .insert(ls_id.to_string(), make_perm(ls_id, "s1", 1_000));
+        live.pending_permissions
+            .insert(hook_id.to_string(), make_perm(hook_id, "s1", 1_001));
+        live.pending_permissions
+            .insert(acp_id.to_string(), make_perm(acp_id, "s1", 1_002));
+
+        live.apply_acp_event(
+            &AcpEvent::TurnCompleted {
+                session_id: "s1".to_string(),
+                cancelled: false,
+                error: None,
+            },
+            1_100,
+        );
+        assert!(live.pending_permissions.contains_key(ls_id));
+        assert!(live.pending_permissions.contains_key(hook_id));
+        assert!(!live.pending_permissions.contains_key(acp_id));
+
+        live.pending_permissions
+            .insert(acp_id.to_string(), make_perm(acp_id, "s1", 1_150));
+        live.apply_acp_event(
+            &AcpEvent::ProcessExited {
+                reason: "boom".to_string(),
+            },
+            1_200,
+        );
+        assert!(live.pending_permissions.contains_key(ls_id));
+        assert!(live.pending_permissions.contains_key(hook_id));
+        assert!(!live.pending_permissions.contains_key(acp_id));
     }
 }

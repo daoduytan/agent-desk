@@ -896,6 +896,7 @@ async fn state_messages_skills_and_diff_endpoints_serve_temp_workspace_and_rejec
         access_token: None,
         allowed_roots: Some(vec![allowed_root.clone()]),
         home_dir: Some(home_dir),
+        ..Default::default()
     };
 
     let (keep_awake, _) = make_fake_keep_awake();
@@ -2214,6 +2215,7 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
         automation_engine: None,
         workspace_file_cache: Arc::new(agent_desk_core::workspace_files::WorkspaceFileCache::new()),
         protected_attachment_ids: Arc::new(RwLock::new(HashSet::new())),
+        ls_permissions: Arc::new(agent_desk_server::LsPermissionManager::new()),
     });
     let bare_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bare_addr = bare_listener.local_addr().unwrap();
@@ -8834,6 +8836,7 @@ async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() 
         automation_engine: None,
         workspace_file_cache: Arc::new(agent_desk_core::workspace_files::WorkspaceFileCache::new()),
         protected_attachment_ids: Arc::new(RwLock::new(HashSet::new())),
+        ls_permissions: Arc::new(agent_desk_server::LsPermissionManager::new()),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -10103,6 +10106,7 @@ async fn attachment_upload_content_delete_and_hub_fallback() {
         access_token: None,
         allowed_roots: Some(vec![temp.path().to_path_buf()]),
         home_dir: Some(home.clone()),
+        ..Default::default()
     };
     let (keep_awake, _) = make_fake_keep_awake();
     let handle = start_embedded_server_on_ephemeral_port(
@@ -10318,6 +10322,7 @@ async fn startup_orphan_sweep_removes_old_draft_attachments() {
         access_token: None,
         allowed_roots: Some(vec![temp.path().to_path_buf()]),
         home_dir: Some(home.clone()),
+        ..Default::default()
     };
     let (keep_awake, _) = make_fake_keep_awake();
     let handle = start_embedded_server_on_ephemeral_port(
@@ -10391,6 +10396,7 @@ async fn workspace_files_listing_and_image_endpoint_enforce_containment() {
         access_token: None,
         allowed_roots: Some(vec![temp.path().to_path_buf()]),
         home_dir: Some(home.clone()),
+        ..Default::default()
     };
     let (keep_awake, _) = make_fake_keep_awake();
     let handle = start_embedded_server_on_ephemeral_port(
@@ -10598,6 +10604,7 @@ async fn session_create_prompt_branch_rehydrate_and_delete_cleanup() {
         access_token: None,
         allowed_roots: Some(vec![temp.path().to_path_buf()]),
         home_dir: Some(home.clone()),
+        ..Default::default()
     };
     let (keep_awake, _) = make_fake_keep_awake();
     let handle = start_embedded_server_on_ephemeral_port(
@@ -10943,6 +10950,7 @@ async fn workflow_run_attachment_only_step_binds_upload_and_cleans_up_on_cancel(
         access_token: None,
         allowed_roots: Some(vec![temp.path().to_path_buf()]),
         home_dir: Some(home.clone()),
+        ..Default::default()
     };
     let (keep_awake, _) = make_fake_keep_awake();
     let handle = start_embedded_server_on_ephemeral_port(
@@ -13009,6 +13017,333 @@ async fn cross_agent_handoff_roundtrip_stop_delete_and_startup_message_order() {
         let id = s["id"].as_str().unwrap_or("");
         id == "agy-h1" || id == "codex-cx-h1" || id == "opencode-oc-h1"
     }));
+
+    handle.shutdown();
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn ls_permission_poller_surfaces_decides_guards_double_tap_and_handles_subagent_auto_approve()
+{
+    use agent_desk_core::antigravity_ls::{
+        LsPermissionTarget, LsResolveError, WaitingInteraction, format_ls_permission_id,
+    };
+    use agent_desk_core::questions::AskQuestionItem;
+    use agent_desk_server::LsPermissionHooks;
+
+    let temp = TempDir::new("stage2g-ls-poll");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj = temp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap(),
+    );
+    let uri_json = json!([format!("file://{}", proj.display())])
+        .to_string()
+        .replace('\'', "''");
+    let seed_sql = format!(
+        "INSERT INTO conversation_summaries VALUES ('conv-ls-parent-1', 'LS Parent', '{uri_json}', 'CASCADE_RUN_STATUS_RUNNING', '', '', 0, 0, 0, '2026-12-19T01:00:00Z');
+         INSERT INTO conversation_summaries VALUES ('conv-ls-sub-1', 'LS Sub', '{uri_json}', 'CASCADE_RUN_STATUS_RUNNING', '', 'conv-ls-parent-1', 1, 0, 0, '2026-12-19T01:00:01Z');
+         INSERT INTO conversation_summaries VALUES ('agy-draft-skip', 'Draft Skip', '{uri_json}', 'CASCADE_RUN_STATUS_RUNNING', '', '', 0, 0, 0, '2026-12-19T01:00:02Z');"
+    );
+    seed_antigravity_summaries_db(&paths.antigravity_summaries_db, &seed_sql);
+
+    let (runtime, _rx) = AgentRuntime::from_all_configs(
+        AcpConfig {
+            home_dir: None,
+            binary_path: None,
+            app_data_dir: "antigravity".into(),
+            disable_sandbox: true,
+            starter: Arc::new(FakeAcpStarter::new("unused", "unused")),
+            agent_type: AgentType::Antigravity,
+        },
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(make_default_auto_approve()),
+    );
+    let runtime = Arc::new(runtime);
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        access_token: Some("secret-pin".into()),
+        home_dir: Some(temp.path().to_path_buf()),
+        enable_ls_permission_poller: false,
+        ..Default::default()
+    };
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&runtime),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let ui_rx = handle.subscribe_ui_events();
+    let auth = ("Authorization", "Bearer secret-pin");
+    let json_ct = ("Content-Type", "application/json");
+
+    let parent_waiting: Arc<Mutex<Option<(WaitingInteraction, bool)>>> =
+        Arc::new(Mutex::new(None));
+    let sub_waiting: Arc<Mutex<Option<(WaitingInteraction, bool)>>> =
+        Arc::new(Mutex::new(None));
+    let saw_draft_poll = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let resolved_calls: Arc<Mutex<Vec<(String, Option<LsPermissionTarget>, bool, Option<String>, usize)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let hold_resolve = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let in_resolve = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let return_no_waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let pw = Arc::clone(&parent_waiting);
+    let sw = Arc::clone(&sub_waiting);
+    let sdp = Arc::clone(&saw_draft_poll);
+    let rc = Arc::clone(&resolved_calls);
+    let hr = Arc::clone(&hold_resolve);
+    let ir = Arc::clone(&in_resolve);
+    let rnw = Arc::clone(&return_no_waiting);
+    handle.set_ls_permission_hooks(LsPermissionHooks {
+        inspect: Arc::new(move |cascade_id: &str| {
+            if cascade_id == "agy-draft-skip" {
+                sdp.store(true, std::sync::atomic::Ordering::Release);
+                return (None, true);
+            }
+            let slot = if cascade_id == "conv-ls-parent-1" {
+                pw.lock().unwrap().clone()
+            } else {
+                sw.lock().unwrap().clone()
+            };
+            match slot {
+                Some((w, r)) => (Some(w), r),
+                None => (None, true),
+            }
+        }),
+        resolve: Arc::new(move |cascade_id, target, allow, opt, answers| {
+            ir.store(true, std::sync::atomic::Ordering::Release);
+            let wait_deadline = Instant::now() + Duration::from_secs(2);
+            while hr.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < wait_deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if rnw.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(LsResolveError::NoWaitingInteraction);
+            }
+            rc.lock().unwrap().push((
+                cascade_id.to_string(),
+                target.cloned(),
+                allow,
+                opt.map(str::to_string),
+                answers.map_or(0, |a| a.len()),
+            ));
+            Ok(())
+        }),
+    });
+
+    // 1. Poll surfaces parent askQuestion LS permission + UI event and skips synthetic `agy-*` draft IDs.
+    let ask_w = WaitingInteraction {
+        trajectory_id: "traj-p1".into(),
+        step_index: 4,
+        interaction_kind: "askQuestion".into(),
+        tool_name: "ask_question".into(),
+        summary: "Pick DB?".into(),
+        options: vec!["SQLite".into(), "Postgres".into()],
+        questions: vec![AskQuestionItem {
+            question: "Pick DB?".into(),
+            options: vec!["SQLite".into(), "Postgres".into()],
+            is_multi_select: false,
+        }],
+        args_json: "{}".into(),
+    };
+    let ask_perm_id = format_ls_permission_id("conv-ls-parent-1", &ask_w);
+    *parent_waiting.lock().unwrap() = Some((ask_w, true));
+    let st1 = handle.poll_ls_permissions_once();
+    assert_eq!(st1.surfaced, 1);
+    assert!(
+        !saw_draft_poll.load(std::sync::atomic::Ordering::Acquire),
+        "expected synthetic agy-draft-skip id not to be polled"
+    );
+    let mut saw_ui_req = false;
+    while let Ok(ev) = ui_rx.recv_timeout(Duration::from_millis(100)) {
+        if matches!(ev, ServerUiEvent::HookPermissionRequested(ref p) if p.id == ask_perm_id) {
+            saw_ui_req = true;
+            break;
+        }
+    }
+    assert!(saw_ui_req, "expected HookPermissionRequested for LS perm");
+
+    let state_json = send_http(addr, "GET", "/api/state", &[auth], None).await.json();
+    assert!(
+        state_json["pendingPermissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == ask_perm_id)
+    );
+
+    // 2. Decide with structured answers while holding resolve -> concurrent double-tap returns 409.
+    in_resolve.store(false, std::sync::atomic::Ordering::Release);
+    hold_resolve.store(true, std::sync::atomic::Ordering::Release);
+    let url_decide = format!("/api/permissions/{ask_perm_id}/decide");
+    let body_decide = json!({
+        "allow": true,
+        "answers": [{ "question": "Pick DB?", "selectedOptions": ["SQLite"], "customText": "", "skipped": false }]
+    })
+    .to_string();
+    let url_c = url_decide.clone();
+    let body_c = body_decide.clone();
+    let fut1 = tokio::spawn(async move {
+        send_http(addr, "POST", &url_c, &[auth, json_ct], Some(&body_c)).await
+    });
+    let enter_deadline = Instant::now() + Duration::from_secs(2);
+    while !in_resolve.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < enter_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        in_resolve.load(std::sync::atomic::Ordering::Acquire),
+        "first decide request should have entered resolve hook"
+    );
+    let fut2 = send_http(addr, "POST", &url_decide, &[auth, json_ct], Some(&body_decide)).await;
+    hold_resolve.store(false, std::sync::atomic::Ordering::Release);
+    let res1 = fut1.await.unwrap();
+    let statuses = [res1.status, fut2.status];
+    assert!(statuses.contains(&200) && statuses.contains(&409), "got: {statuses:?}");
+    {
+        let calls = resolved_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "conv-ls-parent-1");
+        assert_eq!(calls[0].4, 1);
+    }
+
+    // 3. Stale NoWaitingInteraction closes card cleanly with 200.
+    let stale_w = WaitingInteraction {
+        trajectory_id: "traj-p2".into(),
+        step_index: 9,
+        interaction_kind: "runCommand".into(),
+        tool_name: "run_command".into(),
+        summary: "ls".into(),
+        options: Vec::new(),
+        questions: Vec::new(),
+        args_json: "{}".into(),
+    };
+    let stale_id = format_ls_permission_id("conv-ls-parent-1", &stale_w);
+    *parent_waiting.lock().unwrap() = Some((stale_w, true));
+    assert_eq!(handle.poll_ls_permissions_once().surfaced, 1);
+    return_no_waiting.store(true, std::sync::atomic::Ordering::Release);
+    let stale_res = send_http(
+        addr,
+        "POST",
+        &format!("/api/permissions/{stale_id}/decide"),
+        &[auth, json_ct],
+        Some(&json!({ "allow": true }).to_string()),
+    )
+    .await;
+    assert_eq!(stale_res.status, 200);
+    return_no_waiting.store(false, std::sync::atomic::Ordering::Release);
+
+    // 4. Subagent LS permission rolls up onto parent; toggling Auto-Approve on parent sweeps subagent LS perm.
+    *parent_waiting.lock().unwrap() = None;
+    let sub_w = WaitingInteraction {
+        trajectory_id: "traj-sub".into(),
+        step_index: 2,
+        interaction_kind: "runCommand".into(),
+        tool_name: "run_command".into(),
+        summary: "cargo check".into(),
+        options: Vec::new(),
+        questions: Vec::new(),
+        args_json: "{}".into(),
+    };
+    let sub_perm_id = format_ls_permission_id("conv-ls-sub-1", &sub_w);
+    *sub_waiting.lock().unwrap() = Some((sub_w, true));
+    assert_eq!(handle.poll_ls_permissions_once().surfaced, 1);
+    let sub_state = send_http(addr, "GET", "/api/state", &[auth], None).await.json();
+    let parent_entry = sub_state["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "conv-ls-parent-1")
+        .expect("parent session present");
+    assert_eq!(parent_entry["status"], "waiting_permission");
+    assert!(
+        parent_entry["subagents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|sub| sub["id"] == "conv-ls-sub-1" && sub["hasPendingPermission"] == true)
+    );
+
+    let aa_resp = send_http(
+        addr,
+        "POST",
+        "/api/settings/auto-approve",
+        &[auth, json_ct],
+        Some(&json!({ "scope": "session", "target": "conv-ls-parent-1", "enabled": true }).to_string()),
+    )
+    .await;
+    assert_eq!(aa_resp.status, 200, "body: {}", aa_resp.body);
+    let after_sweep = send_http(addr, "GET", "/api/state", &[auth], None).await.json();
+    assert!(
+        !after_sweep["pendingPermissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == sub_perm_id),
+        "expected parent Auto-Approve toggle to sweep subagent LS permission"
+    );
+
+    // 5. Turn Auto-Approve off, surface fresh LS perm, Stop session clears it and suppresses immediate re-poll.
+    let aa_off = send_http(
+        addr,
+        "POST",
+        "/api/settings/auto-approve",
+        &[auth, json_ct],
+        Some(&json!({ "scope": "session", "target": "conv-ls-parent-1", "enabled": false }).to_string()),
+    )
+    .await;
+    assert_eq!(aa_off.status, 200, "body: {}", aa_off.body);
+    *sub_waiting.lock().unwrap() = None;
+    let stop_w = WaitingInteraction {
+        trajectory_id: "traj-p3".into(),
+        step_index: 12,
+        interaction_kind: "runCommand".into(),
+        tool_name: "run_command".into(),
+        summary: "sleep 10".into(),
+        options: Vec::new(),
+        questions: Vec::new(),
+        args_json: "{}".into(),
+    };
+    let stop_perm_id = format_ls_permission_id("conv-ls-parent-1", &stop_w);
+    *parent_waiting.lock().unwrap() = Some((stop_w, true));
+    assert_eq!(handle.poll_ls_permissions_once().surfaced, 1);
+
+    let stop_resp = send_http(
+        addr,
+        "POST",
+        "/api/sessions/conv-ls-parent-1/stop",
+        &[auth],
+        None,
+    )
+    .await;
+    assert_eq!(stop_resp.status, 200, "body: {}", stop_resp.body);
+
+    let after_stop = send_http(addr, "GET", "/api/state", &[auth], None).await.json();
+    assert!(
+        !after_stop["pendingPermissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == stop_perm_id),
+        "expected Stop to clear pending LS permission"
+    );
+    assert_eq!(
+        handle.poll_ls_permissions_once().surfaced,
+        0,
+        "expected stopped LS permission to remain suppressed for 3s"
+    );
 
     handle.shutdown();
     runtime.shutdown();
