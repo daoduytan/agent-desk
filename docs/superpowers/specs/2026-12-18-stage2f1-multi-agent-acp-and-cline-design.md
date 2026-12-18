@@ -1,7 +1,7 @@
 # Stage 2F-1 — Nền ACP đa agent & Cline đầu-cuối — Design Spec
 
 **Ngày:** 2026-12-18
-**Trạng thái:** Draft (Chờ người dùng duyệt)
+**Trạng thái:** Hoàn thành (Đã triển khai 2026-12-18)
 **Phạm vi:** Nhịp đầu tiên của Chặng 2F (Đa Coding Agent), chia theo agent:
 `agent-desk-core` (ACP dùng chung + runtime đa agent + Cline), `agent-desk-server`,
 `agent-desk-app` (GPUI) và `web/` (PWA).

@@ -1,7 +1,7 @@
 # Stage 2E-2 Design Spec: Workflows Attachments & Composer Combo
 
 - **Date:** 2026-12-18
-- **Status:** Draft (Pending User Approval)
+- **Status:** Completed (Implemented 2026-12-18)
 - **Branch:** `feat/stage2e2-workflows-attachments`
 - **Previous Stage:** [Stage 2E-1: Prompt Attachments & `@` Workspace Mentions](./2026-12-17-stage2e1-prompt-attachments-and-mentions-design.md)
 - **Goal:** Deliver full parity for `upload` (`image` / `file`) and `workspace` (`@`) attachments across Workflows (`Core` + `Server` + `Desktop GPUI` + `Mobile PWA`), lift the Stage 2E-1 mutual exclusion between Composer attachments and attached workflows (`WorkflowAttachBar` / `WorkflowAttachDraft`), and preserve `Automation` at `attachmentMode = "none"`.

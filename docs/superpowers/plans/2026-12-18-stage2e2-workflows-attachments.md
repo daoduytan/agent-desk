@@ -1,6 +1,6 @@
 # Stage 2E-2 — Workflows Attachments Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Add full prompt-attachment (`upload` image/file + `workspace` `@` mention) support to workflow templates/runs/attach flows across core, server, Desktop GPUI, and Mobile PWA, while preserving Automation at `attachmentMode="none"`.
 
@@ -46,21 +46,21 @@
 - Produces: `pub fn attach_workflow_uploads_to_session(store: &SettingsStore, workflow_run_id: &str, session_id: &str, ids: &[String]) -> Result<(), AttachmentError>`
 - Produces: `pub fn delete_unbound_workflow_attachments(store: &SettingsStore, workflow_run_id: &str, keep_ids: &std::collections::HashSet<String>) -> Result<usize, AttachmentError>`
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 Add tests: `bind_upload_to_workflow_run_allows_same_run_and_rejects_other_owner`, `attach_workflow_uploads_to_session_sets_session_only_when_empty`, `delete_unbound_workflow_attachments_keeps_live_session_refs_and_deletes_orphans`.
 
-- [ ] **Step 2: Run tests to verify fail**
+- [x] **Step 2: Run tests to verify fail**
 Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p agent-desk-core attachments::tests::bind_upload_to_workflow_run -- --nocapture`
 Expected: FAIL (missing functions).
 
-- [ ] **Step 3: Implement minimal helpers**
+- [x] **Step 3: Implement minimal helpers**
 Implement ID collectors, tx binding (dedupe ids; allow Draft unowned or already Bound to same workflow_run_id; reject bound-to-other-session/run with `Conflict { code: "attachment_bound" }`; set status Bound + workflow_run_id), session attach (tx; only set session_id when empty; require record belongs to workflow_run_id), and delete_unbound_workflow_attachments (tx scans deleted_session bucket + session_msg_attachments refs; delete only matching workflow_run_id not in keep_ids and no live session reference; remove dirs after commit).
 
-- [ ] **Step 4: Run tests**
+- [x] **Step 4: Run tests**
 Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p agent-desk-core attachments::tests -- --nocapture`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 `git add crates/core/src/attachments.rs && git commit -m "feat(core): add workflow attachment binding and cleanup helpers"`
 
 ## Task 2: Resolve workflow-owned uploads + workspace validation plumbing
@@ -74,19 +74,19 @@ Expected: PASS.
 - Changes: `pub fn resolve_prompt_attachments(store_opt: Option<&SettingsStore>, hub_db: Option<&Path>, workspace_path: Option<&str>, attachments: &[PromptAttachment], allowed_roots: Option<&[PathBuf]>, home_dir: Option<&Path>, target_session_id: Option<&str>) -> Result<Vec<ResolvedPromptAttachment>, AttachmentError>` gains `target_workflow_run_id: Option<&str>` parameter (update all callers).
 - Produces: helper `resolve_prompt_attachments_for_workflow(...)` wrapper optional; prefer explicit arg.
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 Tests: workflow-owned upload resolves when `target_workflow_run_id` matches (even if session_id empty) and when binding to same run again; rejects upload bound to other run/session with `attachment_bound`; workspace attachment resolves against provided workspace.
 
-- [ ] **Step 2: Run tests to verify fail**
+- [x] **Step 2: Run tests to verify fail**
 Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p agent-desk-core workspace_files::tests -- --nocapture`
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 Add `target_workflow_run_id` arg; for upload: when target_workflow_run_id Some => allow Draft unowned OR Bound with same workflow_run_id; else keep existing session rule. Keep conflict code `attachment_bound`. Update all call sites (`acp/manager.rs` tests/callers none internal except manager uses ResolvedPromptAttachment already; server routes/workflow_bridge; app view; tests).
 
-- [ ] **Step 4: Run tests**
+- [x] **Step 4: Run tests**
 Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p agent-desk-core workspace_files::tests attachments::tests -- --nocapture`
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 `git add crates/core/src/workspace_files.rs crates/core/src/attachments.rs crates/core/src/acp/manager.rs crates/server/src/routes.rs crates/server/src/workflow_bridge.rs crates/app/src/view.rs && git commit -m "feat(core): scope attachment resolution to workflow run ownership"`
 
 ## Task 3: Workflow model validation + WorkflowError mapping
@@ -104,19 +104,19 @@ Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p age
 - `WorkflowError` gains `Forbidden { code: &'static str, message: String }`, `TooLarge { code: &'static str, message: String }`.
 - `validate_workflow_step_specs` allows attachment-only agent_prompt (empty prompt ok when attachments non-empty) regardless of `reject_non_antigravity`; rejects attachments on non-agent_prompt; rejects upload attachments when `is_template`; enforces max 10, dedupe by (kind,id/rel_path), rejects NUL/invalid workspace path traversal/absolute.
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 Cases: attachment-only agent_prompt passes; >10 fails; template rejects upload but accepts workspace; checkpoint/wait/update_task_status rejects attachments; dedupe preserves order.
 
-- [ ] **Step 2: Run tests to verify fail**
+- [x] **Step 2: Run tests to verify fail**
 Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p agent-desk-core workflow::models::tests -- --nocapture`
 
-- [ ] **Step 3: Implement validation + error variants/mappings**
+- [x] **Step 3: Implement validation + error variants/mappings**
 Add variants + `code()`/Display/matches; map_attachment_error_to_workflow helper (in workflow module or attachments) used by server. Update automation/server/app exhaustive matches.
 
-- [ ] **Step 4: Run tests**
+- [x] **Step 4: Run tests**
 Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p agent-desk-core workflow::models::tests -- --nocapture`
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 `git add crates/core/src/workflow crates/core/src/automation/engine.rs crates/server/src/automation_bridge.rs crates/server/src/routes.rs crates/app/src/workflow_view.rs && git commit -m "feat(core): validate workflow step attachments and map attachment errors"`
 
 ## Task 4: Workflow engine dispatch + atomic binding/cleanup
@@ -135,19 +135,19 @@ Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p age
 - Add `WorkflowStartSessionParams`/`WorkflowSendPromptParams` in `workflow::engine` (or mod.rs re-export) including attachments + workflow_run_id.
 - `AdvanceEffects` gets `cleanup_run_ids: Vec<String>`; completed/cancelled/delete paths schedule unbound cleanup outside mu.
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 Engine tests: attachment-only step dispatches with attachments in params; start_run binds workflow uploads atomically and rolls back on advance failure; update_run_steps rejects when status/editable_start changed; cleanup on delete/cancel removes unbound workflow uploads but keeps live-session-referenced ones; reconcile_on_startup does not delete attachments.
 
-- [ ] **Step 2: Run targeted tests to verify fail**
+- [x] **Step 2: Run targeted tests to verify fail**
 Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p agent-desk-core workflow::engine::tests -- --nocapture`
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 Add params structs + trait changes (update all impls/tests). In dispatch build `DispatchJob.attachments` and pass through. In start_run/update_run_steps: resolve effective workspace per step outside mu (Existing/chained Continue uses target session workspace via cache/runner), call runner.validate_and_normalize_step_attachments, then under mu recheck invariants and atomically upsert run + bind uploads via SettingsTx helpers (`upsert_workflow_run_in_tx` + `bind_attachments_to_workflow_run_in_tx`), rollback on failure. Add cleanup_run_ids to effects and run delete_unbound_workflow_attachments after mu release. Update metadata::delete_session to preserve attachments referenced by active/non-deleted workflow or live message bindings as spec.
 
-- [ ] **Step 4: Run tests**
+- [x] **Step 4: Run tests**
 Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p agent-desk-core workflow:: -- --nocapture`
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 `git add crates/core/src/workflow crates/core/src/metadata.rs && git commit -m "feat(core): dispatch and bind workflow step attachments safely"`
 ## Task 5: Server workflow runner + routes/bridge wiring
 
@@ -163,19 +163,19 @@ Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p age
 - `start_workflow_run_handler`/`update_workflow_run_steps_handler` protect upload IDs via `state.protect_attachment_ids(...)` during blocking engine call.
 - `routes::map_workflow_error` maps Forbidden->403, TooLarge->413.
 
-- [ ] **Step 1: Write failing tests**
+- [x] **Step 1: Write failing tests**
 Server tests: POST workflow run with attachment-only step succeeds (mock ACP/runner path as existing tests do); update_run_steps protects/binds uploads; bound workflow upload DELETE returns 409; GET content serves workflow-bound pending upload.
 
-- [ ] **Step 2: Run to verify fail**
+- [x] **Step 2: Run to verify fail**
 Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p agent-desk-server --test http_ws_api -- --nocapture`
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 Wire home_dir in runtime, update runner trait impl to new signatures, add attachment resolve/binding/rollback logic, add RAII protect guards in handlers, add error mappings.
 
-- [ ] **Step 4: Run tests**
+- [x] **Step 4: Run tests**
 Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p agent-desk-server -- --nocapture`
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 `git add crates/server/src/workflow_bridge.rs crates/server/src/runtime.rs crates/server/src/routes.rs crates/server/src/attachments.rs crates/server/tests && git commit -m "feat(server): resolve and bind workflow attachments in runner/routes"`
 
 ## Task 6: Desktop app state + submit composition
@@ -193,19 +193,19 @@ Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p age
 - `WorkflowAttachDraft::preview_steps` takes `has_composer_attachments: bool`.
 - `WorkspaceState` gains independent `image_lightbox` (not ActiveModal) and workflow step attachment UI state / in_flight upload ids / protected-id aggregation.
 
-- [ ] **Step 1: Write failing unit tests**
+- [x] **Step 1: Write failing unit tests**
 Tests for can_submit_composer combos, append/template_vars merge and max-10, preview includes attachment-only append, template conversion strips uploads.
 
-- [ ] **Step 2: Run tests to verify fail**
+- [x] **Step 2: Run tests to verify fail**
 Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p agent-desk-app attachment_state::tests workflow_state::tests -- --nocapture`
 
-- [ ] **Step 3: Implement state changes**
+- [x] **Step 3: Implement state changes**
 Update can_submit_composer; update build_start_run_input signature+logic; add step attachment mode/state helpers; add image_lightbox field and helpers; update submit_prompt to pass composer attachments and keep drafts on error; sync protected IDs incl in_flight.
 
-- [ ] **Step 4: Run tests**
+- [x] **Step 4: Run tests**
 Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p agent-desk-app -- --nocapture`
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 `git add crates/app/src/attachment_state.rs crates/app/src/workflow_state.rs crates/app/src/state.rs crates/app/src/view.rs && git commit -m "feat(app): compose workflow runs with composer attachments"`
 
 ## Task 7: Desktop workflow step attachment UI + lightbox
@@ -218,16 +218,16 @@ Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p age
 - Step editor renders attachment controls per mode (None/WorkspaceOnly/Full), @ mention uses effective workspace for Existing/chained Continue.
 - Run detail renders step attachment chips/thumbnails; click opens independent lightbox.
 
-- [ ] **Step 1: Add/adjust focused tests where pure**
+- [x] **Step 1: Add/adjust focused tests where pure**
 Add tests for step attachment mode decisions / effective workspace resolver in workflow_state if extracted.
 
-- [ ] **Step 2: Implement UI**
+- [x] **Step 2: Implement UI**
 Add attachment strip/buttons/mention/paste/drop handling in step editor; render attachments in run detail; wire image_lightbox overlay and Escape priority.
 
-- [ ] **Step 3: Run tests/build**
+- [x] **Step 3: Run tests/build**
 Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p agent-desk-app -- --nocapture`
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 `git add crates/app/src/workflow_view.rs crates/app/src/view.rs crates/app/src/state.rs && git commit -m "feat(app): add workflow step attachment UI and independent lightbox"`
 
 ## Task 8: Web PWA workflow attachments
@@ -250,19 +250,19 @@ Run: `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test -p age
 - `validateWorkflowSteps`/`sanitizeStepsForTemplate` enforce template upload stripping and attachment rules.
 - Step editor gains `attachmentMode` none|workspace_only|full.
 
-- [ ] **Step 1: Write failing node tests**
+- [x] **Step 1: Write failing node tests**
 Update/add tests in `web/tests/workflows.test.ts` for canSubmitComposer with attach+attachments, append/template_vars merge, template sanitize strips uploads.
 
-- [ ] **Step 2: Run tests to verify fail**
+- [x] **Step 2: Run tests to verify fail**
 Run: `node --test web/tests/workflows.test.ts`
 
-- [ ] **Step 3: Implement TS helpers/components**
+- [x] **Step 3: Implement TS helpers/components**
 Update helpers; wire attachmentMode through step editor/sheets; enable composer mention with attachDraft; add attachment strip/rendering in workflow views; keep AutomationJobSheet attachmentMode none.
 
-- [ ] **Step 4: Run checks**
+- [x] **Step 4: Run checks**
 Run: `npm --prefix web run typecheck && node --test web/tests/*.test.ts && npm --prefix web run build`
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 `git add web/src web/tests web/dist && git commit -m "feat(web): support workflow attachments and composer workflow merge"`
 
 ## Task 9: Docs + full verification
@@ -271,10 +271,10 @@ Run: `npm --prefix web run typecheck && node --test web/tests/*.test.ts && npm -
 - Modify: `docs/superpowers/specs/2026-12-04-workspace-init-and-roadmap-design.md`
 - Modify: `README.md` (only if status mentions 2E-2 stale)
 
-- [ ] **Step 1: Update roadmap/docs**
+- [x] **Step 1: Update roadmap/docs**
 Mark 2E-2 done when implemented; keep labels consistent.
 
-- [ ] **Step 2: Run full gates (capture output)**
+- [x] **Step 2: Run full gates (capture output)**
 Run:
 - `npm --prefix web run typecheck`
 - `npm --prefix web run build`
@@ -284,5 +284,5 @@ Run:
 - `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo test --workspace`
 - `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer cargo build --bin agent-desk`
 
-- [ ] **Step 3: Commit docs**
+- [x] **Step 3: Commit docs**
 `git add docs/superpowers/specs/2026-12-04-workspace-init-and-roadmap-design.md README.md && git commit -m "docs: mark Stage 2E-2 workflows attachments complete"`
