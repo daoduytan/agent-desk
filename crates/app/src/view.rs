@@ -8,9 +8,7 @@ use agent_desk_core::AppInfo;
 use agent_desk_core::acp::manager::{
     SessionCreateFailedCallback, SessionCreatedCallback, StartSessionOptions,
 };
-use agent_desk_core::acp::{
-    AcpEvent, AgentRuntime, PendingPermissionInfo, build_acp_prompt_text,
-};
+use agent_desk_core::acp::{AcpEvent, AgentRuntime, PendingPermissionInfo, build_acp_prompt_text};
 use agent_desk_core::agent_store::delete_agent_session;
 use agent_desk_core::antigravity_ls::cancel_cascade_direct;
 use agent_desk_core::attachments::{
@@ -6004,9 +6002,7 @@ impl AgentDeskView {
                     cx.notify();
                 }
                 Err(err) => {
-                    view.state
-                        .session_errors
-                        .insert(sid_bg, err.to_string());
+                    view.state.session_errors.insert(sid_bg, err.to_string());
                     view.restore_composer_prompt_preserving_draft(&prompt, cx);
                     view.sync_inbox_list(false);
                     view.sync_composer_state(cx);
@@ -7387,7 +7383,8 @@ impl AgentDeskView {
     }
 
     fn handle_toggle_agent_picker(&mut self, cx: &mut Context<Self>) {
-        if !self.state.composer_eligibility().is_editable() || self.state.new_session_draft.is_some()
+        if !self.state.composer_eligibility().is_editable()
+            || self.state.new_session_draft.is_some()
         {
             return;
         }
@@ -16212,9 +16209,9 @@ impl AgentDeskView {
             );
         }
         let show_agent_badge = msg.agent_type.as_ref().is_some_and(|msg_agent| {
-            self.state.active_session().is_some_and(|sess| {
-                sess.is_multi_agent || *msg_agent != sess.agent_type
-            })
+            self.state
+                .active_session()
+                .is_some_and(|sess| sess.is_multi_agent || *msg_agent != sess.agent_type)
         });
         if show_agent_badge && let Some(msg_agent) = &msg.agent_type {
             meta_left = meta_left.child(

@@ -195,9 +195,8 @@ pub fn load_session_agent_meta(
     let Some(raw) = store.get_kv(BUCKET_SESSION_AGENT_META, sid)? else {
         return Ok(None);
     };
-    let meta = serde_json::from_str::<SessionAgentMeta>(&raw).map_err(|err| {
-        CoreError::Parse(format!("corrupt session_agent_meta '{sid}': {err}"))
-    })?;
+    let meta = serde_json::from_str::<SessionAgentMeta>(&raw)
+        .map_err(|err| CoreError::Parse(format!("corrupt session_agent_meta '{sid}': {err}")))?;
     Ok(Some(meta))
 }
 
@@ -221,7 +220,9 @@ pub fn load_all_session_agent_meta(store: &SettingsStore) -> HashMap<String, Ses
                 out.insert(sid.to_string(), meta);
             }
             Err(err) => {
-                eprintln!("[agent-desk] warning: ignoring corrupt session_agent_meta '{sid}': {err}");
+                eprintln!(
+                    "[agent-desk] warning: ignoring corrupt session_agent_meta '{sid}': {err}"
+                );
             }
         }
     }
@@ -240,8 +241,9 @@ pub fn save_session_agent_meta(
             "session_agent_meta primary_id must not be empty".to_string(),
         ));
     }
-    let payload = serde_json::to_string(meta)
-        .map_err(|err| CoreError::Parse(format!("failed to serialize session_agent_meta: {err}")))?;
+    let payload = serde_json::to_string(meta).map_err(|err| {
+        CoreError::Parse(format!("failed to serialize session_agent_meta: {err}"))
+    })?;
     store.set_kv(BUCKET_SESSION_AGENT_META, sid, &payload)
 }
 
@@ -336,7 +338,9 @@ pub fn load_multi_agent_messages(store: &SettingsStore, primary_id: &str) -> Vec
             Ok(msg) if msg.session_id.trim() == sid => messages.push(msg),
             Ok(_) => {}
             Err(err) => {
-                eprintln!("[agent-desk] warning: ignoring corrupt multi_agent_message '{id}': {err}");
+                eprintln!(
+                    "[agent-desk] warning: ignoring corrupt multi_agent_message '{id}': {err}"
+                );
             }
         }
     }
@@ -352,8 +356,9 @@ pub fn load_multi_agent_messages(store: &SettingsStore, primary_id: &str) -> Vec
 /// Saves (inserts or replaces) one message in the `multi_agent_message` ledger.
 pub fn save_multi_agent_message(store: &SettingsStore, msg: &ChatMessage) -> Result<(), CoreError> {
     let sid = msg.session_id.trim();
-    let payload = serde_json::to_string(msg)
-        .map_err(|err| CoreError::Parse(format!("failed to serialize multi_agent_message: {err}")))?;
+    let payload = serde_json::to_string(msg).map_err(|err| {
+        CoreError::Parse(format!("failed to serialize multi_agent_message: {err}"))
+    })?;
     let key = multi_agent_message_key(sid, msg.step_index);
     store.set_kv(BUCKET_MULTI_AGENT_MESSAGE, &key, &payload)
 }
@@ -455,8 +460,7 @@ fn next_source_step_for(
     messages
         .iter()
         .filter(|m| {
-            m.agent_type.as_ref() == Some(agent_type)
-                && m.backend_session_id == backend_session_id
+            m.agent_type.as_ref() == Some(agent_type) && m.backend_session_id == backend_session_id
         })
         .filter_map(|m| m.source_step_index)
         .max()
@@ -505,20 +509,26 @@ pub fn record_multi_agent_acp_event(
     }
 
     let meta_opt = load_session_agent_meta(store, event_sid)?;
-    let is_multi = turn_meta.is_some() || meta_opt.as_ref().is_some_and(SessionAgentMeta::is_multi_agent);
+    let is_multi = turn_meta.is_some()
+        || meta_opt
+            .as_ref()
+            .is_some_and(SessionAgentMeta::is_multi_agent);
     if !is_multi {
         return Ok(false);
     }
 
-    let fallback_agent =
-        agent_type_from_session_id(event_sid).unwrap_or(AgentType::Antigravity);
+    let fallback_agent = agent_type_from_session_id(event_sid).unwrap_or(AgentType::Antigravity);
     let active_agent = turn_meta
         .map(|tm| tm.agent_type.clone())
         .or_else(|| meta_opt.as_ref().and_then(|m| m.active_agent.clone()))
         .unwrap_or(fallback_agent);
     let active_model = turn_meta
         .and_then(|tm| tm.model.clone())
-        .or_else(|| meta_opt.as_ref().and_then(|m| m.model_for_agent(&active_agent)))
+        .or_else(|| {
+            meta_opt
+                .as_ref()
+                .and_then(|m| m.model_for_agent(&active_agent))
+        })
         .or_else(|| meta_opt.as_ref().map(|m| m.model.clone()))
         .unwrap_or_default();
     let active_backend_id = turn_meta
@@ -619,7 +629,10 @@ pub fn record_multi_agent_acp_event(
                     meta.model = trimmed.to_string();
                     changed = true;
                 }
-                if meta.model_by_agent.get(active_agent.as_str()).map(String::as_str)
+                if meta
+                    .model_by_agent
+                    .get(active_agent.as_str())
+                    .map(String::as_str)
                     != Some(trimmed)
                 {
                     meta.model_by_agent
@@ -737,7 +750,8 @@ pub fn dispatch_session_prompt(
             target_agent.as_str()
         )));
     }
-    if target_agent == AgentType::Cline && req.attachments.iter().any(|item| item.attachment.is_image)
+    if target_agent == AgentType::Cline
+        && req.attachments.iter().any(|item| item.attachment.is_image)
     {
         return Err(CoreError::Acp(format!(
             "{CLINE_IMAGE_UNSUPPORTED_CODE}: Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh."
@@ -747,11 +761,10 @@ pub fn dispatch_session_prompt(
     let store_ref = store.map(Arc::as_ref);
     let primary_id = resolve_peer_owner(store_ref, &paths.hub_db, &req.session.id)
         .unwrap_or_else(|| req.session.id.trim().to_string());
-    let existing_meta =
-        load_effective_session_agent_meta(store_ref, &paths.hub_db, &primary_id)?;
+    let existing_meta = load_effective_session_agent_meta(store_ref, &paths.hub_db, &primary_id)?;
 
-    let session_fallback_agent = agent_type_from_session_id(&primary_id)
-        .unwrap_or_else(|| req.session.agent_type.clone());
+    let session_fallback_agent =
+        agent_type_from_session_id(&primary_id).unwrap_or_else(|| req.session.agent_type.clone());
     let primary_agent = existing_meta
         .as_ref()
         .map(|m| m.primary_agent(&session_fallback_agent))
@@ -956,7 +969,8 @@ pub fn dispatch_session_prompt(
                             &pre_msgs_created,
                         );
                     }
-                    let _ = save_session_agent_meta(&store_created, &primary_created, &meta_created);
+                    let _ =
+                        save_session_agent_meta(&store_created, &primary_created, &meta_created);
                     rt_created.set_active_turn_meta(
                         &primary_created,
                         ActiveTurnMeta {
@@ -1005,8 +1019,8 @@ mod tests {
     use crate::codex::CodexConfig;
     use std::io::{self, BufRead, BufReader, Read, Write};
     use std::path::PathBuf;
-    use std::sync::{Condvar, Mutex};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Condvar, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -1087,8 +1101,7 @@ mod tests {
             },
         ];
 
-        let (prompt, applied) =
-            build_delta_handoff_prompt(AgentType::Codex, 0, &msgs, "continue");
+        let (prompt, applied) = build_delta_handoff_prompt(AgentType::Codex, 0, &msgs, "continue");
         assert!(applied);
         assert!(prompt.contains(HANDOFF_START_MARKER));
         assert!(prompt.contains(HANDOFF_END_MARKER));
@@ -1152,18 +1165,38 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(loaded.is_multi_agent());
-        assert_eq!(loaded.model_for_agent(&AgentType::Codex).as_deref(), Some("gpt-5"));
+        assert_eq!(
+            loaded.model_for_agent(&AgentType::Codex).as_deref(),
+            Some("gpt-5")
+        );
         assert_eq!(
             loaded.backend_session_id_for("s-primary", &AgentType::Antigravity, &AgentType::Codex),
             Some("codex-peer-1".into())
         );
 
         let peers = delete_multi_agent_session_data(&store, "s-primary", 9999).unwrap();
-        assert_eq!(peers, vec!["agy-peer-2".to_string(), "codex-peer-1".to_string()]);
-        assert!(load_session_agent_meta(&store, "s-primary").unwrap().is_none());
+        assert_eq!(
+            peers,
+            vec!["agy-peer-2".to_string(), "codex-peer-1".to_string()]
+        );
+        assert!(
+            load_session_agent_meta(&store, "s-primary")
+                .unwrap()
+                .is_none()
+        );
         assert!(load_multi_agent_messages(&store, "s-primary").is_empty());
-        assert!(store.get_kv(BUCKET_DELETED_SESSION, "codex-peer-1").unwrap().is_some());
-        assert!(store.get_kv(BUCKET_DELETED_SESSION, "agy-peer-2").unwrap().is_some());
+        assert!(
+            store
+                .get_kv(BUCKET_DELETED_SESSION, "codex-peer-1")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .get_kv(BUCKET_DELETED_SESSION, "agy-peer-2")
+                .unwrap()
+                .is_some()
+        );
         assert!(load_agent_sessions(&store).is_empty());
     }
 
@@ -1271,10 +1304,7 @@ mod tests {
                                 .as_str()
                                 .unwrap_or("")
                                 .to_string();
-                            prompts
-                                .lock()
-                                .unwrap()
-                                .push((req_sid.to_string(), text));
+                            prompts.lock().unwrap().push((req_sid.to_string(), text));
                             let note = serde_json::json!({
                                 "jsonrpc": "2.0",
                                 "method": "session/update",
@@ -1371,10 +1401,7 @@ mod tests {
                                 .as_str()
                                 .unwrap_or("")
                                 .to_string();
-                            prompts
-                                .lock()
-                                .unwrap()
-                                .push((req_tid.to_string(), text));
+                            prompts.lock().unwrap().push((req_tid.to_string(), text));
                             let resp = serde_json::json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
@@ -1641,7 +1668,10 @@ mod tests {
         }
 
         let ledger = load_multi_agent_messages(&store, "agy-primary");
-        assert!(ledger.len() >= 10, "expected unified multi-agent ledger: {ledger:?}");
+        assert!(
+            ledger.len() >= 10,
+            "expected unified multi-agent ledger: {ledger:?}"
+        );
         rt.shutdown();
     }
 
@@ -1669,15 +1699,8 @@ mod tests {
             starter: Arc::new(FailingPeerStarter),
             decision_timeout: Duration::from_secs(5),
         };
-        let (rt, rx) = AgentRuntime::from_all_configs(
-            agy_cfg,
-            None,
-            None,
-            None,
-            None,
-            Some(codex_cfg),
-            None,
-        );
+        let (rt, rx) =
+            AgentRuntime::from_all_configs(agy_cfg, None, None, None, None, Some(codex_cfg), None);
         let rt = Arc::new(rt);
         rt.attach_settings_store(Arc::clone(&store));
 
@@ -1729,7 +1752,10 @@ mod tests {
             }
         }
         let err_msg = saw_turn_error.expect("expected TurnCompleted error on primary");
-        assert!(err_msg.contains("simulated peer spawn failure"), "got: {err_msg}");
+        assert!(
+            err_msg.contains("simulated peer spawn failure"),
+            "got: {err_msg}"
+        );
         assert!(
             cb_err
                 .lock()

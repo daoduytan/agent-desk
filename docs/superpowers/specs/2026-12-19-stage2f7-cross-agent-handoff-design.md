@@ -1,6 +1,6 @@
 # Stage 2F-7 — Chuyển đổi Agent giữa phiên (Cross-Agent Handoff) & Chuẩn hóa thứ tự tin nhắn (`message_order`)
 
-- **Trạng thái:** Đang triển khai (`feat/stage2f7-cross-agent-handoff-and-message-order`)
+- **Trạng thái:** Hoàn thành (`feat/stage2f7-cross-agent-handoff-and-message-order`)
 - **Ngày:** 2026-12-19
 - **Phạm vi:** `crates/core`, `crates/server`, `crates/app`, `web/`
 - **Tham chiếu nghiệp vụ (chỉ đọc):** `../agent-manager/internal/node/handoff.go`, `../agent-manager/internal/store/message_order.go`, `../agent-manager/internal/store/agent_meta.go`, `../agent-manager/internal/node/agent.go`

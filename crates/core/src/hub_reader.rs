@@ -371,9 +371,9 @@ pub fn load_hub_session_agent_meta(
         return Ok(None);
     }
     let conn = open_sqlite_readonly(db_path)?;
-    let mut stmt = match conn.prepare(
-        "SELECT payload FROM kv_records WHERE bucket = 'session_agent_meta' AND id = ?1",
-    ) {
+    let mut stmt = match conn
+        .prepare("SELECT payload FROM kv_records WHERE bucket = 'session_agent_meta' AND id = ?1")
+    {
         Ok(stmt) => stmt,
         Err(err) if is_missing_kv_records_table(&err) => return Ok(None),
         Err(err) => return Err(sqlite_err(err)),
@@ -386,9 +386,7 @@ pub fn load_hub_session_agent_meta(
         return Ok(None);
     };
     let meta = serde_json::from_str::<crate::handoff::SessionAgentMeta>(&raw).map_err(|err| {
-        CoreError::Parse(format!(
-            "corrupt hub.db session_agent_meta '{sid}': {err}"
-        ))
+        CoreError::Parse(format!("corrupt hub.db session_agent_meta '{sid}': {err}"))
     })?;
     Ok(Some(meta))
 }

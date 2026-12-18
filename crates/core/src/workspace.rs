@@ -626,7 +626,11 @@ pub(crate) fn load_session_messages_raw(
     let sid = session.id.trim();
 
     let state_meta_is_multi = store
-        .and_then(|s| crate::handoff::load_session_agent_meta(s, sid).ok().flatten())
+        .and_then(|s| {
+            crate::handoff::load_session_agent_meta(s, sid)
+                .ok()
+                .flatten()
+        })
         .is_some_and(|meta| meta.is_multi_agent());
     if session.is_multi_agent || state_meta_is_multi {
         if let Some(store) = store {
@@ -768,8 +772,12 @@ fn attach_discovered_subagents(
 
     let mut grouped: HashMap<String, Vec<&RawSubagentSummary>> = HashMap::new();
     for raw in raw_subagents {
-        if is_excluded_session_id(hub_data, local_deleted, state_peer_owners, &raw.conversation_id)
-        {
+        if is_excluded_session_id(
+            hub_data,
+            local_deleted,
+            state_peer_owners,
+            &raw.conversation_id,
+        ) {
             continue;
         }
         let Some(root_id) =
@@ -917,10 +925,7 @@ fn is_excluded_session_id(
         || state_peer_owners.contains_key(session_id)
 }
 
-fn apply_state_agent_meta_overlay(
-    sess: &mut Session,
-    meta: &crate::handoff::SessionAgentMeta,
-) {
+fn apply_state_agent_meta_overlay(sess: &mut Session, meta: &crate::handoff::SessionAgentMeta) {
     if meta.is_multi_agent() {
         sess.is_multi_agent = true;
     }
@@ -3429,7 +3434,8 @@ mod tests {
             updated_at_ms: 1_797_645_000_000,
             ..Default::default()
         };
-        meta.model_by_agent.insert("codex".to_string(), "gpt-5".to_string());
+        meta.model_by_agent
+            .insert("codex".to_string(), "gpt-5".to_string());
         meta.peer_sessions
             .insert("codex".to_string(), "codex-peer-hidden".to_string());
         meta.peer_sessions
@@ -3458,7 +3464,11 @@ mod tests {
         assert!(!ids.contains(&"codex-peer-hidden"));
         assert!(!ids.contains(&"agy-peer-hidden"));
 
-        let primary = snap.sessions.iter().find(|s| s.id == "agy-primary").unwrap();
+        let primary = snap
+            .sessions
+            .iter()
+            .find(|s| s.id == "agy-primary")
+            .unwrap();
         assert!(primary.is_multi_agent);
         assert_eq!(primary.agent_type, AgentType::Codex);
         assert_eq!(primary.model, "gpt-5");

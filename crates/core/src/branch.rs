@@ -119,7 +119,12 @@ pub fn build_branch_handoff_prompt(
         "Branched conversation context for {} from prior turns:",
         target_agent.as_str()
     );
-    pack_handoff_prompt(&intro, snapshot_messages, user_prompt, MAX_BRANCH_HANDOFF_BYTES)
+    pack_handoff_prompt(
+        &intro,
+        snapshot_messages,
+        user_prompt,
+        MAX_BRANCH_HANDOFF_BYTES,
+    )
 }
 
 /// Shared UTF-8 byte-budgeted handoff block packer used by branch and delta handoffs.

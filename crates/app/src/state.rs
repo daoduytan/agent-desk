@@ -3463,10 +3463,7 @@ impl WorkspaceState {
         model: Option<String>,
         attachments: Vec<PromptAttachment>,
     ) -> QueuedPrompt {
-        let target_agent = self
-            .selected_agent_by_session
-            .get(session_id)
-            .cloned();
+        let target_agent = self.selected_agent_by_session.get(session_id).cloned();
         self.enqueue_prompt_for_agent_with_attachments(
             session_id,
             prompt,
@@ -12864,7 +12861,8 @@ mod tests {
         );
 
         // Queue while switched captures target agent.
-        let queued = state.enqueue_prompt("s-handoff", "run codex".into(), Some("gpt-5-mini".into()));
+        let queued =
+            state.enqueue_prompt("s-handoff", "run codex".into(), Some("gpt-5-mini".into()));
         assert_eq!(queued.agent_type, Some(AgentType::Codex));
         assert_eq!(queued.model.as_deref(), Some("gpt-5-mini"));
 

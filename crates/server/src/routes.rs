@@ -1574,8 +1574,8 @@ async fn delete_session_handler(
             delete_session(&store, &sid_for_write, is_active, now_ms)
                 .map_err(map_metadata_error)?;
             let _ = delete_agent_session(&store, &sid_for_write);
-            let peer_ids = delete_multi_agent_session_data(&store, &sid_for_write, now_ms)
-                .unwrap_or_default();
+            let peer_ids =
+                delete_multi_agent_session_data(&store, &sid_for_write, now_ms).unwrap_or_default();
             acp.unregister_primary_peers(&sid_for_write);
             for peer_id in peer_ids {
                 let _ = acp.invalidate_idle_session(&peer_id);

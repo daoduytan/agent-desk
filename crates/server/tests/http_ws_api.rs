@@ -12699,9 +12699,8 @@ async fn cross_agent_handoff_roundtrip_stop_delete_and_startup_message_order() {
     let paths = WorkspacePaths::from_home(temp.path());
     let proj = temp.path().join("proj");
     std::fs::create_dir_all(&proj).unwrap();
-    let store = Arc::new(
-        SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap(),
-    );
+    let store =
+        Arc::new(SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap());
 
     let uri_json = json!([format!("file://{}", proj.display())])
         .to_string()
@@ -12993,7 +12992,12 @@ async fn cross_agent_handoff_roundtrip_stop_delete_and_startup_message_order() {
     let stop_resp = send_http(addr, "POST", "/api/sessions/agy-h1/stop", &[auth], None).await;
     assert_eq!(stop_resp.status, 200, "body: {}", stop_resp.body);
     wait_idle("codex").await;
-    assert!(codex_cancelled.lock().unwrap().contains(&"cx-h1".to_string()));
+    assert!(
+        codex_cancelled
+            .lock()
+            .unwrap()
+            .contains(&"cx-h1".to_string())
+    );
 
     let del_resp = send_http(addr, "DELETE", "/api/sessions/agy-h1", &[auth], None).await;
     assert_eq!(del_resp.status, 200, "body: {}", del_resp.body);
