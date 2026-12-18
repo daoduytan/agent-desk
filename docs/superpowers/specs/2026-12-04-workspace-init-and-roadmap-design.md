@@ -119,9 +119,9 @@ Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** 
 - [ ] `core`: Adapter **OpenCode** và **Codex** (CLI/server runner, đồng bộ phiên, stream kết quả, danh sách model)
 - [ ] `core`: Chuyển đổi agent & model giữa phiên (**Cross-agent handoff** giữa 6 agent), chuẩn hóa thứ tự tin nhắn (`message_order`), và làm mới danh mục model đa agent
 - [x] `core` + `app` + `server`: Hàng đợi tin nhắn khi phiên đang bận (**Message Queue**), cơ chế **Auto-Approve** (global / project / session) và **Remote Intercept**
-- [x] `core` + `app` + `server` + `web`: Đính kèm file/ảnh (**Prompt Attachments** + `@` mention file workspace) — *nhịp **2E-1** đã xong (lõi lưu trữ/bảo mật/ACP multi-block, REST API, Desktop GPUI + Mobile PWA cho Chat Composer, Message Queue, New Session, Branching, Chat Stream thumbnails/Lightbox); còn nhịp **2E-2** (Workflows Attachments: `WorkflowStepSpec.attachments`, `WorkflowAttachBar`, vòng đời ràng buộc tệp theo run)*
+- [x] `core` + `app` + `server` + `web`: Đính kèm file/ảnh (**Prompt Attachments** + `@` mention file workspace) — *nhịp **2E-1** đã xong (lõi lưu trữ/bảo mật/ACP multi-block, REST API, Desktop GPUI + Mobile PWA cho Chat Composer, Message Queue, New Session, Branching, Chat Stream thumbnails/Lightbox); nhịp **2E-2** (Workflows Attachments) đã xong (`WorkflowStepSpec.attachments`, `WorkflowAttachBar`/step editor `attachmentMode`, gộp Composer attachments theo chế độ Append/TemplateVars, vòng đời ràng buộc & dọn dẹp tệp theo run, Desktop GPUI + Mobile PWA)*
 - [x] `core`: Bộ sinh **Git Diff** theo session (tóm tắt file thay đổi, lọc file task chạm tới, parse hunk từng file)
-- [x] `app`: Khung soạn prompt cơ bản (chọn Model, Skill Picker, tạo phiên mới, gửi/xếp hàng/dừng phiên) — *còn chọn đa Agent & đính kèm file cho Workflows (2E-2)*
+- [x] `app`: Khung soạn prompt cơ bản (chọn Model, Skill Picker, tạo phiên mới, gửi/xếp hàng/dừng phiên) — *đính kèm file cho Workflows (2E-2) đã xong; còn chọn đa Agent*
 - [x] `app` + `web`: Thẻ duyệt **Permission Card**, hộp thoại **Question Wizard** nhiều bước (`ask_question`), và **Git Diff Viewer**
 
 ### Chặng 3 — Thay thế hoàn toàn Server Go & Truy cập Điện thoại *(Đang triển khai — gần hoàn tất)*
