@@ -103,7 +103,8 @@ impl RuntimeInner {
                     (Some(_), Some(r)) => Some(r.primary_id),
                     (other, _) => other,
                 };
-                if let (Some(sid), Some(cur)) = (rewritten_sid.as_deref(), current_model_id.as_deref())
+                if let (Some(sid), Some(cur)) =
+                    (rewritten_sid.as_deref(), current_model_id.as_deref())
                 {
                     let trimmed = cur.trim();
                     if !trimmed.is_empty()
@@ -236,9 +237,11 @@ impl RuntimeInner {
             _ => None,
         };
 
-        let turn_meta = event_sid
-            .as_deref()
-            .and_then(|sid| lock_unpoisoned(&self.active_turn_meta_by_primary).get(sid).cloned());
+        let turn_meta = event_sid.as_deref().and_then(|sid| {
+            lock_unpoisoned(&self.active_turn_meta_by_primary)
+                .get(sid)
+                .cloned()
+        });
         let store_opt = lock_unpoisoned(&self.settings_store).clone();
         if let Some(store) = store_opt.as_deref() {
             let now_ms = now_epoch_ms();
@@ -257,9 +260,7 @@ impl RuntimeInner {
                     }
                 }
                 Err(err) => {
-                    eprintln!(
-                        "[agent-desk] warning: failed to persist multi-agent event: {err}"
-                    );
+                    eprintln!("[agent-desk] warning: failed to persist multi-agent event: {err}");
                 }
             }
         }
@@ -659,8 +660,7 @@ impl AgentRuntime {
         }
         lock_unpoisoned(&self.inner.active_backend_by_primary)
             .insert(primary.to_string(), meta.backend_session_id.clone());
-        lock_unpoisoned(&self.inner.active_turn_meta_by_primary)
-            .insert(primary.to_string(), meta);
+        lock_unpoisoned(&self.inner.active_turn_meta_by_primary).insert(primary.to_string(), meta);
     }
 
     /// Clears the active backend and turn metadata for `primary_id`.
@@ -1635,7 +1635,9 @@ mod tests {
     #[test]
     fn peer_event_rewriting_persists_once_and_routes_cancel_to_active_peer() {
         use crate::acp::{AcpUpdateKind, PendingPermissionInfo};
-        use crate::handoff::{SessionAgentMeta, load_multi_agent_messages, save_session_agent_meta};
+        use crate::handoff::{
+            SessionAgentMeta, load_multi_agent_messages, save_session_agent_meta,
+        };
         use crate::settings_store::SettingsStore;
 
         let dir = TempDir::new("peer-rewrite");
@@ -1724,11 +1726,15 @@ mod tests {
         });
 
         let ev1 = rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(matches!(ev1, AcpEvent::TurnStarted { ref session_id, .. } if session_id == "agy-primary-99"));
+        assert!(
+            matches!(ev1, AcpEvent::TurnStarted { ref session_id, .. } if session_id == "agy-primary-99")
+        );
         let _ = rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let _ = rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let ev4 = rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(matches!(ev4, AcpEvent::PermissionRequested(ref info) if info.session_id == "agy-primary-99"));
+        assert!(
+            matches!(ev4, AcpEvent::PermissionRequested(ref info) if info.session_id == "agy-primary-99")
+        );
         let ev5 = rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(matches!(
             ev5,
@@ -1739,7 +1745,9 @@ mod tests {
             } if sid == "agy-primary-99"
         ));
         let ev6 = rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(matches!(ev6, AcpEvent::TurnCompleted { ref session_id, .. } if session_id == "agy-primary-99"));
+        assert!(
+            matches!(ev6, AcpEvent::TurnCompleted { ref session_id, .. } if session_id == "agy-primary-99")
+        );
 
         let ledger = load_multi_agent_messages(&store, "agy-primary-99");
         assert_eq!(ledger.len(), 2);
@@ -1754,7 +1762,11 @@ mod tests {
         runtime.begin_peer_startup("agy-primary-99").unwrap();
         runtime.cancel_session("agy-primary-99").unwrap();
         assert!(runtime.finish_peer_startup("agy-primary-99"));
-        assert!(runtime.unregister_primary_peers("agy-primary-99").contains(&"codex-peer-99".to_string()));
+        assert!(
+            runtime
+                .unregister_primary_peers("agy-primary-99")
+                .contains(&"codex-peer-99".to_string())
+        );
         runtime.shutdown();
     }
 }

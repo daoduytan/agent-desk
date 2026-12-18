@@ -530,9 +530,13 @@ mod tests {
             Some(&UNSEEN_WATERMARK)
         );
 
-        let child_branch: serde_json::Value =
-            serde_json::from_str(&store.get_kv(BUCKET_SESSION_BRANCH, "child-1").unwrap().unwrap())
-                .unwrap();
+        let child_branch: serde_json::Value = serde_json::from_str(
+            &store
+                .get_kv(BUCKET_SESSION_BRANCH, "child-1")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             child_branch["origin"]["sourceStepIndex"].as_i64(),
             Some(1),
