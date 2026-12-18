@@ -1746,7 +1746,7 @@ export function SessionDetail({
 
   const disabledHint = useMemo(() => {
     if (!isPromptCapableAgent(session.agentType)) {
-      return `Phiên ${session.agentType} chỉ xem lịch sử — hiện chỉ hỗ trợ gửi prompt cho Antigravity và Cline.`;
+      return `Phiên ${session.agentType} chỉ xem lịch sử — hiện chỉ hỗ trợ gửi prompt cho Antigravity, Cline, Grok Build, Devin và OpenCode.`;
     }
     if (session.isMultiAgent) {
       return "Phiên multi-agent chỉ ở chế độ xem trên mobile.";

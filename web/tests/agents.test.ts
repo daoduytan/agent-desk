@@ -25,27 +25,29 @@ test("canBranchOrCreateSubSession allows only Antigravity", () => {
   assert.equal(canBranchOrCreateSubSession("cline"), false);
   assert.equal(canBranchOrCreateSubSession("cursor"), false);
   assert.equal(canBranchOrCreateSubSession("devin"), false);
+  assert.equal(canBranchOrCreateSubSession("opencode"), false);
   assert.equal(canBranchOrCreateSubSession("codex"), false);
 });
 
-test("isPromptCapableAgent allows the four ACP agents", () => {
+test("isPromptCapableAgent allows the five ACP agents", () => {
   assert.equal(isPromptCapableAgent("antigravity"), true);
   assert.equal(isPromptCapableAgent("cline"), true);
   assert.equal(isPromptCapableAgent("cursor"), true);
   assert.equal(isPromptCapableAgent("devin"), true);
+  assert.equal(isPromptCapableAgent("opencode"), true);
   assert.equal(isPromptCapableAgent("codex"), false);
-  assert.equal(isPromptCapableAgent("opencode"), false);
 });
 
-test("supportsImagesForAgent is true for Antigravity, Cursor and Devin, false for Cline", () => {
+test("supportsImagesForAgent is true for all ACP agents except Cline", () => {
   assert.equal(supportsImagesForAgent("antigravity"), true);
   assert.equal(supportsImagesForAgent("cursor"), true);
   assert.equal(supportsImagesForAgent("devin"), true);
+  assert.equal(supportsImagesForAgent("opencode"), true);
   assert.equal(supportsImagesForAgent("cline"), false);
   assert.equal(supportsImagesForAgent("codex"), false);
 });
 
-test("fileAcceptForAgent excludes images only for Cline and keeps them for Cursor/Devin", () => {
+test("fileAcceptForAgent excludes images only for Cline and keeps them for Cursor/Devin/OpenCode", () => {
   const ag = fileAcceptForAgent("antigravity");
   assert.ok(ag.includes("image/png"));
   assert.ok(ag.includes(".png"));
@@ -60,9 +62,10 @@ test("fileAcceptForAgent excludes images only for Cline and keeps them for Curso
 
   assert.equal(fileAcceptForAgent("cursor"), ag);
   assert.equal(fileAcceptForAgent("devin"), ag);
+  assert.equal(fileAcceptForAgent("opencode"), ag);
 });
 
-test("partitionDeviceFilesForAgent rejects images for Cline but allows Cursor/Devin", () => {
+test("partitionDeviceFilesForAgent rejects images for Cline but allows Cursor/Devin/OpenCode", () => {
   const png = makeFile("shot.png", 128, "image/png");
   const txt = makeFile("notes.md", 64, "text/markdown");
 
@@ -73,7 +76,7 @@ test("partitionDeviceFilesForAgent rejects images for Cline but allows Cursor/De
     ["notes.md"]
   );
 
-  for (const agent of ["antigravity", "cursor", "devin"]) {
+  for (const agent of ["antigravity", "cursor", "devin", "opencode"]) {
     const result = partitionDeviceFilesForAgent(agent, [png, txt]);
     assert.equal(result.rejectedImageCount, 0);
     assert.deepEqual(
@@ -100,26 +103,28 @@ test("buildCreateSessionAgentFields sends agentType and omits model for app-mana
   assert.deepEqual(buildCreateSessionAgentFields("antigravity", "  "), {
     agentType: "antigravity",
   });
-  for (const agent of ["cline", "cursor", "devin"] as const) {
+  for (const agent of ["cline", "cursor", "devin", "opencode"] as const) {
     assert.deepEqual(buildCreateSessionAgentFields(agent, "model-a"), {
       agentType: agent,
     });
   }
 });
 
-test("isModelReadOnlyAgent is true for Cline, Cursor and Devin only", () => {
+test("isModelReadOnlyAgent is true for Cline, Cursor, Devin and OpenCode only", () => {
   assert.equal(isModelReadOnlyAgent("cline"), true);
   assert.equal(isModelReadOnlyAgent("cursor"), true);
   assert.equal(isModelReadOnlyAgent("devin"), true);
+  assert.equal(isModelReadOnlyAgent("opencode"), true);
   assert.equal(isModelReadOnlyAgent("antigravity"), false);
   assert.equal(isModelReadOnlyAgent("codex"), false);
 });
 
-test("agentDisplayName shows Grok Build for cursor", () => {
+test("agentDisplayName shows Grok Build for cursor and OpenCode for opencode", () => {
   assert.equal(agentDisplayName("cursor"), "Grok Build");
   assert.equal(agentDisplayName("devin"), "Devin");
   assert.equal(agentDisplayName("cline"), "Cline");
   assert.equal(agentDisplayName("antigravity"), "Antigravity");
+  assert.equal(agentDisplayName("opencode"), "OpenCode");
 });
 
 test("permissionToolLabel maps common Cline tool names to Vietnamese", () => {

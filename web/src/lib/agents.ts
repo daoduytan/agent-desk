@@ -1,7 +1,12 @@
 import { COMPOSER_FILE_ACCEPT, validateDeviceFile } from "./attachments.ts";
 import type { AgentType } from "../types.ts";
 
-export type SelectableAgentType = "antigravity" | "cline" | "cursor" | "devin";
+export type SelectableAgentType =
+  | "antigravity"
+  | "cline"
+  | "cursor"
+  | "devin"
+  | "opencode";
 
 export const CLINE_IMAGE_UNSUPPORTED_MESSAGE =
   "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.";
@@ -26,14 +31,18 @@ export function isPromptCapableAgent(agentType: AgentType): boolean {
     agentType === "antigravity" ||
     agentType === "cline" ||
     agentType === "cursor" ||
-    agentType === "devin"
+    agentType === "devin" ||
+    agentType === "opencode"
   );
 }
 
 /** Reports whether the agent's model is shown read-only (no picker). */
 export function isModelReadOnlyAgent(agentType: AgentType): boolean {
   return (
-    agentType === "cline" || agentType === "cursor" || agentType === "devin"
+    agentType === "cline" ||
+    agentType === "cursor" ||
+    agentType === "devin" ||
+    agentType === "opencode"
   );
 }
 
@@ -62,7 +71,8 @@ export function supportsImagesForAgent(agentType: AgentType): boolean {
   return (
     agentType === "antigravity" ||
     agentType === "cursor" ||
-    agentType === "devin"
+    agentType === "devin" ||
+    agentType === "opencode"
   );
 }
 
