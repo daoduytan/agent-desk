@@ -617,6 +617,7 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
                     attachments: resolved,
                     on_created: Some(on_created),
                     on_create_failed: Some(on_create_failed),
+                    suppress_create_failed_event: false,
                 },
             )
             .map_err(|err| WorkflowError::RunnerUnavailable(err.to_string()))?;
