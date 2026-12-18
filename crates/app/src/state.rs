@@ -4,6 +4,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
+use agent_desk_core::agent_store::agent_type_from_session_id;
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveScope};
 use agent_desk_core::automation::AutomationJob;
 use agent_desk_core::gitdiff::{DiffFileSummary, SessionDiffSummary, SessionFileDiff};
@@ -2242,11 +2243,7 @@ impl WorkspaceState {
             .find(|sess| sess.id == session_id)
             .map(|sess| sess.agent_type.clone())
             .unwrap_or_else(|| {
-                if session_id.trim().starts_with("cline-") {
-                    AgentType::Cline
-                } else {
-                    AgentType::Antigravity
-                }
+                agent_type_from_session_id(session_id).unwrap_or(AgentType::Antigravity)
             })
     }
 
@@ -2291,7 +2288,7 @@ impl WorkspaceState {
         } else if let Some(session) = self.active_session() {
             if !matches!(
                 session.agent_type,
-                AgentType::Antigravity | AgentType::Cline
+                AgentType::Antigravity | AgentType::Cline | AgentType::Cursor | AgentType::Devin
             ) {
                 ComposerEligibility::DisabledNonAntigravity
             } else if session.is_multi_agent {
@@ -2545,11 +2542,7 @@ impl WorkspaceState {
                 let active_draft = self.new_session_draft.take();
                 let was_draft = active_draft.is_some();
                 let synthetic_agent_type = draft_agent_type.unwrap_or_else(|| {
-                    if session_id.starts_with("cline-") {
-                        AgentType::Cline
-                    } else {
-                        AgentType::Antigravity
-                    }
+                    agent_type_from_session_id(&session_id).unwrap_or(AgentType::Antigravity)
                 });
                 let transferred_model = if was_draft {
                     self.draft_selected_model
@@ -8325,6 +8318,118 @@ mod tests {
             .expect("synthetic cline session active");
         assert_eq!(sess.id, "cline-abc");
         assert_eq!(sess.agent_type, AgentType::Cline);
+    }
+
+    #[test]
+    fn session_agent_type_resolves_cursor_and_devin_from_snapshot_and_prefix() {
+        let mut cursor = make_session("cursor-1");
+        cursor.agent_type = AgentType::Cursor;
+        let mut devin = make_session("devin-1");
+        devin.agent_type = AgentType::Devin;
+        let state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![cursor, devin],
+            ..WorkspaceSnapshot::default()
+        });
+
+        assert_eq!(state.session_agent_type("cursor-1"), AgentType::Cursor);
+        assert_eq!(state.session_agent_type("devin-1"), AgentType::Devin);
+        assert_eq!(state.session_agent_type("cursor-unknown"), AgentType::Cursor);
+        assert_eq!(state.session_agent_type("devin-unknown"), AgentType::Devin);
+        assert_eq!(state.session_agent_type("unknown"), AgentType::Antigravity);
+    }
+
+    #[test]
+    fn composer_eligibility_allows_cursor_and_devin_sessions() {
+        let mut cursor = make_session("cursor-1");
+        cursor.agent_type = AgentType::Cursor;
+        cursor.workspace_path = "/tmp/cursor-ws".into();
+        let mut devin = make_session("devin-1");
+        devin.agent_type = AgentType::Devin;
+        devin.workspace_path = "/tmp/devin-ws".into();
+        let mut codex = make_session("codex-1");
+        codex.agent_type = AgentType::Codex;
+        codex.workspace_path = "/tmp/codex-ws".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![cursor, devin, codex],
+            ..WorkspaceSnapshot::default()
+        });
+
+        state.select_session("cursor-1".into());
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+        state.select_session("devin-1".into());
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+        state.select_session("codex-1".into());
+        assert_eq!(
+            state.composer_eligibility(),
+            ComposerEligibility::DisabledNonAntigravity
+        );
+    }
+
+    #[test]
+    fn draft_agent_type_accepts_cursor_and_devin_selection() {
+        let mut state_seed = make_session("s1");
+        state_seed.workspace_path = "/tmp/ws-s1".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![state_seed],
+            ..WorkspaceSnapshot::default()
+        });
+        assert!(state.begin_new_session_draft().is_ok());
+        state.set_draft_agent_type(AgentType::Cursor);
+        assert_eq!(state.draft_agent_type(), AgentType::Cursor);
+        state.set_draft_agent_type(AgentType::Devin);
+        assert_eq!(state.draft_agent_type(), AgentType::Devin);
+    }
+
+    #[test]
+    fn branch_and_sub_session_drafts_reject_cursor_and_devin_sessions() {
+        let mut cursor = make_session("cursor-root");
+        cursor.agent_type = AgentType::Cursor;
+        cursor.workspace_path = "/tmp/ws-cursor".into();
+        let mut devin = make_session("devin-root");
+        devin.agent_type = AgentType::Devin;
+        devin.workspace_path = "/tmp/ws-devin".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![cursor, devin],
+            ..WorkspaceSnapshot::default()
+        });
+        assert!(!state.begin_sub_session_draft("cursor-root"));
+        assert!(!state.begin_branch_session_draft("cursor-root", 1, "p".into(), 2));
+        assert!(!state.begin_sub_session_draft("devin-root"));
+        assert!(!state.begin_branch_session_draft("devin-root", 1, "p".into(), 2));
+        assert!(state.new_session_draft.is_none());
+    }
+
+    #[test]
+    fn session_created_for_cursor_and_devin_prefix_creates_matching_synthetic_session() {
+        for (prefix, agent) in [
+            ("cursor", AgentType::Cursor),
+            ("devin", AgentType::Devin),
+        ] {
+            let mut seed = make_session("ag-seed");
+            seed.workspace_path = "/tmp/ws".into();
+            let mut state = WorkspaceState::new(WorkspaceSnapshot {
+                sessions: vec![seed],
+                ..WorkspaceSnapshot::default()
+            });
+            let sid = format!("{prefix}-abc");
+            let _ = state.apply_acp_event(
+                AcpEvent::SessionCreated {
+                    session_id: sid.clone(),
+                    workspace_path: "/tmp/ws".into(),
+                    project_name: "Proj".into(),
+                    prompt: "hello".into(),
+                    attachments: Vec::new(),
+                },
+                100,
+            );
+            let sess = state
+                .snapshot
+                .sessions
+                .iter()
+                .find(|s| s.id == sid)
+                .expect("synthetic session recorded");
+            assert_eq!(sess.agent_type, agent);
+        }
     }
 
     #[test]

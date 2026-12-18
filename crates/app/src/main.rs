@@ -272,9 +272,11 @@ fn run_gui_app() {
             .and_then(|store| store.get_auto_approve_config().ok())
             .unwrap_or_default();
         let auto_approve = Arc::new(AutoApproveManager::new(initial_auto_approve));
-        let (acp_runtime, acp_rx) = AgentRuntime::from_configs(
+        let (acp_runtime, acp_rx) = AgentRuntime::from_all_configs(
             AcpConfig::default_antigravity(Some(&home_dir)),
             Some(AcpConfig::default_cline(Some(&home_dir))),
+            Some(AcpConfig::default_cursor(Some(&home_dir))),
+            Some(AcpConfig::default_devin(Some(&home_dir))),
             Some(Arc::clone(&auto_approve)),
         );
         let acp_manager = Arc::new(acp_runtime);
