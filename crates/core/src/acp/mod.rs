@@ -6,8 +6,8 @@ pub use crate::agent_runtime::AgentRuntime;
 
 pub use client::{
     AcpProcess, AcpStarter, AcpTransport, DefaultAcpStarter, build_acp_args, build_cursor_acp_args,
-    build_devin_acp_args, resolve_agy_binary, resolve_cline_binary, resolve_cursor_binary,
-    resolve_devin_binary,
+    build_devin_acp_args, build_opencode_acp_args, resolve_agy_binary, resolve_cline_binary,
+    resolve_cursor_binary, resolve_devin_binary, resolve_opencode_binary,
 };
 pub use manager::{
     AcpConfig, AcpEvent, AcpManager, ResolvedSubagentParent, SendPromptOptions,
