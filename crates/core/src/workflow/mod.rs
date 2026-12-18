@@ -17,6 +17,8 @@ use crate::models::CoreError;
 pub enum WorkflowError {
     NotFound { code: &'static str, message: String },
     InvalidInput { code: &'static str, message: String },
+    Forbidden { code: &'static str, message: String },
+    TooLarge { code: &'static str, message: String },
     Conflict { code: &'static str, message: String },
     InvalidTransition { code: &'static str, message: String },
     RunnerUnavailable(String),
@@ -29,6 +31,8 @@ impl WorkflowError {
         match self {
             Self::NotFound { code, .. }
             | Self::InvalidInput { code, .. }
+            | Self::Forbidden { code, .. }
+            | Self::TooLarge { code, .. }
             | Self::Conflict { code, .. }
             | Self::InvalidTransition { code, .. } => Some(code),
             Self::RunnerUnavailable(_) | Self::Storage(_) => None,
@@ -41,6 +45,8 @@ impl fmt::Display for WorkflowError {
         match self {
             Self::NotFound { message, .. }
             | Self::InvalidInput { message, .. }
+            | Self::Forbidden { message, .. }
+            | Self::TooLarge { message, .. }
             | Self::Conflict { message, .. }
             | Self::InvalidTransition { message, .. }
             | Self::RunnerUnavailable(message) => f.write_str(message),
@@ -55,6 +61,8 @@ impl std::error::Error for WorkflowError {
             Self::Storage(err) => Some(err),
             Self::NotFound { .. }
             | Self::InvalidInput { .. }
+            | Self::Forbidden { .. }
+            | Self::TooLarge { .. }
             | Self::Conflict { .. }
             | Self::InvalidTransition { .. }
             | Self::RunnerUnavailable(_) => None,
@@ -65,5 +73,18 @@ impl std::error::Error for WorkflowError {
 impl From<CoreError> for WorkflowError {
     fn from(err: CoreError) -> Self {
         Self::Storage(err)
+    }
+}
+
+/// Maps attachment-domain errors into workflow errors for workflow run/template flows.
+pub fn map_attachment_error_to_workflow(err: crate::attachments::AttachmentError) -> WorkflowError {
+    use crate::attachments::AttachmentError;
+    match err {
+        AttachmentError::NotFound { code, message } => WorkflowError::NotFound { code, message },
+        AttachmentError::Invalid { code, message } => WorkflowError::InvalidInput { code, message },
+        AttachmentError::Forbidden { code, message } => WorkflowError::Forbidden { code, message },
+        AttachmentError::TooLarge { code, message } => WorkflowError::TooLarge { code, message },
+        AttachmentError::Conflict { code, message } => WorkflowError::Conflict { code, message },
+        AttachmentError::Storage(err) => WorkflowError::Storage(err),
     }
 }

@@ -584,11 +584,123 @@ pub fn validate_workflow_step_specs(
             ..Default::default()
         };
 
+        // Normalize/validate attachments (dedupe by kind+key, preserve first).
+        let mut attachments: Vec<PromptAttachment> = Vec::new();
+        let mut seen_attachment_keys: HashSet<String> = HashSet::new();
+        for (att_idx, att) in sp.attachments.iter().enumerate() {
+            let kind_raw = att.kind.trim();
+            let kind_norm = kind_raw.to_ascii_lowercase();
+            match kind_norm.as_str() {
+                crate::attachments::ATTACHMENT_KIND_UPLOAD
+                | crate::attachments::ATTACHMENT_KIND_WORKSPACE => {}
+                _ => {
+                    return Err(WorkflowError::InvalidInput {
+                        code: "invalid_attachment",
+                        message: format!(
+                            "Step {} attachment {} kind is invalid",
+                            idx.saturating_add(1),
+                            att_idx.saturating_add(1)
+                        ),
+                    });
+                }
+            }
+            if is_template && kind_norm == crate::attachments::ATTACHMENT_KIND_UPLOAD {
+                return Err(WorkflowError::InvalidInput {
+                    code: "invalid_attachment",
+                    message: format!(
+                        "Step {} upload attachments are not allowed in templates",
+                        idx.saturating_add(1)
+                    ),
+                });
+            }
+            let att_name = att.name.trim();
+            let att_mime = att.mime_type.trim();
+            if att_name.contains('\0') || att_mime.contains('\0') {
+                return Err(WorkflowError::InvalidInput {
+                    code: "invalid_attachment",
+                    message: format!(
+                        "Step {} attachment {} contains invalid NUL bytes",
+                        idx.saturating_add(1),
+                        att_idx.saturating_add(1)
+                    ),
+                });
+            }
+            let att_id = att.id.trim().to_string();
+            let mut rel_path = att.rel_path.trim().replace('\\', "/");
+            while rel_path.starts_with("./") {
+                rel_path = rel_path[2..].to_string();
+            }
+            if kind_norm == crate::attachments::ATTACHMENT_KIND_UPLOAD {
+                if att_id.is_empty() || att_id.contains('\0') {
+                    return Err(WorkflowError::InvalidInput {
+                        code: "invalid_attachment",
+                        message: format!(
+                            "Step {} attachment {} id is required",
+                            idx.saturating_add(1),
+                            att_idx.saturating_add(1)
+                        ),
+                    });
+                }
+                rel_path.clear();
+            } else {
+                if rel_path.is_empty()
+                    || rel_path.contains('\0')
+                    || rel_path.starts_with('/')
+                    || std::path::Path::new(&rel_path).components().any(|c| {
+                        matches!(
+                            c,
+                            std::path::Component::ParentDir
+                                | std::path::Component::RootDir
+                                | std::path::Component::Prefix(_)
+                        )
+                    })
+                {
+                    return Err(WorkflowError::InvalidInput {
+                        code: "invalid_attachment",
+                        message: format!(
+                            "Step {} attachment {} relPath is invalid",
+                            idx.saturating_add(1),
+                            att_idx.saturating_add(1)
+                        ),
+                    });
+                }
+            }
+            let dedupe_key = if kind_norm == crate::attachments::ATTACHMENT_KIND_UPLOAD {
+                format!("upload:{att_id}")
+            } else {
+                format!("workspace:{rel_path}")
+            };
+            if !seen_attachment_keys.insert(dedupe_key) {
+                continue;
+            }
+            attachments.push(PromptAttachment {
+                id: if kind_norm == crate::attachments::ATTACHMENT_KIND_UPLOAD {
+                    att_id
+                } else {
+                    String::new()
+                },
+                kind: kind_norm,
+                name: att_name.to_string(),
+                rel_path,
+                mime_type: att_mime.to_string(),
+                size_bytes: 0,
+                is_image: false,
+            });
+        }
+        if attachments.len() > crate::attachments::MAX_PROMPT_ATTACHMENTS {
+            return Err(WorkflowError::InvalidInput {
+                code: "too_many_attachments",
+                message: format!(
+                    "Step {} exceeds maximum of {} attachments",
+                    idx.saturating_add(1),
+                    crate::attachments::MAX_PROMPT_ATTACHMENTS
+                ),
+            });
+        }
+
         match sp.kind {
             WorkflowStepKind::AgentPrompt => {
-                if sp.prompt.trim().is_empty()
-                    && (reject_non_antigravity || sp.attachments.is_empty())
-                {
+                if sp.prompt.trim().is_empty() && attachments.is_empty() {
                     return Err(WorkflowError::InvalidInput {
                         code: "invalid_step",
                         message: format!(
@@ -610,7 +722,7 @@ pub fn validate_workflow_step_specs(
                 }
 
                 out.prompt = sp.prompt.clone();
-                out.attachments = sp.attachments.clone();
+                out.attachments = attachments.clone();
                 out.session_mode = Some(mode);
                 out.subagent_id = sp.subagent_id.trim().to_string();
                 out.hidden_context = sp.hidden_context.trim().to_string();
@@ -647,8 +759,27 @@ pub fn validate_workflow_step_specs(
                     out.model = sp.model.trim().to_string();
                 }
             }
-            WorkflowStepKind::Checkpoint => {}
+            WorkflowStepKind::Checkpoint => {
+                if !attachments.is_empty() {
+                    return Err(WorkflowError::InvalidInput {
+                        code: "invalid_step",
+                        message: format!(
+                            "Step {} attachments are only supported for agent_prompt steps",
+                            idx.saturating_add(1)
+                        ),
+                    });
+                }
+            }
             WorkflowStepKind::UpdateTaskStatus => {
+                if !attachments.is_empty() {
+                    return Err(WorkflowError::InvalidInput {
+                        code: "invalid_step",
+                        message: format!(
+                            "Step {} attachments are only supported for agent_prompt steps",
+                            idx.saturating_add(1)
+                        ),
+                    });
+                }
                 let target_status = sp.target_status.trim().to_ascii_lowercase();
                 if !VALID_WORKFLOW_TASK_STATUSES.contains(&target_status.as_str()) {
                     return Err(WorkflowError::InvalidInput {
@@ -907,6 +1038,73 @@ mod tests {
         assert!(!WorkflowRunStatus::Completed.is_active());
         assert!(!WorkflowRunStatus::Failed.is_active());
         assert!(!WorkflowRunStatus::Cancelled.is_active());
+    }
+
+    #[test]
+    fn validate_workflow_step_specs_allows_attachment_only_agent_prompt_and_rejects_bad_attachments()
+     {
+        let steps = vec![WorkflowStepSpec {
+            id: String::new(),
+            title: "Attach only".into(),
+            kind: WorkflowStepKind::AgentPrompt,
+            prompt: "   ".into(),
+            attachments: vec![PromptAttachment {
+                id: String::new(),
+                kind: "workspace".into(),
+                name: String::new(),
+                rel_path: "docs/spec.md".into(),
+                mime_type: String::new(),
+                size_bytes: 0,
+                is_image: false,
+            }],
+            ..Default::default()
+        }];
+        let normalized = validate_workflow_step_specs(&steps, false, false, false).unwrap();
+        assert_eq!(normalized.len(), 1);
+        assert_eq!(normalized[0].prompt, "   ");
+        assert_eq!(normalized[0].attachments.len(), 1);
+        assert_eq!(normalized[0].attachments[0].kind, "workspace");
+        assert_eq!(normalized[0].attachments[0].rel_path, "docs/spec.md");
+
+        let too_many = vec![WorkflowStepSpec {
+            kind: WorkflowStepKind::AgentPrompt,
+            prompt: "p".into(),
+            attachments: (0..11)
+                .map(|i| PromptAttachment {
+                    kind: "workspace".into(),
+                    rel_path: format!("f{i}.md"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }];
+        let err = validate_workflow_step_specs(&too_many, false, false, false).unwrap_err();
+        assert_eq!(err.code(), Some("too_many_attachments"));
+
+        let template_upload = vec![WorkflowStepSpec {
+            kind: WorkflowStepKind::AgentPrompt,
+            prompt: "p".into(),
+            attachments: vec![PromptAttachment {
+                id: "att-1".into(),
+                kind: "upload".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let err = validate_workflow_step_specs(&template_upload, false, true, false).unwrap_err();
+        assert_eq!(err.code(), Some("invalid_attachment"));
+
+        let bad_owner = vec![WorkflowStepSpec {
+            kind: WorkflowStepKind::Checkpoint,
+            attachments: vec![PromptAttachment {
+                kind: "workspace".into(),
+                rel_path: "a.md".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let err = validate_workflow_step_specs(&bad_owner, false, false, false).unwrap_err();
+        assert_eq!(err.code(), Some("invalid_step"));
     }
 
     #[test]

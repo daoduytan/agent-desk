@@ -118,7 +118,9 @@ fn map_workflow_error(err: WorkflowError) -> AutomationError {
     match err {
         WorkflowError::NotFound { code, message } => AutomationError::NotFound { code, message },
         WorkflowError::InvalidInput { code, message }
-        | WorkflowError::InvalidTransition { code, message } => {
+        | WorkflowError::InvalidTransition { code, message }
+        | WorkflowError::Forbidden { code, message }
+        | WorkflowError::TooLarge { code, message } => {
             AutomationError::InvalidInput { code, message }
         }
         WorkflowError::Conflict { code, message } => AutomationError::Conflict { code, message },
