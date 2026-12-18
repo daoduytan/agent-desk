@@ -261,6 +261,15 @@ pub fn resolve_devin_binary(home_dir: Option<&Path>, path_env: Option<&OsStr>) -
     resolve_named_binaries(home_dir, path_env, &["devin"])
 }
 
+/// Resolves the OpenCode CLI binary `opencode` across `~/.local/bin`, `PATH`,
+/// `/opt/homebrew/bin`, `/usr/local/bin`.
+pub fn resolve_opencode_binary(
+    home_dir: Option<&Path>,
+    path_env: Option<&OsStr>,
+) -> Option<PathBuf> {
+    resolve_named_binaries(home_dir, path_env, &["opencode"])
+}
+
 /// Builds the ACP subprocess arguments for Grok Build (`grok agent stdio`) or
 /// legacy Cursor CLI (`cursor-agent acp`).
 pub fn build_cursor_acp_args(binary_path: &Path) -> Vec<String> {
@@ -284,6 +293,11 @@ pub fn build_devin_acp_args() -> Vec<String> {
         "--process-model".to_string(),
         "in-process".to_string(),
     ]
+}
+
+/// Builds the ACP subprocess arguments for OpenCode CLI.
+pub fn build_opencode_acp_args() -> Vec<String> {
+    vec!["acp".to_string()]
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -1087,6 +1101,32 @@ mod tests {
             resolve_devin_binary(Some(&home_dir), Some(joined_path.as_os_str())),
             Some(home_bin)
         );
+    }
+
+    #[test]
+    fn resolve_opencode_binary_finds_home_then_path() {
+        let temp = TempDir::new("resolve-opencode");
+        let home_dir = temp.path().join("home");
+        let path_dir = temp.path().join("bin");
+        let path_bin = path_dir.join("opencode");
+        let home_bin = home_dir.join(".local/bin/opencode");
+        write_test_file(&path_bin, true);
+        let joined_path = std::env::join_paths([&path_dir]).expect("join PATH");
+
+        assert_eq!(
+            resolve_opencode_binary(Some(&home_dir), Some(joined_path.as_os_str())),
+            Some(path_bin.clone())
+        );
+        write_test_file(&home_bin, true);
+        assert_eq!(
+            resolve_opencode_binary(Some(&home_dir), Some(joined_path.as_os_str())),
+            Some(home_bin)
+        );
+    }
+
+    #[test]
+    fn opencode_acp_args_use_acp_subcommand() {
+        assert_eq!(build_opencode_acp_args(), vec!["acp".to_string()]);
     }
 
     #[test]
