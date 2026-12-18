@@ -2087,6 +2087,9 @@ impl WorkspaceState {
         else {
             return false;
         };
+        if root_sess.agent_type != AgentType::Antigravity {
+            return false;
+        }
         let clicked_sess = self
             .snapshot
             .sessions
@@ -2157,6 +2160,9 @@ impl WorkspaceState {
         let Some(source_sess) = self.snapshot.sessions.iter().find(|sess| sess.id == sid) else {
             return false;
         };
+        if source_sess.agent_type != AgentType::Antigravity {
+            return false;
+        }
         let workspace_path = source_sess.workspace_path.trim().to_string();
         if workspace_path.is_empty() {
             return false;
@@ -8277,6 +8283,21 @@ mod tests {
         assert_eq!(state.session_agent_type("ag-1"), AgentType::Antigravity);
         assert_eq!(state.session_agent_type("cline-unknown"), AgentType::Cline);
         assert_eq!(state.session_agent_type("unknown"), AgentType::Antigravity);
+    }
+
+    #[test]
+    fn branch_and_sub_session_drafts_reject_cline_sessions() {
+        let mut cline = make_session("cline-root");
+        cline.agent_type = AgentType::Cline;
+        cline.workspace_path = "/tmp/ws-cline".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![cline],
+            ..WorkspaceSnapshot::default()
+        });
+
+        assert!(!state.begin_sub_session_draft("cline-root"));
+        assert!(!state.begin_branch_session_draft("cline-root", 1, "preview".into(), 2));
+        assert!(state.new_session_draft.is_none());
     }
 
     #[test]

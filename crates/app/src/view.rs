@@ -10866,16 +10866,17 @@ impl AgentDeskView {
                 left_meta = left_meta.child(group_btn);
             }
 
-            let can_create_sub = !sess.workspace_path.trim().is_empty()
-                || resolve_root_session_id(&self.state.snapshot.sessions, &sess.id)
-                    .and_then(|rid| {
-                        self.state
-                            .snapshot
-                            .sessions
-                            .iter()
-                            .find(|candidate| candidate.id == rid)
-                    })
-                    .is_some_and(|root| !root.workspace_path.trim().is_empty());
+            let can_create_sub = sess.agent_type == AgentType::Antigravity
+                && (!sess.workspace_path.trim().is_empty()
+                    || resolve_root_session_id(&self.state.snapshot.sessions, &sess.id)
+                        .and_then(|rid| {
+                            self.state
+                                .snapshot
+                                .sessions
+                                .iter()
+                                .find(|candidate| candidate.id == rid)
+                        })
+                        .is_some_and(|root| !root.workspace_path.trim().is_empty()));
             if can_create_sub {
                 let sub_sid = sess.id.clone();
                 left_meta = left_meta.child(
@@ -15620,6 +15621,9 @@ impl AgentDeskView {
             .unwrap_or_else(|| msg.session_id.clone());
         let can_branch_workspace = !is_subagent_mode
             && self.state.active_session().is_some_and(|sess| {
+                if sess.agent_type != AgentType::Antigravity {
+                    return false;
+                }
                 let ws = sess.workspace_path.trim();
                 !ws.is_empty() && !ws.contains('\0') && Path::new(ws).is_dir()
             });
