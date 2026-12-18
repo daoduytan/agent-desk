@@ -8,7 +8,7 @@ use agent_desk_core::AppInfo;
 use agent_desk_core::acp::manager::{SessionCreatedCallback, StartSessionOptions};
 use agent_desk_core::acp::{
     AcpEvent, AgentModelInfo, AgentRuntime, CLINE_IMAGE_UNSUPPORTED_CODE, PendingPermissionInfo,
-    SendPromptOptions, build_acp_prompt_text,
+    build_acp_prompt_text,
 };
 use agent_desk_core::agent_store::{delete_agent_session, record_agent_session_created};
 use agent_desk_core::antigravity::resolve_subagent_lineage;
@@ -32,6 +32,10 @@ use agent_desk_core::automation::{
 use agent_desk_core::branch::{build_branch_handoff_prompt, filter_messages_up_to_step};
 use agent_desk_core::gitdiff::{
     collect_session_diff_scope, compute_workspace_diff_summary, compute_workspace_file_diff,
+};
+use agent_desk_core::handoff::{
+    HandoffDispatchRequest, delete_multi_agent_session_data, dispatch_session_prompt,
+    is_supported_handoff_agent,
 };
 use agent_desk_core::hooks::{
     HookEventPayload, fallback_hook_response, should_intercept_pre_tool_use,
@@ -1570,6 +1574,12 @@ async fn delete_session_handler(
             delete_session(&store, &sid_for_write, is_active, now_ms)
                 .map_err(map_metadata_error)?;
             let _ = delete_agent_session(&store, &sid_for_write);
+            let peer_ids = delete_multi_agent_session_data(&store, &sid_for_write, now_ms)
+                .unwrap_or_default();
+            acp.unregister_primary_peers(&sid_for_write);
+            for peer_id in peer_ids {
+                let _ = acp.invalidate_idle_session(&peer_id);
+            }
             let next_cfg =
                 clear_deleted_session_auto_approve(&auto_approve, &store, &sid_for_write);
             let _ = acp.invalidate_idle_session(&sid_for_write);
@@ -2686,6 +2696,8 @@ struct SendPromptRequest {
     #[serde(default)]
     prompt: String,
     #[serde(default)]
+    agent_type: Option<String>,
+    #[serde(default)]
     model: Option<String>,
     #[serde(default)]
     attachments: Vec<PromptAttachment>,
@@ -2703,22 +2715,37 @@ async fn send_session_prompt(
 
     let session = resolve_session(&state, &session_id).await?;
     ensure_session_not_locked_by_workflow(&state, &session.id).await?;
-    if !matches!(
-        session.agent_type,
-        AgentType::Antigravity
-            | AgentType::Cline
-            | AgentType::Cursor
-            | AgentType::Devin
-            | AgentType::OpenCode
-            | AgentType::Codex
-    ) || session.is_multi_agent
-        || session.workspace_path.trim().is_empty()
+
+    let target_agent = if let Some(raw) = body
+        .agent_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
+        let parsed = AgentType::from_non_empty_str(raw)
+            .ok_or_else(|| ApiError::bad_request(format!("unsupported agentType: {raw}")))?;
+        if !is_supported_handoff_agent(&parsed) {
+            return Err(ApiError::bad_request(format!(
+                "unsupported agentType: {raw}"
+            )));
+        }
+        parsed
+    } else {
+        session.agent_type.clone()
+    };
+
+    if !is_supported_handoff_agent(&target_agent) || session.workspace_path.trim().is_empty() {
         return Err(ApiError::bad_request(
-            "only single-agent Antigravity, Cline, Grok Build, Devin, OpenCode or Codex sessions with a workspace path support prompts",
+            "only Antigravity, Cline, Grok Build, Devin, OpenCode or Codex sessions with a workspace path support prompts",
         ));
     }
-    if session.agent_type == AgentType::Cline && body.attachments.iter().any(|a| a.is_image) {
+    if !state.acp.has_agent(&target_agent) {
+        return Err(ApiError::bad_request(format!(
+            "agent `{}` is not enabled",
+            target_agent.as_str()
+        )));
+    }
+    if target_agent == AgentType::Cline && body.attachments.iter().any(|a| a.is_image) {
         return Err(ApiError::with_code(
             StatusCode::BAD_REQUEST,
             CLINE_IMAGE_UNSUPPORTED_CODE,
@@ -2736,7 +2763,7 @@ async fn send_session_prompt(
     let resolved_attachments =
         resolve_session_prompt_attachments(&state, &ws_path, &body.attachments, Some(&session.id))
             .await?;
-    if session.agent_type == AgentType::Cline
+    if target_agent == AgentType::Cline
         && resolved_attachments
             .iter()
             .any(|item| item.attachment.is_image)
@@ -2817,31 +2844,66 @@ async fn send_session_prompt(
         .as_ref()
         .map(|_| state.ws_tx.subscribe());
 
-    let send_result = state.acp.send_prompt_for_agent(
-        session.agent_type.clone(),
-        session.id.clone(),
-        session.workspace_path.clone(),
-        body.prompt.clone(),
-        SendPromptOptions {
-            model: normalized_model,
-            dispatched_prompt: None,
-            attachments: resolved_attachments.clone(),
-        },
-    );
+    let rollback_store = if binding_id.is_empty() {
+        None
+    } else {
+        state.settings_store.clone()
+    };
+    let rollback_sid = session.id.clone();
+    let rollback_bid = binding_id.clone();
+    let on_peer_create_failed = rollback_store.map(|store_cb| {
+        Box::new(move |_err: String| {
+            let _ = remove_message_attachment_binding(&store_cb, &rollback_sid, &rollback_bid);
+        }) as Box<dyn FnOnce(String) + Send>
+    });
 
-    if let Err(err) = send_result {
-        // Roll back the binding; uploads remain Draft for retry/orphan sweep.
-        if !binding_id.is_empty()
-            && let Some(store) = state.settings_store.clone()
-        {
-            let sid = session.id.clone();
-            let bid = binding_id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                remove_message_attachment_binding(&store, &sid, &bid)
-            })
-            .await;
+    let acp_bg = Arc::clone(&state.acp);
+    let paths_bg = state.paths.clone();
+    let store_bg = state.settings_store.clone();
+    let session_bg = session.clone();
+    let target_agent_bg = target_agent.clone();
+    let prompt_bg = body.prompt.clone();
+    let attachments_bg = resolved_attachments.clone();
+    let now_ms = now_epoch_ms();
+    let send_result = tokio::task::spawn_blocking(move || {
+        dispatch_session_prompt(
+            &acp_bg,
+            &paths_bg,
+            store_bg.as_ref(),
+            HandoffDispatchRequest {
+                session: session_bg,
+                target_agent: target_agent_bg,
+                prompt: prompt_bg,
+                model: normalized_model,
+                attachments: attachments_bg,
+                now_ms,
+                on_peer_create_failed,
+            },
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("handoff dispatch task failed: {err}")))?;
+
+    let outcome = match send_result {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            // Roll back the binding; uploads remain Draft for retry/orphan sweep.
+            if !binding_id.is_empty()
+                && let Some(store) = state.settings_store.clone()
+            {
+                let sid = session.id.clone();
+                let bid = binding_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    remove_message_attachment_binding(&store, &sid, &bid)
+                })
+                .await;
+            }
+            return Err(map_handoff_error(err));
         }
-        return Err(map_acp_error(err));
+    };
+
+    if outcome.is_multi_agent {
+        emit_metadata_resync(&state);
     }
 
     // Best-effort: mark upload attachments Bound to this session.
@@ -5209,6 +5271,29 @@ async fn set_workflow_run_auto_approve_handler(
             .map_err(|err| ApiError::internal(format!("set run auto-approve task failed: {err}")))?
             .map_err(map_workflow_error)?;
     Ok(Json(run))
+}
+
+fn map_handoff_error(err: CoreError) -> ApiError {
+    if let CoreError::Acp(ref msg) = err {
+        if msg.contains(CLINE_IMAGE_UNSUPPORTED_CODE) {
+            return ApiError::with_code(
+                StatusCode::BAD_REQUEST,
+                CLINE_IMAGE_UNSUPPORTED_CODE,
+                "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.",
+            );
+        }
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("metadata store is unavailable") {
+            return ApiError::service_unavailable(msg.clone());
+        }
+        if lower.contains("is not enabled") || lower.contains("is not supported") {
+            return ApiError::bad_request(msg.clone());
+        }
+        if lower.contains("peer startup already in progress") {
+            return ApiError::conflict(msg.clone());
+        }
+    }
+    map_acp_error(err)
 }
 
 fn map_acp_error(err: CoreError) -> ApiError {

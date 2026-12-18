@@ -12434,3 +12434,578 @@ async fn models_refresh_endpoint_updates_state_db_ws_ui_and_forwards_models() {
     handle.shutdown();
     runtime.shutdown();
 }
+
+struct HandoffPipeBuf {
+    buf: Vec<u8>,
+    closed: bool,
+}
+struct HandoffPipe {
+    inner: Mutex<HandoffPipeBuf>,
+    cv: std::sync::Condvar,
+}
+impl HandoffPipe {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(HandoffPipeBuf {
+                buf: Vec::new(),
+                closed: false,
+            }),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+    fn close(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.closed = true;
+        self.cv.notify_all();
+    }
+}
+struct HandoffPipeReader(Arc<HandoffPipe>);
+impl std::io::Read for HandoffPipeReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let mut g = self.0.inner.lock().unwrap();
+        while g.buf.is_empty() && !g.closed {
+            g = self.0.cv.wait(g).unwrap();
+        }
+        if g.buf.is_empty() {
+            return Ok(0);
+        }
+        let n = out.len().min(g.buf.len());
+        out[..n].copy_from_slice(&g.buf[..n]);
+        g.buf.drain(..n);
+        Ok(n)
+    }
+}
+struct HandoffPipeWriter(Arc<HandoffPipe>);
+impl std::io::Write for HandoffPipeWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let mut g = self.0.inner.lock().unwrap();
+        if g.closed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "closed",
+            ));
+        }
+        g.buf.extend_from_slice(data);
+        self.0.cv.notify_all();
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct HandoffTestStarter {
+    is_codex: bool,
+    session_id: String,
+    reply_text: String,
+    prompts: Arc<Mutex<Vec<(String, String)>>>,
+    cancelled: Arc<Mutex<Vec<String>>>,
+    block_prompt: Arc<std::sync::atomic::AtomicBool>,
+}
+impl AcpStarter for HandoffTestStarter {
+    fn start(
+        &self,
+        _binary: &str,
+        _args: &[String],
+    ) -> Result<agent_desk_core::acp::AcpTransport, agent_desk_core::models::CoreError> {
+        use std::io::{BufRead, BufReader, Write};
+        let to_srv = HandoffPipe::new();
+        let to_cli = HandoffPipe::new();
+        let to_srv_shut = Arc::clone(&to_srv);
+        let to_cli_shut = Arc::clone(&to_cli);
+        let reader = BufReader::new(HandoffPipeReader(to_srv));
+        let mut writer = HandoffPipeWriter(to_cli);
+        let is_codex = self.is_codex;
+        let sid = self.session_id.clone();
+        let reply = self.reply_text.clone();
+        let prompts = Arc::clone(&self.prompts);
+        let cancelled = Arc::clone(&self.cancelled);
+        let block_prompt = Arc::clone(&self.block_prompt);
+
+        let handle = std::thread::spawn(move || {
+            for line in reader.lines().map_while(Result::ok) {
+                let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let id = msg.get("id").cloned();
+                if is_codex {
+                    match method {
+                        "initialize" => {
+                            let _ = writeln!(
+                                writer,
+                                "{}",
+                                json!({"jsonrpc":"2.0","id":id,"result":{"userAgent":"codex-test"}})
+                            );
+                        }
+                        "thread/start" | "thread/resume" => {
+                            let _ = writeln!(
+                                writer,
+                                "{}",
+                                json!({"jsonrpc":"2.0","id":id,"result":{"thread":{"id":sid},"model":"gpt-5"}})
+                            );
+                        }
+                        "turn/interrupt" => {
+                            let req_tid = msg["params"]["threadId"]
+                                .as_str()
+                                .unwrap_or(&sid)
+                                .to_string();
+                            cancelled.lock().unwrap().push(req_tid.clone());
+                            let _ = writeln!(
+                                writer,
+                                "{}",
+                                json!({"jsonrpc":"2.0","id":id,"result":{}})
+                            );
+                            let _ = writeln!(
+                                writer,
+                                "{}",
+                                json!({
+                                    "jsonrpc":"2.0",
+                                    "method":"turn/completed",
+                                    "params":{"threadId":req_tid,"turn":{"id":"turn-1","status":"interrupted"}}
+                                })
+                            );
+                        }
+                        "turn/start" => {
+                            let req_tid = msg["params"]["threadId"]
+                                .as_str()
+                                .unwrap_or(&sid)
+                                .to_string();
+                            let text = msg["params"]["input"][0]["text"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            prompts.lock().unwrap().push((req_tid.clone(), text));
+                            let _ = writeln!(
+                                writer,
+                                "{}",
+                                json!({"jsonrpc":"2.0","id":id,"result":{"turn":{"id":"turn-1","status":"inProgress"}}})
+                            );
+                            if block_prompt.load(std::sync::atomic::Ordering::Acquire) {
+                                continue;
+                            }
+                            let _ = writeln!(
+                                writer,
+                                "{}",
+                                json!({
+                                    "jsonrpc":"2.0",
+                                    "method":"item/agentMessage/delta",
+                                    "params":{"threadId":req_tid,"turnId":"turn-1","itemId":"i1","delta":reply}
+                                })
+                            );
+                            let _ = writeln!(
+                                writer,
+                                "{}",
+                                json!({
+                                    "jsonrpc":"2.0",
+                                    "method":"turn/completed",
+                                    "params":{"threadId":req_tid,"turn":{"id":"turn-1","status":"completed"}}
+                                })
+                            );
+                        }
+                        _ => {
+                            if let Some(id_val) = id {
+                                let _ = writeln!(
+                                    writer,
+                                    "{}",
+                                    json!({"jsonrpc":"2.0","id":id_val,"result":{}})
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    match method {
+                        "initialize" => {
+                            let _ = writeln!(
+                                writer,
+                                "{}",
+                                json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}})
+                            );
+                        }
+                        "session/new" | "session/load" => {
+                            let _ = writeln!(
+                                writer,
+                                "{}",
+                                json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":sid}})
+                            );
+                        }
+                        "session/prompt" => {
+                            let req_sid = msg["params"]["sessionId"]
+                                .as_str()
+                                .unwrap_or(&sid)
+                                .to_string();
+                            let text = msg["params"]["prompt"][0]["text"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            prompts.lock().unwrap().push((req_sid.clone(), text));
+                            let _ = writeln!(
+                                writer,
+                                "{}",
+                                json!({
+                                    "jsonrpc":"2.0",
+                                    "method":"session/update",
+                                    "params":{
+                                        "sessionId":req_sid,
+                                        "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":reply}}
+                                    }
+                                })
+                            );
+                            let _ = writeln!(
+                                writer,
+                                "{}",
+                                json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})
+                            );
+                        }
+                        _ => {
+                            if let Some(id_val) = id {
+                                let _ = writeln!(
+                                    writer,
+                                    "{}",
+                                    json!({"jsonrpc":"2.0","id":id_val,"result":{}})
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let handle_cell = Mutex::new(Some(handle));
+        Ok(agent_desk_core::acp::AcpTransport {
+            stdin: Box::new(HandoffPipeWriter(to_srv_shut.clone())),
+            stdout: Box::new(HandoffPipeReader(to_cli_shut.clone())),
+            stderr: None,
+            shutdown: Box::new(move || {
+                to_srv_shut.close();
+                to_cli_shut.close();
+                if let Some(h) = handle_cell.lock().unwrap().take() {
+                    let _ = h.join();
+                }
+            }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn cross_agent_handoff_roundtrip_stop_delete_and_startup_message_order() {
+    use agent_desk_core::handoff::{
+        SessionAgentMeta, load_multi_agent_messages, load_session_agent_meta,
+        save_multi_agent_message, save_session_agent_meta,
+    };
+    use agent_desk_core::models::ChatMessage;
+    use std::sync::atomic::AtomicBool;
+
+    let temp = TempDir::new("stage2f7-handoff");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj = temp.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap(),
+    );
+
+    let uri_json = json!([format!("file://{}", proj.display())])
+        .to_string()
+        .replace('\'', "''");
+    let seed_sql = format!(
+        "INSERT INTO conversation_summaries VALUES ('agy-h1', 'Handoff Session', '{uri_json}', 'CASCADE_RUN_STATUS_IDLE', '', '', 0, 0, 0, '2026-12-19T01:00:00Z');"
+    );
+    seed_antigravity_summaries_db(&paths.antigravity_summaries_db, &seed_sql);
+    let tx_dir = paths
+        .antigravity_brain_dir
+        .join("agy-h1")
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&tx_dir).unwrap();
+    std::fs::write(
+        tx_dir.join("transcript.jsonl"),
+        concat!(
+            r#"{"type":"USER_INPUT","content":"agy seed q","timestamp":"2026-12-19T01:00:00Z"}"#,
+            "\n",
+            r#"{"type":"PLANNER_RESPONSE","content":"agy seed a","timestamp":"2026-12-19T01:00:01Z"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+
+    save_multi_agent_message(
+        &store,
+        &ChatMessage {
+            id: "s-ord:0".into(),
+            session_id: "s-ord".into(),
+            step_index: 0,
+            role: "assistant".into(),
+            content: "late-codex".into(),
+            agent_type: Some(AgentType::Codex),
+            backend_session_id: "codex-old".into(),
+            source_step_index: Some(0),
+            created_at_ms: 1_797_642_005_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    save_multi_agent_message(
+        &store,
+        &ChatMessage {
+            id: "s-ord:1".into(),
+            session_id: "s-ord".into(),
+            step_index: 1,
+            role: "assistant".into(),
+            content: "early-agy".into(),
+            agent_type: Some(AgentType::Antigravity),
+            backend_session_id: "s-ord".into(),
+            source_step_index: Some(0),
+            created_at_ms: 1_797_642_001_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut ord_meta = SessionAgentMeta {
+        primary_backend_agent: Some(AgentType::Antigravity),
+        active_agent: Some(AgentType::Codex),
+        updated_at_ms: 1_797_642_005_000,
+        ..Default::default()
+    };
+    ord_meta.handoff_watermarks.insert("codex".into(), 1);
+    save_session_agent_meta(&store, "s-ord", &ord_meta).unwrap();
+
+    let codex_prompts = Arc::new(Mutex::new(Vec::new()));
+    let codex_cancelled = Arc::new(Mutex::new(Vec::new()));
+    let codex_block = Arc::new(AtomicBool::new(false));
+    let oc_prompts = Arc::new(Mutex::new(Vec::new()));
+    let agy_prompts = Arc::new(Mutex::new(Vec::new()));
+    let cline_prompts = Arc::new(Mutex::new(Vec::new()));
+
+    let (runtime, _rx) = AgentRuntime::from_all_configs(
+        AcpConfig {
+            home_dir: None,
+            binary_path: Some(PathBuf::from("fake-agy")),
+            app_data_dir: "antigravity".into(),
+            disable_sandbox: true,
+            starter: Arc::new(HandoffTestStarter {
+                is_codex: false,
+                session_id: "agy-h1".into(),
+                reply_text: "agy-reply".into(),
+                prompts: Arc::clone(&agy_prompts),
+                cancelled: Arc::new(Mutex::new(Vec::new())),
+                block_prompt: Arc::new(AtomicBool::new(false)),
+            }),
+            agent_type: AgentType::Antigravity,
+        },
+        Some(AcpConfig {
+            home_dir: None,
+            binary_path: Some(PathBuf::from("fake-cline")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            starter: Arc::new(HandoffTestStarter {
+                is_codex: false,
+                session_id: "cline-unused".into(),
+                reply_text: "cline-reply".into(),
+                prompts: Arc::clone(&cline_prompts),
+                cancelled: Arc::new(Mutex::new(Vec::new())),
+                block_prompt: Arc::new(AtomicBool::new(false)),
+            }),
+            agent_type: AgentType::Cline,
+        }),
+        None,
+        None,
+        Some(AcpConfig {
+            home_dir: None,
+            binary_path: Some(PathBuf::from("fake-oc")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            starter: Arc::new(HandoffTestStarter {
+                is_codex: false,
+                session_id: "oc-h1".into(),
+                reply_text: "oc-reply".into(),
+                prompts: Arc::clone(&oc_prompts),
+                cancelled: Arc::new(Mutex::new(Vec::new())),
+                block_prompt: Arc::new(AtomicBool::new(false)),
+            }),
+            agent_type: AgentType::OpenCode,
+        }),
+        Some(CodexConfig {
+            home_dir: None,
+            binary_path: Some(PathBuf::from("fake-codex")),
+            starter: Arc::new(HandoffTestStarter {
+                is_codex: true,
+                session_id: "cx-h1".into(),
+                reply_text: "cx-reply".into(),
+                prompts: Arc::clone(&codex_prompts),
+                cancelled: Arc::clone(&codex_cancelled),
+                block_prompt: Arc::clone(&codex_block),
+            }),
+            decision_timeout: Duration::from_secs(5),
+        }),
+        Some(make_default_auto_approve()),
+    );
+    let runtime = Arc::new(runtime);
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        access_token: Some("secret-pin".into()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&runtime),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let auth = ("Authorization", "Bearer secret-pin");
+    let json_ct = ("Content-Type", "application/json");
+
+    let ord_msgs = load_multi_agent_messages(&store, "s-ord");
+    assert_eq!(ord_msgs[0].content, "early-agy");
+    assert_eq!(ord_msgs[1].content, "late-codex");
+    assert_eq!(
+        load_session_agent_meta(&store, "s-ord")
+            .unwrap()
+            .unwrap()
+            .handoff_watermarks
+            .get("codex"),
+        Some(&0)
+    );
+
+    let bad_cline = send_http(
+        addr,
+        "POST",
+        "/api/sessions/agy-h1/prompt",
+        &[auth, json_ct],
+        Some(
+            &json!({
+                "prompt": "look",
+                "agentType": "cline",
+                "attachments": [{"id":"img1","kind":"upload","name":"a.png","isImage":true}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(bad_cline.status, 400, "body: {}", bad_cline.body);
+    assert_eq!(bad_cline.json()["code"], "cline_image_unsupported");
+
+    let wait_idle = |expected_agent: &'static str| async move {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = send_http(addr, "GET", "/api/state", &[auth], None).await;
+            let body = st.json();
+            let sessions = body["sessions"].as_array().unwrap();
+            assert!(
+                !sessions
+                    .iter()
+                    .any(|s| s["id"] == "codex-cx-h1" || s["id"] == "opencode-oc-h1"),
+                "peer session leaked into /api/state: {sessions:?}"
+            );
+            let done = sessions.iter().any(|s| {
+                s["id"] == "agy-h1"
+                    && s["agentType"] == expected_agent
+                    && s["isMultiAgent"] == true
+                    && s["status"] == "idle"
+            });
+            let streaming_empty = !body["streamingTurns"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|t| t["sessionId"] == "agy-h1"));
+            if done && streaming_empty {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for agy-h1 ({expected_agent}) idle: {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    };
+
+    let r1 = send_http(
+        addr,
+        "POST",
+        "/api/sessions/agy-h1/prompt",
+        &[auth, json_ct],
+        Some(&json!({"prompt":"turn1 codex","agentType":"codex","model":"gpt-5"}).to_string()),
+    )
+    .await;
+    assert_eq!(r1.status, 202, "body: {}", r1.body);
+    wait_idle("codex").await;
+    assert!(codex_prompts.lock().unwrap()[0].1.contains("agy seed a"));
+
+    let r2 = send_http(
+        addr,
+        "POST",
+        "/api/sessions/agy-h1/prompt",
+        &[auth, json_ct],
+        Some(&json!({"prompt":"turn2 oc","agentType":"opencode"}).to_string()),
+    )
+    .await;
+    assert_eq!(r2.status, 202, "body: {}", r2.body);
+    wait_idle("opencode").await;
+    assert!(oc_prompts.lock().unwrap()[0].1.contains("cx-reply"));
+
+    let r3 = send_http(
+        addr,
+        "POST",
+        "/api/sessions/agy-h1/prompt",
+        &[auth, json_ct],
+        Some(&json!({"prompt":"turn3 codex","agentType":"codex"}).to_string()),
+    )
+    .await;
+    assert_eq!(r3.status, 202, "body: {}", r3.body);
+    wait_idle("codex").await;
+    {
+        let sent = codex_prompts.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].1.contains("oc-reply"));
+        assert!(!sent[1].1.contains("agy seed q"));
+        assert!(!sent[1].1.contains("turn1 codex"));
+    }
+
+    let msgs_resp = send_http(addr, "GET", "/api/sessions/agy-h1/messages", &[auth], None).await;
+    assert_eq!(msgs_resp.status, 200);
+    let msgs_arr = msgs_resp.json()["messages"].as_array().cloned().unwrap();
+    assert!(msgs_arr.len() >= 8);
+    assert!(
+        msgs_arr
+            .iter()
+            .any(|m| m["agentType"] == "codex" && m["backendSessionId"] == "codex-cx-h1")
+    );
+
+    codex_block.store(true, std::sync::atomic::Ordering::Release);
+    let r4 = send_http(
+        addr,
+        "POST",
+        "/api/sessions/agy-h1/prompt",
+        &[auth, json_ct],
+        Some(&json!({"prompt":"blocking turn","agentType":"codex"}).to_string()),
+    )
+    .await;
+    assert_eq!(r4.status, 202, "body: {}", r4.body);
+    let block_deadline = Instant::now() + Duration::from_secs(5);
+    while codex_prompts.lock().unwrap().len() < 3 {
+        assert!(Instant::now() < block_deadline, "blocking prompt not sent");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stop_resp = send_http(addr, "POST", "/api/sessions/agy-h1/stop", &[auth], None).await;
+    assert_eq!(stop_resp.status, 200, "body: {}", stop_resp.body);
+    wait_idle("codex").await;
+    assert!(codex_cancelled.lock().unwrap().contains(&"cx-h1".to_string()));
+
+    let del_resp = send_http(addr, "DELETE", "/api/sessions/agy-h1", &[auth], None).await;
+    assert_eq!(del_resp.status, 200, "body: {}", del_resp.body);
+    assert!(load_session_agent_meta(&store, "agy-h1").unwrap().is_none());
+    assert!(load_multi_agent_messages(&store, "agy-h1").is_empty());
+    let final_state = send_http(addr, "GET", "/api/state", &[auth], None).await;
+    let final_sessions = final_state.json()["sessions"].as_array().cloned().unwrap();
+    assert!(!final_sessions.iter().any(|s| {
+        let id = s["id"].as_str().unwrap_or("");
+        id == "agy-h1" || id == "codex-cx-h1" || id == "opencode-oc-h1"
+    }));
+
+    handle.shutdown();
+    runtime.shutdown();
+}

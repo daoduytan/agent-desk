@@ -475,7 +475,12 @@ fn start_inner(
     let (ws_tx, _) = broadcast::channel::<WsServerMessage>(WS_BROADCAST_CAPACITY);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let live = Arc::new(RwLock::new(ServerLiveState::default()));
-    if let Some(store) = settings_store.as_deref() {
+    if let Some(store) = settings_store.as_ref() {
+        acp.attach_settings_store(Arc::clone(store));
+        let _ = agent_desk_core::message_order::normalize_loaded_multi_agent_sessions(
+            store,
+            now_epoch_ms(),
+        );
         let cached_catalog = load_cached_model_catalog(store);
         acp.seed_models_catalog(cached_catalog.clone());
         write_unpoisoned(&live).apply_models_catalog(cached_catalog);
@@ -619,12 +624,6 @@ fn start_inner(
                     break;
                 }
                 let now_ms = now_epoch_ms();
-                if let Some(store) = bridge_settings_store.as_deref()
-                    && let Err(err) =
-                        agent_desk_core::agent_store::record_agent_acp_event(store, &event, now_ms)
-                {
-                    eprintln!("[agent-desk-server] warning: failed to persist agent event: {err}");
-                }
                 handle_acp_bridge_event(
                     &bridge_live,
                     &bridge_ws_tx,
@@ -946,6 +945,16 @@ fn handle_acp_bridge_event(
     }
 
     if subagent_perm_cleared {
+        emit_metadata_resync_parts(ws_tx, ui_event_tx);
+    } else if let Some(store) = settings_store
+        && let Some(sid) = started_sid
+            .as_deref()
+            .or_else(|| completed_info.as_ref().map(|(sid, _, _)| sid.as_str()))
+        && agent_desk_core::handoff::load_session_agent_meta(store, sid)
+            .ok()
+            .flatten()
+            .is_some_and(|meta| meta.is_multi_agent())
+    {
         emit_metadata_resync_parts(ws_tx, ui_event_tx);
     }
 
