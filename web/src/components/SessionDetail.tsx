@@ -39,12 +39,15 @@ import {
   type ComposerAttachmentItem,
 } from "../lib/attachments";
 import {
+  agentDisplayName,
   canBranchOrCreateSubSession,
   CLINE_IMAGE_UNSUPPORTED_MESSAGE,
   fileAcceptForAgent,
   hasImageAttachment,
+  isModelReadOnlyAgent,
   isPromptCapableAgent,
   partitionDeviceFilesForAgent,
+  supportsImagesForAgent,
 } from "../lib/agents";
 import { useComposerAttachments } from "../lib/useComposerAttachments";
 import { useFileMentionPicker } from "../lib/useFileMentionPicker";
@@ -542,7 +545,9 @@ export function SessionDetail({
     isPromptCapableAgent(session.agentType) &&
     !session.isMultiAgent &&
     session.workspacePath.trim().length > 0;
-  const isClineSession = session.agentType === "cline";
+  const isModelLocked = isModelReadOnlyAgent(session.agentType);
+  const sessionAgentName = agentDisplayName(session.agentType);
+  const sessionSupportsImages = supportsImagesForAgent(session.agentType);
 
   const isRunning = Boolean(streamingTurn) || session.status === "running";
 
@@ -1538,7 +1543,7 @@ export function SessionDetail({
     try {
       await sendSessionPrompt(session.id, {
         prompt,
-        model: isClineSession ? undefined : selectedModel || undefined,
+        model: isModelLocked ? undefined : selectedModel || undefined,
         attachments: readyAttachments.length > 0 ? readyAttachments : undefined,
       });
       setDraft("");
@@ -2279,13 +2284,13 @@ export function SessionDetail({
             ) : (
               <>
                 <div className="composer-toolbar">
-                  {isClineSession ? (
+                  {isModelLocked ? (
                     <span
                       className="composer-pill"
-                      title="Model hiện tại của phiên Cline (chỉ đọc)"
+                      title={`Model hiện tại của phiên ${sessionAgentName} (chỉ đọc)`}
                     >
                       <span>
-                        🤖 {session.model.trim() || "Mặc định Cline"}
+                        🤖 {session.model.trim() || `Mặc định ${sessionAgentName}`}
                       </span>
                     </span>
                   ) : (
@@ -2321,13 +2326,13 @@ export function SessionDetail({
                     className="composer-pill"
                     disabled={sending}
                     title={
-                      isClineSession
+                      !sessionSupportsImages
                         ? "Đính kèm tệp văn bản (Cline không nhận ảnh)"
                         : "Đính kèm ảnh hoặc tệp"
                     }
                     onClick={() => composerFileInputRef.current?.click()}
                   >
-                    <span>{isClineSession ? "📎 Tệp" : "📎 Ảnh/Tệp"}</span>
+                    <span>{!sessionSupportsImages ? "📎 Tệp" : "📎 Ảnh/Tệp"}</span>
                   </button>
                   <button
                     type="button"

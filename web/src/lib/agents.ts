@@ -1,7 +1,7 @@
 import { COMPOSER_FILE_ACCEPT, validateDeviceFile } from "./attachments.ts";
 import type { AgentType } from "../types.ts";
 
-export type SelectableAgentType = "antigravity" | "cline";
+export type SelectableAgentType = "antigravity" | "cline" | "cursor" | "devin";
 
 export const CLINE_IMAGE_UNSUPPORTED_MESSAGE =
   "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.";
@@ -22,12 +22,48 @@ export function canBranchOrCreateSubSession(agentType: AgentType): boolean {
 
 /** Returns true for agents the composer can send prompts to. */
 export function isPromptCapableAgent(agentType: AgentType): boolean {
-  return agentType === "antigravity" || agentType === "cline";
+  return (
+    agentType === "antigravity" ||
+    agentType === "cline" ||
+    agentType === "cursor" ||
+    agentType === "devin"
+  );
+}
+
+/** Reports whether the agent's model is shown read-only (no picker). */
+export function isModelReadOnlyAgent(agentType: AgentType): boolean {
+  return (
+    agentType === "cline" || agentType === "cursor" || agentType === "devin"
+  );
+}
+
+/** Returns the Vietnamese display name for an agent id. */
+export function agentDisplayName(agentType: AgentType): string {
+  switch (agentType) {
+    case "antigravity":
+      return "Antigravity";
+    case "opencode":
+      return "OpenCode";
+    case "codex":
+      return "Codex";
+    case "cline":
+      return "Cline";
+    case "cursor":
+      return "Grok Build";
+    case "devin":
+      return "Devin";
+    default:
+      return String(agentType);
+  }
 }
 
 /** Reports whether the agent accepts raster image attachments in prompts. */
 export function supportsImagesForAgent(agentType: AgentType): boolean {
-  return agentType === "antigravity";
+  return (
+    agentType === "antigravity" ||
+    agentType === "cursor" ||
+    agentType === "devin"
+  );
 }
 
 /** Returns the file input `accept` string for the given agent. */
@@ -79,7 +115,7 @@ export function buildCreateSessionAgentFields(
   agentType: SelectableAgentType,
   model: string
 ): { agentType: SelectableAgentType; model?: string } {
-  if (agentType === "cline") {
+  if (isModelReadOnlyAgent(agentType)) {
     return { agentType };
   }
   const trimmed = model.trim();
