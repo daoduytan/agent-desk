@@ -12,6 +12,7 @@ use agent_desk_core::metadata::{
     StateOverrides, apply_state_overrides_to_session, is_deleted_in_state_overrides,
     normalize_session_hierarchy_and_groups, resolve_root_session_id, session_belongs_to_project,
 };
+use agent_desk_core::model_catalog::AgentModelCatalog;
 use agent_desk_core::models::{
     AgentType, ChatMessage, Project, PromptAttachment, Session, SessionBranchOrigin, SessionGroup,
     SessionLabel, SessionLifecycleState, SessionStatus, SubagentInfo, WorkspaceSnapshot,
@@ -573,6 +574,9 @@ pub struct WorkspaceState {
     next_queue_id: u64,
     pub available_models: Vec<AgentModelInfo>,
     pub default_model_id: Option<String>,
+    pub models_catalog: AgentModelCatalog,
+    pub models_refreshing: bool,
+    pub models_refresh_error: Option<String>,
     pub selected_model_by_session: HashMap<String, String>,
     pub draft_selected_model: Option<String>,
     pub installed_skills: Vec<SkillInfo>,
@@ -655,6 +659,9 @@ impl WorkspaceState {
             next_queue_id: 1,
             available_models: Vec::new(),
             default_model_id: None,
+            models_catalog: AgentModelCatalog::default(),
+            models_refreshing: false,
+            models_refresh_error: None,
             selected_model_by_session: HashMap::new(),
             draft_selected_model: None,
             installed_skills: Vec::new(),
@@ -2221,7 +2228,11 @@ impl WorkspaceState {
             && draft.parent_session_id.is_none()
             && draft.branch_source.is_none()
         {
-            draft.agent_type = agent;
+            if draft.agent_type != agent {
+                draft.agent_type = agent;
+                self.draft_selected_model = None;
+                self.model_picker_open = false;
+            }
         }
     }
 
@@ -2787,30 +2798,62 @@ impl WorkspaceState {
                 }
             }
             AcpEvent::ModelsDiscovered {
+                agent_type,
                 session_id,
                 models,
                 current_model_id,
             } => {
-                if !models.is_empty() {
-                    self.available_models = models;
-                }
+                let effective_agent = agent_type
+                    .or_else(|| session_id.as_deref().and_then(agent_type_from_session_id))
+                    .unwrap_or(AgentType::Antigravity);
                 let normalized_current = current_model_id
                     .map(|id| id.trim().to_string())
                     .filter(|id| !id.is_empty());
-                if let Some(cur) = normalized_current.clone() {
-                    self.default_model_id = Some(cur);
-                } else if let Some(default_id) = self
-                    .available_models
-                    .iter()
-                    .find(|model| model.is_default)
-                    .map(|model| model.id.clone())
-                {
-                    self.default_model_id = Some(default_id);
+                let had_models = !models.is_empty();
+                if had_models {
+                    self.models_catalog.set_models_for(
+                        &effective_agent,
+                        models,
+                        normalized_current.as_deref(),
+                        Some(now_ms),
+                    );
+                }
+                if effective_agent == AgentType::Antigravity {
+                    if !self.models_catalog.antigravity.is_empty() {
+                        self.available_models = self.models_catalog.antigravity.clone();
+                    }
+                    if session_id.is_none() || had_models {
+                        if let Some(cur) = normalized_current.clone() {
+                            self.default_model_id = Some(cur);
+                        } else if let Some(default_id) = self
+                            .available_models
+                            .iter()
+                            .find(|model| model.is_default)
+                            .map(|model| model.id.clone())
+                        {
+                            self.default_model_id = Some(default_id);
+                        }
+                    } else if self.default_model_id.is_none()
+                        && let Some(default_id) = self
+                            .available_models
+                            .iter()
+                            .find(|model| model.is_default)
+                            .map(|model| model.id.clone())
+                    {
+                        self.default_model_id = Some(default_id);
+                    }
                 }
                 if let Some(sid) = session_id
                     && let Some(cur) = normalized_current
                 {
-                    self.selected_model_by_session.entry(sid).or_insert(cur);
+                    self.selected_model_by_session
+                        .entry(sid.clone())
+                        .or_insert_with(|| cur.clone());
+                    if let Some(synth) = self.synthetic_sessions.get_mut(&sid)
+                        && synth.model.trim().is_empty()
+                    {
+                        synth.model = cur;
+                    }
                 }
             }
             AcpEvent::ProcessExited { reason } => {
@@ -3489,16 +3532,72 @@ impl WorkspaceState {
         next
     }
 
+    /// Returns the agent owning the active composer target (draft or selected session).
+    pub fn active_composer_agent_type(&self) -> AgentType {
+        if self.new_session_draft.is_some() {
+            self.draft_agent_type()
+        } else {
+            self.selected_session_id
+                .as_deref()
+                .map(|sid| self.session_agent_type(sid))
+                .unwrap_or_default()
+        }
+    }
+
+    /// Returns the discovered model slice for `agent` (falling back to legacy
+    /// `available_models` for Antigravity when the catalog slice is empty).
+    pub fn models_for_agent(&self, agent: &AgentType) -> &[AgentModelInfo] {
+        let slice = self.models_catalog.models_for(agent);
+        if *agent == AgentType::Antigravity && slice.is_empty() {
+            &self.available_models
+        } else {
+            slice
+        }
+    }
+
+    /// Returns the default model id for `agent` (falling back to legacy
+    /// `default_model_id` for Antigravity when absent from `models_catalog`).
+    pub fn default_model_id_for_agent(&self, agent: &AgentType) -> Option<String> {
+        self.models_catalog
+            .default_model_id_for(agent)
+            .or_else(|| {
+                if *agent == AgentType::Antigravity {
+                    self.default_model_id.clone()
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Replaces the per-agent model catalog and mirrors Antigravity's slice into
+    /// legacy `available_models` / `default_model_id`.
+    pub fn apply_models_catalog(&mut self, catalog: AgentModelCatalog) {
+        self.models_catalog = catalog;
+        self.available_models = self.models_catalog.antigravity.clone();
+        if let Some(default_id) = self
+            .models_catalog
+            .default_model_id_for(&AgentType::Antigravity)
+        {
+            self.default_model_id = Some(default_id);
+        } else if self
+            .default_model_id
+            .as_deref()
+            .is_some_and(|id| !self.available_models.iter().any(|m| m.id == id))
+        {
+            self.default_model_id = None;
+        }
+    }
+
     /// Resolves the effective model ID for the active draft or session.
     pub fn effective_model_for_active(&self) -> Option<String> {
-        if self.new_session_draft.is_some() {
+        if let Some(draft) = &self.new_session_draft {
             return self
                 .draft_selected_model
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .or_else(|| self.default_model_id.clone());
+                .or_else(|| self.default_model_id_for_agent(&draft.agent_type));
         }
         let session = self.active_session()?;
         if let Some(selected) = self
@@ -3514,7 +3613,7 @@ impl WorkspaceState {
         if !session_model.is_empty() {
             return Some(session_model.to_string());
         }
-        self.default_model_id.clone()
+        self.default_model_id_for_agent(&session.agent_type)
     }
 
     /// Sets or clears the selected model for the active draft or session and closes the model picker.
@@ -3534,18 +3633,31 @@ impl WorkspaceState {
         self.model_picker_open = false;
     }
 
-    /// Resolves a user-facing display label for `model_id` from discovered ACP models, falling back cleanly.
-    pub fn model_display_label(&self, model_id: Option<&str>) -> String {
+    /// Resolves a user-facing display label for `model_id` scoped to `agent`.
+    pub fn model_display_label_for_agent(
+        &self,
+        agent: &AgentType,
+        model_id: Option<&str>,
+    ) -> String {
         let Some(id) = model_id.map(str::trim).filter(|s| !s.is_empty()) else {
-            return "Mặc định (ACP)".to_string();
+            return if *agent == AgentType::Antigravity {
+                "Mặc định (ACP)".to_string()
+            } else {
+                format!("Mặc định ({})", agent.display_name())
+            };
         };
-        self.available_models
+        self.models_for_agent(agent)
             .iter()
             .find(|model| model.id == id)
             .map(|model| model.name.trim())
             .filter(|name| !name.is_empty())
             .unwrap_or(id)
             .to_string()
+    }
+
+    /// Resolves a user-facing display label for `model_id` from discovered Antigravity models.
+    pub fn model_display_label(&self, model_id: Option<&str>) -> String {
+        self.model_display_label_for_agent(&AgentType::Antigravity, model_id)
     }
 
     /// Replaces the cached list of installed skills discovered in the background.
@@ -7533,11 +7645,13 @@ mod tests {
                     AgentModelInfo {
                         id: "model-a".to_string(),
                         name: "Model A".to_string(),
+                        provider: String::new(),
                         is_default: true,
                     },
                     AgentModelInfo {
                         id: "model-b".to_string(),
                         name: "Model B".to_string(),
+                        provider: String::new(),
                         is_default: false,
                     },
                 ]
@@ -7559,8 +7673,24 @@ mod tests {
                 "Model B"
             );
 
-            // Wait for turn 1's streaming update, confirming set_model("model-b") preceded turn 1 prompt.
+            // Wait for session-only ModelsDiscovered after set_model("model-b"), then turn 1 update.
             now_ms += 50;
+            let ev_set_model = recv_event(&rx, deadline);
+            assert!(
+                matches!(
+                    &ev_set_model,
+                    AcpEvent::ModelsDiscovered {
+                        agent_type: Some(AgentType::Antigravity),
+                        session_id: Some(ev_sid),
+                        models,
+                        current_model_id: Some(cur),
+                    } if ev_sid == &sid && models.is_empty() && cur == "model-b"
+                ),
+                "expected session-only ModelsDiscovered after set_model, got {ev_set_model:?}"
+            );
+            let _ = state.apply_acp_event(ev_set_model, now_ms);
+            assert_eq!(state.default_model_id.as_deref(), Some("model-a"));
+
             let ev_u1 = recv_event(&rx, deadline);
             assert!(
                 matches!(
@@ -7650,6 +7780,21 @@ mod tests {
             );
 
             now_ms += 50;
+            let ev_set_model2 = recv_event(&rx, deadline);
+            assert!(
+                matches!(
+                    &ev_set_model2,
+                    AcpEvent::ModelsDiscovered {
+                        agent_type: Some(AgentType::Antigravity),
+                        session_id: Some(ev_sid),
+                        models,
+                        current_model_id: Some(cur),
+                    } if ev_sid == &sid && models.is_empty() && cur == "model-a"
+                ),
+                "expected session-only ModelsDiscovered after turn 2 set_model, got {ev_set_model2:?}"
+            );
+            let _ = state.apply_acp_event(ev_set_model2, now_ms);
+
             let ev_u2 = recv_event(&rx, deadline);
             assert!(
                 matches!(
@@ -8734,16 +8879,19 @@ mod tests {
             AgentModelInfo {
                 id: "model-a".into(),
                 name: "Model A".into(),
+                provider: String::new(),
                 is_default: true,
             },
             AgentModelInfo {
                 id: "model-b".into(),
                 name: "Model B".into(),
+                provider: String::new(),
                 is_default: false,
             },
         ];
         let _ = state.apply_acp_event(
             AcpEvent::ModelsDiscovered {
+                agent_type: Some(AgentType::Antigravity),
                 session_id: Some("s2".into()),
                 models: models.clone(),
                 current_model_id: Some("model-a".into()),
@@ -8785,6 +8933,7 @@ mod tests {
         // ModelsDiscovered must NOT overwrite an existing explicit manual selection.
         let _ = state.apply_acp_event(
             AcpEvent::ModelsDiscovered {
+                agent_type: Some(AgentType::Antigravity),
                 session_id: Some("s1".into()),
                 models: Vec::new(),
                 current_model_id: Some("model-a".into()),
@@ -8853,6 +9002,7 @@ mod tests {
         // Subsequent ModelsDiscovered for sess-new preserves transferred draft model.
         let _ = state.apply_acp_event(
             AcpEvent::ModelsDiscovered {
+                agent_type: Some(AgentType::Antigravity),
                 session_id: Some("sess-new".into()),
                 models: models.clone(),
                 current_model_id: Some("model-a".into()),
@@ -12434,5 +12584,128 @@ mod tests {
             assert!(ids.contains(expected), "missing protected id {expected}");
         }
         assert_eq!(ids.len(), 8);
+    }
+
+    #[test]
+    fn multi_agent_model_catalog_isolates_agents_and_resets_draft_selection_on_switch() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![Project {
+                id: "p1".into(),
+                name: "Alpha".into(),
+                path: "/tmp/ws-alpha".into(),
+                ..Default::default()
+            }],
+            sessions: vec![Session {
+                id: "codex-1".into(),
+                agent_type: AgentType::Codex,
+                workspace_path: "/tmp/ws-alpha".into(),
+                project_name: "Alpha".into(),
+                title: "Codex Chat".into(),
+                status: SessionStatus::Idle,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let agy_models = vec![AgentModelInfo {
+            id: "gemini-2.5-pro".into(),
+            name: "Gemini 2.5 Pro".into(),
+            provider: String::new(),
+            is_default: true,
+        }];
+        let codex_models = vec![
+            AgentModelInfo {
+                id: "gpt-5-codex".into(),
+                name: "GPT-5 Codex".into(),
+                provider: "openai".into(),
+                is_default: true,
+            },
+            AgentModelInfo {
+                id: "gpt-5-mini".into(),
+                name: "GPT-5 Mini".into(),
+                provider: "openai".into(),
+                is_default: false,
+            },
+        ];
+        let _ = state.apply_acp_event(
+            AcpEvent::ModelsDiscovered {
+                agent_type: Some(AgentType::Antigravity),
+                session_id: None,
+                models: agy_models.clone(),
+                current_model_id: Some("gemini-2.5-pro".into()),
+            },
+            100,
+        );
+        let _ = state.apply_acp_event(
+            AcpEvent::ModelsDiscovered {
+                agent_type: Some(AgentType::Codex),
+                session_id: Some("codex-1".into()),
+                models: codex_models.clone(),
+                current_model_id: Some("gpt-5-codex".into()),
+            },
+            200,
+        );
+
+        assert_eq!(state.available_models, agy_models);
+        assert_eq!(state.default_model_id.as_deref(), Some("gemini-2.5-pro"));
+        assert_eq!(
+            state.models_for_agent(&AgentType::Codex),
+            codex_models.as_slice()
+        );
+        assert_eq!(
+            state.default_model_id_for_agent(&AgentType::Codex).as_deref(),
+            Some("gpt-5-codex")
+        );
+        assert_eq!(
+            state.model_display_label_for_agent(&AgentType::Codex, None),
+            "Mặc định (Codex)"
+        );
+        assert_eq!(
+            state.model_display_label_for_agent(&AgentType::Codex, Some("gpt-5-mini")),
+            "GPT-5 Mini"
+        );
+        assert_eq!(
+            state.effective_model_for_active().as_deref(),
+            Some("gpt-5-codex")
+        );
+        state.set_model_for_active(Some("gpt-5-mini".into()));
+        assert_eq!(
+            state.effective_model_for_active().as_deref(),
+            Some("gpt-5-mini")
+        );
+
+        // Switching draft agent clears draft_selected_model and closes picker.
+        assert!(state.begin_new_session_draft().is_ok());
+        state.set_draft_agent_type(AgentType::Antigravity);
+        state.set_model_for_active(Some("gemini-2.5-pro".into()));
+        state.model_picker_open = true;
+        state.set_draft_agent_type(AgentType::Codex);
+        assert_eq!(state.draft_selected_model, None);
+        assert!(!state.model_picker_open);
+        assert_eq!(
+            state.effective_model_for_active().as_deref(),
+            Some("gpt-5-codex")
+        );
+
+        // apply_models_catalog updates all 6 slices and mirrors Antigravity.
+        let mut catalog = AgentModelCatalog::default();
+        catalog.set_models_for(
+            &AgentType::OpenCode,
+            vec![AgentModelInfo {
+                id: "anthropic/claude-opus-4".into(),
+                name: "claude-opus-4".into(),
+                provider: "anthropic".into(),
+                is_default: true,
+            }],
+            None,
+            Some(300),
+        );
+        state.apply_models_catalog(catalog);
+        assert_eq!(state.available_models.len(), 0);
+        assert_eq!(state.default_model_id, None);
+        assert_eq!(
+            state.models_for_agent(&AgentType::OpenCode)[0].id,
+            "anthropic/claude-opus-4"
+        );
     }
 }
