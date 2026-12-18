@@ -594,9 +594,7 @@ fn start_inner(
                     && let Err(err) =
                         agent_desk_core::agent_store::record_agent_acp_event(store, &event, now_ms)
                 {
-                    eprintln!(
-                        "[agent-desk-server] warning: failed to persist agent event: {err}"
-                    );
+                    eprintln!("[agent-desk-server] warning: failed to persist agent event: {err}");
                 }
                 handle_acp_bridge_event(
                     &bridge_live,

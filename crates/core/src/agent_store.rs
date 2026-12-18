@@ -62,9 +62,9 @@ pub fn load_agent_sessions(store: &SettingsStore) -> Vec<Session> {
             Ok(_) => eprintln!(
                 "[agent-desk] warning: ignoring agent_session `{id}` with empty session id"
             ),
-            Err(err) => eprintln!(
-                "[agent-desk] warning: ignoring corrupt agent_session `{id}`: {err}"
-            ),
+            Err(err) => {
+                eprintln!("[agent-desk] warning: ignoring corrupt agent_session `{id}`: {err}")
+            }
         }
     }
     sessions
@@ -118,9 +118,9 @@ pub fn load_agent_messages(store: &SettingsStore, session_id: &str) -> Vec<ChatM
             Ok(_) => eprintln!(
                 "[agent-desk] warning: ignoring agent message `{id}` with mismatched session id"
             ),
-            Err(err) => eprintln!(
-                "[agent-desk] warning: ignoring corrupt agent message `{id}`: {err}"
-            ),
+            Err(err) => {
+                eprintln!("[agent-desk] warning: ignoring corrupt agent message `{id}`: {err}")
+            }
         }
     }
     messages.sort_by(|a, b| {
@@ -333,9 +333,7 @@ pub fn record_agent_acp_event(
             save_agent_message(store, &assistant)
         }
         AcpEvent::TurnCompleted {
-            session_id,
-            error,
-            ..
+            session_id, error, ..
         } => {
             if !session_id.starts_with(CLINE_SESSION_PREFIX) {
                 return Ok(());
@@ -434,7 +432,11 @@ mod tests {
         // Messages are sorted by step_index regardless of write order.
         save_agent_message(&store, &sample_message("cline-abc", 2, "assistant", "done")).unwrap();
         save_agent_message(&store, &sample_message("cline-abc", 0, "user", "hi")).unwrap();
-        save_agent_message(&store, &sample_message("cline-abc", 1, "assistant", "working")).unwrap();
+        save_agent_message(
+            &store,
+            &sample_message("cline-abc", 1, "assistant", "working"),
+        )
+        .unwrap();
         save_agent_message(&store, &sample_message("cline-other", 0, "user", "other")).unwrap();
 
         let msgs = load_agent_messages(&store, "cline-abc");

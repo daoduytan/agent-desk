@@ -2055,8 +2055,7 @@ mod tests {
             false,
             Path::new("/ws/src/main.rs"),
         );
-        let blocks = build_cline_prompt_blocks("check", &[text_att, ws_att])
-            .expect("cline blocks");
+        let blocks = build_cline_prompt_blocks("check", &[text_att, ws_att]).expect("cline blocks");
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0]["type"], "text");
         let text = blocks[0]["text"].as_str().expect("text");

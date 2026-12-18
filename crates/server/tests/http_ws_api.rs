@@ -11,8 +11,7 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{
-    AcpConfig, AcpStarter, AcpTransport, AgentRuntime, PendingPermissionInfo,
-    build_acp_prompt_text,
+    AcpConfig, AcpStarter, AcpTransport, AgentRuntime, PendingPermissionInfo, build_acp_prompt_text,
 };
 use agent_desk_core::attachments::{
     AttachmentStatus, EMPTY_ATTACHMENT_PROMPT_FALLBACK, ResolvedPromptAttachment,
@@ -9803,7 +9802,10 @@ impl AcpStarter for SequentialAcpStarter {
     }
 }
 
-fn make_sequential_fake_acp(prefix: &str, reply_text: &str) -> (Arc<AgentRuntime>, Arc<AtomicUsize>) {
+fn make_sequential_fake_acp(
+    prefix: &str,
+    reply_text: &str,
+) -> (Arc<AgentRuntime>, Arc<AtomicUsize>) {
     let counter = Arc::new(AtomicUsize::new(0));
     let cfg = AcpConfig {
         binary_path: Some(PathBuf::from("fake-agy")),
@@ -11205,7 +11207,10 @@ async fn cline_sessions_create_prompt_persist_and_reject_unsupported_requests() 
     assert_eq!(del.status, 200, "body: {}", del.body);
     assert!(
         store
-            .get_kv(agent_desk_core::agent_store::AGENT_SESSION_BUCKET, session_id)
+            .get_kv(
+                agent_desk_core::agent_store::AGENT_SESSION_BUCKET,
+                session_id
+            )
             .unwrap()
             .is_none()
     );

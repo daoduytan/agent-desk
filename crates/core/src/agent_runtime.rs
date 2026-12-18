@@ -158,9 +158,7 @@ impl AgentRuntime {
 
     /// Validates and starts a new Antigravity session.
     pub fn start_session(&self, workspace_path: String, prompt: String) -> Result<(), CoreError> {
-        self.inner
-            .antigravity
-            .start_session(workspace_path, prompt)
+        self.inner.antigravity.start_session(workspace_path, prompt)
     }
 
     /// Validates and starts a new Antigravity session with a model override.
@@ -195,9 +193,9 @@ impl AgentRuntime {
         prompt: String,
         options: StartSessionOptions,
     ) -> Result<(), CoreError> {
-        let mgr = self.manager_for(&agent).ok_or_else(|| {
-            CoreError::Acp(format!("agent `{}` is not enabled", agent.as_str()))
-        })?;
+        let mgr = self
+            .manager_for(&agent)
+            .ok_or_else(|| CoreError::Acp(format!("agent `{}` is not enabled", agent.as_str())))?;
         mgr.start_session_with_options(workspace_path, prompt, options)
     }
 
@@ -248,9 +246,9 @@ impl AgentRuntime {
         prompt: String,
         options: SendPromptOptions,
     ) -> Result<(), CoreError> {
-        let mgr = self.manager_for(&agent).ok_or_else(|| {
-            CoreError::Acp(format!("agent `{}` is not enabled", agent.as_str()))
-        })?;
+        let mgr = self
+            .manager_for(&agent)
+            .ok_or_else(|| CoreError::Acp(format!("agent `{}` is not enabled", agent.as_str())))?;
         mgr.send_prompt_with_options(session_id, workspace_path, prompt, options)
     }
 
@@ -321,10 +319,7 @@ impl Drop for AgentRuntime {
     }
 }
 
-fn spawn_forwarder(
-    inner: Weak<RuntimeInner>,
-    rx: mpsc::Receiver<AcpEvent>,
-) -> JoinHandle<()> {
+fn spawn_forwarder(inner: Weak<RuntimeInner>, rx: mpsc::Receiver<AcpEvent>) -> JoinHandle<()> {
     thread::Builder::new()
         .name("agent-runtime-fan-in".to_string())
         .spawn(move || {
@@ -520,9 +515,7 @@ mod tests {
 
         // No active turn: both managers accept cancel on their own session ids.
         runtime.cancel_session("agy-1").expect("antigravity cancel");
-        runtime
-            .cancel_session("cline-abc")
-            .expect("cline cancel");
+        runtime.cancel_session("cline-abc").expect("cline cancel");
 
         // No pending permission: decide_permission returns the standard not-found error.
         let err = runtime

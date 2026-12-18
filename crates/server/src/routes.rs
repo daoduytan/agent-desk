@@ -2632,8 +2632,10 @@ async fn send_session_prompt(
 
     let session = resolve_session(&state, &session_id).await?;
     ensure_session_not_locked_by_workflow(&state, &session.id).await?;
-    if !matches!(session.agent_type, AgentType::Antigravity | AgentType::Cline)
-        || session.is_multi_agent
+    if !matches!(
+        session.agent_type,
+        AgentType::Antigravity | AgentType::Cline
+    ) || session.is_multi_agent
         || session.workspace_path.trim().is_empty()
     {
         return Err(ApiError::bad_request(
