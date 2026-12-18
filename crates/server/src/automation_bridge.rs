@@ -26,7 +26,9 @@ fn map_workflow_error(err: WorkflowError) -> AutomationError {
     match err {
         WorkflowError::NotFound { code, message } => AutomationError::NotFound { code, message },
         WorkflowError::InvalidInput { code, message }
-        | WorkflowError::InvalidTransition { code, message } => {
+        | WorkflowError::InvalidTransition { code, message }
+        | WorkflowError::Forbidden { code, message }
+        | WorkflowError::TooLarge { code, message } => {
             AutomationError::InvalidInput { code, message }
         }
         WorkflowError::Conflict { code, message } => AutomationError::Conflict { code, message },
@@ -107,14 +109,18 @@ impl AutomationSessionRunner for ServerWorkflowRunner {
     ) -> Result<String, AutomationError> {
         <Self as WorkflowSessionRunner>::start_new_session(
             self,
-            agent_type,
-            workspace_path,
-            prompt,
-            None,
-            None,
-            session_title,
-            None,
-            group_id,
+            agent_desk_core::workflow::WorkflowStartSessionParams {
+                workflow_run_id: String::new(),
+                agent_type,
+                workspace_path: workspace_path.to_string(),
+                prompt,
+                attachments: Vec::new(),
+                model: None,
+                hidden_context: None,
+                session_title,
+                parent_session_id: None,
+                group_id,
+            },
         )
         .map_err(map_workflow_error)
     }
@@ -127,11 +133,15 @@ impl AutomationSessionRunner for ServerWorkflowRunner {
     ) -> Result<(), AutomationError> {
         <Self as WorkflowSessionRunner>::send_prompt(
             self,
-            session_id,
-            workspace_path,
-            prompt,
-            None,
-            None,
+            agent_desk_core::workflow::WorkflowSendPromptParams {
+                workflow_run_id: String::new(),
+                session_id: session_id.to_string(),
+                workspace_path: workspace_path.to_string(),
+                prompt,
+                attachments: Vec::new(),
+                model: None,
+                hidden_context: None,
+            },
         )
         .map_err(map_workflow_error)
     }
