@@ -21,11 +21,14 @@ import {
   type ComposerAttachmentItem,
 } from "../lib/attachments";
 import {
+  agentDisplayName,
   buildCreateSessionAgentFields,
   CLINE_IMAGE_UNSUPPORTED_MESSAGE,
   fileAcceptForAgent,
   hasImageAttachment,
+  isModelReadOnlyAgent,
   partitionDeviceFilesForAgent,
+  supportsImagesForAgent,
   type SelectableAgentType,
 } from "../lib/agents";
 import { useComposerAttachments } from "../lib/useComposerAttachments";
@@ -189,7 +192,14 @@ export function NewSessionSheet({
 
   const displayedError = localError ?? pendingCreateError;
   const isSubSession = Boolean(presetParentSession);
+  const effectiveAgentType: SelectableAgentType = isSubSession
+    ? "antigravity"
+    : agentType;
   const isClineAgent = !isSubSession && agentType === "cline";
+  const isAppManagedAgent =
+    !isSubSession && isModelReadOnlyAgent(effectiveAgentType);
+  const agentSupportsImages = supportsImagesForAgent(effectiveAgentType);
+  const agentName = agentDisplayName(effectiveAgentType);
   const parentTitle = presetParentSession
     ? sessionDisplayTitle(presetParentSession)
     : "";
@@ -222,7 +232,7 @@ export function NewSessionSheet({
       setLocalError("Vui lòng đợi tải lên xong hoặc xóa các tệp bị lỗi.");
       return;
     }
-    if (isClineAgent && hasImageAttachment(readyAttachments)) {
+    if (!agentSupportsImages && hasImageAttachment(readyAttachments)) {
       setLocalError(CLINE_IMAGE_UNSUPPORTED_MESSAGE);
       return;
     }
@@ -234,7 +244,7 @@ export function NewSessionSheet({
 
     try {
       const agentFields = buildCreateSessionAgentFields(
-        isClineAgent ? "cline" : "antigravity",
+        effectiveAgentType,
         model
       );
       await createSession({
@@ -292,7 +302,7 @@ export function NewSessionSheet({
     (files: File[]) => {
       if (files.length === 0) return;
       const { allowed, rejectedImageCount } = partitionDeviceFilesForAgent(
-        isClineAgent ? "cline" : "antigravity",
+        effectiveAgentType,
         files
       );
       if (rejectedImageCount > 0) {
@@ -302,7 +312,7 @@ export function NewSessionSheet({
         void att.addDeviceFiles(allowed);
       }
     },
-    [isClineAgent, att]
+    [effectiveAgentType, att]
   );
 
   const handlePromptPaste = useCallback(
@@ -360,9 +370,7 @@ export function NewSessionSheet({
         aria-label={
           isSubSession
             ? "Tạo phiên con mới"
-            : isClineAgent
-              ? "Tạo phiên Cline mới"
-              : "Tạo phiên Antigravity mới"
+            : `Tạo phiên ${agentName} mới`
         }
       >
         <div className="sheet-handle" />
@@ -370,9 +378,7 @@ export function NewSessionSheet({
           <h3 className="sheet-title">
             {isSubSession
               ? "Tạo phiên con mới"
-              : isClineAgent
-                ? "Tạo phiên Cline mới"
-                : "Tạo phiên mới"}
+              : `Tạo phiên ${agentName} mới`}
           </h3>
           <button
             type="button"
@@ -404,36 +410,43 @@ export function NewSessionSheet({
             <div className="field-group">
               <span className="field-label">Agent</span>
               <div className="chip-row" role="radiogroup" aria-label="Chọn agent">
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={agentType === "antigravity"}
-                  className={`chip ${
-                    agentType === "antigravity" ? "chip--active" : ""
-                  }`}
-                  disabled={submitting}
-                  onClick={() => setAgentType("antigravity")}
-                >
-                  Antigravity
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={agentType === "cline"}
-                  className={`chip ${agentType === "cline" ? "chip--active" : ""}`}
-                  disabled={submitting}
-                  onClick={() => {
-                    setAgentType("cline");
-                    setModel("");
-                    setAttItems((items) => items.filter((item) => !item.isImage));
-                  }}
-                >
-                  Cline
-                </button>
+                {(
+                  [
+                    ["antigravity", "Antigravity"],
+                    ["cline", "Cline"],
+                    ["cursor", "Grok Build"],
+                    ["devin", "Devin"],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    role="radio"
+                    aria-checked={agentType === id}
+                    className={`chip ${agentType === id ? "chip--active" : ""}`}
+                    disabled={submitting}
+                    onClick={() => {
+                      setAgentType(id);
+                      if (isModelReadOnlyAgent(id)) setModel("");
+                      if (!supportsImagesForAgent(id)) {
+                        setAttItems((items) =>
+                          items.filter((item) => !item.isImage)
+                        );
+                      }
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
               {isClineAgent && (
                 <span className="detail-header-hint">
                   Cline chỉ nhận tệp văn bản, không nhận ảnh. Model dùng mặc định của Cline.
+                </span>
+              )}
+              {isAppManagedAgent && !isClineAgent && (
+                <span className="detail-header-hint">
+                  {agentName} dùng model mặc định của {agentName}.
                 </span>
               )}
             </div>
@@ -515,7 +528,7 @@ export function NewSessionSheet({
             </div>
           )}
 
-          {!isClineAgent && availableModels.length > 0 && (
+          {!isAppManagedAgent && availableModels.length > 0 && (
             <div className="field-group">
               <label className="field-label" htmlFor="new-model-select">
                 Model (tùy chọn)
@@ -586,13 +599,13 @@ export function NewSessionSheet({
                 className="composer-pill"
                 disabled={submitting}
                 title={
-                  isClineAgent
+                  !agentSupportsImages
                     ? "Đính kèm tệp văn bản (Cline không nhận ảnh)"
                     : "Đính kèm ảnh hoặc tệp"
                 }
                 onClick={() => fileInputRef.current?.click()}
               >
-                <span>{isClineAgent ? "📎 Tệp" : "📎 Ảnh/Tệp"}</span>
+                <span>{!agentSupportsImages ? "📎 Tệp" : "📎 Ảnh/Tệp"}</span>
               </button>
               <button
                 type="button"
@@ -610,9 +623,7 @@ export function NewSessionSheet({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept={fileAcceptForAgent(
-                  isClineAgent ? "cline" : "antigravity"
-                )}
+                accept={fileAcceptForAgent(effectiveAgentType)}
                 multiple
                 hidden
                 onChange={(e) => {
@@ -629,11 +640,7 @@ export function NewSessionSheet({
               ref={promptRef}
               className="text-area"
               rows={4}
-              placeholder={
-                isClineAgent
-                  ? "Mô tả công việc bạn muốn Cline thực hiện..."
-                  : "Mô tả công việc bạn muốn Antigravity thực hiện..."
-              }
+              placeholder={`Mô tả công việc bạn muốn ${agentName} thực hiện...`}
               value={prompt}
               onChange={(e) => {
                 const next = e.target.value;
