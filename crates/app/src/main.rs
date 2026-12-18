@@ -23,6 +23,7 @@ use agent_desk_core::hooks::{
 };
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::metadata::ensure_default_labels_seeded;
+use agent_desk_core::model_catalog::load_cached_model_catalog;
 use agent_desk_core::settings_store::{SettingsStore, default_state_db_path};
 use agent_desk_core::workspace::{WorkspacePaths, resolve_subagent_parent_with_name};
 use agent_desk_server::{ServerConfig, ServerRuntimeStatus, start_embedded_server};
@@ -283,6 +284,9 @@ fn run_gui_app() {
             Some(Arc::clone(&auto_approve)),
         );
         let acp_manager = Arc::new(acp_runtime);
+        if let Some(store) = settings_store.as_deref() {
+            acp_manager.seed_models_catalog(load_cached_model_catalog(store));
+        }
         let resolver_paths = paths.clone();
         acp_manager.set_subagent_resolver(Arc::new(move |conversation_id: &str| {
             resolve_subagent_parent_with_name(&resolver_paths, conversation_id)

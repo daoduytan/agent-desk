@@ -37,6 +37,7 @@ use agent_desk_core::metadata::{
     set_session_pin, set_session_project, set_session_title, update_group_and_sessions,
     update_label,
 };
+use agent_desk_core::model_catalog::save_cached_model_catalog;
 use agent_desk_core::models::{
     AgentType, ChatMessage, PromptAttachment, Session, SessionBranchOrigin, SessionGroup,
     SessionLabel, SessionLifecycleState, SessionStatus, SubagentInfo, WorkspaceSnapshot,
@@ -607,9 +608,9 @@ fn agent_supports_images(agent: &AgentType) -> bool {
     *agent != AgentType::Cline
 }
 
-/// Returns whether the model picker is locked for `agent` (Cline/Cursor/Devin).
+/// Returns whether the model picker is locked for `agent` (all 6 supported agents are unlocked).
 fn agent_model_locked(agent: &AgentType) -> bool {
-    is_app_managed_agent(agent)
+    matches!(agent, AgentType::Other(_))
 }
 
 /// Returns the default read-only model label for an app-managed agent.
@@ -1965,6 +1966,7 @@ impl AgentDeskView {
                 Err(err) => WorkspaceState::from_error(format!("Không thể tải workspace: {err}")),
             };
         state.auto_approve = auto_approve.snapshot();
+        state.apply_models_catalog(acp.models_catalog());
         apply_workflow_engine_availability(&mut state.workflows, server_handle.is_some());
         apply_automation_engine_availability(&mut state.automations, server_handle.is_some());
 
@@ -2800,6 +2802,10 @@ impl AgentDeskView {
                 self.sync_inbox_list(false);
                 self.sync_wizard_input_to_active_step(cx);
                 self.sync_subagent_polling(cx);
+                cx.notify();
+            }
+            ServerUiEvent::ModelsCatalogUpdated(catalog) => {
+                self.state.apply_models_catalog(catalog);
                 cx.notify();
             }
             ServerUiEvent::WorkspaceMetadataChanged => {
@@ -7178,15 +7184,7 @@ impl AgentDeskView {
     }
 
     fn active_composer_agent_type(&self) -> AgentType {
-        if self.state.new_session_draft.is_some() {
-            self.state.draft_agent_type()
-        } else {
-            self.state
-                .selected_session_id
-                .as_deref()
-                .map(|sid| self.state.session_agent_type(sid))
-                .unwrap_or_default()
-        }
+        self.state.active_composer_agent_type()
     }
 
     fn handle_toggle_model_picker(&mut self, cx: &mut Context<Self>) {
@@ -7197,6 +7195,60 @@ impl AgentDeskView {
         }
         self.state.toggle_model_picker();
         cx.notify();
+    }
+
+    fn handle_refresh_models(&mut self, cx: &mut Context<Self>) {
+        if self.state.models_refreshing {
+            return;
+        }
+        let probe_workspace = if let Some(draft) = &self.state.new_session_draft {
+            let p = draft.workspace_path.trim();
+            (!p.is_empty()).then(|| p.to_string())
+        } else if let Some(sess) = self.state.active_session() {
+            let p = sess.workspace_path.trim();
+            (!p.is_empty()).then(|| p.to_string())
+        } else {
+            None
+        }
+        .or_else(|| {
+            self.state
+                .snapshot
+                .projects
+                .iter()
+                .map(|p| p.path.trim().to_string())
+                .find(|p| !p.is_empty())
+        });
+
+        self.state.models_refreshing = true;
+        self.state.models_refresh_error = None;
+        cx.notify();
+
+        let acp = Arc::clone(&self.acp);
+        let store = self.settings_store.clone();
+        let server_handle = self.server_handle.clone();
+        let task = cx.background_executor().spawn(async move {
+            let catalog = acp.refresh_models(probe_workspace.as_deref());
+            let mut save_error = None;
+            if let Some(store) = store.as_deref()
+                && let Err(err) = save_cached_model_catalog(store, &catalog)
+            {
+                save_error = Some(format!("Không thể lưu cache model: {err}"));
+            }
+            if let Some(handle) = server_handle.as_deref() {
+                handle.update_models_catalog(catalog.clone());
+            }
+            (catalog, save_error)
+        });
+        cx.spawn(async move |this, cx| {
+            let (catalog, save_error) = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.models_refreshing = false;
+                view.state.models_refresh_error = save_error;
+                view.state.apply_models_catalog(catalog);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn handle_select_model(&mut self, model_id: Option<String>, cx: &mut Context<Self>) {
@@ -9948,7 +10000,7 @@ impl AgentDeskView {
             "Nhập prompt bên dưới và nhấn Enter (hoặc Gửi) để bắt đầu phiên Cline mới. Cline chỉ nhận tệp văn bản, không nhận ảnh.".to_string()
         } else if is_app_managed_agent(&draft.agent_type) {
             format!(
-                "Nhập prompt bên dưới và nhấn Enter (hoặc Gửi) để bắt đầu phiên {agent_name} mới. Model dùng mặc định của {agent_name}."
+                "Nhập prompt bên dưới và nhấn Enter (hoặc Gửi) để bắt đầu phiên {agent_name} mới."
             )
         } else {
             "Nhập prompt bên dưới và nhấn Enter (hoặc Gửi) để bắt đầu phiên Antigravity mới."
@@ -14245,6 +14297,9 @@ impl AgentDeskView {
     }
 
     fn render_model_picker_popover(&self, cx: &mut Context<Self>) -> Div {
+        let active_agent = self.state.active_composer_agent_type();
+        let agent_models = self.state.models_for_agent(&active_agent);
+        let agent_default_id = self.state.default_model_id_for_agent(&active_agent);
         let active_effective = self.state.effective_model_for_active();
         let has_explicit_override = if self.state.new_session_draft.is_some() {
             self.state.draft_selected_model.is_some()
@@ -14255,6 +14310,12 @@ impl AgentDeskView {
                 .is_some_and(|sid| self.state.selected_model_by_session.contains_key(sid))
         };
         let default_selected = !has_explicit_override;
+        let is_refreshing = self.state.models_refreshing;
+        let default_row_label = if active_agent == AgentType::Antigravity {
+            "Mặc định (ACP)".to_string()
+        } else {
+            format!("Mặc định ({})", active_agent.display_name())
+        };
 
         let header = div()
             .px(px(10.0))
@@ -14270,23 +14331,55 @@ impl AgentDeskView {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(0xe4e4e7))
-                    .child("Chọn Model"),
+                    .child(format!("Chọn Model · {}", active_agent.display_name())),
             )
             .child(
                 div()
-                    .id("model-picker-close-btn")
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(0x18181b))
-                    .hover(|style| style.bg(rgb(0x27272a)))
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(rgb(0xa1a1aa))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.handle_close_composer_pickers(cx);
-                    }))
-                    .child("✕"),
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id("model-picker-refresh-btn")
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(rgb(0x3f3f46))
+                            .bg(rgb(0x18181b))
+                            .hover(|style| style.bg(rgb(0x27272a)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(if is_refreshing {
+                                rgb(0x71717a)
+                            } else {
+                                rgb(0xd4d4d8)
+                            })
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.handle_refresh_models(cx);
+                            }))
+                            .child(if is_refreshing {
+                                "Đang tải..."
+                            } else {
+                                "Làm mới"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("model-picker-close-btn")
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x18181b))
+                            .hover(|style| style.bg(rgb(0x27272a)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(0xa1a1aa))
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.handle_close_composer_pickers(cx);
+                            }))
+                            .child("✕"),
+                    ),
             );
 
         let mut list_box = div()
@@ -14299,6 +14392,20 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .gap(px(3.0));
+
+        if let Some(err) = self.state.models_refresh_error.as_deref() {
+            list_box = list_box.child(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(rgb_alpha(0x7f1d1d, 0x40))
+                    .text_xs()
+                    .text_color(rgb(0xfca5a5))
+                    .child(err.to_string()),
+            );
+        }
 
         let mut default_left = div()
             .flex()
@@ -14315,17 +14422,19 @@ impl AgentDeskView {
                     } else {
                         rgb(0xe4e4e7)
                     })
-                    .child("Mặc định (ACP)"),
+                    .child(default_row_label),
             );
         let default_subtitle_id = if default_selected {
             active_effective
                 .as_deref()
-                .or(self.state.default_model_id.as_deref())
+                .or(agent_default_id.as_deref())
         } else {
-            self.state.default_model_id.as_deref()
+            agent_default_id.as_deref()
         };
         if let Some(default_id) = default_subtitle_id {
-            let label = self.state.model_display_label(Some(default_id));
+            let label = self
+                .state
+                .model_display_label_for_agent(&active_agent, Some(default_id));
             default_left = default_left.child(
                 div()
                     .flex_1()
@@ -14383,7 +14492,7 @@ impl AgentDeskView {
         }
         list_box = list_box.child(default_row);
 
-        if self.state.available_models.is_empty() {
+        if agent_models.is_empty() {
             let mut note = div()
                 .w_full()
                 .px(px(8.0))
@@ -14394,20 +14503,21 @@ impl AgentDeskView {
             if let Some(current_id) = active_effective.as_deref() {
                 note = note.child(div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
                     "Model hiện tại: {}",
-                    self.state.model_display_label(Some(current_id))
+                    self.state
+                        .model_display_label_for_agent(&active_agent, Some(current_id))
                 )));
             }
-            note =
-                note.child(div().text_xs().text_color(rgb(0x71717a)).child(
-                    "Danh sách model sẽ tự cập nhật sau lượt gửi đầu tiên tới Antigravity.",
-                ));
+            note = note.child(div().text_xs().text_color(rgb(0x71717a)).child(format!(
+                "Chưa có danh sách model cho {}. Bấm Làm mới để tải danh sách từ CLI.",
+                active_agent.display_name()
+            )));
             list_box = list_box.child(note);
         } else {
-            for (idx, model) in self.state.available_models.iter().enumerate() {
+            for (idx, model) in agent_models.iter().enumerate() {
                 let is_selected =
                     has_explicit_override && active_effective.as_deref() == Some(model.id.as_str());
-                let is_default_tag = model.is_default
-                    || self.state.default_model_id.as_deref() == Some(model.id.as_str());
+                let is_default_tag =
+                    model.is_default || agent_default_id.as_deref() == Some(model.id.as_str());
                 let display_name = if model.name.trim().is_empty() {
                     model.id.clone()
                 } else {
@@ -14434,6 +14544,20 @@ impl AgentDeskView {
                             })
                             .child(display_name),
                     );
+
+                if !model.provider.trim().is_empty() {
+                    left = left.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x27272a))
+                            .text_xs()
+                            .text_color(rgb(0xa1a1aa))
+                            .child(model.provider.clone()),
+                    );
+                }
 
                 if show_raw_id {
                     left = left.child(
@@ -15043,7 +15167,7 @@ impl AgentDeskView {
                 .as_deref()
                 .is_some_and(|id| self.state.is_local_turn_active(id));
 
-        let active_agent = self.active_composer_agent_type();
+        let active_agent = self.state.active_composer_agent_type();
         let is_cline_target = agent_model_locked(&active_agent);
         let default_label = agent_default_model_label(&active_agent);
         let model_label = if is_cline_target {
@@ -15057,8 +15181,10 @@ impl AgentDeskView {
                     .unwrap_or(default_label)
             }
         } else {
-            self.state
-                .model_display_label(self.state.effective_model_for_active().as_deref())
+            self.state.model_display_label_for_agent(
+                &active_agent,
+                self.state.effective_model_for_active().as_deref(),
+            )
         };
         let model_suffix = if is_cline_target { "" } else { " ▾" };
         let model_open = editable && !is_cline_target && self.state.model_picker_open;
@@ -20813,5 +20939,16 @@ mod tests {
                 .is_none()
             );
         }
+    }
+
+    #[test]
+    fn agent_model_locked_unlocks_all_six_supported_agents_only() {
+        assert!(!agent_model_locked(&AgentType::Antigravity));
+        assert!(!agent_model_locked(&AgentType::Cline));
+        assert!(!agent_model_locked(&AgentType::Cursor));
+        assert!(!agent_model_locked(&AgentType::Devin));
+        assert!(!agent_model_locked(&AgentType::OpenCode));
+        assert!(!agent_model_locked(&AgentType::Codex));
+        assert!(agent_model_locked(&AgentType::Other("future-agent".into())));
     }
 }
