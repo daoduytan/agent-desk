@@ -24,9 +24,11 @@ import {
   agentDisplayName,
   buildCreateSessionAgentFields,
   CLINE_IMAGE_UNSUPPORTED_MESSAGE,
+  defaultModelIdForAgent,
   fileAcceptForAgent,
+  formatModelOptionLabel,
   hasImageAttachment,
-  isModelReadOnlyAgent,
+  modelsForAgent,
   partitionDeviceFilesForAgent,
   supportsImagesForAgent,
   type SelectableAgentType,
@@ -37,6 +39,7 @@ import {
   normalizePathForCompare,
   sessionDisplayTitle,
   sortSessionGroups,
+  type AgentModelCatalog,
   type AgentModelInfo,
   type Project,
   type Session,
@@ -52,6 +55,9 @@ interface NewSessionSheetProps {
   groups: SessionGroup[];
   availableModels: AgentModelInfo[];
   defaultModelId: string | null;
+  modelsCatalog?: AgentModelCatalog;
+  refreshingModels?: boolean;
+  onRefreshModels?: () => Promise<void> | void;
   presetParentSession?: Session | null;
   initialWorkspacePath?: string;
   initialGroupId?: string;
@@ -67,6 +73,9 @@ export function NewSessionSheet({
   groups,
   availableModels,
   defaultModelId,
+  modelsCatalog,
+  refreshingModels = false,
+  onRefreshModels,
   presetParentSession = null,
   initialWorkspacePath,
   initialGroupId,
@@ -196,8 +205,16 @@ export function NewSessionSheet({
     ? "antigravity"
     : agentType;
   const isClineAgent = !isSubSession && agentType === "cline";
-  const isAppManagedAgent =
-    !isSubSession && isModelReadOnlyAgent(effectiveAgentType);
+  const agentModels = modelsForAgent(
+    modelsCatalog,
+    effectiveAgentType,
+    availableModels
+  );
+  const agentDefaultModelId = defaultModelIdForAgent(
+    modelsCatalog,
+    effectiveAgentType,
+    defaultModelId
+  );
   const agentSupportsImages = supportsImagesForAgent(effectiveAgentType);
   const agentName = agentDisplayName(effectiveAgentType);
   const parentTitle = presetParentSession
@@ -429,7 +446,7 @@ export function NewSessionSheet({
                     disabled={submitting}
                     onClick={() => {
                       setAgentType(id);
-                      if (isModelReadOnlyAgent(id)) setModel("");
+                      setModel("");
                       if (!supportsImagesForAgent(id)) {
                         setAttItems((items) =>
                           items.filter((item) => !item.isImage)
@@ -443,12 +460,7 @@ export function NewSessionSheet({
               </div>
               {isClineAgent && (
                 <span className="detail-header-hint">
-                  Cline chỉ nhận tệp văn bản, không nhận ảnh. Model dùng mặc định của Cline.
-                </span>
-              )}
-              {isAppManagedAgent && !isClineAgent && (
-                <span className="detail-header-hint">
-                  {agentName} dùng model mặc định của {agentName}.
+                  Cline chỉ nhận tệp văn bản, không nhận ảnh.
                 </span>
               )}
             </div>
@@ -530,29 +542,47 @@ export function NewSessionSheet({
             </div>
           )}
 
-          {!isAppManagedAgent && availableModels.length > 0 && (
-            <div className="field-group">
+          <div className="field-group">
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "8px",
+              }}
+            >
               <label className="field-label" htmlFor="new-model-select">
-                Model (tùy chọn)
+                Model ({agentName})
               </label>
-              <select
-                id="new-model-select"
-                className="select-input"
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-                disabled={submitting}
-              >
-                <option value="">
-                  Mặc định{defaultModelId ? ` (${defaultModelId})` : ""}
-                </option>
-                {availableModels.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
+              {onRefreshModels && (
+                <button
+                  type="button"
+                  className="chip"
+                  disabled={submitting || refreshingModels}
+                  onClick={() => void onRefreshModels()}
+                >
+                  {refreshingModels ? "Đang tải..." : "Làm mới"}
+                </button>
+              )}
             </div>
-          )}
+            <select
+              id="new-model-select"
+              className="select-input"
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+              disabled={submitting}
+            >
+              <option value="">
+                Mặc định
+                {agentDefaultModelId ? ` (${agentDefaultModelId})` : ""}
+              </option>
+              {agentModels.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {formatModelOptionLabel(m)}
+                </option>
+              ))}
+            </select>
+          </div>
 
           <div
             className="field-group"

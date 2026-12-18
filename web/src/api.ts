@@ -1,6 +1,7 @@
 import {
   MAX_GROUP_NAME_CHARS,
   type AcceptedResponse,
+  type AgentModelCatalog,
   type AskQuestionAnswer,
   type AutoApproveResponse,
   type AutoApproveScope,
@@ -220,6 +221,12 @@ export function getSkills(workspacePath?: string): Promise<SkillsResponse> {
   }
   const qs = params.toString();
   return requestJson<SkillsResponse>(qs ? `/api/skills?${qs}` : "/api/skills");
+}
+
+export function refreshModels(): Promise<AgentModelCatalog> {
+  return requestJson<AgentModelCatalog>("/api/models/refresh", {
+    method: "POST",
+  });
 }
 
 export function createSession(params: {

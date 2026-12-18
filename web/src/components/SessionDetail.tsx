@@ -42,10 +42,12 @@ import {
   agentDisplayName,
   canBranchOrCreateSubSession,
   CLINE_IMAGE_UNSUPPORTED_MESSAGE,
+  defaultModelIdForAgent,
   fileAcceptForAgent,
   hasImageAttachment,
   isModelReadOnlyAgent,
   isPromptCapableAgent,
+  modelsForAgent,
   partitionDeviceFilesForAgent,
   supportsImagesForAgent,
 } from "../lib/agents";
@@ -90,6 +92,7 @@ import {
   resolveSessionLabels,
   SESSION_LIFECYCLE_ORDER,
   sessionDisplayTitle,
+  type AgentModelCatalog,
   type AgentModelInfo,
   type AskQuestionAnswer,
   type AutoApproveConfig,
@@ -146,6 +149,9 @@ interface SessionDetailProps {
   streamingTurns?: Readonly<Record<string, ServerStreamingTurn>>;
   availableModels: AgentModelInfo[];
   defaultModelId: string | null;
+  modelsCatalog?: AgentModelCatalog;
+  refreshingModels?: boolean;
+  onRefreshModels?: () => Promise<void> | void;
   sessionError: string | null;
   refreshSignal: number;
   autoApprove: AutoApproveConfig;
@@ -437,6 +443,9 @@ export function SessionDetail({
   streamingTurns,
   availableModels,
   defaultModelId,
+  modelsCatalog,
+  refreshingModels = false,
+  onRefreshModels,
   sessionError,
   refreshSignal,
   autoApprove,
@@ -1725,12 +1734,23 @@ export function SessionDetail({
     );
   }, [skills, skillSearch]);
 
+  const agentModels = useMemo(
+    () => modelsForAgent(modelsCatalog, session.agentType, availableModels),
+    [modelsCatalog, session.agentType, availableModels]
+  );
+  const agentDefaultModelId = useMemo(
+    () =>
+      defaultModelIdForAgent(modelsCatalog, session.agentType, defaultModelId),
+    [modelsCatalog, session.agentType, defaultModelId]
+  );
+
   const activeModelLabel = useMemo(() => {
-    const effective = selectedModel || defaultModelId || "";
+    const effective =
+      selectedModel || session.model || agentDefaultModelId || "";
     if (!effective) return "Model: Mặc định";
-    const found = availableModels.find((m) => m.id === effective);
+    const found = agentModels.find((m) => m.id === effective);
     return found ? found.name : effective;
-  }, [selectedModel, defaultModelId, availableModels]);
+  }, [selectedModel, session.model, agentDefaultModelId, agentModels]);
 
   const showStreamingUserPrompt = useMemo(() => {
     if (!streamingTurn || !streamingTurn.userPrompt.trim()) return false;
@@ -1746,7 +1766,7 @@ export function SessionDetail({
 
   const disabledHint = useMemo(() => {
     if (!isPromptCapableAgent(session.agentType)) {
-      return `Phiên ${session.agentType} chỉ xem lịch sử — hiện chỉ hỗ trợ gửi prompt cho Antigravity, Cline, Grok Build, Devin và OpenCode.`;
+      return `Phiên ${session.agentType} chỉ xem lịch sử — hiện chỉ hỗ trợ gửi prompt cho Antigravity, Cline, Grok Build, Devin, OpenCode và Codex.`;
     }
     if (session.isMultiAgent) {
       return "Phiên multi-agent chỉ ở chế độ xem trên mobile.";
@@ -2492,15 +2512,27 @@ export function SessionDetail({
           <div className="sheet" role="dialog" aria-label="Chọn Model">
             <div className="sheet-handle" />
             <div className="sheet-header">
-              <h3 className="sheet-title">Chọn Model</h3>
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label="Đóng"
-                onClick={() => setModelSheetOpen(false)}
-              >
-                ×
-              </button>
+              <h3 className="sheet-title">Chọn Model · {sessionAgentName}</h3>
+              <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                {onRefreshModels && (
+                  <button
+                    type="button"
+                    className="chip"
+                    disabled={refreshingModels}
+                    onClick={() => void onRefreshModels()}
+                  >
+                    {refreshingModels ? "Đang tải..." : "Làm mới"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="Đóng"
+                  onClick={() => setModelSheetOpen(false)}
+                >
+                  ×
+                </button>
+              </div>
             </div>
             <div className="sheet-body">
               <div className="option-list">
@@ -2517,13 +2549,15 @@ export function SessionDetail({
                   <div className="option-main">
                     <span className="option-name">Mặc định máy chủ</span>
                     <span className="option-desc">
-                      {defaultModelId ? `Hiện tại: ${defaultModelId}` : "Theo cấu hình ACP"}
+                      {agentDefaultModelId
+                        ? `Hiện tại: ${agentDefaultModelId}`
+                        : `Theo cấu hình ${sessionAgentName}`}
                     </span>
                   </div>
                   {selectedModel === "" && <span>✓</span>}
                 </button>
 
-                {availableModels.map((model) => (
+                {agentModels.map((model) => (
                   <button
                     key={model.id}
                     type="button"
@@ -2538,6 +2572,7 @@ export function SessionDetail({
                     <div className="option-main">
                       <span className="option-name">{model.name}</span>
                       <span className="option-desc mono">
+                        {model.provider ? `${model.provider} · ` : ""}
                         {model.id}
                         {model.isDefault ? " · mặc định" : ""}
                       </span>
@@ -2546,9 +2581,9 @@ export function SessionDetail({
                   </button>
                 ))}
 
-                {availableModels.length === 0 && (
+                {agentModels.length === 0 && (
                   <p className="empty-state-desc" style={{ margin: "6px 2px" }}>
-                    Danh sách model sẽ tự cập nhật sau khi ACP kết nối phiên đầu tiên.
+                    Chưa có danh sách model cho {sessionAgentName}. Bấm Làm mới để tải danh sách từ CLI.
                   </p>
                 )}
               </div>

@@ -6,6 +6,7 @@ import {
   getState,
   getVapidPublicKey,
   logoutAuth,
+  refreshModels,
   reportPushPresence,
   sendTestPush,
   setKeepAwake as setKeepAwakeApi,
@@ -34,6 +35,10 @@ import {
   type ParsedHashRoute,
 } from "./lib/subagents";
 import {
+  inferAgentTypeFromSessionId,
+  mergeDiscoveredModelsIntoCatalog,
+} from "./lib/agents";
+import {
   hashForWorkflows,
   parseWorkflowRouteFromHash,
   type ParsedWorkflowRoute,
@@ -45,6 +50,7 @@ import {
   resolveRootSession,
   type AccessEndpoint,
   type AcpEvent,
+  type AgentModelCatalog,
   type AgentModelInfo,
   type AppInfo,
   type AutoApproveConfig,
@@ -158,6 +164,8 @@ export function App() {
   >({});
   const [availableModels, setAvailableModels] = useState<AgentModelInfo[]>([]);
   const [defaultModelId, setDefaultModelId] = useState<string | null>(null);
+  const [modelsCatalog, setModelsCatalog] = useState<AgentModelCatalog>({});
+  const [refreshingModels, setRefreshingModels] = useState(false);
   const [sessionErrors, setSessionErrors] = useState<Record<string, string>>(
     {}
   );
@@ -257,6 +265,7 @@ export function App() {
       setStreamingTurns(nextTurns);
       setAvailableModels(state.availableModels);
       setDefaultModelId(state.defaultModelId);
+      setModelsCatalog(state.modelsCatalog ?? {});
       setSessionErrors(state.sessionErrors);
       setKeepAwake(Boolean(state.keepAwake));
       setRemoteIntercept(Boolean(state.remoteIntercept));
@@ -680,12 +689,26 @@ export function App() {
         }
 
         case "modelsDiscovered": {
-          const { models, currentModelId } = event.data;
+          const { agentType, sessionId, models, currentModelId } = event.data;
+          const effectiveAgent =
+            agentType ?? inferAgentTypeFromSessionId(sessionId);
           if (models.length > 0) {
-            setAvailableModels(models);
+            setModelsCatalog((prev) =>
+              mergeDiscoveredModelsIntoCatalog(
+                prev,
+                effectiveAgent,
+                models,
+                currentModelId
+              )
+            );
           }
-          if (currentModelId && currentModelId.trim()) {
-            setDefaultModelId(currentModelId.trim());
+          if (effectiveAgent === "antigravity") {
+            if (models.length > 0) {
+              setAvailableModels(models);
+            }
+            if ((models.length > 0 || !sessionId) && currentModelId && currentModelId.trim()) {
+              setDefaultModelId(currentModelId.trim());
+            }
           }
           break;
         }
@@ -729,6 +752,7 @@ export function App() {
             setStreamingTurns(nextTurns);
             setAvailableModels(msg.availableModels);
             setDefaultModelId(msg.defaultModelId);
+            setModelsCatalog(msg.modelsCatalog ?? {});
             setSessionErrors(msg.sessionErrors);
             if (typeof msg.keepAwake === "boolean") {
               setKeepAwake(msg.keepAwake);
@@ -741,6 +765,11 @@ export function App() {
             }
             break;
           }
+          case "modelsCatalogUpdated":
+            setModelsCatalog(msg.modelsCatalog ?? {});
+            setAvailableModels(msg.availableModels);
+            setDefaultModelId(msg.defaultModelId);
+            break;
           case "acpEvent":
             applyAcpEvent(msg.event);
             break;
@@ -767,6 +796,31 @@ export function App() {
       conn.close();
     };
   }, [authenticated, applyAcpEvent, loadState]);
+
+  const handleRefreshModels = useCallback(async () => {
+    if (refreshingModels) return;
+    setRefreshingModels(true);
+    try {
+      const nextCatalog = await refreshModels();
+      setModelsCatalog(nextCatalog ?? {});
+      const agy = nextCatalog?.antigravity;
+      if (Array.isArray(agy)) {
+        setAvailableModels(agy);
+        const marked = agy.find((m) => m.isDefault);
+        if (marked) {
+          setDefaultModelId(marked.id);
+        }
+      }
+    } catch (err) {
+      setGlobalError(
+        err instanceof Error
+          ? err.message
+          : "Không thể làm mới danh sách model."
+      );
+    } finally {
+      setRefreshingModels(false);
+    }
+  }, [refreshingModels]);
 
   // Check existing browser PushManager subscription on mount/auth
   useEffect(() => {
@@ -1277,6 +1331,9 @@ export function App() {
           streamingTurns={streamingTurns}
           availableModels={availableModels}
           defaultModelId={defaultModelId}
+          modelsCatalog={modelsCatalog}
+          refreshingModels={refreshingModels}
+          onRefreshModels={handleRefreshModels}
           sessionError={sessionErrors[activeSession.id] ?? null}
           refreshSignal={sessionRefreshMap[activeSession.id] ?? 0}
           autoApprove={autoApprove}
@@ -1388,6 +1445,9 @@ export function App() {
         groups={groups}
         availableModels={availableModels}
         defaultModelId={defaultModelId}
+        modelsCatalog={modelsCatalog}
+        refreshingModels={refreshingModels}
+        onRefreshModels={handleRefreshModels}
         presetParentSession={newSessionPreset?.parentSession ?? null}
         initialWorkspacePath={newSessionPreset?.workspacePath}
         initialGroupId={newSessionPreset?.groupId}

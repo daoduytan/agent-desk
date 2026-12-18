@@ -5,10 +5,15 @@ import {
   buildCreateSessionAgentFields,
   canBranchOrCreateSubSession,
   CLINE_IMAGE_UNSUPPORTED_MESSAGE,
+  defaultModelIdForAgent,
   fileAcceptForAgent,
+  formatModelOptionLabel,
   hasImageAttachment,
+  inferAgentTypeFromSessionId,
   isModelReadOnlyAgent,
   isPromptCapableAgent,
+  mergeDiscoveredModelsIntoCatalog,
+  modelsForAgent,
   partitionDeviceFilesForAgent,
   permissionToolLabel,
   supportsImagesForAgent,
@@ -96,28 +101,85 @@ test("hasImageAttachment detects ready image chips", () => {
   );
 });
 
-test("buildCreateSessionAgentFields sends agentType and omits model for app-managed agents", () => {
-  assert.deepEqual(buildCreateSessionAgentFields("antigravity", "model-a"), {
-    agentType: "antigravity",
-    model: "model-a",
-  });
-  assert.deepEqual(buildCreateSessionAgentFields("antigravity", "  "), {
-    agentType: "antigravity",
-  });
-  for (const agent of ["cline", "cursor", "devin", "opencode", "codex"] as const) {
+test("buildCreateSessionAgentFields forwards model for all six unlocked agents", () => {
+  for (const agent of [
+    "antigravity",
+    "cline",
+    "cursor",
+    "devin",
+    "opencode",
+    "codex",
+  ] as const) {
     assert.deepEqual(buildCreateSessionAgentFields(agent, "model-a"), {
+      agentType: agent,
+      model: "model-a",
+    });
+    assert.deepEqual(buildCreateSessionAgentFields(agent, "  "), {
       agentType: agent,
     });
   }
 });
 
-test("isModelReadOnlyAgent is true for Cline, Cursor, Devin, OpenCode and Codex only", () => {
-  assert.equal(isModelReadOnlyAgent("cline"), true);
-  assert.equal(isModelReadOnlyAgent("cursor"), true);
-  assert.equal(isModelReadOnlyAgent("devin"), true);
-  assert.equal(isModelReadOnlyAgent("opencode"), true);
-  assert.equal(isModelReadOnlyAgent("codex"), true);
-  assert.equal(isModelReadOnlyAgent("antigravity"), false);
+test("isModelReadOnlyAgent unlocks all six supported agents and locks unknown agents", () => {
+  for (const agent of [
+    "antigravity",
+    "cline",
+    "cursor",
+    "devin",
+    "opencode",
+    "codex",
+  ] as const) {
+    assert.equal(isModelReadOnlyAgent(agent), false);
+  }
+  assert.equal(isModelReadOnlyAgent("future-agent"), true);
+});
+
+test("multi-agent catalog helpers isolate agents and format option labels", () => {
+  assert.equal(inferAgentTypeFromSessionId("cline-1"), "cline");
+  assert.equal(inferAgentTypeFromSessionId("cursor-1"), "cursor");
+  assert.equal(inferAgentTypeFromSessionId("devin-1"), "devin");
+  assert.equal(inferAgentTypeFromSessionId("opencode-1"), "opencode");
+  assert.equal(inferAgentTypeFromSessionId("codex-1"), "codex");
+  assert.equal(inferAgentTypeFromSessionId("agy-1"), "antigravity");
+
+  const fallbackAgy = [{ id: "agy-legacy", name: "AGY Legacy", isDefault: true }];
+  let catalog = mergeDiscoveredModelsIntoCatalog(
+    {},
+    "codex",
+    [
+      { id: "gpt-5-codex", name: "GPT-5 Codex", provider: "openai", isDefault: true },
+      { id: "gpt-5-mini", name: "GPT-5 Mini", provider: "openai", isDefault: false },
+    ],
+    "gpt-5-mini"
+  );
+  assert.deepEqual(modelsForAgent(catalog, "antigravity", fallbackAgy), fallbackAgy);
+  assert.equal(
+    defaultModelIdForAgent(catalog, "antigravity", "agy-legacy"),
+    "agy-legacy"
+  );
+  assert.equal(defaultModelIdForAgent(catalog, "codex", "agy-legacy"), "gpt-5-mini");
+  assert.equal(modelsForAgent(catalog, "cline", fallbackAgy).length, 0);
+
+  // Empty discovered slice is a no-op and never wipes cached models.
+  const unchanged = mergeDiscoveredModelsIntoCatalog(catalog, "codex", [], "gpt-5-codex");
+  assert.equal(unchanged, catalog);
+
+  catalog = mergeDiscoveredModelsIntoCatalog(
+    catalog,
+    "opencode",
+    [{ id: "anthropic/claude-opus-4", name: "claude-opus-4", provider: "anthropic", isDefault: true }],
+    null
+  );
+  assert.equal(modelsForAgent(catalog, "codex").length, 2);
+  assert.equal(modelsForAgent(catalog, "opencode").length, 1);
+  assert.equal(
+    formatModelOptionLabel(modelsForAgent(catalog, "opencode")[0]),
+    "claude-opus-4 (anthropic)"
+  );
+  assert.equal(
+    formatModelOptionLabel({ id: "plain", name: "Plain", isDefault: false }),
+    "Plain"
+  );
 });
 
 test("agentDisplayName shows Grok Build for cursor and OpenCode for opencode", () => {
