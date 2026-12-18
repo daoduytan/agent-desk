@@ -3221,6 +3221,7 @@ mod tests {
             ("cursor-raw-1", AgentType::Cursor, "Cursor title"),
             ("devin-raw-1", AgentType::Devin, "Devin title"),
             ("opencode-raw-1", AgentType::OpenCode, "OpenCode title"),
+            ("codex-raw-1", AgentType::Codex, "Codex title"),
         ] {
             let sess = Session {
                 id: id.to_string(),
@@ -3277,6 +3278,20 @@ mod tests {
             },
         )
         .unwrap();
+        crate::agent_store::save_agent_message(
+            &store,
+            &ChatMessage {
+                id: "codex-raw-1:msg-0".to_string(),
+                session_id: "codex-raw-1".to_string(),
+                step_index: 0,
+                role: "user".to_string(),
+                content: "hello codex".to_string(),
+                agent_type: Some(AgentType::Codex),
+                created_at_ms: 10,
+                ..ChatMessage::default()
+            },
+        )
+        .unwrap();
 
         let snap =
             load_workspace_snapshot_with_store(&paths, Some(&store), 1_700_000_000_100).unwrap();
@@ -3284,6 +3299,7 @@ mod tests {
             ("cursor-raw-1", AgentType::Cursor),
             ("devin-raw-1", AgentType::Devin),
             ("opencode-raw-1", AgentType::OpenCode),
+            ("codex-raw-1", AgentType::Codex),
         ] {
             let merged = snap
                 .sessions

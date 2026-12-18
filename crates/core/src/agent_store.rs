@@ -24,6 +24,8 @@ pub const CURSOR_SESSION_PREFIX: &str = "cursor-";
 pub const DEVIN_SESSION_PREFIX: &str = "devin-";
 /// App-facing session id prefix for OpenCode sessions.
 pub const OPENCODE_SESSION_PREFIX: &str = "opencode-";
+/// App-facing session id prefix for Codex sessions.
+pub const CODEX_SESSION_PREFIX: &str = "codex-";
 
 /// Derives the agent that owns an app-managed session id from its prefix.
 pub fn agent_type_from_session_id(session_id: &str) -> Option<AgentType> {
@@ -36,6 +38,8 @@ pub fn agent_type_from_session_id(session_id: &str) -> Option<AgentType> {
         Some(AgentType::Devin)
     } else if id.starts_with(OPENCODE_SESSION_PREFIX) {
         Some(AgentType::OpenCode)
+    } else if id.starts_with(CODEX_SESSION_PREFIX) {
+        Some(AgentType::Codex)
     } else {
         None
     }
@@ -670,6 +674,10 @@ mod tests {
             agent_type_from_session_id("opencode-1"),
             Some(AgentType::OpenCode)
         );
+        assert_eq!(
+            agent_type_from_session_id("codex-1"),
+            Some(AgentType::Codex)
+        );
         assert_eq!(agent_type_from_session_id("agy-1"), None);
     }
 
@@ -872,6 +880,51 @@ mod tests {
             load_agent_sessions(&store)
                 .iter()
                 .all(|s| s.id != "opencode-1")
+        );
+    }
+
+    #[test]
+    fn record_agent_session_created_supports_codex_and_delete_cleans_messages() {
+        let (_dir, store) = temp_store("created-codex");
+        record_agent_session_created(
+            &store,
+            &AgentType::Codex,
+            "codex-1",
+            "/ws/codex-proj",
+            "codex-proj",
+            "   ",
+            100,
+        )
+        .unwrap();
+        let codex = load_agent_sessions(&store)
+            .into_iter()
+            .find(|s| s.id == "codex-1")
+            .expect("codex session");
+        assert_eq!(codex.agent_type, AgentType::Codex);
+        assert_eq!(codex.title, "Phiên Codex");
+        assert_eq!(codex.workspace_path, "/ws/codex-proj");
+        assert_eq!(codex.project_name, "codex-proj");
+
+        record_agent_acp_event(
+            &store,
+            &AcpEvent::Update {
+                session_id: "codex-1".to_string(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "codex reply".to_string(),
+            },
+            200,
+        )
+        .unwrap();
+        let msgs = load_agent_messages(&store, "codex-1");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].agent_type, Some(AgentType::Codex));
+
+        delete_agent_session(&store, "codex-1").unwrap();
+        assert!(load_agent_messages(&store, "codex-1").is_empty());
+        assert!(
+            load_agent_sessions(&store)
+                .iter()
+                .all(|s| s.id != "codex-1")
         );
     }
 }
