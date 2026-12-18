@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
-use agent_desk_core::acp::AcpManager;
+use agent_desk_core::acp::AgentRuntime;
 use agent_desk_core::acp::manager::{
     SendPromptOptions, SessionCreateFailedCallback, SessionCreatedCallback, StartSessionOptions,
 };
@@ -247,7 +247,7 @@ pub(crate) struct ServerWorkflowRunner {
     pub(crate) allowed_roots: Option<Vec<PathBuf>>,
     pub(crate) home_dir: Option<PathBuf>,
     pub(crate) settings_store: Option<Arc<SettingsStore>>,
-    pub(crate) acp: Arc<AcpManager>,
+    pub(crate) acp: Arc<AgentRuntime>,
     pub(crate) hook_bridge: Arc<HookBridge>,
     pub(crate) live: Arc<RwLock<ServerLiveState>>,
     pub(crate) queued_sessions: Arc<RwLock<HashSet<String>>>,
@@ -831,7 +831,7 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
 pub(crate) struct ServerWorkflowNotifier {
     pub(crate) paths: WorkspacePaths,
     pub(crate) settings_store: Option<Arc<SettingsStore>>,
-    pub(crate) acp: Arc<AcpManager>,
+    pub(crate) acp: Arc<AgentRuntime>,
     pub(crate) auto_approve: Arc<AutoApproveManager>,
     pub(crate) hook_bridge: Arc<HookBridge>,
     pub(crate) live: Arc<RwLock<ServerLiveState>>,
@@ -889,7 +889,7 @@ mod tests {
         let paths = WorkspacePaths::from_home(temp_dir);
         let store =
             Arc::new(SettingsStore::open(temp_dir.join(".agent-desk").join("state.db")).unwrap());
-        let (acp, _rx) = AcpManager::new(AcpConfig::default_antigravity(Some(temp_dir)));
+        let (acp, _rx) = AgentRuntime::new(AcpConfig::default_antigravity(Some(temp_dir)));
         let (ws_tx, _) = broadcast::channel(16);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let runner = ServerWorkflowRunner {

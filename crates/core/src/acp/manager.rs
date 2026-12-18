@@ -11,19 +11,22 @@ use serde_json::{Value, json};
 
 use crate::acp::client::{
     AcpProcess, AcpStarter, AcpTransport, DefaultAcpStarter, build_acp_args, resolve_agy_binary,
+    resolve_cline_binary,
 };
 use crate::acp::wire::{
-    AcpUpdateKind, AgentModelInfo, ParsedAcpModels, PendingPermissionInfo, build_acp_prompt_blocks,
+    AcpUpdateKind, AgentModelInfo, CLINE_IMAGE_UNSUPPORTED_CODE, ParsedAcpModels,
+    PendingPermissionInfo, build_acp_prompt_blocks, build_cline_prompt_blocks,
     build_initialize_params, build_permission_cancelled_result, build_permission_selected_result,
     build_session_cancel_params, build_session_load_params, build_session_new_params,
-    build_session_prompt_params_with_blocks, build_session_set_model_params, parse_acp_models,
-    parse_permission_request, parse_session_update,
+    build_session_prompt_params_with_blocks, build_session_set_config_option_params,
+    build_session_set_model_params, parse_acp_models, parse_permission_request,
+    parse_session_update,
 };
 use crate::attachments::ResolvedPromptAttachment;
 use crate::auto_approve::{
     AutoApproveConfig, AutoApproveManager, AutoApproveVerdict, evaluate_auto_approve,
 };
-use crate::models::{CoreError, PromptAttachment};
+use crate::models::{AgentType, CoreError, PromptAttachment};
 use crate::questions::AskQuestionItem;
 
 const DEFAULT_APP_DATA_DIR: &str = "antigravity";
@@ -33,6 +36,10 @@ const ACP_SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const ACP_CLOSING_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const RPC_ERR_METHOD_NOT_FOUND: i64 = -32601;
 const RPC_ERR_INVALID_PARAMS: i64 = -32602;
+const CLINE_SESSION_PREFIX: &str = "cline-";
+const CLINE_MISSING_BINARY_MESSAGE: &str = "Không tìm thấy cline CLI. Cài bằng `npm install -g cline` rồi chạy `cline auth`.";
+const CLINE_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Cline CLI không tương thích ACP";
+const CLINE_AUTH_REQUIRED_MESSAGE: &str = "Cline chưa đăng nhập. Chạy `cline auth` trong terminal rồi thử lại.";
 
 /// Configuration for [`AcpManager`].
 #[derive(Clone)]
@@ -41,6 +48,7 @@ pub struct AcpConfig {
     pub app_data_dir: String,
     pub disable_sandbox: bool,
     pub starter: Arc<dyn AcpStarter>,
+    pub agent_type: AgentType,
 }
 
 impl fmt::Debug for AcpConfig {
@@ -49,6 +57,7 @@ impl fmt::Debug for AcpConfig {
             .field("binary_path", &self.binary_path)
             .field("app_data_dir", &self.app_data_dir)
             .field("disable_sandbox", &self.disable_sandbox)
+            .field("agent_type", &self.agent_type)
             .finish_non_exhaustive()
     }
 }
@@ -62,7 +71,48 @@ impl AcpConfig {
             app_data_dir: DEFAULT_APP_DATA_DIR.to_string(),
             disable_sandbox: false,
             starter: Arc::new(DefaultAcpStarter),
+            agent_type: AgentType::Antigravity,
         }
+    }
+
+    /// Builds the default Cline ACP configuration (`cline --acp`), resolving `cline` from
+    /// `home_dir` (`~/.local/bin/cline`), `PATH`, and standard macOS install locations.
+    pub fn default_cline(home_dir: Option<&Path>) -> Self {
+        Self {
+            binary_path: resolve_cline_binary(home_dir, std::env::var_os("PATH").as_deref()),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            starter: Arc::new(DefaultAcpStarter),
+            agent_type: AgentType::Cline,
+        }
+    }
+
+    /// Returns the CLI arguments used to start the ACP subprocess for this agent.
+    pub fn acp_args(&self) -> Vec<String> {
+        match self.agent_type {
+            AgentType::Cline => vec!["--acp".to_string()],
+            _ => build_acp_args(&self.app_data_dir, self.disable_sandbox),
+        }
+    }
+
+    /// Returns whether prompt blocks can include raster image attachments.
+    pub fn supports_images(&self) -> bool {
+        self.agent_type != AgentType::Cline
+    }
+
+    /// Returns whether the agent requires `session/set_config_option auto_approve=false`.
+    pub fn forces_auto_approve_off(&self) -> bool {
+        self.agent_type == AgentType::Cline
+    }
+
+    /// Returns whether model selection uses `session/set_config_option configId:\"model\"`.
+    pub fn uses_config_option_model(&self) -> bool {
+        self.agent_type == AgentType::Cline
+    }
+
+    /// Returns the app-facing session id prefix for this agent (if any).
+    pub fn session_id_prefix(&self) -> Option<&'static str> {
+        (self.agent_type == AgentType::Cline).then_some(CLINE_SESSION_PREFIX)
     }
 }
 
@@ -150,6 +200,7 @@ struct ManagerState {
     loaded_sessions: HashSet<String>,
     closing_sessions: HashSet<String>,
     session_models: HashMap<String, String>,
+    session_model_catalogs: HashMap<String, Vec<String>>,
     session_projects: HashMap<String, String>,
     active_turns: HashMap<String, ActiveTurn>,
     startup_cancels: HashMap<u64, Arc<AtomicBool>>,
@@ -174,6 +225,43 @@ struct ManagerInner {
 }
 
 impl ManagerInner {
+    /// Translates an app-facing session id (`cline-<base>`) to the ACP wire id.
+    fn to_wire_session_id(&self, app_session_id: &str) -> String {
+        if self.cfg.agent_type == AgentType::Cline {
+            app_session_id
+                .strip_prefix(CLINE_SESSION_PREFIX)
+                .unwrap_or(app_session_id)
+                .to_string()
+        } else {
+            app_session_id.to_string()
+        }
+    }
+
+    /// Translates an ACP wire session id to the app-facing session id.
+    fn to_app_session_id(&self, wire_session_id: &str) -> String {
+        if self.cfg.agent_type == AgentType::Cline {
+            if wire_session_id.starts_with(CLINE_SESSION_PREFIX) {
+                wire_session_id.to_string()
+            } else {
+                format!("{CLINE_SESSION_PREFIX}{wire_session_id}")
+            }
+        } else {
+            wire_session_id.to_string()
+        }
+    }
+
+    /// Maps an agent error text into a user-facing message for that agent.
+    fn map_agent_error_text(&self, detail: &str) -> String {
+        if self.cfg.agent_type != AgentType::Cline {
+            return detail.to_string();
+        }
+        let lower = detail.to_ascii_lowercase();
+        if lower.contains("authrequired") || lower.contains("not logged in") {
+            return CLINE_AUTH_REQUIRED_MESSAGE.to_string();
+        }
+        detail.to_string()
+    }
+
     fn emit_event(&self, event: AcpEvent) {
         let mut subs = lock_unpoisoned(&self.subscribers);
         subs.retain(|tx| tx.send(event.clone()).is_ok());
@@ -339,6 +427,14 @@ impl AcpManager {
             return Err(CoreError::Acp("acp manager closed".to_string()));
         }
 
+        if !self.inner.cfg.supports_images()
+            && options.attachments.iter().any(|a| a.attachment.is_image)
+        {
+            return Err(CoreError::Acp(format!(
+                "{CLINE_IMAGE_UNSUPPORTED_CODE}: Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh."
+            )));
+        }
+
         // Pre-build the ACP prompt blocks synchronously so missing/corrupt
         // attachment files fail fast BEFORE registering `startup_cancels` or
         // spawning the session worker.
@@ -347,7 +443,11 @@ impl AcpManager {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(prompt.as_str());
-        let prompt_blocks = build_acp_prompt_blocks(effective_prompt, &options.attachments)?;
+        let prompt_blocks = if self.inner.cfg.supports_images() {
+            build_acp_prompt_blocks(effective_prompt, &options.attachments)?
+        } else {
+            build_cline_prompt_blocks(effective_prompt, &options.attachments)?
+        };
 
         let startup_id = self.inner.next_seq.fetch_add(1, Ordering::Relaxed);
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -440,6 +540,14 @@ impl AcpManager {
             return Err(CoreError::Acp("acp manager closed".to_string()));
         }
 
+        if !self.inner.cfg.supports_images()
+            && options.attachments.iter().any(|a| a.attachment.is_image)
+        {
+            return Err(CoreError::Acp(format!(
+                "{CLINE_IMAGE_UNSUPPORTED_CODE}: Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh."
+            )));
+        }
+
         // Pre-build the ACP prompt blocks synchronously so missing/corrupt
         // attachment files fail fast BEFORE claiming `active_turns` or
         // emitting `TurnStarted`.
@@ -448,7 +556,11 @@ impl AcpManager {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(prompt.as_str());
-        let prompt_blocks = build_acp_prompt_blocks(effective_prompt, &options.attachments)?;
+        let prompt_blocks = if self.inner.cfg.supports_images() {
+            build_acp_prompt_blocks(effective_prompt, &options.attachments)?
+        } else {
+            build_cline_prompt_blocks(effective_prompt, &options.attachments)?
+        };
         let event_attachments = attachment_metadata(&options.attachments);
 
         let trimmed_ws = workspace_path.trim().to_string();
@@ -511,6 +623,30 @@ impl AcpManager {
         Ok(())
     }
 
+    /// Returns this manager's agent identity.
+    pub fn agent_type(&self) -> AgentType {
+        self.inner.cfg.agent_type.clone()
+    }
+
+    /// Returns `true` when this manager currently holds a pending permission `perm_id`.
+    pub fn owns_permission(&self, perm_id: &str) -> bool {
+        let pid = perm_id.trim();
+        if pid.is_empty() {
+            return false;
+        }
+        lock_unpoisoned(&self.inner.state)
+            .pending_permissions
+            .contains_key(pid)
+    }
+
+    /// Returns `true` when this manager's agent owns `session_id` (by id prefix).
+    pub fn owns_session(&self, session_id: &str) -> bool {
+        match self.inner.cfg.session_id_prefix() {
+            Some(prefix) => session_id.trim().starts_with(prefix),
+            None => !session_id.trim().starts_with(CLINE_SESSION_PREFIX),
+        }
+    }
+
     /// Cancels an active turn for `session_id`, sends a `session/cancel` notification if the
     /// subprocess is alive, and cancels all pending permission requests for that session.
     pub fn cancel_session(&self, session_id: &str) -> Result<(), CoreError> {
@@ -537,7 +673,8 @@ impl AcpManager {
         if let Some(proc) = proc
             && !proc.is_closed()
         {
-            let _ = proc.notify("session/cancel", build_session_cancel_params(sid));
+            let wire_sid = self.inner.to_wire_session_id(sid);
+            let _ = proc.notify("session/cancel", build_session_cancel_params(&wire_sid));
         }
         Ok(())
     }
@@ -570,6 +707,7 @@ impl AcpManager {
 
             let was_loaded = state.loaded_sessions.remove(sid);
             state.session_models.remove(sid);
+            state.session_model_catalogs.remove(sid);
             state.session_projects.remove(sid);
 
             let proc_to_close = if was_loaded {
@@ -594,9 +732,10 @@ impl AcpManager {
                 session_id: sid.to_string(),
             };
             let cancel_flag = AtomicBool::new(false);
+            let wire_sid = self.inner.to_wire_session_id(sid);
             let _ = proc.call_with_cancel(
                 "session/close",
-                json!({ "sessionId": sid }),
+                json!({ "sessionId": wire_sid }),
                 &cancel_flag,
                 ACP_SESSION_CLOSE_TIMEOUT,
             );
@@ -752,6 +891,7 @@ impl AcpManager {
             state.loaded_sessions.clear();
             state.closing_sessions.clear();
             state.session_models.clear();
+            state.session_model_catalogs.clear();
             state.session_projects.clear();
             self.inner.closing_cv.notify_all();
             let proc = state.proc.take().map(|mp| mp.proc);
@@ -931,14 +1071,19 @@ fn create_session_and_register(
     cancel_flag: &Arc<AtomicBool>,
 ) -> Result<(ManagedProcess, String, u64, ParsedAcpModels), CoreError> {
     let managed = ensure_process(inner, cancel_flag)?;
-    let new_res = managed.proc.call_with_cancel(
-        "session/new",
-        build_session_new_params(workspace_path),
-        cancel_flag,
-        ACP_HANDSHAKE_TIMEOUT,
-    )?;
+    let new_res = managed
+        .proc
+        .call_with_cancel(
+            "session/new",
+            build_session_new_params(workspace_path),
+            cancel_flag,
+            ACP_HANDSHAKE_TIMEOUT,
+        )
+        .map_err(|err| {
+            CoreError::Acp(inner.map_agent_error_text(&format!("acp session/new: {err}")))
+        })?;
 
-    let session_id = new_res
+    let wire_session_id = new_res
         .get("sessionId")
         .and_then(Value::as_str)
         .map(str::trim)
@@ -949,7 +1094,28 @@ fn create_session_and_register(
             ))
         })?
         .to_string();
+    let session_id = inner.to_app_session_id(&wire_session_id);
     let parsed_models = parse_acp_models(&new_res);
+
+    if inner.cfg.forces_auto_approve_off() {
+        managed
+            .proc
+            .call_with_cancel(
+                "session/set_config_option",
+                build_session_set_config_option_params(
+                    &wire_session_id,
+                    "auto_approve",
+                    Value::Bool(false),
+                ),
+                cancel_flag,
+                ACP_HANDSHAKE_TIMEOUT,
+            )
+            .map_err(|err| {
+                CoreError::Acp(inner.map_agent_error_text(&format!(
+                    "acp session/set_config_option auto_approve: {err}"
+                )))
+            })?;
+    }
 
     let turn_id = inner.next_seq.fetch_add(1, Ordering::Relaxed);
     let mut state = lock_unpoisoned(&inner.state);
@@ -985,6 +1151,12 @@ fn create_session_and_register(
         state
             .session_models
             .insert(session_id.clone(), current_model_id.clone());
+    }
+    if !parsed_models.models.is_empty() {
+        state.session_model_catalogs.insert(
+            session_id.clone(),
+            parsed_models.models.iter().map(|m| m.id.clone()).collect(),
+        );
     }
     state.active_turns.insert(
         session_id.clone(),
@@ -1063,15 +1235,37 @@ fn prepare_session_for_prompt(
     };
 
     if !already_loaded {
+        let wire_sid = inner.to_wire_session_id(session_id);
         let load_res = managed
             .proc
             .call_with_cancel(
                 "session/load",
-                build_session_load_params(session_id, workspace_path),
+                build_session_load_params(&wire_sid, workspace_path),
                 cancel_flag,
                 ACP_HANDSHAKE_TIMEOUT,
             )
-            .map_err(|err| CoreError::Acp(format!("acp session/load: {err}")))?;
+            .map_err(|err| {
+                CoreError::Acp(inner.map_agent_error_text(&format!("acp session/load: {err}")))
+            })?;
+        if inner.cfg.forces_auto_approve_off() {
+            managed
+                .proc
+                .call_with_cancel(
+                    "session/set_config_option",
+                    build_session_set_config_option_params(
+                        &wire_sid,
+                        "auto_approve",
+                        Value::Bool(false),
+                    ),
+                    cancel_flag,
+                    ACP_HANDSHAKE_TIMEOUT,
+                )
+                .map_err(|err| {
+                    CoreError::Acp(inner.map_agent_error_text(&format!(
+                        "acp session/set_config_option auto_approve: {err}"
+                    )))
+                })?;
+        }
         let parsed_models = parse_acp_models(&load_res);
 
         {
@@ -1090,6 +1284,12 @@ fn prepare_session_for_prompt(
                 state
                     .session_models
                     .insert(session_id.to_string(), current_model_id.clone());
+            }
+            if !parsed_models.models.is_empty() {
+                state.session_model_catalogs.insert(
+                    session_id.to_string(),
+                    parsed_models.models.iter().map(|m| m.id.clone()).collect(),
+                );
             }
         }
         emit_models_discovered(inner, Some(session_id.to_string()), parsed_models);
@@ -1137,17 +1337,46 @@ fn ensure_session_model(
         if state.session_models.get(session_id).map(String::as_str) == Some(target) {
             return Ok(());
         }
+        if inner.cfg.uses_config_option_model()
+            && let Some(catalog) = state.session_model_catalogs.get(session_id)
+            && !catalog.is_empty()
+            && !catalog.iter().any(|id| id == target)
+        {
+            // Unknown model id for this provider: keep the Cline default instead of sending it.
+            return Ok(());
+        }
     }
 
-    managed
-        .proc
-        .call_with_cancel(
-            "session/set_model",
-            build_session_set_model_params(session_id, target),
-            cancel_flag,
-            ACP_HANDSHAKE_TIMEOUT,
-        )
-        .map_err(|err| CoreError::Acp(format!("acp session/set_model: {err}")))?;
+    if inner.cfg.uses_config_option_model() {
+        let wire_sid = inner.to_wire_session_id(session_id);
+        managed
+            .proc
+            .call_with_cancel(
+                "session/set_config_option",
+                build_session_set_config_option_params(
+                    &wire_sid,
+                    "model",
+                    Value::String(target.to_string()),
+                ),
+                cancel_flag,
+                ACP_HANDSHAKE_TIMEOUT,
+            )
+            .map_err(|err| {
+                CoreError::Acp(inner.map_agent_error_text(&format!(
+                    "acp session/set_config_option model: {err}"
+                )))
+            })?;
+    } else {
+        managed
+            .proc
+            .call_with_cancel(
+                "session/set_model",
+                build_session_set_model_params(session_id, target),
+                cancel_flag,
+                ACP_HANDSHAKE_TIMEOUT,
+            )
+            .map_err(|err| CoreError::Acp(format!("acp session/set_model: {err}")))?;
+    }
 
     let mut state = lock_unpoisoned(&inner.state);
     if state.proc.as_ref().is_some_and(|p| p.seq == managed.seq) {
@@ -1166,12 +1395,13 @@ fn execute_prompt_turn(
     turn_id: u64,
     cancel_flag: Arc<AtomicBool>,
 ) {
+    let wire_sid = inner.to_wire_session_id(&session_id);
     let prompt_res = if cancel_flag.load(Ordering::Acquire) {
         Err(CoreError::Acp("acp `session/prompt` cancelled".to_string()))
     } else {
         proc.call_with_cancel(
             "session/prompt",
-            build_session_prompt_params_with_blocks(&session_id, prompt_blocks),
+            build_session_prompt_params_with_blocks(&wire_sid, prompt_blocks),
             &cancel_flag,
             ACP_PROMPT_TIMEOUT,
         )
@@ -1182,7 +1412,10 @@ fn execute_prompt_turn(
     } else {
         match prompt_res {
             Ok(_) => (false, None),
-            Err(err) => (false, Some(err.to_string())),
+            Err(err) => {
+                let msg = inner.map_agent_error_text(&err.to_string());
+                (false, Some(msg))
+            }
         }
     };
 
@@ -1256,8 +1489,11 @@ fn ensure_process(
         }
     }
 
-    let binary = resolve_binary_str(inner.cfg.binary_path.as_deref())?;
-    let args = build_acp_args(&inner.cfg.app_data_dir, inner.cfg.disable_sandbox);
+    let binary = resolve_binary_str(
+        inner.cfg.binary_path.as_deref(),
+        &inner.cfg.agent_type,
+    )?;
+    let args = inner.cfg.acp_args();
     let transport = inner.cfg.starter.start(&binary, &args)?;
     let proc_seq = inner.next_seq.fetch_add(1, Ordering::Relaxed);
 
@@ -1296,7 +1532,13 @@ fn ensure_process(
 
         if let Err(err) = init_res {
             close_after_unlock = true;
-            Err(CoreError::Acp(format!("acp initialize: {err}")))
+            if inner.cfg.agent_type == AgentType::Cline {
+                Err(CoreError::Acp(format!(
+                    "{CLINE_INCOMPATIBLE_PROTOCOL_MESSAGE}: {err}"
+                )))
+            } else {
+                Err(CoreError::Acp(format!("acp initialize: {err}")))
+            }
         } else if state.closed || inner.shutting_down.load(Ordering::Acquire) {
             close_after_unlock = true;
             Err(CoreError::Acp("acp manager closed".to_string()))
@@ -1309,6 +1551,7 @@ fn ensure_process(
             // Fresh process knows nothing about prior session/load or session/set_model calls.
             state.loaded_sessions.clear();
             state.session_models.clear();
+            state.session_model_catalogs.clear();
             let managed = ManagedProcess {
                 seq: proc_seq,
                 proc: Arc::clone(&proc),
@@ -1409,13 +1652,16 @@ fn handle_server_request(
         return;
     }
 
-    let parsed = match parse_permission_request(&params) {
+    let mut parsed = match parse_permission_request(&params) {
         Ok(p) => p,
         Err(err) => {
             let _ = proc.respond_error(id, RPC_ERR_INVALID_PARAMS, err);
             return;
         }
     };
+    if !parsed.session_id.is_empty() {
+        parsed.session_id = inner.to_app_session_id(&parsed.session_id);
+    }
 
     let perm_seq = inner.next_seq.fetch_add(1, Ordering::Relaxed);
     let perm_id = if parsed.session_id.is_empty() {
@@ -1580,7 +1826,7 @@ fn handle_server_notification(inner: &Arc<ManagerInner>, method: &str, params: &
     }
     if let Some(parsed) = parse_session_update(params) {
         inner.emit_event(AcpEvent::Update {
-            session_id: parsed.session_id,
+            session_id: inner.to_app_session_id(&parsed.session_id),
             kind: parsed.kind,
             text: parsed.text,
         });
@@ -1594,6 +1840,7 @@ fn handle_process_exit(inner: &Arc<ManagerInner>, proc_seq: u64, reason: String)
             state.proc = None;
             state.loaded_sessions.clear();
             state.session_models.clear();
+            state.session_model_catalogs.clear();
         }
         if state
             .initializing_proc
@@ -1659,8 +1906,11 @@ fn cancel_and_emit_permissions(inner: &Arc<ManagerInner>, perms: Vec<(String, Pe
     }
 }
 
-fn resolve_binary_str(binary_path: Option<&Path>) -> Result<String, CoreError> {
+fn resolve_binary_str(binary_path: Option<&Path>, agent_type: &AgentType) -> Result<String, CoreError> {
     let Some(path) = binary_path else {
+        if *agent_type == AgentType::Cline {
+            return Err(CoreError::Acp(CLINE_MISSING_BINARY_MESSAGE.to_string()));
+        }
         return Err(CoreError::Acp(
             "`agy` binary not found in ~/.local/bin, PATH, /opt/homebrew/bin, or /usr/local/bin"
                 .to_string(),
@@ -2095,6 +2345,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -2176,6 +2427,7 @@ mod tests {
             binary_path: None,
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: unused_starter.clone(),
         });
         mgr_missing
@@ -2209,6 +2461,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: true,
+            agent_type: AgentType::Antigravity,
             starter: fail_starter,
         });
         mgr_spawn_err
@@ -2254,6 +2507,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: rpc_err_starter.clone(),
         });
         mgr_rpc_err
@@ -2391,6 +2645,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -2571,6 +2826,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -2679,6 +2935,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -2807,6 +3064,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -2927,6 +3185,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -2992,6 +3251,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -3074,6 +3334,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -3181,6 +3442,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -3361,6 +3623,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -3515,6 +3778,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -3748,6 +4012,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -3903,6 +4168,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -3959,6 +4225,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter,
         });
 
@@ -4333,6 +4600,7 @@ mod tests {
                 binary_path: Some(PathBuf::from("/fake/agy")),
                 app_data_dir: "antigravity".to_string(),
                 disable_sandbox: false,
+                agent_type: AgentType::Antigravity,
                 starter: starter.clone(),
             },
             Some(auto_approve),
@@ -4586,6 +4854,7 @@ mod tests {
                 binary_path: Some(PathBuf::from("/fake/agy")),
                 app_data_dir: "antigravity".to_string(),
                 disable_sandbox: false,
+                agent_type: AgentType::Antigravity,
                 starter: starter.clone(),
             },
             Some(Arc::clone(&auto_approve)),
@@ -4831,6 +5100,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -5067,6 +5337,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -5285,6 +5556,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -5477,6 +5749,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
         let manager = Arc::new(manager);
@@ -5732,6 +6005,7 @@ mod tests {
                 binary_path: Some(PathBuf::from("/fake/agy")),
                 app_data_dir: "antigravity".to_string(),
                 disable_sandbox: false,
+                agent_type: AgentType::Antigravity,
                 starter: starter.clone(),
             },
             Some(Arc::clone(&auto_approve)),
@@ -5939,6 +6213,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
         let resolver: SubagentParentResolver = Arc::new(|sid| {
@@ -6073,6 +6348,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
         let manager = Arc::new(manager);
@@ -6164,6 +6440,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -6271,6 +6548,7 @@ mod tests {
                 binary_path: Some(PathBuf::from("/fake/agy")),
                 app_data_dir: "antigravity".to_string(),
                 disable_sandbox: false,
+                agent_type: AgentType::Antigravity,
                 starter: starter.clone(),
             },
             Some(Arc::clone(&auto_approve)),
@@ -6312,6 +6590,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: fail_starter.clone(),
         });
 
@@ -6445,6 +6724,7 @@ mod tests {
             binary_path: Some(PathBuf::from("/fake/agy")),
             app_data_dir: "antigravity".to_string(),
             disable_sandbox: false,
+            agent_type: AgentType::Antigravity,
             starter: starter.clone(),
         });
 
@@ -6522,5 +6802,411 @@ mod tests {
 
         manager.shutdown();
         starter.join_servers();
+    }
+
+    #[test]
+    fn default_cline_config_uses_acp_args_and_expected_flags() {
+        let temp = TempDir::new("default-cline-cfg");
+        let bin_dir = temp.path().join(".local/bin");
+        fs::create_dir_all(&bin_dir).expect("create bin dir");
+        let cline_bin = bin_dir.join("cline");
+        fs::write(&cline_bin, b"#!/bin/sh\nexit 0\n").expect("write fake cline");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cline_bin, fs::Permissions::from_mode(0o755))
+                .expect("set executable permission");
+        }
+
+        let cfg = AcpConfig::default_cline(Some(temp.path()));
+        assert_eq!(cfg.binary_path, Some(cline_bin));
+        assert_eq!(cfg.agent_type, AgentType::Cline);
+        assert_eq!(cfg.acp_args(), vec!["--acp".to_string()]);
+        assert!(!cfg.supports_images());
+        assert!(cfg.forces_auto_approve_off());
+        assert!(cfg.uses_config_option_model());
+        assert_eq!(cfg.session_id_prefix(), Some("cline-"));
+
+        let agy = AcpConfig::default_antigravity(Some(temp.path()));
+        assert_eq!(agy.agent_type, AgentType::Antigravity);
+        assert!(agy.supports_images());
+        assert!(!agy.forces_auto_approve_off());
+        assert_eq!(agy.session_id_prefix(), None);
+    }
+
+    #[test]
+    fn cline_session_flow_forces_auto_approve_off_maps_ids_and_uses_config_option_model() {
+        use crate::models::PromptAttachment;
+
+        let seen_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_handler = Arc::clone(&seen_requests);
+        let starter = ScriptedAcpStarter::new(move |_| {
+            let seen = Arc::clone(&seen_for_handler);
+            Ok(Box::new(move |_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("initialize req");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+                let new_req = read_json_line(&mut reader).expect("session/new req");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "result": {
+                            "sessionId": "raw-1",
+                            "models": {
+                                "currentModelId": "m1",
+                                "availableModels": [
+                                    { "modelId": "m1", "name": "Model One" },
+                                    { "modelId": "m2", "name": "Model Two" }
+                                ]
+                            }
+                        }
+                    }),
+                );
+                let auto_req = read_json_line(&mut reader).expect("auto_approve req");
+                seen.lock().expect("seen").push(auto_req.clone());
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": auto_req["id"],
+                        "result": {}
+                    }),
+                );
+                let model_req = read_json_line(&mut reader).expect("model req");
+                seen.lock().expect("seen").push(model_req.clone());
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": model_req["id"],
+                        "result": {}
+                    }),
+                );
+                let prompt_req = read_json_line(&mut reader).expect("prompt req");
+                seen.lock().expect("seen").push(prompt_req.clone());
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "raw-1",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "Hi from Cline" }
+                            }
+                        }
+                    }),
+                );
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 77,
+                        "method": "session/request_permission",
+                        "params": {
+                            "sessionId": "raw-1",
+                            "toolCall": {
+                                "toolCallId": "tc-1",
+                                "kind": "run_command",
+                                "title": "Run tests"
+                            },
+                            "options": [
+                                { "optionId": "allow-1", "name": "Allow", "kind": "allow_once" },
+                                { "optionId": "reject-1", "name": "Reject", "kind": "reject_once" }
+                            ]
+                        }
+                    }),
+                );
+                while let Some(msg) = read_json_line(&mut reader) {
+                    if msg.get("id") == Some(&json!(77)) {
+                        assert_eq!(msg["result"]["outcome"]["optionId"], "allow-1");
+                        break;
+                    }
+                }
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt_req["id"],
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                );
+                while read_json_line(&mut reader).is_some() {}
+            }))
+        });
+
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/cline")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::Cline,
+            starter: starter.clone(),
+        });
+
+        let text_dir = TempDir::new("cline-text-att");
+        let notes_path = text_dir.path().join("notes.txt");
+        fs::write(&notes_path, "note body").expect("write notes");
+        let notes_att = ResolvedPromptAttachment {
+            attachment: PromptAttachment {
+                id: "att-notes".to_string(),
+                kind: crate::attachments::ATTACHMENT_KIND_UPLOAD.to_string(),
+                name: "notes.txt".to_string(),
+                rel_path: String::new(),
+                mime_type: "text/plain".to_string(),
+                size_bytes: 9,
+                is_image: false,
+            },
+            abs_path: notes_path,
+        };
+
+        manager
+            .start_session_with_options(
+                "/ws/cline".to_string(),
+                "hello cline".to_string(),
+                StartSessionOptions {
+                    model: Some("m2".to_string()),
+                    attachments: vec![notes_att],
+                    ..Default::default()
+                },
+            )
+            .expect("start cline session");
+
+        let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::PermissionRequested(_))
+        });
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AcpEvent::SessionCreated { session_id, .. } if session_id == "cline-raw-1"
+        )));
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AcpEvent::Update { session_id, text, .. }
+                if session_id == "cline-raw-1" && text == "Hi from Cline"
+        )));
+        let perm = events
+            .iter()
+            .find_map(|ev| match ev {
+                AcpEvent::PermissionRequested(info) => Some(info.clone()),
+                _ => None,
+            })
+            .expect("permission requested");
+        assert_eq!(perm.session_id, "cline-raw-1");
+        assert!(perm.id.starts_with("perm-cline-raw-1-"));
+        assert!(manager.owns_permission(&perm.id));
+        manager
+            .decide_permission(&perm.id, true)
+            .expect("allow permission");
+
+        let done = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::TurnCompleted { .. })
+        });
+        assert!(done.iter().any(|ev| matches!(
+            ev,
+            AcpEvent::TurnCompleted { session_id, cancelled: false, error: None }
+                if session_id == "cline-raw-1"
+        )));
+
+        let seen = seen_requests.lock().expect("seen").clone();
+        assert_eq!(seen.len(), 3);
+        let auto = &seen[0];
+        assert_eq!(auto["method"], "session/set_config_option");
+        assert_eq!(
+            auto["params"],
+            json!({ "sessionId": "raw-1", "configId": "auto_approve", "value": false })
+        );
+        let model = &seen[1];
+        assert_eq!(model["method"], "session/set_config_option");
+        assert_eq!(
+            model["params"],
+            json!({ "sessionId": "raw-1", "configId": "model", "value": "m2" })
+        );
+        let prompt = &seen[2];
+        assert_eq!(prompt["method"], "session/prompt");
+        assert_eq!(prompt["params"]["sessionId"], "raw-1");
+        let blocks = prompt["params"]["prompt"].as_array().expect("blocks");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "text");
+        let text = blocks[0]["text"].as_str().expect("text");
+        assert!(text.contains("hello cline"));
+        assert!(text.contains("note body"));
+
+        manager.shutdown();
+        starter.join_servers();
+    }
+
+    #[test]
+    fn cline_rejects_images_maps_missing_binary_auth_and_protocol_errors() {
+        use crate::attachments::{ATTACHMENT_KIND_UPLOAD, ResolvedPromptAttachment};
+        use crate::models::PromptAttachment;
+
+        // Image rejection happens before any subprocess spawn.
+        let starter = ScriptedAcpStarter::new(|_| Ok(Box::new(|_, _r, _w| {})));
+        let (manager, rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/cline")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::Cline,
+            starter: starter.clone(),
+        });
+        let img_att = ResolvedPromptAttachment {
+            attachment: PromptAttachment {
+                id: "att-img".to_string(),
+                kind: ATTACHMENT_KIND_UPLOAD.to_string(),
+                name: "pixel.png".to_string(),
+                is_image: true,
+                mime_type: "image/png".to_string(),
+                ..PromptAttachment::default()
+            },
+            abs_path: PathBuf::from("/tmp/does-not-exist.png"),
+        };
+        let err = manager
+            .start_session_with_options(
+                "/ws/cline".to_string(),
+                "look".to_string(),
+                StartSessionOptions {
+                    attachments: vec![img_att.clone()],
+                    ..Default::default()
+                },
+            )
+            .expect_err("cline rejects images");
+        assert!(err.to_string().contains(CLINE_IMAGE_UNSUPPORTED_CODE));
+        let err = manager
+            .send_prompt_with_options(
+                "cline-raw-1".to_string(),
+                "/ws/cline".to_string(),
+                "look".to_string(),
+                SendPromptOptions {
+                    attachments: vec![img_att],
+                    ..Default::default()
+                },
+            )
+            .expect_err("cline rejects images on prompt");
+        assert!(err.to_string().contains(CLINE_IMAGE_UNSUPPORTED_CODE));
+        assert_eq!(starter.start_count(), 0);
+        assert!(rx.try_recv().is_err());
+        manager.shutdown();
+        starter.join_servers();
+
+        // Missing binary maps to install instructions.
+        let (missing, missing_rx) = AcpManager::new(AcpConfig {
+            binary_path: None,
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::Cline,
+            starter: starter.clone(),
+        });
+        missing
+            .start_session("/ws/cline".to_string(), "hi".to_string())
+            .expect("dispatch");
+        let ev = recv_until(&missing_rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::SessionCreateFailed { .. })
+        })
+        .pop()
+        .expect("event");
+        match ev {
+            AcpEvent::SessionCreateFailed { error, .. } => {
+                assert!(error.contains("Không tìm thấy cline CLI"), "{error}");
+                assert!(error.contains("cline auth"), "{error}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        missing.shutdown();
+
+        // Initialize failure maps to incompatible protocol message.
+        let proto_starter = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("init");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "error": { "code": -32600, "message": "bad protocol" }
+                    }),
+                );
+            }))
+        });
+        let (proto_mgr, proto_rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/cline")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::Cline,
+            starter: proto_starter.clone(),
+        });
+        proto_mgr
+            .start_session("/ws/cline".to_string(), "hi".to_string())
+            .expect("dispatch");
+        let ev = recv_until(&proto_rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::SessionCreateFailed { .. })
+        })
+        .pop()
+        .expect("event");
+        match ev {
+            AcpEvent::SessionCreateFailed { error, .. } => {
+                assert!(
+                    error.contains(CLINE_INCOMPATIBLE_PROTOCOL_MESSAGE),
+                    "{error}"
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        proto_mgr.shutdown();
+        proto_starter.join_servers();
+
+        // authRequired on session/new maps to the cline auth message.
+        let auth_starter = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                let init_req = read_json_line(&mut reader).expect("init");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": init_req["id"],
+                        "result": { "protocolVersion": 1 }
+                    }),
+                );
+                let new_req = read_json_line(&mut reader).expect("new");
+                write_json_line(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": new_req["id"],
+                        "error": { "code": -32000, "message": "authRequired" }
+                    }),
+                );
+            }))
+        });
+        let (auth_mgr, auth_rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/cline")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::Cline,
+            starter: auth_starter.clone(),
+        });
+        auth_mgr
+            .start_session("/ws/cline".to_string(), "hi".to_string())
+            .expect("dispatch");
+        let ev = recv_until(&auth_rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::SessionCreateFailed { .. })
+        })
+        .pop()
+        .expect("event");
+        match ev {
+            AcpEvent::SessionCreateFailed { error, .. } => {
+                assert!(error.contains("Cline chưa đăng nhập"), "{error}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        auth_mgr.shutdown();
+        auth_starter.join_servers();
     }
 }

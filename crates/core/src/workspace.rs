@@ -120,6 +120,23 @@ pub fn load_workspace_snapshot_with_meta(
         bundle.top_level,
         summaries_available,
     );
+    // Append app-managed agent sessions (e.g. Cline) stored in `state.db` without
+    // overriding hub/Antigravity sessions that share an id, and honoring tombstones.
+    if let Some(store) = store {
+        for mut sess in crate::agent_store::load_agent_sessions(store) {
+            let id = sess.id.trim().to_string();
+            if id.is_empty() || local_overrides.deleted_sessions.contains(&id) {
+                continue;
+            }
+            if merged.contains_key(&id) {
+                continue;
+            }
+            if sess.agent_type == AgentType::Antigravity {
+                sess.agent_type = AgentType::Cline;
+            }
+            merged.insert(id, sess);
+        }
+    }
     for sess in merged.values_mut() {
         let base_title = sess.title.clone();
         apply_session_overlays(sess, &hub_data);
@@ -595,6 +612,13 @@ fn load_session_messages_raw(
 
     if session.is_multi_agent {
         return load_hub_messages(&paths.hub_db, sid);
+    }
+
+    if session.agent_type == AgentType::Cline {
+        return Ok(match store {
+            Some(store) => crate::agent_store::load_agent_messages(store, sid),
+            None => Vec::new(),
+        });
     }
 
     if session.agent_type == AgentType::Antigravity
@@ -3099,5 +3123,82 @@ mod tests {
             resolve_subagent_parent_with_name(&paths, "root-a").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn merges_cline_sessions_from_state_db_and_reads_messages_from_agent_store() {
+        use crate::agent_store::{save_agent_message, save_agent_session};
+        use crate::models::ChatMessage;
+        use crate::settings_store::SettingsStore;
+
+        let home = TempHome::new("cline-merge");
+        let paths = WorkspacePaths::from_home(home.path());
+        let hub = create_hub_db(&paths.hub_db);
+        drop(hub);
+        let store = SettingsStore::open(crate::settings_store::default_state_db_path(home.path()))
+            .unwrap();
+
+        let cline_sess = Session {
+            id: "cline-raw-1".to_string(),
+            agent_type: AgentType::Cline,
+            workspace_path: "/ws/cline-proj".to_string(),
+            project_name: "cline-proj".to_string(),
+            title: "Cline title".to_string(),
+            status: SessionStatus::Idle,
+            lifecycle_state: SessionLifecycleState::Active,
+            updated_at_ms: 1_700_000_000_000,
+            ..Session::default()
+        };
+        save_agent_session(&store, &cline_sess).unwrap();
+
+        // User metadata overrides via state.db should apply to the merged Cline session.
+        crate::metadata::set_session_title(&store, "cline-raw-1", "Renamed by user").unwrap();
+        crate::metadata::set_session_lifecycle(&store, "cline-raw-1", "complete").unwrap();
+
+        let now_ms = 1_700_000_000_100;
+        let snap = load_workspace_snapshot_with_store(&paths, Some(&store), now_ms).unwrap();
+        let merged = snap
+            .sessions
+            .iter()
+            .find(|s| s.id == "cline-raw-1")
+            .expect("cline session merged");
+        assert_eq!(merged.agent_type, AgentType::Cline);
+        assert_eq!(merged.project_name, "cline-proj");
+        assert_eq!(merged.title, "Renamed by user");
+        assert_eq!(merged.lifecycle_state, SessionLifecycleState::Complete);
+
+        // Messages for Cline sessions come from agent_store.
+        let msgs = vec![
+            ChatMessage {
+                id: "cline-raw-1:msg-0".to_string(),
+                session_id: "cline-raw-1".to_string(),
+                step_index: 0,
+                role: "user".to_string(),
+                content: "hello".to_string(),
+                agent_type: Some(AgentType::Cline),
+                created_at_ms: 10,
+                ..ChatMessage::default()
+            },
+            ChatMessage {
+                id: "cline-raw-1:msg-1".to_string(),
+                session_id: "cline-raw-1".to_string(),
+                step_index: 1,
+                role: "assistant".to_string(),
+                content: "hi there".to_string(),
+                agent_type: Some(AgentType::Cline),
+                created_at_ms: 20,
+                ..ChatMessage::default()
+            },
+        ];
+        for m in &msgs {
+            save_agent_message(&store, m).unwrap();
+        }
+        let loaded = load_session_messages_with_store(&paths, merged, Some(&store)).unwrap();
+        let contents: Vec<&str> = loaded.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents, vec!["hello", "hi there"]);
+
+        // Without a store, Cline messages are empty (no hub fallback).
+        let no_store = load_session_messages_with_store(&paths, merged, None).unwrap();
+        assert!(no_store.is_empty());
     }
 }

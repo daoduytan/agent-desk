@@ -484,6 +484,49 @@ pub fn build_acp_prompt_blocks(
     Ok(blocks)
 }
 
+/// Builds a single text-only prompt block array for agents that reject image
+/// and resource blocks (Cline). Uploaded text files are inlined; workspace
+/// files stay path references in the text block.
+pub fn build_cline_prompt_blocks(
+    prompt: &str,
+    attachments: &[ResolvedPromptAttachment],
+) -> Result<Vec<Value>, CoreError> {
+    if attachments.iter().any(|item| item.attachment.is_image) {
+        return Err(CoreError::Acp(format!(
+            "{CLINE_IMAGE_UNSUPPORTED_CODE}: Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh."
+        )));
+    }
+    let mut text = build_acp_prompt_text(prompt, attachments);
+    for item in attachments {
+        let att = &item.attachment;
+        if att.kind != ATTACHMENT_KIND_UPLOAD {
+            continue;
+        }
+        let bytes = read_attachment_bytes_bounded(&item.abs_path, MAX_TEXT_ATTACHMENT_BYTES)?;
+        if bytes.contains(&0x00) {
+            return Err(CoreError::Acp(format!(
+                "uploaded attachment {:?} contains NUL bytes",
+                att.name
+            )));
+        }
+        let content = std::str::from_utf8(&bytes).map_err(|_| {
+            CoreError::Acp(format!(
+                "uploaded attachment {:?} is not valid UTF-8 text",
+                att.name
+            ))
+        })?;
+        text.push_str("\n\nAttached file: ");
+        text.push_str(att.name.trim());
+        text.push_str("\n```\n");
+        text.push_str(content);
+        text.push_str("\n```");
+    }
+    Ok(vec![json!({
+        "type": "text",
+        "text": text,
+    })])
+}
+
 /// Builds `session/prompt` params from a pre-built content block array.
 pub fn build_session_prompt_params_with_blocks(session_id: &str, blocks: Vec<Value>) -> Value {
     json!({
@@ -507,6 +550,23 @@ pub fn build_session_set_model_params(session_id: &str, model_id: &str) -> Value
     })
 }
 
+/// Stable error code returned when an image attachment is sent to an agent
+/// that only accepts text (Cline).
+pub const CLINE_IMAGE_UNSUPPORTED_CODE: &str = "cline_image_unsupported";
+
+/// Builds `session/set_config_option` params (`sessionId`, `configId`, `value`).
+pub fn build_session_set_config_option_params(
+    session_id: &str,
+    config_id: &str,
+    value: Value,
+) -> Value {
+    json!({
+        "sessionId": session_id,
+        "configId": config_id,
+        "value": value,
+    })
+}
+
 /// Parses an ACP `session/new` or `session/load` result's `models` catalog.
 pub fn parse_acp_models(result: &Value) -> ParsedAcpModels {
     let payload = match result.get("models") {
@@ -517,6 +577,9 @@ pub fn parse_acp_models(result: &Value) -> ParsedAcpModels {
                 if obj.contains_key("availableModels") || obj.contains_key("currentModelId") =>
             {
                 obj
+            }
+            Some(obj) if obj.contains_key("configOptions") => {
+                return parse_config_option_models(result);
             }
             _ => return ParsedAcpModels::default(),
         },
@@ -572,6 +635,70 @@ pub fn parse_acp_models(result: &Value) -> ParsedAcpModels {
         models,
         current_model_id,
     }
+}
+
+/// Parses model metadata from an ACP `configOptions` array (`id: "model"`,
+/// `currentValue`, and `options` entries with `value`/`name`), used by Cline.
+fn parse_config_option_models(result: &Value) -> ParsedAcpModels {
+    let Some(options) = result.get("configOptions").and_then(Value::as_array) else {
+        return ParsedAcpModels::default();
+    };
+    for item in options {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let is_model = obj
+            .get("id")
+            .or_else(|| obj.get("configId"))
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.trim() == "model");
+        if !is_model {
+            continue;
+        }
+        let current_model_id = obj
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut models = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(entries) = obj.get("options").and_then(Value::as_array) {
+            for entry in entries {
+                let Some(opt) = entry.as_object() else {
+                    continue;
+                };
+                let Some(id) = opt
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if !seen.insert(id.to_string()) {
+                    continue;
+                }
+                let name = opt
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(id)
+                    .to_string();
+                models.push(AgentModelInfo {
+                    id: id.to_string(),
+                    name,
+                    is_default: current_model_id.as_deref() == Some(id),
+                });
+            }
+        }
+        return ParsedAcpModels {
+            models,
+            current_model_id,
+        };
+    }
+    ParsedAcpModels::default()
 }
 
 /// Builds a `session/request_permission` response result selecting `option_id`.
@@ -1858,6 +1985,96 @@ mod tests {
         let params = build_session_prompt_params_with_blocks("sess-1", blocks);
         assert_eq!(params["sessionId"], "sess-1");
         assert_eq!(params["prompt"].as_array().map(Vec::len), Some(3));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_session_set_config_option_params_has_expected_shape() {
+        assert_eq!(
+            build_session_set_config_option_params("s1", "auto_approve", json!(false)),
+            json!({
+                "sessionId": "s1",
+                "configId": "auto_approve",
+                "value": false,
+            })
+        );
+        assert_eq!(
+            build_session_set_config_option_params("s1", "model", json!("claude")),
+            json!({
+                "sessionId": "s1",
+                "configId": "model",
+                "value": "claude",
+            })
+        );
+    }
+
+    #[test]
+    fn parse_acp_models_reads_cline_config_options_fallback() {
+        let parsed = parse_acp_models(&json!({
+            "sessionId": "s1",
+            "configOptions": [
+                { "id": "mode", "currentValue": "act", "options": [] },
+                {
+                    "id": "model",
+                    "currentValue": "m2",
+                    "options": [
+                        { "value": "m1", "name": "Model One" },
+                        { "value": "m2", "name": "Model Two" }
+                    ]
+                }
+            ]
+        }));
+        assert_eq!(parsed.current_model_id.as_deref(), Some("m2"));
+        assert_eq!(parsed.models.len(), 2);
+        assert_eq!(parsed.models[0].id, "m1");
+        assert_eq!(parsed.models[1].name, "Model Two");
+        assert!(parsed.models[1].is_default);
+    }
+
+    #[test]
+    fn build_cline_prompt_blocks_inlines_text_upload_and_rejects_images() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent_desk_wire_cline_{}_{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let txt_path = dir.join("notes.txt");
+        fs::write(&txt_path, "hello cline\n").expect("write txt");
+
+        let text_att =
+            resolved_test_attachment(ATTACHMENT_KIND_UPLOAD, "notes.txt", "", false, &txt_path);
+        let ws_att = resolved_test_attachment(
+            ATTACHMENT_KIND_WORKSPACE,
+            "main.rs",
+            "src/main.rs",
+            false,
+            Path::new("/ws/src/main.rs"),
+        );
+        let blocks = build_cline_prompt_blocks("check", &[text_att, ws_att])
+            .expect("cline blocks");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "text");
+        let text = blocks[0]["text"].as_str().expect("text");
+        assert!(text.contains("check"));
+        assert!(text.contains("\n- src/main.rs"));
+        assert!(text.contains("Attached file: notes.txt"));
+        assert!(text.contains("hello cline"));
+
+        let img_att = resolved_test_attachment(
+            ATTACHMENT_KIND_UPLOAD,
+            "pixel.png",
+            "",
+            true,
+            &dir.join("pixel.png"),
+        );
+        let err = build_cline_prompt_blocks("look", &[img_att]).expect_err("image rejected");
+        assert!(err.to_string().contains(CLINE_IMAGE_UNSUPPORTED_CODE));
+        assert!(err.to_string().contains("Cline chỉ hỗ trợ tệp văn bản"));
 
         let _ = fs::remove_dir_all(&dir);
     }

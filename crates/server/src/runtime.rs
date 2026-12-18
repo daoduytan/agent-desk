@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use agent_desk_core::AppInfo;
-use agent_desk_core::acp::{AcpEvent, AcpManager, PendingPermissionInfo, ResolvedSubagentParent};
+use agent_desk_core::acp::{AcpEvent, AgentRuntime, PendingPermissionInfo, ResolvedSubagentParent};
 use agent_desk_core::attachments::{
     ATTACHMENT_ORPHAN_MAX_AGE_MS, cleanup_orphan_draft_attachments,
 };
@@ -50,7 +50,7 @@ pub struct EmbeddedServerHandle {
     ws_tx: broadcast::Sender<WsServerMessage>,
     access_urls: Arc<RwLock<Vec<AccessEndpoint>>>,
     ui_event_tx: Arc<Mutex<Vec<mpsc::Sender<ServerUiEvent>>>>,
-    acp: Arc<AcpManager>,
+    acp: Arc<AgentRuntime>,
     auto_approve: Arc<AutoApproveManager>,
     hook_bridge: Arc<HookBridge>,
     live: Arc<RwLock<ServerLiveState>>,
@@ -361,7 +361,7 @@ impl Drop for EmbeddedServerHandle {
 pub fn start_embedded_server(
     config: ServerConfig,
     paths: WorkspacePaths,
-    acp: Arc<AcpManager>,
+    acp: Arc<AgentRuntime>,
     app_info: AppInfo,
     keep_awake: Arc<KeepAwakeManager>,
     settings_store: Option<Arc<SettingsStore>>,
@@ -384,7 +384,7 @@ pub fn start_embedded_server(
 pub fn start_embedded_server_on_ephemeral_port(
     config: ServerConfig,
     paths: WorkspacePaths,
-    acp: Arc<AcpManager>,
+    acp: Arc<AgentRuntime>,
     app_info: AppInfo,
     keep_awake: Arc<KeepAwakeManager>,
     settings_store: Option<Arc<SettingsStore>>,
@@ -407,7 +407,7 @@ pub fn start_embedded_server_on_ephemeral_port(
 fn start_inner(
     config: ServerConfig,
     paths: WorkspacePaths,
-    acp: Arc<AcpManager>,
+    acp: Arc<AgentRuntime>,
     app_info: AppInfo,
     keep_awake: Arc<KeepAwakeManager>,
     settings_store: Option<Arc<SettingsStore>>,
@@ -581,12 +581,22 @@ fn start_inner(
     let bridge_workflow_engine = Arc::clone(&workflow_engine);
     let bridge_automation_engine = Arc::clone(&automation_engine);
     let bridge_sync_thread = Arc::clone(&bridge_sync);
+    let bridge_settings_store = handle_settings_store.clone();
     thread::Builder::new()
         .name("agent-desk-acp-bridge".to_string())
         .spawn(move || {
             while let Ok(event) = acp_rx.recv() {
                 if *bridge_shutdown_rx.borrow() {
                     break;
+                }
+                let now_ms = now_epoch_ms();
+                if let Some(store) = bridge_settings_store.as_deref()
+                    && let Err(err) =
+                        agent_desk_core::agent_store::record_agent_acp_event(store, &event, now_ms)
+                {
+                    eprintln!(
+                        "[agent-desk-server] warning: failed to persist agent event: {err}"
+                    );
                 }
                 handle_acp_bridge_event(
                     &bridge_live,
@@ -597,7 +607,7 @@ fn start_inner(
                     Some(&bridge_automation_engine),
                     Some(&bridge_sync_thread),
                     event,
-                    now_epoch_ms(),
+                    now_ms,
                 );
             }
             bridge_sync_thread.mark_closed();
@@ -988,7 +998,7 @@ mod tests {
         std::fs::create_dir_all(&temp_dir).unwrap();
 
         let paths = WorkspacePaths::from_home(&temp_dir);
-        let (acp, _rx) = AcpManager::new(AcpConfig::default_antigravity(Some(&temp_dir)));
+        let (acp, _rx) = AgentRuntime::new(AcpConfig::default_antigravity(Some(&temp_dir)));
         let acp = Arc::new(acp);
         let keep_awake = Arc::new(KeepAwakeManager::with_inhibitor(Arc::new(NoopInhibitor)));
         let auto_approve = Arc::new(AutoApproveManager::new(AutoApproveConfig::default()));
@@ -1055,7 +1065,7 @@ mod tests {
         std::fs::create_dir_all(&temp_dir).unwrap();
 
         let paths = WorkspacePaths::from_home(&temp_dir);
-        let (acp, _rx) = AcpManager::new(AcpConfig::default_antigravity(Some(&temp_dir)));
+        let (acp, _rx) = AgentRuntime::new(AcpConfig::default_antigravity(Some(&temp_dir)));
         let acp = Arc::new(acp);
         let keep_awake = Arc::new(KeepAwakeManager::with_inhibitor(Arc::new(NoopInhibitor)));
         let auto_approve = Arc::new(AutoApproveManager::new(AutoApproveConfig::default()));
