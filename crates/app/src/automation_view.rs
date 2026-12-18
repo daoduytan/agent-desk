@@ -27,8 +27,8 @@ use crate::view::{
     AgentDeskView, empty_state_card, header_button, metadata_error_banner,
     normalize_project_path_for_compare, now_epoch_ms, truncate_chars,
 };
-use crate::workflow_state::WorkflowTab;
-use crate::workflow_view::{WorkflowStepEditorTarget, workflow_action_button, workflow_badge};
+use crate::workflow_state::{WorkflowStepEditorTarget, WorkflowTab};
+use crate::workflow_view::{workflow_action_button, workflow_badge};
 
 /// Offline notice shown when the embedded local server / `AutomationEngine` failed to start.
 pub(crate) fn automation_offline_banner_text() -> &'static str {

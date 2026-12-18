@@ -260,11 +260,14 @@ pub enum ActiveModal {
     WorkflowAttachEditor,
     AutomationJobEditor,
     AutomationDeleteConfirm,
-    /// Fullscreen image lightbox for prompt/chat attachment thumbnails.
-    ImageLightbox {
-        path: PathBuf,
-        name: String,
-    },
+}
+
+/// Fullscreen image lightbox state, rendered as an overlay independent of
+/// [`ActiveModal`] so opening it never closes an open modal or run editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageLightboxState {
+    pub path: PathBuf,
+    pub name: String,
 }
 
 /// Currently open session header popover in Column 3.
@@ -573,6 +576,9 @@ pub struct WorkspaceState {
     pub model_picker_open: bool,
     pub skill_picker_open: bool,
     pub active_modal: ActiveModal,
+    /// Independent image lightbox overlay (NOT an [`ActiveModal`]); renders
+    /// above modals/run editors and dismisses via Escape first.
+    pub image_lightbox: Option<ImageLightboxState>,
     pub active_header_popover: ActiveHeaderPopover,
     pub spotlight: SpotlightState,
     pub inline_rename: Option<InlineRenameState>,
@@ -652,6 +658,7 @@ impl WorkspaceState {
             model_picker_open: false,
             skill_picker_open: false,
             active_modal: ActiveModal::None,
+            image_lightbox: None,
             active_header_popover: ActiveHeaderPopover::None,
             spotlight: SpotlightState::default(),
             inline_rename: None,
@@ -3567,6 +3574,61 @@ impl WorkspaceState {
         }
     }
 
+    /// Opens the independent image lightbox overlay without touching
+    /// `active_modal` / run editors.
+    pub fn open_image_lightbox(&mut self, path: PathBuf, name: String) {
+        self.image_lightbox = Some(ImageLightboxState { path, name });
+    }
+
+    /// Closes only the image lightbox overlay.
+    pub fn close_image_lightbox(&mut self) {
+        self.image_lightbox = None;
+    }
+
+    /// Upload attachment IDs that must stay protected from the orphan-draft
+    /// sweeper: composer draft chips, queued prompts, workflow step drafts
+    /// (attach / run launcher / run editor), and in-flight workflow submits.
+    pub fn protected_attachment_upload_ids(&self) -> HashSet<String> {
+        let mut extra: Vec<&PromptAttachment> = Vec::new();
+        for queued in self.queued_prompts.values() {
+            for prompt in queued.iter() {
+                extra.extend(prompt.attachments.iter());
+            }
+        }
+        let workflows = &self.workflows;
+        if let Some(attach) = workflows.attach.as_ref() {
+            for step in &attach.steps {
+                extra.extend(step.attachments.iter());
+            }
+        }
+        for step in &workflows.run_launcher.custom_steps {
+            extra.extend(step.attachments.iter());
+        }
+        if let Some(editor) = workflows.run_editor.as_ref() {
+            for step in editor.locked_steps.iter().chain(editor.steps.iter()) {
+                extra.extend(step.attachments.iter());
+            }
+        }
+        let mut ids = self.attachments.collect_protected_upload_ids(extra);
+        // Draft uploads created inside workflow step editors stay protected too.
+        ids.extend(
+            workflows
+                .step_attachment_ui
+                .created_draft_upload_ids
+                .iter()
+                .filter(|id| !id.is_empty())
+                .cloned(),
+        );
+        ids.extend(
+            workflows
+                .in_flight_upload_ids
+                .iter()
+                .filter(|id| !id.is_empty())
+                .cloned(),
+        );
+        ids
+    }
+
     /// Closes the active modal dialog and clears transient modal form/error state.
     pub fn close_modal(&mut self) {
         if matches!(self.active_modal, ActiveModal::WorkflowAttachEditor) {
@@ -3579,6 +3641,7 @@ impl WorkspaceState {
         self.metadata_error = None;
         self.metadata_pending = false;
         self.workflows.close_run_editor();
+        self.workflows.clear_step_attachment_ui_transient();
         self.automations.editor = None;
         self.automations.confirm_delete_job = None;
     }
@@ -11831,5 +11894,128 @@ mod tests {
                 "automation-job:aut-off".to_string()
             ]
         );
+    }
+
+    fn test_upload_attachment(id: &str) -> PromptAttachment {
+        PromptAttachment {
+            id: id.into(),
+            kind: "upload".into(),
+            name: format!("{id}.png"),
+            rel_path: String::new(),
+            mime_type: "image/png".into(),
+            size_bytes: 10,
+            is_image: true,
+        }
+    }
+
+    #[test]
+    fn image_lightbox_is_independent_of_active_modal() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        assert!(state.image_lightbox.is_none());
+        assert_eq!(state.active_modal, ActiveModal::None);
+
+        state.open_modal(ActiveModal::Spotlight);
+        state.open_image_lightbox(PathBuf::from("/tmp/pic.png"), "pic.png".into());
+        let lb = state.image_lightbox.as_ref().expect("lightbox open");
+        assert_eq!(lb.path, PathBuf::from("/tmp/pic.png"));
+        assert_eq!(lb.name, "pic.png");
+        // Opening the lightbox must NOT replace or close the active modal.
+        assert_eq!(state.active_modal, ActiveModal::Spotlight);
+
+        state.close_image_lightbox();
+        assert!(state.image_lightbox.is_none());
+        assert_eq!(state.active_modal, ActiveModal::Spotlight);
+
+        state.close_modal();
+        assert_eq!(state.active_modal, ActiveModal::None);
+    }
+
+    #[test]
+    fn protected_attachment_upload_ids_aggregate_all_live_holders() {
+        use crate::attachment_state::ComposerAttachmentItem;
+        use crate::workflow_state::{
+            WorkflowAttachDraft, WorkflowRunStepsEditorDraft, WorkflowStepDraft,
+        };
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+
+        // Composer draft chip.
+        state
+            .attachments
+            .add_ready_item(
+                "new",
+                ComposerAttachmentItem::ready_upload(0, test_upload_attachment("draft-1"), None),
+            )
+            .expect("add draft chip");
+
+        // Queued prompt attachment.
+        state.queued_prompts.insert(
+            "s1".into(),
+            VecDeque::from([QueuedPrompt {
+                id: 1,
+                prompt: "later".into(),
+                model: None,
+                attachments: vec![test_upload_attachment("queued-1")],
+            }]),
+        );
+
+        // Workflow attach draft step attachment.
+        let mut attach = WorkflowAttachDraft::from_custom();
+        attach.steps[0].prompt = "Run".into();
+        attach.steps[0].attachments = vec![test_upload_attachment("attach-1")];
+        state.workflows.attach = Some(attach);
+
+        // Run launcher custom step attachment.
+        state.workflows.run_launcher.custom_steps[0].prompt = "Step".into();
+        state.workflows.run_launcher.custom_steps[0].attachments =
+            vec![test_upload_attachment("launcher-1")];
+
+        // Run editor tail + locked step attachments.
+        let mut tail_step = WorkflowStepDraft::agent_prompt(
+            agent_desk_core::workflow::WorkflowSessionMode::Continue,
+        );
+        tail_step.prompt = "Tail".into();
+        tail_step.attachments = vec![test_upload_attachment("editor-1")];
+        let mut locked_step = WorkflowStepDraft::agent_prompt(
+            agent_desk_core::workflow::WorkflowSessionMode::Continue,
+        );
+        locked_step.prompt = "Locked".into();
+        locked_step.attachments = vec![test_upload_attachment("locked-1")];
+        state.workflows.run_editor = Some(WorkflowRunStepsEditorDraft {
+            run_id: "wfr-1".into(),
+            locked_steps: vec![locked_step],
+            steps: vec![tail_step],
+            active_step_index: 0,
+            workspace_path: "/tmp/ws".into(),
+            project_name: "ws".into(),
+            error: None,
+            submitting: false,
+        });
+
+        // Step-editor created draft ids + in-flight submit ids.
+        state
+            .workflows
+            .step_attachment_ui
+            .created_draft_upload_ids
+            .insert("stepdraft-1".into());
+        state
+            .workflows
+            .in_flight_upload_ids
+            .insert("inflight-1".into());
+
+        let ids = state.protected_attachment_upload_ids();
+        for expected in [
+            "draft-1",
+            "queued-1",
+            "attach-1",
+            "launcher-1",
+            "editor-1",
+            "locked-1",
+            "stepdraft-1",
+            "inflight-1",
+        ] {
+            assert!(ids.contains(expected), "missing protected id {expected}");
+        }
+        assert_eq!(ids.len(), 8);
     }
 }

@@ -24,9 +24,9 @@ use crate::view::{
 use crate::workflow_state::{
     RunEditorSaveOp, WORKFLOW_TEMPLATE_VARIABLES, WorkflowAttachCombineMode, WorkflowAttachDraft,
     WorkflowRunFilter, WorkflowRunLauncherDraft, WorkflowRunLauncherMode,
-    WorkflowRunStepsEditorDraft, WorkflowStepDraft, WorkflowTab, WorkflowTemplateEditorDraft,
-    WorkflowUiState, run_editor_save_plan, step_display_title, workflow_run_status_label,
-    workflow_session_mode_label, workflow_step_status_label,
+    WorkflowRunStepsEditorDraft, WorkflowStepDraft, WorkflowStepEditorTarget, WorkflowTab,
+    WorkflowTemplateEditorDraft, WorkflowUiState, run_editor_save_plan, step_display_title,
+    workflow_run_status_label, workflow_session_mode_label, workflow_step_status_label,
 };
 
 /// Offline notice shown when the embedded local server / `WorkflowEngine` failed to start.
@@ -442,15 +442,6 @@ impl WorkflowRunDetailActions {
             can_skip,
         })
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WorkflowStepEditorTarget {
-    Template,
-    CustomRun,
-    Attach,
-    RunEditor,
-    AutomationFollowUp,
 }
 
 const TEMPLATE_ALLOWED_SESSION_MODES: [WorkflowSessionMode; 3] = [
