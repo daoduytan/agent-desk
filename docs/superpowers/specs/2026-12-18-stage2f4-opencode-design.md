@@ -1,7 +1,7 @@
 # Stage 2F-4 — OpenCode ngang Cline — Design Spec
 
 **Ngày:** 2026-12-18
-**Trạng thái:** Đã duyệt (triển khai 2026-12-18)
+**Trạng thái:** Hoàn thành (Đã triển khai 2026-12-18)
 **Phạm vi:** Nhịp thứ tư của Chặng 2F (Đa Coding Agent): thêm **OpenCode** vào cùng mức
 tính năng với Cline/Grok Build/Devin trên `agent-desk-core`, `agent-desk-server`,
 `agent-desk-app` (GPUI) và `web/` (PWA).

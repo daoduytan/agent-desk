@@ -7928,7 +7928,10 @@ mod tests {
         .expect("event");
         match ev {
             AcpEvent::SessionCreateFailed { error, .. } => {
-                assert!(error.contains("OpenCode CLI không tương thích ACP"), "{error}");
+                assert!(
+                    error.contains("OpenCode CLI không tương thích ACP"),
+                    "{error}"
+                );
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -8020,10 +8023,7 @@ mod tests {
             .collect();
         assert_eq!(model_reqs.len(), 1);
         assert_eq!(model_reqs[0]["params"]["configId"], json!("model"));
-        assert_eq!(
-            model_reqs[0]["params"]["value"],
-            json!("opencode/model-x")
-        );
+        assert_eq!(model_reqs[0]["params"]["value"], json!("opencode/model-x"));
         manager.shutdown();
         starter.join_servers();
     }
