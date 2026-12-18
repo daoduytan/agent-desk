@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpConfig, AgentRuntime, ResolvedSubagentParent};
 use agent_desk_core::auto_approve::AutoApproveManager;
+use agent_desk_core::codex::CodexConfig;
 use agent_desk_core::hooks::{
     default_antigravity_hooks_path, hook_timeout_for_event, install_antigravity_hooks,
     resolve_hook_node_url, run_hook_cli, uninstall_antigravity_hooks,
@@ -278,6 +279,7 @@ fn run_gui_app() {
             Some(AcpConfig::default_cursor(Some(&home_dir))),
             Some(AcpConfig::default_devin(Some(&home_dir))),
             Some(AcpConfig::default_opencode(Some(&home_dir))),
+            Some(CodexConfig::default_codex(Some(&home_dir))),
             Some(Arc::clone(&auto_approve)),
         );
         let acp_manager = Arc::new(acp_runtime);

@@ -41,6 +41,7 @@ const CLINE_SESSION_PREFIX: &str = "cline-";
 const CURSOR_SESSION_PREFIX: &str = "cursor-";
 const DEVIN_SESSION_PREFIX: &str = "devin-";
 const OPENCODE_SESSION_PREFIX: &str = "opencode-";
+const CODEX_SESSION_PREFIX: &str = "codex-";
 const CLINE_MISSING_BINARY_MESSAGE: &str =
     "Không tìm thấy cline CLI. Cài bằng `npm install -g cline` rồi chạy `cline auth`.";
 const CLINE_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Cline CLI không tương thích ACP";
@@ -763,6 +764,7 @@ impl AcpManager {
                     && !id.starts_with(CURSOR_SESSION_PREFIX)
                     && !id.starts_with(DEVIN_SESSION_PREFIX)
                     && !id.starts_with(OPENCODE_SESSION_PREFIX)
+                    && !id.starts_with(CODEX_SESSION_PREFIX)
             }
         }
     }
@@ -8290,6 +8292,21 @@ mod tests {
         starter.join_servers();
         let seen = seen.lock().expect("seen").clone();
         assert!(!seen.iter().any(|m| m == "session/prompt"), "{seen:?}");
+    }
+
+    #[test]
+    fn antigravity_owns_session_excludes_codex_prefix() {
+        let starter = ScriptedAcpStarter::new(|_| Ok(Box::new(|_, _reader, _writer| {})));
+        let (manager, _rx) = AcpManager::new(AcpConfig {
+            binary_path: Some(PathBuf::from("fake-agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: true,
+            agent_type: AgentType::Antigravity,
+            starter,
+        });
+        assert!(!manager.owns_session("codex-x"));
+        assert!(manager.owns_session("agy-1"));
+        manager.shutdown();
     }
 
     #[test]

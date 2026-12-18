@@ -11270,6 +11270,7 @@ async fn cursor_and_devin_sessions_create_prompt_persist_and_allow_images() {
             starter: opencode_starter,
             agent_type: AgentType::OpenCode,
         }),
+        None,
         Some(make_default_auto_approve()),
     );
     let runtime = Arc::new(runtime);
@@ -11541,6 +11542,7 @@ async fn opencode_sessions_create_prompt_persist_and_allow_images() {
             starter: opencode_starter,
             agent_type: AgentType::OpenCode,
         }),
+        None,
         Some(make_default_auto_approve()),
     );
     let runtime = Arc::new(runtime);
