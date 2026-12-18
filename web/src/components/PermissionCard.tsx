@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { permissionToolLabel } from "../lib/agents";
 import { formatJsonPretty } from "../lib/format";
 import {
   permissionSubagentBadgeLabel,
@@ -49,7 +50,7 @@ export function PermissionCard({
             <span className="permission-subagent-pill">{subagentBadge}</span>
           )}
         </div>
-        <span className="permission-tool">{perm.toolName}</span>
+        <span className="permission-tool">{permissionToolLabel(perm.toolName)}</span>
       </div>
 
       <div className="permission-summary">{perm.summary}</div>

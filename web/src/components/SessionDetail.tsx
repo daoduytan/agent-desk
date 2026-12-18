@@ -38,6 +38,13 @@ import {
   hasTransferFiles,
   type ComposerAttachmentItem,
 } from "../lib/attachments";
+import {
+  CLINE_IMAGE_UNSUPPORTED_MESSAGE,
+  fileAcceptForAgent,
+  hasImageAttachment,
+  isPromptCapableAgent,
+  partitionDeviceFilesForAgent,
+} from "../lib/agents";
 import { useComposerAttachments } from "../lib/useComposerAttachments";
 import { useFileMentionPicker } from "../lib/useFileMentionPicker";
 import { formatJsonPretty, formatTime, mergeMessages } from "../lib/format";
@@ -531,9 +538,10 @@ export function SessionDetail({
   const deleteSectionRef = useRef<HTMLDivElement | null>(null);
 
   const canSendPrompt =
-    session.agentType === "antigravity" &&
+    isPromptCapableAgent(session.agentType) &&
     !session.isMultiAgent &&
     session.workspacePath.trim().length > 0;
+  const isClineSession = session.agentType === "cline";
 
   const isRunning = Boolean(streamingTurn) || session.status === "running";
 
@@ -1239,12 +1247,29 @@ export function SessionDetail({
     branchMention.syncCursor(branchPrompt, el.selectionStart ?? branchPrompt.length);
   }, [branchMention, branchPrompt]);
 
+  const addComposerFilesForAgent = useCallback(
+    async (files: File[]) => {
+      if (files.length === 0) return;
+      const { allowed, rejectedImageCount } = partitionDeviceFilesForAgent(
+        session.agentType,
+        files
+      );
+      if (rejectedImageCount > 0) {
+        setLocalError(CLINE_IMAGE_UNSUPPORTED_MESSAGE);
+      }
+      if (allowed.length > 0) {
+        await composerAtt.addDeviceFiles(allowed);
+      }
+    },
+    [session.agentType, composerAtt]
+  );
+
   const handleComposerFilesPicked = useCallback(
     async (fileList: FileList | null) => {
       if (!fileList || fileList.length === 0) return;
-      await composerAtt.addDeviceFiles(fileList);
+      await addComposerFilesForAgent(Array.from(fileList));
     },
-    [composerAtt]
+    [addComposerFilesForAgent]
   );
 
   const handleBranchFilesPicked = useCallback(
@@ -1260,9 +1285,9 @@ export function SessionDetail({
       const files = extractClipboardFiles(e.clipboardData);
       if (files.length === 0) return;
       e.preventDefault();
-      void composerAtt.addDeviceFiles(files);
+      void addComposerFilesForAgent(files);
     },
-    [composerAtt]
+    [addComposerFilesForAgent]
   );
 
   const handleBranchPaste = useCallback(
@@ -1292,9 +1317,9 @@ export function SessionDetail({
       const files = Array.from(e.dataTransfer?.files ?? []);
       if (files.length === 0) return;
       e.preventDefault();
-      void composerAtt.addDeviceFiles(files);
+      void addComposerFilesForAgent(files);
     },
-    [canSendPrompt, composerAtt]
+    [canSendPrompt, addComposerFilesForAgent]
   );
 
   const handleBranchDragOver = useCallback((e: React.DragEvent) => {
@@ -1500,13 +1525,17 @@ export function SessionDetail({
     const prompt = draft.trim();
     const readyAttachments = composerAtt.readyAttachments;
     if (!prompt && readyAttachments.length === 0) return;
+    if (session.agentType === "cline" && hasImageAttachment(readyAttachments)) {
+      setLocalError(CLINE_IMAGE_UNSUPPORTED_MESSAGE);
+      return;
+    }
     setSending(true);
     setLocalError(null);
     onClearSessionError();
     try {
       await sendSessionPrompt(session.id, {
         prompt,
-        model: selectedModel || undefined,
+        model: isClineSession ? undefined : selectedModel || undefined,
         attachments: readyAttachments.length > 0 ? readyAttachments : undefined,
       });
       setDraft("");
@@ -1708,8 +1737,8 @@ export function SessionDetail({
   const headerTitle = sessionDisplayTitle(session);
 
   const disabledHint = useMemo(() => {
-    if (session.agentType !== "antigravity") {
-      return `Phiên ${session.agentType} chỉ xem lịch sử — hiện chỉ hỗ trợ gửi prompt cho Antigravity.`;
+    if (!isPromptCapableAgent(session.agentType)) {
+      return `Phiên ${session.agentType} chỉ xem lịch sử — hiện chỉ hỗ trợ gửi prompt cho Antigravity và Cline.`;
     }
     if (session.isMultiAgent) {
       return "Phiên multi-agent chỉ ở chế độ xem trên mobile.";
@@ -2247,13 +2276,24 @@ export function SessionDetail({
             ) : (
               <>
                 <div className="composer-toolbar">
-                  <button
-                    type="button"
-                    className="composer-pill"
-                    onClick={() => setModelSheetOpen(true)}
-                  >
-                    <span>🤖 {activeModelLabel}</span>
-                  </button>
+                  {isClineSession ? (
+                    <span
+                      className="composer-pill"
+                      title="Model hiện tại của phiên Cline (chỉ đọc)"
+                    >
+                      <span>
+                        🤖 {session.model.trim() || "Mặc định Cline"}
+                      </span>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="composer-pill"
+                      onClick={() => setModelSheetOpen(true)}
+                    >
+                      <span>🤖 {activeModelLabel}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="composer-pill"
@@ -2277,10 +2317,14 @@ export function SessionDetail({
                     type="button"
                     className="composer-pill"
                     disabled={sending}
-                    title="Đính kèm ảnh hoặc tệp"
+                    title={
+                      isClineSession
+                        ? "Đính kèm tệp văn bản (Cline không nhận ảnh)"
+                        : "Đính kèm ảnh hoặc tệp"
+                    }
                     onClick={() => composerFileInputRef.current?.click()}
                   >
-                    <span>📎 Ảnh/Tệp</span>
+                    <span>{isClineSession ? "📎 Tệp" : "📎 Ảnh/Tệp"}</span>
                   </button>
                   <button
                     type="button"
@@ -2294,7 +2338,7 @@ export function SessionDetail({
                   <input
                     ref={composerFileInputRef}
                     type="file"
-                    accept={COMPOSER_FILE_ACCEPT}
+                    accept={fileAcceptForAgent(session.agentType)}
                     multiple
                     hidden
                     onChange={(e) => {
