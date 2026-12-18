@@ -14,6 +14,7 @@ use std::path::PathBuf;
 
 use agent_desk_core::AppInfo;
 
+pub use agent_desk_core::antigravity_ls::is_ls_permission_id;
 pub use hook_bridge::{
     DEFAULT_HOOK_DECISION_TIMEOUT, HOOK_PERM_ID_PREFIX, HookBridge, HookDecision,
 };
@@ -21,7 +22,6 @@ pub use ls_poller::{
     DEFAULT_LS_POLL_INTERVAL_MS, LsPermissionHooks, LsPermissionManager, LsPollStats,
     is_external_permission_id,
 };
-pub use agent_desk_core::antigravity_ls::is_ls_permission_id;
 pub use push::{
     DEFAULT_VAPID_SUBJECT, PushPayload, PushSendReport, PushService, PushSubscription,
     PushSubscriptionKeys, VapidKeyPair,
@@ -109,15 +109,14 @@ impl ServerConfig {
             }
         }
 
-        cfg.enable_ls_permission_poller = match get("AGENT_DESK_LS_POLL")
-            .as_deref()
-            .map(str::trim)
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("0" | "false" | "no" | "off") => false,
-            _ => true,
-        };
+        cfg.enable_ls_permission_poller = !matches!(
+            get("AGENT_DESK_LS_POLL")
+                .as_deref()
+                .map(str::trim)
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "no" | "off")
+        );
 
         cfg
     }
@@ -404,9 +403,8 @@ mod tests {
                 "expected AGENT_DESK_LS_POLL={val:?} to disable poller"
             );
         }
-        let enabled = ServerConfig::from_env_lookup(|k| {
-            (k == "AGENT_DESK_LS_POLL").then(|| "1".to_string())
-        });
+        let enabled =
+            ServerConfig::from_env_lookup(|k| (k == "AGENT_DESK_LS_POLL").then(|| "1".to_string()));
         assert!(enabled.enable_ls_permission_poller);
     }
 }

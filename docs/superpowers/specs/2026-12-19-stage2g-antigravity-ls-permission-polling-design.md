@@ -1,6 +1,6 @@
 # Stage 2G — Antigravity Language Server Permission Interaction Polling & Targeted Resolution
 
-- **Trạng thái:** Đang triển khai (`feat/stage2g-antigravity-ls-permission-polling`)
+- **Trạng thái:** Hoàn thành (đã merge vào `main`)
 - **Ngày:** 2026-12-19
 - **Phạm vi:** `crates/core`, `crates/server`, `crates/app`, `web/`
 - **Tham chiếu nghiệp vụ (chỉ đọc):** `../agent-manager/internal/node/antigravity/lsclient.go`, `../agent-manager/internal/node/agent.go`

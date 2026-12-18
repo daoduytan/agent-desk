@@ -9474,9 +9474,10 @@ mod tests {
             .pending_permissions
             .insert(ls_perm_id.into(), make_perm(ls_perm_id, "s-known"));
         state.toggle_question_option(ls_perm_id, 0, "Opt LS", false);
-        state
-            .pending_permissions
-            .insert("acp-perm-ls-check".into(), make_perm("acp-perm-ls-check", "s-known"));
+        state.pending_permissions.insert(
+            "acp-perm-ls-check".into(),
+            make_perm("acp-perm-ls-check", "s-known"),
+        );
         let _ = state.apply_acp_event(
             AcpEvent::TurnCompleted {
                 session_id: "s-known".into(),
@@ -9488,9 +9489,10 @@ mod tests {
         assert!(state.pending_permissions.contains_key(ls_perm_id));
         assert!(state.question_drafts.contains_key(ls_perm_id));
         assert!(!state.pending_permissions.contains_key("acp-perm-ls-check"));
-        state
-            .pending_permissions
-            .insert("acp-perm-ls-exit".into(), make_perm("acp-perm-ls-exit", "s-known"));
+        state.pending_permissions.insert(
+            "acp-perm-ls-exit".into(),
+            make_perm("acp-perm-ls-exit", "s-known"),
+        );
         let _ = state.apply_acp_event(
             AcpEvent::ProcessExited {
                 reason: "exited".into(),
