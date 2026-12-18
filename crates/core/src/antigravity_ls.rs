@@ -1,15 +1,18 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::acp::PendingPermissionInfo;
 use crate::models::CoreError;
+use crate::questions::{AskQuestionAnswer, AskQuestionItem, parse_ask_question_items};
 pub use crate::workspace::SUBAGENT_STOP_GUARD_MS;
 
 /// Positive discovery cache TTL (`8 seconds`) matching `agent-manager`'s `lsclient.go`.
@@ -30,13 +33,27 @@ pub const LS_DISCOVERY_TIMEOUT_MS: u64 = 1_500;
 /// Maximum trajectory pages fetched during `GetCascadeTrajectorySteps` fallback pagination.
 pub const LS_MAX_TRAJECTORY_PAGES: usize = 50;
 
+/// Tail step window inspected when polling or resolving waiting LS interactions.
+pub const LS_TAIL_WINDOW: usize = 25;
+
+/// Maximum pagination requests performed when loading a trajectory tail window.
+pub const LS_TAIL_MAX_PAGES: usize = 10;
+
+/// Cache TTL (in milliseconds) for `inspect_waiting_interaction_direct`.
+pub const LS_WAITING_CACHE_TTL_MS: u64 = 1_000;
+
+const WAITING_CACHE_PRUNE_THRESHOLD: usize = 256;
+const WAITING_CACHE_MAX_AGE: Duration = Duration::from_secs(120);
 const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const CURL_BINARY_PATH: &str = "/usr/bin/curl";
-const ALLOWED_LS_RPC_METHODS: [&str; 4] = [
+const ALLOWED_LS_RPC_METHODS: [&str; 7] = [
     "CancelCascadeInvocation",
     "GetCascadeTrajectory",
     "GetCascadeTrajectorySteps",
     "CancelCascadeSteps",
+    "HandleCascadeUserInteraction",
+    "ResolveOutstandingSteps",
+    "SmartFocusConversation",
 ];
 const LS_LOG_RELATIVE_PATHS: [&str; 2] = [
     "Library/Logs/Antigravity/language_server.log",
@@ -56,6 +73,239 @@ pub struct LsClientConfig {
 pub enum LsCancelOutcome {
     CancelledViaInvocation { address: String },
     CancelledViaSteps { address: String, step_count: usize },
+}
+
+/// Active user-interaction prompt waiting on an Antigravity Language Server cascade step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingInteraction {
+    pub trajectory_id: String,
+    pub step_index: usize,
+    pub interaction_kind: String,
+    pub tool_name: String,
+    pub summary: String,
+    pub options: Vec<String>,
+    pub questions: Vec<AskQuestionItem>,
+    pub args_json: String,
+}
+
+impl WaitingInteraction {
+    /// Converts this waiting LS interaction into a [`PendingPermissionInfo`] card.
+    pub fn to_pending_permission(
+        &self,
+        session_id: &str,
+        parent_session_id: Option<String>,
+        subagent_name: Option<String>,
+        now_ms: i64,
+    ) -> PendingPermissionInfo {
+        let trimmed_summary = self.summary.trim();
+        let summary = if trimmed_summary.is_empty() {
+            self.tool_name.clone()
+        } else {
+            trimmed_summary.to_string()
+        };
+        PendingPermissionInfo {
+            id: format_ls_permission_id(session_id, self),
+            session_id: session_id.to_string(),
+            tool_name: self.tool_name.clone(),
+            summary,
+            args_json: self.args_json.clone(),
+            created_at_ms: now_ms,
+            questions: self.questions.clone(),
+            parent_session_id,
+            subagent_name,
+        }
+    }
+}
+
+/// Parsed target encoded inside an LS permission ID (`perm-<sid>-ls-<8-hex>-<step>-<kind>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LsPermissionTarget {
+    pub traj_hash: String,
+    pub step_index: usize,
+    pub interaction_kind: String,
+}
+
+/// Errors returned while resolving a waiting Antigravity Language Server interaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LsResolveError {
+    NoLanguageServer,
+    NoWaitingInteraction,
+    DispatchFailed(String),
+    RpcError(String),
+}
+
+impl fmt::Display for LsResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoLanguageServer => write!(f, "no running Antigravity Language Server found"),
+            Self::NoWaitingInteraction => {
+                write!(f, "no waiting interaction found in Antigravity Language Server")
+            }
+            Self::DispatchFailed(msg) => {
+                write!(f, "failed to dispatch interaction to Antigravity Language Server: {msg}")
+            }
+            Self::RpcError(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for LsResolveError {}
+
+/// Standard FIPS 180-4 SHA-256 implementation (zero external crates).
+fn sha256_bytes(input: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(input.len().saturating_add(72));
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.chunks_exact(64) {
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let mut a = h[0];
+        let mut b = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        let mut f = h[5];
+        let mut g = h[6];
+        let mut hh = h[7];
+
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Returns the first 4 bytes of SHA-256(`traj_id.trim()`) encoded as 8 lowercase hex chars,
+/// matching `agent-manager`'s `trajIDHash`.
+pub fn traj_id_hash(traj_id: &str) -> String {
+    let digest = sha256_bytes(traj_id.trim().as_bytes());
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
+/// Sanitizes an interaction kind for inclusion in a permission ID.
+pub fn sanitize_interaction_kind(kind: &str) -> String {
+    let filtered: String = kind
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if filtered.is_empty() {
+        "unknown".to_string()
+    } else {
+        filtered
+    }
+}
+
+/// Formats the deterministic LS permission ID: `perm-<session_id>-ls-<8-hex>-<step>-<kind>`.
+pub fn format_ls_permission_id(session_id: &str, waiting: &WaitingInteraction) -> String {
+    format!(
+        "perm-{session_id}-ls-{}-{}-{}",
+        traj_id_hash(&waiting.trajectory_id),
+        waiting.step_index,
+        sanitize_interaction_kind(&waiting.interaction_kind)
+    )
+}
+
+/// Parses an LS permission ID into its [`LsPermissionTarget`], or `None` if malformed.
+pub fn parse_ls_permission_id(perm_id: &str) -> Option<LsPermissionTarget> {
+    let idx = perm_id.rfind("-ls-")?;
+    if idx == 0 {
+        return None;
+    }
+    let rest = &perm_id[idx.saturating_add(4)..];
+    let mut parts = rest.splitn(3, '-');
+    let traj_hash = parts.next()?.trim();
+    let step_str = parts.next()?.trim();
+    let kind = parts.next()?.trim();
+    if traj_hash.len() != 8 || !traj_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if step_str.is_empty() || !step_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let step_index = step_str.parse::<usize>().ok()?;
+    if kind.is_empty() {
+        return None;
+    }
+    Some(LsPermissionTarget {
+        traj_hash: traj_hash.to_ascii_lowercase(),
+        step_index,
+        interaction_kind: kind.to_string(),
+    })
+}
+
+/// Returns `true` when `perm_id` matches the deterministic LS permission ID format.
+pub fn is_ls_permission_id(perm_id: &str) -> bool {
+    parse_ls_permission_id(perm_id).is_some()
 }
 
 #[derive(Default)]
@@ -640,7 +890,889 @@ fn run_command_with_timeout(program: &str, args: &[&str], timeout: Duration) -> 
     }
 }
 
-/// Cancels a cascade across candidate Language Server endpoints using an injectable RPC caller.
+#[derive(Clone)]
+struct WaitingCacheEntry {
+    interaction: Option<WaitingInteraction>,
+    reachable: bool,
+    checked_at: Instant,
+}
+
+static WAITING_CACHE: LazyLock<Mutex<HashMap<String, WaitingCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Invalidates the cached LS waiting-interaction lookup for `conversation_id`.
+pub fn invalidate_waiting_cache(conversation_id: &str) {
+    let id = conversation_id.trim();
+    if id.is_empty() {
+        return;
+    }
+    lock_unpoisoned(&WAITING_CACHE).remove(id);
+}
+
+/// Clears all cached LS waiting-interaction lookups (used by tests and resets).
+pub fn clear_waiting_cache() {
+    lock_unpoisoned(&WAITING_CACHE).clear();
+}
+
+fn fetch_cascade_trajectory_with_rpc<F>(
+    srv: &LsClientConfig,
+    conversation_id: &str,
+    call_rpc: &mut F,
+) -> Result<(String, Vec<Value>), CoreError>
+where
+    F: FnMut(&LsClientConfig, &str, &Value) -> Result<Value, CoreError>,
+{
+    let traj_val = call_rpc(
+        srv,
+        "GetCascadeTrajectory",
+        &json!({ "cascadeId": conversation_id }),
+    )?;
+    let num_total_steps = traj_val
+        .get("numTotalSteps")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    let traj_id = traj_val
+        .get("trajectory")
+        .and_then(|t| t.get("trajectoryId"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut steps = traj_val
+        .get("trajectory")
+        .and_then(|t| t.get("steps"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut pages = 0usize;
+    while steps.len() < num_total_steps && pages < LS_MAX_TRAJECTORY_PAGES {
+        pages = pages.saturating_add(1);
+        let page_val = call_rpc(
+            srv,
+            "GetCascadeTrajectorySteps",
+            &json!({
+                "cascadeId": conversation_id,
+                "stepOffset": steps.len(),
+            }),
+        )?;
+        let page_steps = page_val
+            .get("steps")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if page_steps.is_empty() {
+            break;
+        }
+        steps.extend(page_steps);
+    }
+
+    Ok((traj_id, steps))
+}
+
+fn fetch_cascade_trajectory_tail_with_rpc<F>(
+    srv: &LsClientConfig,
+    conversation_id: &str,
+    tail_window: usize,
+    call_rpc: &mut F,
+) -> Result<(String, Vec<Value>, usize), CoreError>
+where
+    F: FnMut(&LsClientConfig, &str, &Value) -> Result<Value, CoreError>,
+{
+    let window = if tail_window == 0 {
+        LS_TAIL_WINDOW
+    } else {
+        tail_window
+    };
+    let traj_val = call_rpc(
+        srv,
+        "GetCascadeTrajectory",
+        &json!({ "cascadeId": conversation_id }),
+    )?;
+    let num_total_steps = traj_val
+        .get("numTotalSteps")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    let traj_id = traj_val
+        .get("trajectory")
+        .and_then(|t| t.get("trajectoryId"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let initial_steps = traj_val
+        .get("trajectory")
+        .and_then(|t| t.get("steps"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    if num_total_steps <= initial_steps.len() {
+        return Ok((traj_id, initial_steps, 0));
+    }
+
+    let start_offset = num_total_steps
+        .saturating_sub(window)
+        .max(initial_steps.len());
+    let mut tail_steps = Vec::new();
+    let mut offset = start_offset;
+    for _page in 0..LS_TAIL_MAX_PAGES {
+        if offset >= num_total_steps {
+            break;
+        }
+        let page_val = call_rpc(
+            srv,
+            "GetCascadeTrajectorySteps",
+            &json!({
+                "cascadeId": conversation_id,
+                "stepOffset": offset,
+            }),
+        )?;
+        let page_steps = page_val
+            .get("steps")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if page_steps.is_empty() {
+            break;
+        }
+        offset = offset.saturating_add(page_steps.len());
+        tail_steps.extend(page_steps);
+    }
+
+    if !tail_steps.is_empty() {
+        return Ok((traj_id, tail_steps, start_offset));
+    }
+    Ok((traj_id, initial_steps, 0))
+}
+
+fn extract_file_permission_uri(step_map: &serde_json::Map<String, Value>, req_int: Option<&serde_json::Map<String, Value>>) -> String {
+    if let Some(uri) = req_int
+        .and_then(|r| r.get("filePermission"))
+        .and_then(Value::as_object)
+        .and_then(|fp| fp.get("absolutePathUri"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return uri.to_string();
+    }
+    for (k, v) in step_map {
+        if k == "metadata" || k == "requestedInteraction" {
+            continue;
+        }
+        if let Some(uri) = v
+            .as_object()
+            .and_then(|sub| sub.get("filePermissionRequest"))
+            .and_then(Value::as_object)
+            .and_then(|fpr| fpr.get("absolutePathUri"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return uri.to_string();
+        }
+    }
+    String::new()
+}
+
+fn extract_step_command_line(step_map: &serde_json::Map<String, Value>) -> String {
+    let Some(rc) = step_map.get("runCommand").and_then(Value::as_object) else {
+        return String::new();
+    };
+    for key in ["commandLine", "proposedCommandLine"] {
+        if let Some(cmd) = rc.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            return cmd.to_string();
+        }
+    }
+    if let Some(base) = rc.get("command").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        let mut parts = vec![base.to_string()];
+        if let Some(args) = rc.get("args").and_then(Value::as_array) {
+            for arg in args {
+                if let Some(s) = arg.as_str().filter(|s| !s.is_empty()) {
+                    parts.push(s.to_string());
+                }
+            }
+        }
+        return parts.join(" ");
+    }
+    String::new()
+}
+
+fn extract_waiting_interaction_from_steps(
+    conversation_id: &str,
+    main_traj_id: &str,
+    steps: &[Value],
+    base_offset: usize,
+    allow_pending: bool,
+) -> Option<(WaitingInteraction, usize, Value)> {
+    let default_traj = if main_traj_id.trim().is_empty() {
+        conversation_id
+    } else {
+        main_traj_id
+    };
+    for local_idx in (0..steps.len()).rev() {
+        let step_val = &steps[local_idx];
+        let Some(step_map) = step_val.as_object() else {
+            continue;
+        };
+        let status_str = step_map.get("status").and_then(Value::as_str).unwrap_or("");
+        if allow_pending {
+            if !status_str.is_empty()
+                && status_str != "CORTEX_STEP_STATUS_WAITING"
+                && status_str != "CORTEX_STEP_STATUS_PENDING"
+            {
+                continue;
+            }
+        } else if status_str != "CORTEX_STEP_STATUS_WAITING" {
+            continue;
+        }
+
+        let req_int = step_map
+            .get("requestedInteraction")
+            .and_then(Value::as_object);
+        let file_perm_uri = extract_file_permission_uri(step_map, req_int);
+        let ask_spec = req_int
+            .and_then(|r| r.get("askQuestion"))
+            .and_then(Value::as_object)
+            .or_else(|| step_map.get("askQuestion").and_then(Value::as_object));
+        let is_waiting_run_cmd =
+            status_str == "CORTEX_STEP_STATUS_WAITING" && step_map.get("runCommand").is_some();
+        let req_len = req_int.map_or(0, serde_json::Map::len);
+        if req_len == 0 && file_perm_uri.is_empty() && ask_spec.is_none() && !is_waiting_run_cmd {
+            continue;
+        }
+
+        let global_idx = base_offset.saturating_add(local_idx);
+        let mut traj_id = default_traj.to_string();
+        let mut step_idx = global_idx;
+        if let Some(src_info) = step_map
+            .get("metadata")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("sourceTrajectoryStepInfo"))
+            .and_then(Value::as_object)
+        {
+            if let Some(tid) = src_info
+                .get("trajectoryId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                traj_id = tid.to_string();
+            }
+            if let Some(idx) = src_info
+                .get("stepIndex")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+            {
+                step_idx = idx;
+            } else if src_info.get("trajectoryId").is_some() {
+                step_idx = 0;
+            }
+        }
+
+        let mut w = WaitingInteraction {
+            trajectory_id: traj_id,
+            step_index: step_idx,
+            interaction_kind: String::new(),
+            tool_name: String::new(),
+            summary: String::new(),
+            options: Vec::new(),
+            questions: Vec::new(),
+            args_json: String::new(),
+        };
+
+        if !file_perm_uri.is_empty() {
+            w.interaction_kind = "filePermission".to_string();
+            w.tool_name = "file_permission".to_string();
+            w.summary = file_perm_uri
+                .strip_prefix("file://")
+                .unwrap_or(&file_perm_uri)
+                .to_string();
+            w.args_json = json!({
+                "Path": w.summary,
+                "absolutePathUri": file_perm_uri,
+            })
+            .to_string();
+        } else if let Some(perm_val) = req_int.and_then(|r| r.get("permission")) {
+            w.interaction_kind = "permission".to_string();
+            let mut cmd_line = extract_step_command_line(step_map);
+            if cmd_line.is_empty()
+                && let Some(target) = perm_val
+                    .as_object()
+                    .and_then(|p| p.get("resource"))
+                    .and_then(Value::as_object)
+                    .and_then(|r| r.get("target"))
+                    .and_then(Value::as_str)
+            {
+                cmd_line = target.to_string();
+            }
+            w.tool_name = if step_map.get("runCommand").is_some() {
+                "run_command".to_string()
+            } else {
+                "permission".to_string()
+            };
+            let trimmed = cmd_line.trim();
+            w.summary = if trimmed.is_empty() {
+                w.tool_name.clone()
+            } else {
+                trimmed.to_string()
+            };
+            if perm_val.is_object() {
+                w.args_json = perm_val.to_string();
+            }
+        } else if let Some(ask_map) = ask_spec {
+            w.interaction_kind = "askQuestion".to_string();
+            w.tool_name = "ask_question".to_string();
+            let ask_val = Value::Object(ask_map.clone());
+            w.questions = parse_ask_question_items(&ask_val);
+            if let Some(first_q) = w.questions.first() {
+                w.summary = first_q.question.clone();
+                w.options = first_q.options.clone();
+            } else if let Some(raw_q) = ask_map
+                .get("questions")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                w.summary = raw_q.to_string();
+            } else {
+                w.summary = "ask_question".to_string();
+            }
+            w.args_json = ask_val.to_string();
+        } else if req_int.is_some_and(|r| r.contains_key("runCommand")) || is_waiting_run_cmd {
+            w.interaction_kind = "runCommand".to_string();
+            w.tool_name = "run_command".to_string();
+            let cmd = extract_step_command_line(step_map);
+            let trimmed = cmd.trim();
+            w.summary = if trimmed.is_empty() {
+                "run_command".to_string()
+            } else {
+                trimmed.to_string()
+            };
+            w.args_json = json!({ "CommandLine": w.summary }).to_string();
+        } else {
+            const KNOWN_KEYS: [&str; 8] = [
+                "openBrowserUrl",
+                "captureBrowserScreenshot",
+                "executeBrowserJavascript",
+                "mcp",
+                "readUrlContent",
+                "browserAction",
+                "sendCommandInput",
+                "approvalInteraction",
+            ];
+            let matched_key = req_int
+                .and_then(|r| {
+                    KNOWN_KEYS
+                        .iter()
+                        .copied()
+                        .find(|k| r.contains_key(*k))
+                        .map(str::to_string)
+                        .or_else(|| {
+                            let mut keys: Vec<&String> = r.keys().collect();
+                            keys.sort();
+                            keys.first().map(|k| (*k).clone())
+                        })
+                })
+                .unwrap_or_else(|| "permission".to_string());
+            w.interaction_kind = matched_key.clone();
+            w.tool_name = matched_key.clone();
+            w.summary = matched_key;
+            if let Some(r) = req_int {
+                w.args_json = Value::Object(r.clone()).to_string();
+            }
+        }
+        return Some((w, global_idx, step_val.clone()));
+    }
+    None
+}
+
+/// Inspects candidate Language Server endpoints for an active `CORTEX_STEP_STATUS_WAITING`
+/// interaction using an injectable RPC caller.
+///
+/// The second return value is `true` iff at least one LS responded cleanly to the trajectory query.
+pub fn inspect_waiting_interaction_with_rpc<F>(
+    conversation_id: &str,
+    servers: &[LsClientConfig],
+    mut call_rpc: F,
+) -> (Option<WaitingInteraction>, bool)
+where
+    F: FnMut(&LsClientConfig, &str, &Value) -> Result<Value, CoreError>,
+{
+    let id = conversation_id.trim();
+    if id.is_empty() || id.starts_with("agy-") || servers.is_empty() {
+        return (None, false);
+    }
+
+    let mut found = None;
+    let mut reachable = false;
+    for srv in servers {
+        let Ok((traj_id, steps, base_offset)) =
+            fetch_cascade_trajectory_tail_with_rpc(srv, id, LS_TAIL_WINDOW, &mut call_rpc)
+        else {
+            continue;
+        };
+        reachable = true;
+        if let Some((waiting, _, _)) =
+            extract_waiting_interaction_from_steps(id, &traj_id, &steps, base_offset, false)
+        {
+            found = Some(waiting);
+            break;
+        }
+    }
+    (found, reachable)
+}
+
+/// Queries running local Antigravity Language Servers (with a 1s per-cascade cache) for any
+/// active `CORTEX_STEP_STATUS_WAITING` user interaction prompt.
+pub fn inspect_waiting_interaction_direct(
+    conversation_id: &str,
+) -> (Option<WaitingInteraction>, bool) {
+    let id = conversation_id.trim();
+    if id.is_empty() || id.starts_with("agy-") {
+        return (None, false);
+    }
+    let ttl = Duration::from_millis(LS_WAITING_CACHE_TTL_MS);
+    {
+        let cache = lock_unpoisoned(&WAITING_CACHE);
+        if let Some(entry) = cache.get(id)
+            && entry.checked_at.elapsed() < ttl
+        {
+            return (entry.interaction.clone(), entry.reachable);
+        }
+    }
+
+    let servers = discover_language_servers();
+    if servers.is_empty() {
+        return (None, false);
+    }
+    let (found, reachable) = inspect_waiting_interaction_with_rpc(id, &servers, call_ls_rpc_curl);
+
+    let now = Instant::now();
+    let mut cache = lock_unpoisoned(&WAITING_CACHE);
+    cache.insert(
+        id.to_string(),
+        WaitingCacheEntry {
+            interaction: found.clone(),
+            reachable,
+            checked_at: now,
+        },
+    );
+    if cache.len() > WAITING_CACHE_PRUNE_THRESHOLD {
+        cache.retain(|_, entry| now.saturating_duration_since(entry.checked_at) <= WAITING_CACHE_MAX_AGE);
+    }
+    (found, reachable)
+}
+
+fn strip_recommended_prefix(raw: &str) -> String {
+    let (_, clean) = crate::questions::split_recommended_option(raw);
+    clean
+}
+
+fn match_ask_option_id(opts: &[Value], sel: &str) -> String {
+    let sel_trim = sel.trim();
+    if sel_trim.is_empty() {
+        return String::new();
+    }
+    let sel_clean = strip_recommended_prefix(sel_trim);
+
+    // Pass 1: exact match (raw or with recommendation prefix stripped).
+    for opt in opts {
+        let Some(opt_map) = opt.as_object() else {
+            continue;
+        };
+        let opt_text = opt_map
+            .get("text")
+            .and_then(|v| match v {
+                Value::Null => None,
+                Value::String(s) => Some(s.trim().to_string()),
+                other => Some(other.to_string()),
+            })
+            .unwrap_or_default();
+        let opt_id = opt_map
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let opt_clean = strip_recommended_prefix(&opt_text);
+        if opt_text == sel_trim || (!sel_clean.is_empty() && opt_clean == sel_clean) {
+            return if !opt_id.is_empty() {
+                opt_id.to_string()
+            } else {
+                opt_text
+            };
+        }
+    }
+
+    // Pass 2: substring fallback.
+    for opt in opts {
+        let Some(opt_map) = opt.as_object() else {
+            continue;
+        };
+        let opt_text = opt_map.get("text").and_then(Value::as_str).unwrap_or("");
+        let opt_id = opt_map.get("id").and_then(Value::as_str).unwrap_or("");
+        if !opt_text.is_empty()
+            && (opt_text.contains(sel_trim)
+                || sel_trim.contains(opt_text)
+                || (!sel_clean.is_empty() && opt_text.contains(&sel_clean)))
+        {
+            return if !opt_id.is_empty() {
+                opt_id.to_string()
+            } else {
+                opt_text.to_string()
+            };
+        }
+    }
+    String::new()
+}
+
+fn matches_target(w: &WaitingInteraction, target: Option<&LsPermissionTarget>) -> bool {
+    let Some(t) = target else {
+        return true;
+    };
+    traj_id_hash(&w.trajectory_id) == t.traj_hash
+        && w.step_index == t.step_index
+        && sanitize_interaction_kind(&w.interaction_kind) == t.interaction_kind
+}
+
+fn build_interaction_payload(
+    step_map: &serde_json::Map<String, Value>,
+    allow: bool,
+    selected_option: Option<&str>,
+    answers: Option<&[AskQuestionAnswer]>,
+    traj_id: &str,
+    step_idx: usize,
+) -> Value {
+    let req_int = step_map
+        .get("requestedInteraction")
+        .and_then(Value::as_object);
+    let file_perm_uri = extract_file_permission_uri(step_map, req_int);
+    let ask_spec = req_int
+        .and_then(|r| r.get("askQuestion"))
+        .and_then(Value::as_object)
+        .or_else(|| step_map.get("askQuestion").and_then(Value::as_object));
+    let status_str = step_map.get("status").and_then(Value::as_str).unwrap_or("");
+    let is_waiting_run_cmd =
+        status_str == "CORTEX_STEP_STATUS_WAITING" && step_map.get("runCommand").is_some();
+    let sel_opt = selected_option.map(str::trim).unwrap_or("");
+
+    let mut interaction = serde_json::Map::new();
+    interaction.insert("trajectoryId".to_string(), json!(traj_id));
+    interaction.insert("stepIndex".to_string(), json!(step_idx));
+
+    if !file_perm_uri.is_empty() {
+        interaction.insert(
+            "filePermission".to_string(),
+            json!({
+                "allow": allow,
+                "scope": "PERMISSION_SCOPE_ONCE",
+                "absolutePathUri": file_perm_uri,
+            }),
+        );
+    } else if req_int.is_some_and(|r| r.contains_key("permission")) {
+        let mut perm_payload = json!({
+            "allow": allow,
+            "scope": "PERMISSION_SCOPE_ONCE",
+        });
+        if !allow && !sel_opt.is_empty()
+            && let Some(obj) = perm_payload.as_object_mut()
+        {
+            obj.insert("userDenyInstruction".to_string(), json!(sel_opt));
+        }
+        interaction.insert("permission".to_string(), perm_payload);
+    } else if let Some(ask_map) = ask_spec {
+        let mut responses = Vec::new();
+        if let Some(questions) = ask_map.get("questions").and_then(Value::as_array) {
+            for (q_idx, q_raw) in questions.iter().enumerate() {
+                let Some(q_map) = q_raw.as_object() else {
+                    continue;
+                };
+                let q_text = q_map.get("question").and_then(Value::as_str).unwrap_or("");
+                let mut entry = serde_json::Map::new();
+                entry.insert(
+                    "question".to_string(),
+                    q_map.get("question").cloned().unwrap_or(Value::Null),
+                );
+                if !allow {
+                    entry.insert("skipped".to_string(), json!(true));
+                    responses.push(Value::Object(entry));
+                    continue;
+                }
+                if let Some(ans_slice) = answers.filter(|a| !a.is_empty()) {
+                    let matched = ans_slice
+                        .iter()
+                        .find(|a| {
+                            !a.question.trim().is_empty() && a.question.trim() == q_text.trim()
+                        })
+                        .or_else(|| {
+                            ans_slice
+                                .get(q_idx)
+                                .filter(|a| a.question.trim().is_empty())
+                        });
+                    let Some(matched_ans) = matched else {
+                        entry.insert("skipped".to_string(), json!(true));
+                        responses.push(Value::Object(entry));
+                        continue;
+                    };
+                    if matched_ans.skipped {
+                        entry.insert("skipped".to_string(), json!(true));
+                        responses.push(Value::Object(entry));
+                        continue;
+                    }
+                    let mut matched_ids = Vec::new();
+                    let mut seen_ids = HashSet::new();
+                    if let Some(opts) = q_map.get("options").and_then(Value::as_array) {
+                        for sel in &matched_ans.selected_options {
+                            let id = match_ask_option_id(opts, sel);
+                            if !id.is_empty() && seen_ids.insert(id.clone()) {
+                                matched_ids.push(id);
+                            }
+                        }
+                    }
+                    if !matched_ids.is_empty() {
+                        entry.insert("selectedOptionIds".to_string(), json!(matched_ids));
+                    }
+                    let custom = matched_ans.custom_text.trim();
+                    if !custom.is_empty() {
+                        entry.insert("writeInResponse".to_string(), json!(custom));
+                    } else if matched_ids.is_empty() && !matched_ans.selected_options.is_empty() {
+                        entry.insert(
+                            "writeInResponse".to_string(),
+                            json!(matched_ans.selected_options.join(", ")),
+                        );
+                    }
+                    responses.push(Value::Object(entry));
+                    continue;
+                }
+                let matched_id = q_map
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|opts| match_ask_option_id(opts, sel_opt))
+                    .unwrap_or_default();
+                if !matched_id.is_empty() {
+                    entry.insert("selectedOptionIds".to_string(), json!([matched_id]));
+                } else if !sel_opt.is_empty() {
+                    entry.insert("writeInResponse".to_string(), json!(sel_opt));
+                }
+                responses.push(Value::Object(entry));
+            }
+        }
+        if !allow && responses.is_empty() {
+            interaction.insert("askQuestion".to_string(), json!({ "cancelled": true }));
+        } else {
+            interaction.insert(
+                "askQuestion".to_string(),
+                json!({ "responses": responses, "cancelled": false }),
+            );
+        }
+    } else if req_int.is_some_and(|r| r.contains_key("runCommand")) || is_waiting_run_cmd {
+        let cmd_line = extract_step_command_line(step_map);
+        interaction.insert(
+            "runCommand".to_string(),
+            json!({
+                "confirm": allow,
+                "proposedCommandLine": cmd_line,
+                "submittedCommandLine": cmd_line,
+            }),
+        );
+    } else {
+        const CONFIRM_KEYS: [&str; 8] = [
+            "openBrowserUrl",
+            "captureBrowserScreenshot",
+            "executeBrowserJavascript",
+            "mcp",
+            "readUrlContent",
+            "browserAction",
+            "sendCommandInput",
+            "approvalInteraction",
+        ];
+        if let Some(key) = req_int.and_then(|r| CONFIRM_KEYS.iter().copied().find(|k| r.contains_key(*k)))
+        {
+            interaction.insert(key.to_string(), json!({ "confirm": allow }));
+        } else {
+            interaction.insert(
+                "permission".to_string(),
+                json!({
+                    "allow": allow,
+                    "scope": "PERMISSION_SCOPE_ONCE",
+                }),
+            );
+        }
+    }
+
+    Value::Object(interaction)
+}
+
+/// Resolves a waiting LS interaction using an injectable RPC caller, verifying `target`
+/// (when supplied) before issuing `HandleCascadeUserInteraction`.
+pub fn resolve_targeted_interaction_with_rpc<F>(
+    conversation_id: &str,
+    target: Option<&LsPermissionTarget>,
+    allow: bool,
+    selected_option: Option<&str>,
+    answers: Option<&[AskQuestionAnswer]>,
+    servers: &[LsClientConfig],
+    mut call_rpc: F,
+) -> Result<(), LsResolveError>
+where
+    F: FnMut(&LsClientConfig, &str, &Value) -> Result<Value, CoreError>,
+{
+    let id = conversation_id.trim();
+    if id.is_empty() || id.starts_with("agy-") {
+        return Err(LsResolveError::NoWaitingInteraction);
+    }
+    if servers.is_empty() {
+        return Err(LsResolveError::NoLanguageServer);
+    }
+
+    let mut last_err: Option<String> = None;
+    let mut any_trajectory_ok = false;
+    let mut any_found_waiting = false;
+
+    for srv in servers {
+        let (mut main_traj_id, mut steps, base_offset) =
+            match fetch_cascade_trajectory_tail_with_rpc(srv, id, LS_TAIL_WINDOW, &mut call_rpc) {
+                Ok(triple) => triple,
+                Err(err) => {
+                    last_err = Some(err.to_string());
+                    continue;
+                }
+            };
+        any_trajectory_ok = true;
+        if main_traj_id.trim().is_empty() {
+            main_traj_id = id.to_string();
+        }
+
+        let mut found = extract_waiting_interaction_from_steps(
+            id,
+            &main_traj_id,
+            &steps,
+            base_offset,
+            true,
+        );
+        if found.is_none()
+            && base_offset > 0
+            && let Ok((full_traj_id, full_steps)) =
+                fetch_cascade_trajectory_with_rpc(srv, id, &mut call_rpc)
+        {
+            if !full_traj_id.trim().is_empty() {
+                main_traj_id = full_traj_id;
+            }
+            steps = full_steps;
+            found = extract_waiting_interaction_from_steps(id, &main_traj_id, &steps, 0, true);
+        }
+
+        let Some((waiting, global_idx, step_val)) = found else {
+            continue;
+        };
+        if !matches_target(&waiting, target) {
+            continue;
+        }
+        let Some(step_map) = step_val.as_object() else {
+            continue;
+        };
+        any_found_waiting = true;
+
+        let mut candidates = vec![(waiting.trajectory_id.clone(), waiting.step_index)];
+        if main_traj_id != waiting.trajectory_id {
+            candidates.push((main_traj_id.clone(), waiting.step_index));
+        }
+        if (global_idx != waiting.step_index || main_traj_id != waiting.trajectory_id)
+            && !candidates
+                .iter()
+                .any(|(tid, sidx)| tid == &main_traj_id && *sidx == global_idx)
+        {
+            candidates.push((main_traj_id.clone(), global_idx));
+        }
+
+        let mut handle_err: Option<String> = None;
+        for (cand_tid, cand_idx) in candidates {
+            let interaction = build_interaction_payload(
+                step_map,
+                allow,
+                selected_option,
+                answers,
+                &cand_tid,
+                cand_idx,
+            );
+            match call_rpc(
+                srv,
+                "HandleCascadeUserInteraction",
+                &json!({
+                    "cascadeId": id,
+                    "interaction": interaction,
+                }),
+            ) {
+                Ok(_) => {
+                    let _ = call_rpc(srv, "SmartFocusConversation", &json!({ "cascadeId": id }));
+                    return Ok(());
+                }
+                Err(err) => handle_err = Some(err.to_string()),
+            }
+        }
+
+        // Fallback on confirmed matching waiting step.
+        let fallback_res = if allow {
+            call_rpc(srv, "ResolveOutstandingSteps", &json!({ "cascadeId": id }))
+        } else {
+            call_rpc(
+                srv,
+                "CancelCascadeSteps",
+                &json!({
+                    "cascadeId": id,
+                    "stepIndices": [global_idx],
+                }),
+            )
+        };
+        match fallback_res {
+            Ok(_) => {
+                let _ = call_rpc(srv, "SmartFocusConversation", &json!({ "cascadeId": id }));
+                return Ok(());
+            }
+            Err(err) => {
+                last_err = Some(match handle_err {
+                    Some(prev) => format!("{prev}; fallback failed: {err}"),
+                    None => err.to_string(),
+                });
+            }
+        }
+    }
+
+    if any_found_waiting {
+        return Err(LsResolveError::DispatchFailed(
+            last_err.unwrap_or_else(|| "all RPC attempts failed".to_string()),
+        ));
+    }
+    if any_trajectory_ok {
+        return Err(LsResolveError::NoWaitingInteraction);
+    }
+    Err(LsResolveError::RpcError(last_err.unwrap_or_else(|| {
+        "failed to resolve interaction via Language Server".to_string()
+    })))
+}
+
+/// Discovers running local Antigravity Language Servers and resolves a targeted waiting interaction.
+pub fn resolve_targeted_interaction_direct(
+    conversation_id: &str,
+    target: Option<&LsPermissionTarget>,
+    allow: bool,
+    selected_option: Option<&str>,
+    answers: Option<&[AskQuestionAnswer]>,
+) -> Result<(), LsResolveError> {
+    invalidate_waiting_cache(conversation_id);
+    let servers = discover_language_servers();
+    let res = resolve_targeted_interaction_with_rpc(
+        conversation_id,
+        target,
+        allow,
+        selected_option,
+        answers,
+        &servers,
+        call_ls_rpc_curl,
+    );
+    invalidate_waiting_cache(conversation_id);
+    res
+}
 pub fn cancel_cascade_with_rpc<F>(
     conversation_id: &str,
     servers: &[LsClientConfig],
@@ -1707,5 +2839,370 @@ mod tests {
             msg.contains("fallback https failed"),
             "expected fallback detail in message: {msg}"
         );
+    }
+
+    #[test]
+    fn sha256_vectors_and_ls_permission_id_roundtrip() {
+        let hex_of = |b: &[u8]| -> String {
+            sha256_bytes(b).iter().map(|v| format!("{v:02x}")).collect()
+        };
+        assert_eq!(
+            hex_of(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_of(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_of(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        let w = WaitingInteraction {
+            trajectory_id: "traj-123".to_string(),
+            step_index: 7,
+            interaction_kind: "run/Command!".to_string(),
+            tool_name: "run_command".to_string(),
+            summary: "echo hi".to_string(),
+            options: Vec::new(),
+            questions: Vec::new(),
+            args_json: "{}".to_string(),
+        };
+        let pid = format_ls_permission_id("conv-1", &w);
+        assert!(is_ls_permission_id(&pid));
+        let parsed = parse_ls_permission_id(&pid).expect("parse valid ls perm id");
+        assert_eq!(parsed.traj_hash, traj_id_hash("traj-123"));
+        assert_eq!(parsed.step_index, 7);
+        assert_eq!(parsed.interaction_kind, "runCommand");
+
+        assert!(!is_ls_permission_id("hook-perm-1"));
+        assert!(!is_ls_permission_id("-ls-a1b2c3d4-1-runCommand"));
+        assert!(!is_ls_permission_id("perm-s-ls-short-1-runCommand"));
+        assert!(!is_ls_permission_id("perm-s-ls-a1b2c3d4-bad-runCommand"));
+    }
+
+    #[test]
+    fn inspect_waiting_interaction_handles_tail_pagination_kinds_and_errors() {
+        let srv = LsClientConfig {
+            address: "127.0.0.1:41000".to_string(),
+            csrf_token: "tok".to_string(),
+            use_https: false,
+        };
+        let mut saw_offsets = Vec::new();
+        let (waiting, reachable) =
+            inspect_waiting_interaction_with_rpc("conv-tail", &[srv.clone()], |_, method, body| {
+                match method {
+                    "GetCascadeTrajectory" => Ok(json!({
+                        "numTotalSteps": 40,
+                        "trajectory": { "trajectoryId": "main-t", "steps": [{ "status": "CORTEX_STEP_STATUS_DONE" }] }
+                    })),
+                    "GetCascadeTrajectorySteps" => {
+                        if let Some(off) = body.get("stepOffset").and_then(Value::as_u64) {
+                            saw_offsets.push(off);
+                        }
+                        Ok(json!({
+                            "steps": [
+                                {
+                                    "status": "CORTEX_STEP_STATUS_WAITING",
+                                    "metadata": { "sourceTrajectoryStepInfo": { "trajectoryId": "sub-t", "stepIndex": 3 } },
+                                    "runCommand": { "commandLine": "cargo test" },
+                                    "requestedInteraction": { "runCommand": {} }
+                                }
+                            ]
+                        }))
+                    }
+                    other => Err(CoreError::Ls(format!("unexpected {other}"))),
+                }
+            });
+        assert!(reachable);
+        assert_eq!(saw_offsets.first().copied(), Some(15));
+        let w = waiting.expect("waiting interaction found");
+        assert_eq!(w.trajectory_id, "sub-t");
+        assert_eq!(w.step_index, 3);
+        assert_eq!(w.interaction_kind, "runCommand");
+        assert_eq!(w.summary, "cargo test");
+
+        // File permission + askQuestion + mcp fallback
+        let (fp, _) = inspect_waiting_interaction_with_rpc("conv-fp", &[srv.clone()], |_, _, _| {
+            Ok(json!({
+                "numTotalSteps": 1,
+                "trajectory": { "trajectoryId": "t-fp", "steps": [{
+                    "status": "CORTEX_STEP_STATUS_WAITING",
+                    "writeFile": { "filePermissionRequest": { "absolutePathUri": "file:///tmp/secret.txt" } }
+                }]}
+            }))
+        });
+        assert_eq!(fp.unwrap().interaction_kind, "filePermission");
+
+        let (mcp, _) = inspect_waiting_interaction_with_rpc("conv-mcp", &[srv.clone()], |_, _, _| {
+            Ok(json!({
+                "numTotalSteps": 1,
+                "trajectory": { "trajectoryId": "t-mcp", "steps": [{
+                    "status": "CORTEX_STEP_STATUS_WAITING",
+                    "requestedInteraction": { "mcp": { "server": "gh" } }
+                }]}
+            }))
+        });
+        assert_eq!(mcp.unwrap().interaction_kind, "mcp");
+
+        // Page RPC failure MUST return reachable = false (never treat as empty/no waiting!).
+        let (w_err, reach_err) =
+            inspect_waiting_interaction_with_rpc("conv-err", &[srv], |_, method, _| match method {
+                "GetCascadeTrajectory" => Ok(json!({
+                    "numTotalSteps": 30,
+                    "trajectory": { "trajectoryId": "t-err", "steps": [] }
+                })),
+                _ => Err(CoreError::Ls("page boom".to_string())),
+            });
+        assert!(w_err.is_none());
+        assert!(!reach_err);
+    }
+
+    #[test]
+    fn resolve_targeted_interaction_covers_ask_stale_guard_fallbacks_and_rpc_error() {
+        let srv = LsClientConfig {
+            address: "127.0.0.1:41001".to_string(),
+            csrf_token: "tok".to_string(),
+            use_https: false,
+        };
+
+        // 1. Multi-question askQuestion with exact, stripped Recommended, substring, custom, and skipped.
+        let mut recorded_payload = None;
+        let answers = vec![
+            AskQuestionAnswer {
+                question: "Pick framework?".to_string(),
+                selected_options: vec!["(Recommended) Rust".to_string()],
+                custom_text: String::new(),
+                skipped: false,
+            },
+            AskQuestionAnswer {
+                question: "Notes?".to_string(),
+                selected_options: Vec::new(),
+                custom_text: "ship fast".to_string(),
+                skipped: false,
+            },
+            AskQuestionAnswer {
+                question: "Optional?".to_string(),
+                selected_options: Vec::new(),
+                custom_text: String::new(),
+                skipped: true,
+            },
+        ];
+        resolve_targeted_interaction_with_rpc(
+            "conv-ask",
+            None,
+            true,
+            None,
+            Some(&answers),
+            &[srv.clone()],
+            |_, method, body| match method {
+                "GetCascadeTrajectory" => Ok(json!({
+                    "numTotalSteps": 1,
+                    "trajectory": { "trajectoryId": "t-ask", "steps": [{
+                        "status": "CORTEX_STEP_STATUS_WAITING",
+                        "requestedInteraction": {
+                            "askQuestion": {
+                                "questions": [
+                                    { "question": "Pick framework?", "options": [{ "id": "opt-rust", "text": "Rust" }, { "id": "opt-go", "text": "Go" }] },
+                                    { "question": "Notes?", "options": [] },
+                                    { "question": "Optional?", "options": [{ "id": "opt-y", "text": "Yes" }] }
+                                ]
+                            }
+                        }
+                    }]}
+                })),
+                "HandleCascadeUserInteraction" => {
+                    recorded_payload = Some(body.clone());
+                    Ok(json!({}))
+                }
+                "SmartFocusConversation" => Ok(json!({})),
+                other => Err(CoreError::Ls(format!("unexpected {other}"))),
+            },
+        )
+        .expect("ask resolution succeeds");
+        let resp = recorded_payload.unwrap()["interaction"]["askQuestion"]["responses"]
+            .as_array()
+            .cloned()
+            .unwrap();
+        assert_eq!(resp[0]["selectedOptionIds"], json!(["opt-rust"]));
+        assert_eq!(resp[1]["writeInResponse"], json!("ship fast"));
+        assert_eq!(resp[2]["skipped"], json!(true));
+
+        // 2. Stale target mismatch -> Err(NoWaitingInteraction) with ZERO HandleCascadeUserInteraction calls.
+        let mut handle_calls = 0usize;
+        let stale_target = LsPermissionTarget {
+            traj_hash: traj_id_hash("old-traj"),
+            step_index: 0,
+            interaction_kind: "permission".to_string(),
+        };
+        let stale_err = resolve_targeted_interaction_with_rpc(
+            "conv-stale",
+            Some(&stale_target),
+            true,
+            None,
+            None,
+            &[srv.clone()],
+            |_, method, _| match method {
+                "GetCascadeTrajectory" => Ok(json!({
+                    "numTotalSteps": 1,
+                    "trajectory": { "trajectoryId": "new-traj", "steps": [{
+                        "status": "CORTEX_STEP_STATUS_WAITING",
+                        "runCommand": { "commandLine": "rm -rf build" },
+                        "requestedInteraction": { "runCommand": {} }
+                    }]}
+                })),
+                "HandleCascadeUserInteraction" => {
+                    handle_calls += 1;
+                    Ok(json!({}))
+                }
+                _ => Ok(json!({})),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(stale_err, LsResolveError::NoWaitingInteraction);
+        assert_eq!(handle_calls, 0);
+
+        // 3. HandleCascadeUserInteraction failure falls back to ResolveOutstandingSteps (allow) / CancelCascadeSteps (deny).
+        let mut fallback_method = None;
+        resolve_targeted_interaction_with_rpc(
+            "conv-fb-allow",
+            None,
+            true,
+            None,
+            None,
+            &[srv.clone()],
+            |_, method, _| match method {
+                "GetCascadeTrajectory" => Ok(json!({
+                    "numTotalSteps": 1,
+                    "trajectory": { "trajectoryId": "t-fb", "steps": [{
+                        "status": "CORTEX_STEP_STATUS_WAITING",
+                        "requestedInteraction": { "permission": {} }
+                    }]}
+                })),
+                "HandleCascadeUserInteraction" => Err(CoreError::Ls("unsupported".into())),
+                "ResolveOutstandingSteps" => {
+                    fallback_method = Some(method.to_string());
+                    Ok(json!({}))
+                }
+                _ => Ok(json!({})),
+            },
+        )
+        .expect("allow fallback succeeds");
+        assert_eq!(fallback_method.as_deref(), Some("ResolveOutstandingSteps"));
+
+        let mut deny_method = None;
+        resolve_targeted_interaction_with_rpc(
+            "conv-fb-deny",
+            None,
+            false,
+            Some("no thanks"),
+            None,
+            &[srv.clone()],
+            |_, method, _| match method {
+                "GetCascadeTrajectory" => Ok(json!({
+                    "numTotalSteps": 1,
+                    "trajectory": { "trajectoryId": "t-fb2", "steps": [{
+                        "status": "CORTEX_STEP_STATUS_WAITING",
+                        "requestedInteraction": { "permission": {} }
+                    }]}
+                })),
+                "HandleCascadeUserInteraction" => Err(CoreError::Ls("unsupported".into())),
+                "CancelCascadeSteps" => {
+                    deny_method = Some(method.to_string());
+                    Ok(json!({}))
+                }
+                _ => Ok(json!({})),
+            },
+        )
+        .expect("deny fallback succeeds");
+        assert_eq!(deny_method.as_deref(), Some("CancelCascadeSteps"));
+
+        // 4. Trajectory RPC failure returns RpcError (never NoWaitingInteraction).
+        let rpc_err = resolve_targeted_interaction_with_rpc(
+            "conv-rpc-err",
+            None,
+            true,
+            None,
+            None,
+            &[srv],
+            |_, _, _| Err(CoreError::Ls("connection refused".into())),
+        )
+        .unwrap_err();
+        assert!(matches!(rpc_err, LsResolveError::RpcError(msg) if msg.contains("connection refused")));
+    }
+
+    #[test]
+    fn real_loopback_http_resolve_interaction_roundtrips_via_curl() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().unwrap();
+
+        let server_thread = thread::spawn(move || {
+            let mut seen_paths = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while seen_paths.len() < 3 && Instant::now() < deadline {
+                let mut stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                let resp_body = if path.ends_with("/GetCascadeTrajectory") {
+                    json!({
+                        "numTotalSteps": 1,
+                        "trajectory": { "trajectoryId": "loop-t", "steps": [{
+                            "status": "CORTEX_STEP_STATUS_WAITING",
+                            "runCommand": { "commandLine": "echo ok" },
+                            "requestedInteraction": { "runCommand": {} }
+                        }]}
+                    })
+                    .to_string()
+                } else {
+                    "{}".to_string()
+                };
+                seen_paths.push(path);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+            seen_paths
+        });
+
+        let cfg = LsClientConfig {
+            address: addr.to_string(),
+            csrf_token: "loop-csrf".to_string(),
+            use_https: false,
+        };
+        let res = resolve_targeted_interaction_with_rpc(
+            "conv-loop",
+            None,
+            true,
+            None,
+            None,
+            &[cfg],
+            call_ls_rpc_curl,
+        );
+        let paths = server_thread.join().unwrap();
+        res.expect("loopback curl resolution succeeded");
+        assert!(paths.iter().any(|p| p.ends_with("/GetCascadeTrajectory")));
+        assert!(paths.iter().any(|p| p.ends_with("/HandleCascadeUserInteraction")));
+        assert!(paths.iter().any(|p| p.ends_with("/SmartFocusConversation")));
     }
 }
