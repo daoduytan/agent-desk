@@ -681,13 +681,11 @@ mod tests {
             Some(path_bin_1.clone())
         );
 
-        // Empty inputs and missing binary resolve to None when no fallback exists.
-        let empty_dir = temp.path().join("empty");
-        fs::create_dir_all(&empty_dir).expect("create empty dir");
-        let empty_path = std::env::join_paths([&empty_dir]).expect("join empty PATH");
+        // Missing home directory falls back to PATH.
+        let missing_home = temp.path().join("nohome");
         assert_eq!(
-            resolve_codex_binary(Some(&temp.path().join("nohome")), Some(empty_path.as_os_str())),
-            None
+            resolve_codex_binary(Some(&missing_home), Some(path_env)),
+            Some(path_bin_1.clone())
         );
     }
 
