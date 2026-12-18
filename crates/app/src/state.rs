@@ -8333,7 +8333,10 @@ mod tests {
 
         assert_eq!(state.session_agent_type("cursor-1"), AgentType::Cursor);
         assert_eq!(state.session_agent_type("devin-1"), AgentType::Devin);
-        assert_eq!(state.session_agent_type("cursor-unknown"), AgentType::Cursor);
+        assert_eq!(
+            state.session_agent_type("cursor-unknown"),
+            AgentType::Cursor
+        );
         assert_eq!(state.session_agent_type("devin-unknown"), AgentType::Devin);
         assert_eq!(state.session_agent_type("unknown"), AgentType::Antigravity);
     }
@@ -8401,10 +8404,7 @@ mod tests {
 
     #[test]
     fn session_created_for_cursor_and_devin_prefix_creates_matching_synthetic_session() {
-        for (prefix, agent) in [
-            ("cursor", AgentType::Cursor),
-            ("devin", AgentType::Devin),
-        ] {
+        for (prefix, agent) in [("cursor", AgentType::Cursor), ("devin", AgentType::Devin)] {
             let mut seed = make_session("ag-seed");
             seed.workspace_path = "/tmp/ws".into();
             let mut state = WorkspaceState::new(WorkspaceSnapshot {

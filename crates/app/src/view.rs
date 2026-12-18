@@ -4903,9 +4903,7 @@ impl AgentDeskView {
             self.state.draft_selected_model = None;
             self.state.model_picker_open = false;
         }
-        if !supported
-            && let Some(key) = current_attachment_draft_key(&self.state)
-        {
+        if !supported && let Some(key) = current_attachment_draft_key(&self.state) {
             let image_ids: Vec<u64> = self
                 .state
                 .attachments

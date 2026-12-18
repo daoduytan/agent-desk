@@ -3263,7 +3263,8 @@ mod tests {
         )
         .unwrap();
 
-        let snap = load_workspace_snapshot_with_store(&paths, Some(&store), 1_700_000_000_100).unwrap();
+        let snap =
+            load_workspace_snapshot_with_store(&paths, Some(&store), 1_700_000_000_100).unwrap();
         for (id, agent) in [
             ("cursor-raw-1", AgentType::Cursor),
             ("devin-raw-1", AgentType::Devin),

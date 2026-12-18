@@ -11382,7 +11382,10 @@ async fn cursor_and_devin_sessions_create_prompt_persist_and_allow_images() {
         )
         .await;
         if resp.status == 200 {
-            let msgs = resp.json()["messages"].as_array().cloned().unwrap_or_default();
+            let msgs = resp.json()["messages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             if msgs
                 .iter()
                 .any(|m| m["role"] == "assistant" && m["content"] == "cursor reply")
@@ -11391,7 +11394,10 @@ async fn cursor_and_devin_sessions_create_prompt_persist_and_allow_images() {
                 break;
             }
         }
-        assert!(Instant::now() < deadline, "timed out waiting for cursor turn");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for cursor turn"
+        );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let state_json = send_http(addr, "GET", "/api/state", &[], None).await.json();
@@ -11422,7 +11428,10 @@ async fn cursor_and_devin_sessions_create_prompt_persist_and_allow_images() {
             None,
         )
         .await;
-        let msgs = resp.json()["messages"].as_array().cloned().unwrap_or_default();
+        let msgs = resp.json()["messages"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let has_user = msgs
             .iter()
             .any(|m| m["role"] == "user" && m["content"] == "second cursor");
@@ -11430,7 +11439,10 @@ async fn cursor_and_devin_sessions_create_prompt_persist_and_allow_images() {
         if has_user && assistant_count >= 2 {
             break;
         }
-        assert!(Instant::now() < deadline, "timed out waiting for cursor follow-up");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for cursor follow-up"
+        );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
@@ -11463,7 +11475,10 @@ async fn cursor_and_devin_sessions_create_prompt_persist_and_allow_images() {
         )
         .await;
         if resp.status == 200 {
-            let msgs = resp.json()["messages"].as_array().cloned().unwrap_or_default();
+            let msgs = resp.json()["messages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             if msgs
                 .iter()
                 .any(|m| m["role"] == "assistant" && m["content"] == "devin reply")
@@ -11471,7 +11486,10 @@ async fn cursor_and_devin_sessions_create_prompt_persist_and_allow_images() {
                 break;
             }
         }
-        assert!(Instant::now() < deadline, "timed out waiting for devin turn");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for devin turn"
+        );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let state_json = send_http(addr, "GET", "/api/state", &[], None).await.json();

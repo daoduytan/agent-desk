@@ -1,7 +1,7 @@
 # Stage 2F-2 — Grok Build (Cursor) & Devin ngang Cline — Design Spec
 
 **Ngày:** 2026-12-18
-**Trạng thái:** Draft (Chờ người dùng duyệt)
+**Trạng thái:** Hoàn thành (Đã triển khai 2026-12-18)
 **Phạm vi:** Nhịp thứ hai của Chặng 2F (Đa Coding Agent): thêm **Grok Build (Cursor)** và
 **Devin** vào cùng mức tính năng với Cline trên `agent-desk-core`, `agent-desk-server`,
 `agent-desk-app` (GPUI) và `web/` (PWA).

@@ -10,9 +10,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::acp::client::{
-    AcpProcess, AcpStarter, AcpTransport, DefaultAcpStarter, build_acp_args,
-    build_cursor_acp_args, build_devin_acp_args, resolve_agy_binary, resolve_cline_binary,
-    resolve_cursor_binary, resolve_devin_binary,
+    AcpProcess, AcpStarter, AcpTransport, DefaultAcpStarter, build_acp_args, build_cursor_acp_args,
+    build_devin_acp_args, resolve_agy_binary, resolve_cline_binary, resolve_cursor_binary,
+    resolve_devin_binary,
 };
 use crate::acp::wire::{
     AcpUpdateKind, AgentModelInfo, CLINE_IMAGE_UNSUPPORTED_CODE, ParsedAcpModels,
@@ -48,8 +48,7 @@ const CLINE_AUTH_REQUIRED_MESSAGE: &str =
 const CURSOR_MISSING_BINARY_MESSAGE: &str =
     "Không tìm thấy Grok Build/Cursor CLI. Cài `grok` (hoặc `cursor-agent`) rồi chạy `grok login`.";
 const CURSOR_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Grok Build/Cursor CLI không tương thích ACP";
-const CURSOR_AUTH_REQUIRED_MESSAGE: &str =
-    "Grok Build chưa đăng nhập. Chạy `grok login` (hoặc `cursor-agent login`) trong terminal rồi thử lại.";
+const CURSOR_AUTH_REQUIRED_MESSAGE: &str = "Grok Build chưa đăng nhập. Chạy `grok login` (hoặc `cursor-agent login`) trong terminal rồi thử lại.";
 const DEVIN_MISSING_BINARY_MESSAGE: &str =
     "Không tìm thấy Devin CLI. Cài `devin` rồi chạy `devin auth login`.";
 const DEVIN_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Devin CLI không tương thích ACP";
@@ -2050,9 +2049,9 @@ fn enforce_devin_safe_mode(
             ACP_HANDSHAKE_TIMEOUT,
         )
         .map_err(|err| {
-            CoreError::Acp(inner.map_agent_error_text(&format!(
-                "Devin safe mode switch failed: {err}"
-            )))
+            CoreError::Acp(
+                inner.map_agent_error_text(&format!("Devin safe mode switch failed: {err}")),
+            )
         })?;
     Ok(())
 }
@@ -7473,7 +7472,9 @@ mod tests {
                     let prompt_req = read_json_line(&mut reader).expect("prompt");
                     assert_eq!(prompt_req["method"], "session/prompt");
                     assert_eq!(prompt_req["params"]["sessionId"], raw_id.as_str());
-                    seen.lock().expect("seen").push(prompt_req["params"].clone());
+                    seen.lock()
+                        .expect("seen")
+                        .push(prompt_req["params"].clone());
                     write_json_line(
                         &mut writer,
                         &json!({
@@ -7770,10 +7771,11 @@ mod tests {
         let events = recv_until(&rx, Duration::from_secs(3), |ev| {
             matches!(ev, AcpEvent::TurnCompleted { .. })
         });
-        assert!(events.iter().any(|ev| matches!(
-            ev,
-            AcpEvent::TurnCompleted { error: None, .. }
-        )));
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, AcpEvent::TurnCompleted { error: None, .. }))
+        );
         let seen = seen.lock().expect("seen").clone();
         let model_reqs: Vec<&Value> = seen
             .iter()
@@ -7860,13 +7862,20 @@ mod tests {
             ev,
             AcpEvent::SessionCreated { session_id, .. } if session_id == "devin-raw-dm"
         )));
-        assert!(events.iter().any(|ev| matches!(
-            ev,
-            AcpEvent::TurnCompleted { error: None, .. }
-        )));
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, AcpEvent::TurnCompleted { error: None, .. }))
+        );
         let seen = seen.lock().expect("seen").clone();
-        let set_mode_idx = seen.iter().position(|m| m == "session/set_mode").expect("set_mode");
-        let prompt_idx = seen.iter().position(|m| m == "session/prompt").expect("prompt");
+        let set_mode_idx = seen
+            .iter()
+            .position(|m| m == "session/set_mode")
+            .expect("set_mode");
+        let prompt_idx = seen
+            .iter()
+            .position(|m| m == "session/prompt")
+            .expect("prompt");
         assert!(set_mode_idx < prompt_idx, "{seen:?}");
         manager.shutdown();
         starter.join_servers();
@@ -8027,11 +8036,16 @@ mod tests {
         let events = recv_until(&rx, Duration::from_secs(3), |ev| {
             matches!(ev, AcpEvent::TurnCompleted { .. })
         });
-        assert!(events.iter().any(|ev| matches!(
-            ev,
-            AcpEvent::TurnCompleted { error: None, .. }
-        )));
-        assert!(!events.iter().any(|ev| matches!(ev, AcpEvent::PermissionRequested(_))));
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, AcpEvent::TurnCompleted { error: None, .. }))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|ev| matches!(ev, AcpEvent::PermissionRequested(_)))
+        );
         assert_eq!(
             elicitation_result.lock().expect("elicitation").clone(),
             Some(json!({ "action": "decline" }))
