@@ -420,7 +420,18 @@ export interface PendingPermissionInfo {
 export interface AgentModelInfo {
   id: string;
   name: string;
+  provider?: string;
   isDefault: boolean;
+}
+
+export interface AgentModelCatalog {
+  antigravity?: AgentModelInfo[];
+  opencode?: AgentModelInfo[];
+  codex?: AgentModelInfo[];
+  cline?: AgentModelInfo[];
+  cursor?: AgentModelInfo[];
+  devin?: AgentModelInfo[];
+  updatedAtMs?: number | null;
 }
 
 export interface ServerStreamingTurn {
@@ -576,6 +587,7 @@ export type AcpEvent =
   | {
       kind: "modelsDiscovered";
       data: {
+        agentType?: AgentType | null;
         sessionId: string | null;
         models: AgentModelInfo[];
         currentModelId: string | null;
@@ -596,10 +608,17 @@ export type WsServerMessage =
       streamingTurns: ServerStreamingTurn[];
       availableModels: AgentModelInfo[];
       defaultModelId: string | null;
+      modelsCatalog?: AgentModelCatalog;
       sessionErrors: Record<string, string>;
       keepAwake?: boolean;
       remoteIntercept: boolean;
       autoApprove: AutoApproveConfig;
+    }
+  | {
+      type: "modelsCatalogUpdated";
+      modelsCatalog: AgentModelCatalog;
+      availableModels: AgentModelInfo[];
+      defaultModelId: string | null;
     }
   | {
       type: "acpEvent";
@@ -637,6 +656,7 @@ export interface StateResponse {
   streamingTurns: ServerStreamingTurn[];
   availableModels: AgentModelInfo[];
   defaultModelId: string | null;
+  modelsCatalog?: AgentModelCatalog;
   sessionErrors: Record<string, string>;
   warnings: string[];
   keepAwake: boolean;

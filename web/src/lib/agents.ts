@@ -1,5 +1,9 @@
 import { COMPOSER_FILE_ACCEPT, validateDeviceFile } from "./attachments.ts";
-import type { AgentType } from "../types.ts";
+import type {
+  AgentModelCatalog,
+  AgentModelInfo,
+  AgentType,
+} from "../types.ts";
 
 export type SelectableAgentType =
   | "antigravity"
@@ -38,15 +42,101 @@ export function isPromptCapableAgent(agentType: AgentType): boolean {
   );
 }
 
-/** Reports whether the agent's model is shown read-only (no picker). */
+/** Reports whether the agent's model is shown read-only (all 6 supported agents are unlocked). */
 export function isModelReadOnlyAgent(agentType: AgentType): boolean {
-  return (
-    agentType === "cline" ||
-    agentType === "cursor" ||
-    agentType === "devin" ||
-    agentType === "opencode" ||
-    agentType === "codex"
+  return !isPromptCapableAgent(agentType);
+}
+
+/** Infers the owning agent from an app-managed session id prefix. */
+export function inferAgentTypeFromSessionId(
+  sessionId: string | null | undefined
+): AgentType {
+  const id = String(sessionId ?? "").trim();
+  if (id.startsWith("cline-")) return "cline";
+  if (id.startsWith("cursor-")) return "cursor";
+  if (id.startsWith("devin-")) return "devin";
+  if (id.startsWith("opencode-")) return "opencode";
+  if (id.startsWith("codex-")) return "codex";
+  return "antigravity";
+}
+
+function catalogKeyForAgent(
+  agentType: AgentType
+): keyof Omit<AgentModelCatalog, "updatedAtMs"> | null {
+  switch (agentType) {
+    case "antigravity":
+      return "antigravity";
+    case "opencode":
+      return "opencode";
+    case "codex":
+      return "codex";
+    case "cline":
+      return "cline";
+    case "cursor":
+      return "cursor";
+    case "devin":
+      return "devin";
+    default:
+      return null;
+  }
+}
+
+/** Returns discovered models for `agentType`, falling back to legacy `availableModels` for Antigravity only. */
+export function modelsForAgent(
+  catalog: AgentModelCatalog | null | undefined,
+  agentType: AgentType,
+  fallbackAvailableModels: AgentModelInfo[] = []
+): AgentModelInfo[] {
+  const key = catalogKeyForAgent(agentType);
+  if (!key) return [];
+  const slice = catalog?.[key];
+  if (Array.isArray(slice) && slice.length > 0) {
+    return slice;
+  }
+  return agentType === "antigravity" ? fallbackAvailableModels : [];
+}
+
+/** Returns the default model id for `agentType`, falling back to legacy `defaultModelId` for Antigravity only. */
+export function defaultModelIdForAgent(
+  catalog: AgentModelCatalog | null | undefined,
+  agentType: AgentType,
+  fallbackDefaultModelId: string | null = null
+): string | null {
+  const models = modelsForAgent(catalog, agentType, []);
+  const marked = models.find((m) => m.isDefault);
+  if (marked) return marked.id;
+  return agentType === "antigravity" ? fallbackDefaultModelId : null;
+}
+
+/** Merges a non-empty `modelsDiscovered` slice into `catalog` for `agentType` without clobbering other agents. */
+export function mergeDiscoveredModelsIntoCatalog(
+  catalog: AgentModelCatalog,
+  agentType: AgentType,
+  models: AgentModelInfo[],
+  currentModelId: string | null
+): AgentModelCatalog {
+  const key = catalogKeyForAgent(agentType);
+  if (!key || !Array.isArray(models) || models.length === 0) {
+    return catalog;
+  }
+  const normalizedCurrent = String(currentModelId ?? "").trim();
+  const hasCurrent =
+    normalizedCurrent.length > 0 &&
+    models.some((m) => m.id === normalizedCurrent);
+  const nextSlice = models.map((m) =>
+    hasCurrent ? { ...m, isDefault: m.id === normalizedCurrent } : { ...m }
   );
+  return {
+    ...catalog,
+    [key]: nextSlice,
+  };
+}
+
+/** Formats a readable `<select>` option label including provider when present. */
+export function formatModelOptionLabel(model: AgentModelInfo): string {
+  const base = (model.name || "").trim() || model.id;
+  const provider = (model.provider || "").trim();
+  return provider ? `${base} (${provider})` : base;
 }
 
 /** Returns the Vietnamese display name for an agent id. */
