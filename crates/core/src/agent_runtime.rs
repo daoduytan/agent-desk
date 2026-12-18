@@ -1,7 +1,7 @@
 //! Multi-agent runtime facade: owns one [`AcpManager`] per enabled ACP agent,
 //! fans their events into one stream, and routes commands by agent/session id.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc};
@@ -15,12 +15,29 @@ use crate::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use crate::codex::{CODEX_SESSION_PREFIX, CodexConfig, CodexManager};
 use crate::model_catalog::AgentModelCatalog;
 use crate::models::{AgentType, CoreError};
+use crate::settings_store::SettingsStore;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CLINE_SESSION_PREFIX: &str = "cline-";
 const CURSOR_SESSION_PREFIX: &str = "cursor-";
 const DEVIN_SESSION_PREFIX: &str = "devin-";
 const OPENCODE_SESSION_PREFIX: &str = "opencode-";
+
+/// Metadata identifying the active backend executing the current turn of a multi-agent session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveTurnMeta {
+    pub agent_type: AgentType,
+    pub model: Option<String>,
+    pub backend_session_id: String,
+}
+
+#[derive(Debug, Clone)]
+struct PeerRoute {
+    primary_id: String,
+    agent_type: AgentType,
+    #[allow(dead_code)]
+    model: Option<String>,
+}
 
 struct RuntimeInner {
     antigravity: Arc<AcpManager>,
@@ -31,6 +48,12 @@ struct RuntimeInner {
     codex: Option<Arc<CodexManager>>,
     models_catalog: Mutex<AgentModelCatalog>,
     model_refresh_mu: Mutex<()>,
+    settings_store: Mutex<Option<Arc<SettingsStore>>>,
+    peer_routes: Mutex<HashMap<String, PeerRoute>>,
+    active_backend_by_primary: Mutex<HashMap<String, String>>,
+    active_turn_meta_by_primary: Mutex<HashMap<String, ActiveTurnMeta>>,
+    pending_peer_startups: Mutex<HashSet<String>>,
+    cancelled_peer_startups: Mutex<HashSet<String>>,
     subscribers: Mutex<Vec<mpsc::Sender<AcpEvent>>>,
     forwarders: Mutex<Vec<JoinHandle<()>>>,
     shutting_down: AtomicBool,
@@ -47,6 +70,206 @@ impl RuntimeInner {
     fn emit_event(&self, event: AcpEvent) {
         let mut subs = lock_unpoisoned(&self.subscribers);
         subs.retain(|tx| tx.send(event.clone()).is_ok());
+    }
+
+    fn rewrite_peer_event(&self, event: AcpEvent) -> AcpEvent {
+        let now_ms = now_epoch_ms();
+        let peer_routes = lock_unpoisoned(&self.peer_routes);
+        match event {
+            AcpEvent::ModelsDiscovered {
+                agent_type,
+                session_id,
+                models,
+                current_model_id,
+            } => {
+                let route = session_id
+                    .as_deref()
+                    .and_then(|sid| peer_routes.get(sid))
+                    .cloned();
+                let effective_agent = agent_type
+                    .or_else(|| session_id.as_deref().and_then(agent_type_from_session_id))
+                    .or_else(|| route.as_ref().map(|r| r.agent_type.clone()))
+                    .unwrap_or(AgentType::Antigravity);
+                drop(peer_routes);
+                if !models.is_empty() {
+                    lock_unpoisoned(&self.models_catalog).set_models_for(
+                        &effective_agent,
+                        models.clone(),
+                        current_model_id.as_deref(),
+                        Some(now_ms),
+                    );
+                }
+                let rewritten_sid = match (session_id, route) {
+                    (Some(_), Some(r)) => Some(r.primary_id),
+                    (other, _) => other,
+                };
+                if let (Some(sid), Some(cur)) = (rewritten_sid.as_deref(), current_model_id.as_deref())
+                {
+                    let trimmed = cur.trim();
+                    if !trimmed.is_empty()
+                        && let Some(meta) =
+                            lock_unpoisoned(&self.active_turn_meta_by_primary).get_mut(sid)
+                        && meta.agent_type == effective_agent
+                    {
+                        meta.model = Some(trimmed.to_string());
+                    }
+                }
+                AcpEvent::ModelsDiscovered {
+                    agent_type: Some(effective_agent),
+                    session_id: rewritten_sid,
+                    models,
+                    current_model_id,
+                }
+            }
+            AcpEvent::TurnStarted {
+                session_id,
+                prompt,
+                attachments,
+            } => {
+                let primary_id = peer_routes
+                    .get(&session_id)
+                    .map(|r| r.primary_id.clone())
+                    .unwrap_or(session_id);
+                AcpEvent::TurnStarted {
+                    session_id: primary_id,
+                    prompt,
+                    attachments,
+                }
+            }
+            AcpEvent::Update {
+                session_id,
+                kind,
+                text,
+            } => {
+                let primary_id = peer_routes
+                    .get(&session_id)
+                    .map(|r| r.primary_id.clone())
+                    .unwrap_or(session_id);
+                AcpEvent::Update {
+                    session_id: primary_id,
+                    kind,
+                    text,
+                }
+            }
+            AcpEvent::PermissionRequested(mut info) => {
+                if let Some(route) = peer_routes.get(&info.session_id) {
+                    info.session_id = route.primary_id.clone();
+                }
+                if let Some(parent_id) = info.parent_session_id.as_deref()
+                    && let Some(route) = peer_routes.get(parent_id)
+                {
+                    info.parent_session_id = Some(route.primary_id.clone());
+                }
+                AcpEvent::PermissionRequested(info)
+            }
+            AcpEvent::PermissionResolved {
+                perm_id,
+                session_id,
+            } => {
+                let primary_id = peer_routes
+                    .get(&session_id)
+                    .map(|r| r.primary_id.clone())
+                    .unwrap_or(session_id);
+                AcpEvent::PermissionResolved {
+                    perm_id,
+                    session_id: primary_id,
+                }
+            }
+            AcpEvent::TurnCompleted {
+                session_id,
+                cancelled,
+                error,
+            } => {
+                let primary_id = peer_routes
+                    .get(&session_id)
+                    .map(|r| r.primary_id.clone())
+                    .unwrap_or(session_id);
+                AcpEvent::TurnCompleted {
+                    session_id: primary_id,
+                    cancelled,
+                    error,
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn handle_forwarded_event(&self, event: AcpEvent) {
+        let rewritten = match event {
+            AcpEvent::SessionCreated {
+                session_id,
+                workspace_path,
+                project_name,
+                prompt,
+                attachments,
+            } => {
+                let primary_opt = lock_unpoisoned(&self.peer_routes)
+                    .get(&session_id)
+                    .map(|r| r.primary_id.clone());
+                if let Some(primary_id) = primary_opt {
+                    AcpEvent::TurnStarted {
+                        session_id: primary_id,
+                        prompt,
+                        attachments,
+                    }
+                } else {
+                    AcpEvent::SessionCreated {
+                        session_id,
+                        workspace_path,
+                        project_name,
+                        prompt,
+                        attachments,
+                    }
+                }
+            }
+            other => self.rewrite_peer_event(other),
+        };
+
+        let event_sid = match &rewritten {
+            AcpEvent::TurnStarted { session_id, .. }
+            | AcpEvent::Update { session_id, .. }
+            | AcpEvent::TurnCompleted { session_id, .. } => Some(session_id.clone()),
+            AcpEvent::ModelsDiscovered {
+                session_id: Some(session_id),
+                ..
+            } => Some(session_id.clone()),
+            _ => None,
+        };
+
+        let turn_meta = event_sid
+            .as_deref()
+            .and_then(|sid| lock_unpoisoned(&self.active_turn_meta_by_primary).get(sid).cloned());
+        let store_opt = lock_unpoisoned(&self.settings_store).clone();
+        if let Some(store) = store_opt.as_deref() {
+            let now_ms = now_epoch_ms();
+            match crate::handoff::record_multi_agent_acp_event(
+                store,
+                &rewritten,
+                turn_meta.as_ref(),
+                now_ms,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if let Err(err) =
+                        crate::agent_store::record_agent_acp_event(store, &rewritten, now_ms)
+                    {
+                        eprintln!("[agent-desk] warning: failed to persist agent event: {err}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[agent-desk] warning: failed to persist multi-agent event: {err}"
+                    );
+                }
+            }
+        }
+
+        if let AcpEvent::TurnCompleted { ref session_id, .. } = rewritten {
+            lock_unpoisoned(&self.active_backend_by_primary).remove(session_id);
+            lock_unpoisoned(&self.active_turn_meta_by_primary).remove(session_id);
+        }
+
+        self.emit_event(rewritten);
     }
 }
 
@@ -160,6 +383,12 @@ impl AgentRuntime {
             codex,
             models_catalog: Mutex::new(AgentModelCatalog::default()),
             model_refresh_mu: Mutex::new(()),
+            settings_store: Mutex::new(None),
+            peer_routes: Mutex::new(HashMap::new()),
+            active_backend_by_primary: Mutex::new(HashMap::new()),
+            active_turn_meta_by_primary: Mutex::new(HashMap::new()),
+            pending_peer_startups: Mutex::new(HashSet::new()),
+            cancelled_peer_startups: Mutex::new(HashSet::new()),
             subscribers: Mutex::new(vec![event_tx]),
             forwarders: Mutex::new(Vec::new()),
             shutting_down: AtomicBool::new(false),
@@ -372,24 +601,125 @@ impl AgentRuntime {
         mgr.send_prompt_with_options(session_id, workspace_path, prompt, options)
     }
 
+    /// Attaches `state.db` for single-point synchronous ACP & multi-agent event persistence.
+    pub fn attach_settings_store(&self, store: Arc<SettingsStore>) {
+        *lock_unpoisoned(&self.inner.settings_store) = Some(store);
+    }
+
+    /// Registers `peer_id -> primary_id` so peer events rewrite onto `primary_id`.
+    pub fn register_peer_route(
+        &self,
+        peer_id: &str,
+        primary_id: &str,
+        agent_type: AgentType,
+        model: Option<String>,
+    ) {
+        let peer = peer_id.trim();
+        let primary = primary_id.trim();
+        if peer.is_empty() || primary.is_empty() || peer == primary {
+            return;
+        }
+        lock_unpoisoned(&self.inner.peer_routes).insert(
+            peer.to_string(),
+            PeerRoute {
+                primary_id: primary.to_string(),
+                agent_type,
+                model,
+            },
+        );
+        lock_unpoisoned(&self.inner.active_backend_by_primary)
+            .insert(primary.to_string(), peer.to_string());
+    }
+
+    /// Removes all peer routes and active turn metadata associated with `primary_id`.
+    /// Returns the unregistered peer session IDs.
+    pub fn unregister_primary_peers(&self, primary_id: &str) -> Vec<String> {
+        let primary = primary_id.trim();
+        let mut removed = Vec::new();
+        lock_unpoisoned(&self.inner.peer_routes).retain(|peer_id, route| {
+            if route.primary_id == primary {
+                removed.push(peer_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        lock_unpoisoned(&self.inner.active_backend_by_primary).remove(primary);
+        lock_unpoisoned(&self.inner.active_turn_meta_by_primary).remove(primary);
+        lock_unpoisoned(&self.inner.pending_peer_startups).remove(primary);
+        lock_unpoisoned(&self.inner.cancelled_peer_startups).remove(primary);
+        removed
+    }
+
+    /// Records the active backend/agent/model metadata for `primary_id`'s current turn.
+    pub fn set_active_turn_meta(&self, primary_id: &str, meta: ActiveTurnMeta) {
+        let primary = primary_id.trim();
+        if primary.is_empty() {
+            return;
+        }
+        lock_unpoisoned(&self.inner.active_backend_by_primary)
+            .insert(primary.to_string(), meta.backend_session_id.clone());
+        lock_unpoisoned(&self.inner.active_turn_meta_by_primary)
+            .insert(primary.to_string(), meta);
+    }
+
+    /// Clears the active backend and turn metadata for `primary_id`.
+    pub fn clear_active_turn_meta(&self, primary_id: &str) {
+        let primary = primary_id.trim();
+        lock_unpoisoned(&self.inner.active_backend_by_primary).remove(primary);
+        lock_unpoisoned(&self.inner.active_turn_meta_by_primary).remove(primary);
+    }
+
+    /// Marks a lazy peer startup as in-flight for `primary_id`, preventing concurrent startups.
+    pub fn begin_peer_startup(&self, primary_id: &str) -> Result<(), CoreError> {
+        let primary = primary_id.trim();
+        let mut pending = lock_unpoisoned(&self.inner.pending_peer_startups);
+        if !pending.insert(primary.to_string()) {
+            return Err(CoreError::Acp(format!(
+                "peer startup already in progress for session `{primary}`"
+            )));
+        }
+        lock_unpoisoned(&self.inner.cancelled_peer_startups).remove(primary);
+        Ok(())
+    }
+
+    /// Completes a lazy peer startup for `primary_id` and returns `true` if cancellation was requested.
+    pub fn finish_peer_startup(&self, primary_id: &str) -> bool {
+        let primary = primary_id.trim();
+        lock_unpoisoned(&self.inner.pending_peer_startups).remove(primary);
+        lock_unpoisoned(&self.inner.cancelled_peer_startups).remove(primary)
+    }
+
+    /// Emits a synthetic event through the same persistence and subscriber pipeline as manager events.
+    pub fn emit_synthetic_event(&self, event: AcpEvent) {
+        self.inner.handle_forwarded_event(event);
+    }
+
     /// Cancels the active turn for `session_id`, routing to the owning agent manager.
     pub fn cancel_session(&self, session_id: &str) -> Result<(), CoreError> {
-        if session_id.trim().starts_with(CODEX_SESSION_PREFIX) {
+        let sid = session_id.trim();
+        if lock_unpoisoned(&self.inner.pending_peer_startups).contains(sid) {
+            lock_unpoisoned(&self.inner.cancelled_peer_startups).insert(sid.to_string());
+            return Ok(());
+        }
+        let target_sid = lock_unpoisoned(&self.inner.active_backend_by_primary)
+            .get(sid)
+            .cloned()
+            .unwrap_or_else(|| sid.to_string());
+        if target_sid.starts_with(CODEX_SESSION_PREFIX) {
             let Some(mgr) = &self.inner.codex else {
                 return Err(CoreError::Acp(format!(
-                    "agent for session `{}` is not enabled",
-                    session_id.trim()
+                    "agent for session `{target_sid}` is not enabled"
                 )));
             };
-            return mgr.cancel_session(session_id);
+            return mgr.cancel_session(&target_sid);
         }
-        let Some(mgr) = self.manager_for_session(session_id) else {
+        let Some(mgr) = self.manager_for_session(&target_sid) else {
             return Err(CoreError::Acp(format!(
-                "agent for session `{}` is not enabled",
-                session_id.trim()
+                "agent for session `{target_sid}` is not enabled"
             )));
         };
-        mgr.cancel_session(session_id)
+        mgr.cancel_session(&target_sid)
     }
 
     /// Resolves a pending permission on whichever manager owns it.
@@ -581,32 +911,11 @@ fn spawn_forwarder(inner: Weak<RuntimeInner>, rx: mpsc::Receiver<AcpEvent>) -> J
     thread::Builder::new()
         .name("agent-runtime-fan-in".to_string())
         .spawn(move || {
-            while let Ok(mut event) = rx.recv() {
+            while let Ok(event) = rx.recv() {
                 let Some(inner) = inner.upgrade() else {
                     break;
                 };
-                if let AcpEvent::ModelsDiscovered {
-                    agent_type,
-                    session_id,
-                    models,
-                    current_model_id,
-                } = &mut event
-                {
-                    let effective_agent = agent_type
-                        .clone()
-                        .or_else(|| session_id.as_deref().and_then(agent_type_from_session_id))
-                        .unwrap_or(AgentType::Antigravity);
-                    if !models.is_empty() {
-                        lock_unpoisoned(&inner.models_catalog).set_models_for(
-                            &effective_agent,
-                            models.clone(),
-                            current_model_id.as_deref(),
-                            Some(now_epoch_ms()),
-                        );
-                    }
-                    *agent_type = Some(effective_agent);
-                }
-                inner.emit_event(event);
+                inner.handle_forwarded_event(event);
             }
         })
         .unwrap_or_else(|_| thread::spawn(|| {}))
@@ -1320,6 +1629,132 @@ mod tests {
         assert!(seen_agents.contains(&AgentType::Codex));
         assert!(!seen_agents.contains(&AgentType::Antigravity));
         assert!(!seen_agents.contains(&AgentType::Cline));
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn peer_event_rewriting_persists_once_and_routes_cancel_to_active_peer() {
+        use crate::acp::{AcpUpdateKind, PendingPermissionInfo};
+        use crate::handoff::{SessionAgentMeta, load_multi_agent_messages, save_session_agent_meta};
+        use crate::settings_store::SettingsStore;
+
+        let dir = TempDir::new("peer-rewrite");
+        let store = Arc::new(SettingsStore::open(dir.path().join("state.db")).unwrap());
+        let starter = FailingStarter::new();
+        let (runtime, rx) = AgentRuntime::from_all_configs(
+            antigravity_cfg(Arc::clone(&starter)),
+            None,
+            None,
+            None,
+            None,
+            Some(CodexConfig {
+                home_dir: None,
+                binary_path: Some(PathBuf::from("/fake/codex")),
+                starter: Arc::clone(&starter) as Arc<dyn AcpStarter>,
+                decision_timeout: Duration::from_secs(5),
+            }),
+            None,
+        );
+        runtime.attach_settings_store(Arc::clone(&store));
+
+        let mut meta = SessionAgentMeta {
+            primary_backend_agent: Some(AgentType::Antigravity),
+            active_agent: Some(AgentType::Codex),
+            model: "gpt-5".to_string(),
+            updated_at_ms: 100,
+            ..SessionAgentMeta::default()
+        };
+        meta.peer_sessions
+            .insert("codex".to_string(), "codex-peer-99".to_string());
+        save_session_agent_meta(&store, "agy-primary-99", &meta).unwrap();
+
+        runtime.register_peer_route(
+            "codex-peer-99",
+            "agy-primary-99",
+            AgentType::Codex,
+            Some("gpt-5".to_string()),
+        );
+        runtime.set_active_turn_meta(
+            "agy-primary-99",
+            ActiveTurnMeta {
+                agent_type: AgentType::Codex,
+                model: Some("gpt-5".to_string()),
+                backend_session_id: "codex-peer-99".to_string(),
+            },
+        );
+
+        runtime.emit_synthetic_event(AcpEvent::SessionCreated {
+            session_id: "codex-peer-99".to_string(),
+            workspace_path: "/ws".to_string(),
+            project_name: "ws".to_string(),
+            prompt: "hello from peer".to_string(),
+            attachments: Vec::new(),
+        });
+        runtime.emit_synthetic_event(AcpEvent::Update {
+            session_id: "codex-peer-99".to_string(),
+            kind: AcpUpdateKind::AgentMessageChunk,
+            text: "chunk-1 ".to_string(),
+        });
+        runtime.emit_synthetic_event(AcpEvent::Update {
+            session_id: "codex-peer-99".to_string(),
+            kind: AcpUpdateKind::AgentMessageChunk,
+            text: "chunk-2".to_string(),
+        });
+        runtime.emit_synthetic_event(AcpEvent::PermissionRequested(PendingPermissionInfo {
+            id: "perm-99".to_string(),
+            session_id: "codex-peer-99".to_string(),
+            tool_name: "bash".to_string(),
+            summary: "ls".to_string(),
+            args_json: "{}".to_string(),
+            created_at_ms: 200,
+            questions: Vec::new(),
+            parent_session_id: None,
+            subagent_name: None,
+        }));
+        runtime.emit_synthetic_event(AcpEvent::ModelsDiscovered {
+            agent_type: None,
+            session_id: Some("codex-peer-99".to_string()),
+            models: Vec::new(),
+            current_model_id: Some("gpt-5.1".to_string()),
+        });
+        runtime.emit_synthetic_event(AcpEvent::TurnCompleted {
+            session_id: "codex-peer-99".to_string(),
+            cancelled: false,
+            error: None,
+        });
+
+        let ev1 = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(ev1, AcpEvent::TurnStarted { ref session_id, .. } if session_id == "agy-primary-99"));
+        let _ = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let _ = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let ev4 = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(ev4, AcpEvent::PermissionRequested(ref info) if info.session_id == "agy-primary-99"));
+        let ev5 = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(
+            ev5,
+            AcpEvent::ModelsDiscovered {
+                agent_type: Some(AgentType::Codex),
+                session_id: Some(ref sid),
+                ..
+            } if sid == "agy-primary-99"
+        ));
+        let ev6 = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(matches!(ev6, AcpEvent::TurnCompleted { ref session_id, .. } if session_id == "agy-primary-99"));
+
+        let ledger = load_multi_agent_messages(&store, "agy-primary-99");
+        assert_eq!(ledger.len(), 2);
+        assert_eq!(ledger[0].role, "user");
+        assert_eq!(ledger[0].content, "hello from peer");
+        assert_eq!(ledger[0].agent_type, Some(AgentType::Codex));
+        assert_eq!(ledger[0].backend_session_id, "codex-peer-99");
+        assert_eq!(ledger[1].role, "assistant");
+        assert_eq!(ledger[1].content, "chunk-1 chunk-2");
+
+        // Cancel during pending peer startup marks cancellation without error.
+        runtime.begin_peer_startup("agy-primary-99").unwrap();
+        runtime.cancel_session("agy-primary-99").unwrap();
+        assert!(runtime.finish_peer_startup("agy-primary-99"));
+        assert!(runtime.unregister_primary_peers("agy-primary-99").contains(&"codex-peer-99".to_string()));
         runtime.shutdown();
     }
 }

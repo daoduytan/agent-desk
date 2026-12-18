@@ -115,11 +115,29 @@ pub fn build_branch_handoff_prompt(
     snapshot_messages: &[ChatMessage],
     user_prompt: &str,
 ) -> (String, bool) {
-    if snapshot_messages.is_empty() {
+    let intro = format!(
+        "Branched conversation context for {} from prior turns:",
+        target_agent.as_str()
+    );
+    pack_handoff_prompt(&intro, snapshot_messages, user_prompt, MAX_BRANCH_HANDOFF_BYTES)
+}
+
+/// Shared UTF-8 byte-budgeted handoff block packer used by branch and delta handoffs.
+///
+/// Packs `user`/`assistant` turns and up to [`MAX_HANDOFF_FILES`] touched files into a
+/// single `[AGENT_MANAGER_HANDOFF_START]...[AGENT_MANAGER_HANDOFF_END]` block ahead of
+/// `user_prompt`, capped at `max_bytes`. Returns `(user_prompt, false)` when empty.
+pub(crate) fn pack_handoff_prompt(
+    intro: &str,
+    messages: &[ChatMessage],
+    user_prompt: &str,
+    max_bytes: usize,
+) -> (String, bool) {
+    if messages.is_empty() {
         return (user_prompt.to_string(), false);
     }
 
-    let mut ordered = snapshot_messages.to_vec();
+    let mut ordered = messages.to_vec();
     ordered.sort_by_key(|msg| msg.step_index);
 
     let mut touched_paths = extract_touched_files_from_messages(&ordered).paths;
@@ -153,15 +171,12 @@ pub fn build_branch_handoff_prompt(
         .len()
         .saturating_add(HANDOFF_END_MARKER.len())
         .saturating_add(2);
-    let max_body_bytes = MAX_BRANCH_HANDOFF_BYTES.saturating_sub(marker_overhead);
+    let max_body_bytes = max_bytes.saturating_sub(marker_overhead);
     if max_body_bytes == 0 {
         return (user_prompt.to_string(), false);
     }
 
-    let mut body_buf = format!(
-        "Branched conversation context for {} from prior turns:",
-        target_agent.as_str()
-    );
+    let mut body_buf = intro.to_string();
 
     let mut added_files = false;
     if !touched_paths.is_empty() {

@@ -437,6 +437,14 @@ pub struct ChatMessage {
     pub agent_type: Option<AgentType>,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub model: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub backend_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_step_index: Option<i64>,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub is_branch_context: bool,
     #[serde(
@@ -807,6 +815,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(from_rfc3339, origin);
+    }
+
+    #[test]
+    fn chat_message_backend_and_source_step_serde_roundtrips_and_omits_empty() {
+        let plain = ChatMessage {
+            id: "s1:0".to_string(),
+            session_id: "s1".to_string(),
+            step_index: 0,
+            role: "user".to_string(),
+            content: "hi".to_string(),
+            ..ChatMessage::default()
+        };
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json.get("backendSessionId").is_none());
+        assert!(plain_json.get("sourceStepIndex").is_none());
+
+        let tagged = ChatMessage {
+            backend_session_id: "codex-thread-1".to_string(),
+            source_step_index: Some(4),
+            ..plain
+        };
+        let tagged_json = serde_json::to_value(&tagged).unwrap();
+        assert_eq!(
+            tagged_json.get("backendSessionId").and_then(|v| v.as_str()),
+            Some("codex-thread-1")
+        );
+        assert_eq!(
+            tagged_json.get("sourceStepIndex").and_then(|v| v.as_i64()),
+            Some(4)
+        );
+        let roundtripped: ChatMessage = serde_json::from_value(tagged_json).unwrap();
+        assert_eq!(roundtripped.backend_session_id, "codex-thread-1");
+        assert_eq!(roundtripped.source_step_index, Some(4));
     }
 
     #[test]

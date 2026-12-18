@@ -1053,7 +1053,8 @@ fn run_start_session_worker(
             if let Some(cb) = options.on_create_failed.take() {
                 cb(err_msg.clone());
             }
-            if !inner.shutting_down.load(Ordering::Acquire) {
+            if !options.suppress_create_failed_event && !inner.shutting_down.load(Ordering::Acquire)
+            {
                 inner.emit_event(AcpEvent::SessionCreateFailed {
                     workspace_path,
                     prompt,

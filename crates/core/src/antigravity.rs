@@ -941,6 +941,8 @@ fn build_chat_message(
             tool_args,
             agent_type: Some(AgentType::Antigravity),
             model: pl.model,
+            backend_session_id: String::new(),
+            source_step_index: None,
             is_branch_context: false,
             created_at_ms,
         },
