@@ -590,11 +590,11 @@ pub fn new_session_header_subtitle(draft: &NewSessionDraft) -> String {
     }
 }
 
-/// Returns whether `agent` is an app-managed ACP agent (Cline, Cursor, Devin).
+/// Returns whether `agent` is an app-managed ACP agent (Cline, Cursor, Devin, OpenCode).
 fn is_app_managed_agent(agent: &AgentType) -> bool {
     matches!(
         agent,
-        AgentType::Cline | AgentType::Cursor | AgentType::Devin
+        AgentType::Cline | AgentType::Cursor | AgentType::Devin | AgentType::OpenCode
     )
 }
 
@@ -10076,6 +10076,7 @@ impl AgentDeskView {
                         AgentType::Cline => "new-session-agent-cline",
                         AgentType::Cursor => "new-session-agent-cursor",
                         AgentType::Devin => "new-session-agent-devin",
+                        AgentType::OpenCode => "new-session-agent-opencode",
                         _ => "new-session-agent-antigravity",
                     };
                     div()
@@ -10126,6 +10127,11 @@ impl AgentDeskView {
                             "Devin",
                             AgentType::Devin,
                             draft.agent_type == AgentType::Devin,
+                        ))
+                        .child(make_btn(
+                            "OpenCode",
+                            AgentType::OpenCode,
+                            draft.agent_type == AgentType::OpenCode,
                         )),
                 );
             }

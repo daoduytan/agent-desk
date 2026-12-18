@@ -7987,8 +7987,8 @@ mod tests {
         };
         let s_non_agy = Session {
             id: "s2".into(),
-            title: "OpenCode".into(),
-            agent_type: AgentType::OpenCode,
+            title: "Codex".into(),
+            agent_type: AgentType::Codex,
             workspace_path: "/tmp/proj-b".into(),
             project_name: "proj-b".into(),
             status: SessionStatus::Idle,

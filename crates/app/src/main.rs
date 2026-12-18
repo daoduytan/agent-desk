@@ -277,6 +277,7 @@ fn run_gui_app() {
             Some(AcpConfig::default_cline(Some(&home_dir))),
             Some(AcpConfig::default_cursor(Some(&home_dir))),
             Some(AcpConfig::default_devin(Some(&home_dir))),
+            Some(AcpConfig::default_opencode(Some(&home_dir))),
             Some(Arc::clone(&auto_approve)),
         );
         let acp_manager = Arc::new(acp_runtime);
