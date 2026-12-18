@@ -9,7 +9,9 @@ use agent_desk_core::workflow::{
     validate_workflow_step_specs,
 };
 
-use crate::attachment_state::{AtMentionPopupState, merge_queued_attachments};
+use crate::attachment_state::{
+    AtMentionPopupState, AttachmentStateError, has_prompt_attachment, merge_queued_attachments,
+};
 use crate::state::{
     ComposerEligibility, WorkspaceState, normalize_project_key, project_name_from_path,
 };
@@ -72,8 +74,7 @@ pub enum WorkflowStepEditorTarget {
 
 /// Attachment capability level for a workflow step editor (Stage 2E-2).
 ///
-/// Consumed by the step-editor attachment UI landing in Task 7.
-#[allow(dead_code)]
+/// Consumed by the step-editor attachment UI in `workflow_view.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkflowStepAttachmentMode {
     /// No `@` mention, paste/drop, or upload controls (Automation stays `none`).
@@ -86,7 +87,6 @@ pub enum WorkflowStepAttachmentMode {
 
 impl WorkflowStepEditorTarget {
     /// Resolves the step attachment capability for this editor surface.
-    #[allow(dead_code)] // consumed by the step-editor attachment UI (Task 7)
     pub fn attachment_mode(self) -> WorkflowStepAttachmentMode {
         match self {
             Self::AutomationFollowUp => WorkflowStepAttachmentMode::None,
@@ -310,6 +310,26 @@ impl WorkflowStepDraft {
         self.prompt = append_variable_token(&self.prompt, clean);
         true
     }
+
+    /// Adds `att` to this step's attachments, deduplicated by upload id /
+    /// workspace rel_path. Returns `Ok(true)` when appended, `Ok(false)` when
+    /// an equivalent attachment was already present, and
+    /// [`AttachmentStateError::TooManyAttachments`] at [`MAX_PROMPT_ATTACHMENTS`].
+    pub fn add_attachment(&mut self, att: PromptAttachment) -> Result<bool, AttachmentStateError> {
+        if self.attachments.len() >= MAX_PROMPT_ATTACHMENTS {
+            return Err(AttachmentStateError::TooManyAttachments);
+        }
+        if has_prompt_attachment(&self.attachments, &att) {
+            return Ok(false);
+        }
+        self.attachments.push(att);
+        Ok(true)
+    }
+
+    /// Removes the attachment at `index`, returning it when present.
+    pub fn remove_attachment(&mut self, index: usize) -> Option<PromptAttachment> {
+        (index < self.attachments.len()).then(|| self.attachments.remove(index))
+    }
 }
 
 /// Appends `token` onto `existing`, inserting a single space separator when `existing`
@@ -327,6 +347,67 @@ pub fn append_variable_token(existing: &str, token: &str) -> String {
         format!("{existing} {clean}")
     } else {
         format!("{existing}{clean}")
+    }
+}
+
+/// Advances the chained dispatch workspace across one step, mirroring
+/// `resolve_step_workspace_and_chain` in `agent_desk_core::workflow`:
+/// `Existing` resolves the target session's workspace (falling back to
+/// `base_workspace`), `New`/`NewSub` reset the chain to `base_workspace`,
+/// `Continue` inherits the current chain, and non-`agent_prompt` steps leave
+/// the chain untouched.
+fn advance_step_workspace_chain(
+    step: &WorkflowStepDraft,
+    base_workspace: &str,
+    chain_workspace: &str,
+    session_workspace: &dyn Fn(&str) -> Option<String>,
+) -> String {
+    if step.kind != WorkflowStepKind::AgentPrompt {
+        return chain_workspace.to_string();
+    }
+    match step.session_mode {
+        WorkflowSessionMode::Existing => {
+            let target = step.target_session_id.trim();
+            if !target.is_empty()
+                && let Some(ws) = session_workspace(target)
+                && !ws.trim().is_empty()
+            {
+                return ws;
+            }
+            base_workspace.to_string()
+        }
+        WorkflowSessionMode::New | WorkflowSessionMode::NewSub => base_workspace.to_string(),
+        WorkflowSessionMode::Continue => chain_workspace.to_string(),
+    }
+}
+
+/// Resolves the effective workspace used to validate `@` workspace mentions and
+/// step attachments for the `agent_prompt` step at `step_index`.
+///
+/// `prior_steps` are already-locked/executed steps preceding the editable
+/// `steps` list (empty for Template / Run Launcher / Attach editors; the
+/// `locked_steps` prefix for the Run Detail tail editor). `base_workspace` is
+/// the run/modal workspace that `New`/`NewSub` steps dispatch into and the
+/// initial chain value. `session_workspace` maps a session id to its
+/// `workspace_path` (`None` entries fall back like the core engine).
+pub fn resolve_step_effective_workspace(
+    prior_steps: &[WorkflowStepDraft],
+    steps: &[WorkflowStepDraft],
+    step_index: usize,
+    base_workspace: &str,
+    session_workspace: impl Fn(&str) -> Option<String>,
+) -> String {
+    let lookup = &session_workspace;
+    let mut chain = base_workspace.to_string();
+    for step in prior_steps
+        .iter()
+        .chain(steps.iter().take(step_index.min(steps.len())))
+    {
+        chain = advance_step_workspace_chain(step, base_workspace, &chain, lookup);
+    }
+    match steps.get(step_index) {
+        Some(step) => advance_step_workspace_chain(step, base_workspace, &chain, lookup),
+        None => chain,
     }
 }
 
@@ -4046,5 +4127,168 @@ mod tests {
         assert_eq!(editor.steps.len(), 1);
         assert!(editor.remove_step(0));
         assert!(editor.steps.is_empty());
+    }
+
+    #[test]
+    fn workflow_step_draft_add_remove_attachment_dedupes_and_caps() {
+        let mut step = WorkflowStepDraft::agent_prompt(WorkflowSessionMode::Continue);
+
+        assert!(matches!(
+            step.add_attachment(upload_attachment("up-1")),
+            Ok(true)
+        ));
+        assert!(step.attachments.len() == 1);
+
+        // Same upload id dedupes; a workspace file with a different key appends.
+        assert!(matches!(
+            step.add_attachment(upload_attachment("up-1")),
+            Ok(false)
+        ));
+        assert!(matches!(
+            step.add_attachment(workspace_attachment("docs/a.md")),
+            Ok(true)
+        ));
+        assert_eq!(step.attachments.len(), 2);
+
+        // Different workspace rel_path appends; same rel_path dedupes.
+        assert!(matches!(
+            step.add_attachment(workspace_attachment("docs/a.md")),
+            Ok(false)
+        ));
+        assert!(matches!(
+            step.add_attachment(workspace_attachment("docs/b.md")),
+            Ok(true)
+        ));
+
+        // Fill to the cap then expect TooManyAttachments.
+        while step.attachments.len() < MAX_PROMPT_ATTACHMENTS {
+            let n = step.attachments.len();
+            assert!(matches!(
+                step.add_attachment(upload_attachment(&format!("fill-{n}"))),
+                Ok(true)
+            ));
+        }
+        assert!(matches!(
+            step.add_attachment(upload_attachment("overflow")),
+            Err(AttachmentStateError::TooManyAttachments)
+        ));
+
+        // remove_attachment returns the removed item and out-of-range is None.
+        let removed = step.remove_attachment(0).expect("first attachment removed");
+        assert_eq!(removed.id, "up-1");
+        assert!(step.remove_attachment(step.attachments.len()).is_none());
+    }
+
+    #[test]
+    fn resolve_step_effective_workspace_covers_modes_chain_and_prior_steps() {
+        let no_sessions = |_id: &str| -> Option<String> { None };
+
+        // New/NewSub/Continue all resolve to the base workspace.
+        for mode in [
+            WorkflowSessionMode::New,
+            WorkflowSessionMode::NewSub,
+            WorkflowSessionMode::Continue,
+        ] {
+            let step = WorkflowStepDraft {
+                kind: WorkflowStepKind::AgentPrompt,
+                session_mode: mode,
+                ..WorkflowStepDraft::default()
+            };
+            assert_eq!(
+                resolve_step_effective_workspace(&[], &[step], 0, "/tmp/base", no_sessions),
+                "/tmp/base",
+                "mode {mode:?} should resolve to base workspace"
+            );
+        }
+
+        // Existing resolves the target session's workspace.
+        let existing = WorkflowStepDraft {
+            kind: WorkflowStepKind::AgentPrompt,
+            session_mode: WorkflowSessionMode::Existing,
+            target_session_id: "sess-a".into(),
+            ..WorkflowStepDraft::default()
+        };
+        let lookup = |id: &str| (id == "sess-a").then(|| "/tmp/ws-a".to_string());
+        assert_eq!(
+            resolve_step_effective_workspace(
+                &[],
+                std::slice::from_ref(&existing),
+                0,
+                "/tmp/base",
+                lookup
+            ),
+            "/tmp/ws-a"
+        );
+
+        // Unknown session id falls back to the base workspace.
+        assert_eq!(
+            resolve_step_effective_workspace(
+                &[],
+                std::slice::from_ref(&existing),
+                0,
+                "/tmp/base",
+                no_sessions
+            ),
+            "/tmp/base"
+        );
+
+        // A chained Continue step inherits the previous step's resolved workspace.
+        let continue_step = WorkflowStepDraft {
+            kind: WorkflowStepKind::AgentPrompt,
+            session_mode: WorkflowSessionMode::Continue,
+            ..WorkflowStepDraft::default()
+        };
+        assert_eq!(
+            resolve_step_effective_workspace(
+                &[],
+                &[existing.clone(), continue_step.clone()],
+                1,
+                "/tmp/base",
+                lookup
+            ),
+            "/tmp/ws-a"
+        );
+
+        // Prior (locked) steps seed the chain: Existing in the locked prefix
+        // makes a trailing Continue step resolve to that session's workspace.
+        assert_eq!(
+            resolve_step_effective_workspace(
+                std::slice::from_ref(&existing),
+                std::slice::from_ref(&continue_step),
+                0,
+                "/tmp/base",
+                lookup
+            ),
+            "/tmp/ws-a"
+        );
+
+        // Non-agent steps do not advance the chain.
+        let checkpoint = WorkflowStepDraft {
+            kind: WorkflowStepKind::Checkpoint,
+            session_mode: WorkflowSessionMode::Continue,
+            ..WorkflowStepDraft::default()
+        };
+        assert_eq!(
+            resolve_step_effective_workspace(
+                &[],
+                &[checkpoint, continue_step.clone()],
+                1,
+                "/tmp/base",
+                no_sessions
+            ),
+            "/tmp/base"
+        );
+
+        // Out-of-range index returns the chain after all preceding steps.
+        assert_eq!(
+            resolve_step_effective_workspace(
+                &[],
+                std::slice::from_ref(&existing),
+                5,
+                "/tmp/base",
+                lookup
+            ),
+            "/tmp/ws-a"
+        );
     }
 }

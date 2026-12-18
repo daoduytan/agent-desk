@@ -61,15 +61,7 @@ impl ComposerAttachmentItem {
 
     /// Builds a `Ready` item for a `@`-mentioned workspace file.
     pub fn ready_workspace(client_id: u64, entry: &WorkspaceFileEntry) -> Self {
-        let attachment = PromptAttachment {
-            id: String::new(),
-            kind: ATTACHMENT_KIND_WORKSPACE.to_string(),
-            name: entry.name.clone(),
-            rel_path: entry.rel_path.clone(),
-            mime_type: entry.mime_type.clone(),
-            size_bytes: entry.size_bytes,
-            is_image: entry.is_image,
-        };
+        let attachment = workspace_attachment_for_entry(entry);
         Self {
             client_id,
             status: ComposerAttachmentStatus::Ready,
@@ -372,6 +364,28 @@ pub fn dedupe_workspace_attachment(
     }
     items.push(ComposerAttachmentItem::ready_workspace(client_id, entry));
     true
+}
+
+/// Builds the `workspace`-kind [`PromptAttachment`] for a picked `@` file.
+pub fn workspace_attachment_for_entry(entry: &WorkspaceFileEntry) -> PromptAttachment {
+    PromptAttachment {
+        id: String::new(),
+        kind: ATTACHMENT_KIND_WORKSPACE.to_string(),
+        name: entry.name.clone(),
+        rel_path: entry.rel_path.clone(),
+        mime_type: entry.mime_type.clone(),
+        size_bytes: entry.size_bytes,
+        is_image: entry.is_image,
+    }
+}
+
+/// `true` when `items` already contains an attachment sharing `att`'s dedupe
+/// key (upload id / workspace rel_path / fallback kind+id+rel_path).
+pub fn has_prompt_attachment(items: &[PromptAttachment], att: &PromptAttachment) -> bool {
+    let key = attachment_dedupe_key(att);
+    items
+        .iter()
+        .any(|existing| attachment_dedupe_key(existing) == key)
 }
 
 /// Stable dedupe key for a [`PromptAttachment`]: uploads dedupe by `id`,
