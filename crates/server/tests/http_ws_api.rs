@@ -11218,3 +11218,269 @@ async fn cline_sessions_create_prompt_persist_and_reject_unsupported_requests() 
     handle.shutdown();
     runtime.shutdown();
 }
+
+#[tokio::test]
+async fn cursor_and_devin_sessions_create_prompt_persist_and_allow_images() {
+    let temp = TempDir::new("cursor-devin-api");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj = temp.path().join("repos").join("AppAgentProj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+    let ag_starter = Arc::new(FakeAcpStarter::new("s-ag", "agy reply"));
+    let cline_starter = Arc::new(FakeAcpStarter::new("raw-api", "cline reply"));
+    let cursor_starter = Arc::new(FakeAcpStarter::new("raw-api-cursor", "cursor reply"));
+    let devin_starter = Arc::new(FakeAcpStarter::new("raw-api-devin", "devin reply"));
+    let (runtime, _rx) = AgentRuntime::from_all_configs(
+        AcpConfig {
+            binary_path: Some(PathBuf::from("fake-agy")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: true,
+            starter: ag_starter,
+            agent_type: AgentType::Antigravity,
+        },
+        Some(AcpConfig {
+            binary_path: Some(PathBuf::from("fake-cline")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            starter: cline_starter,
+            agent_type: AgentType::Cline,
+        }),
+        Some(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/grok")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            starter: cursor_starter,
+            agent_type: AgentType::Cursor,
+        }),
+        Some(AcpConfig {
+            binary_path: Some(PathBuf::from("/fake/devin")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            starter: devin_starter,
+            agent_type: AgentType::Devin,
+        }),
+        Some(make_default_auto_approve()),
+    );
+    let runtime = Arc::new(runtime);
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: None,
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths.clone(),
+        Arc::clone(&runtime),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let json_ct = ("Content-Type", "application/json");
+    let ws_str = proj.display().to_string();
+
+    // Upload a real PNG so image attachments resolve for Cursor/Devin.
+    let att_resp =
+        upload_attachment_http(addr, "bnd-cd", "filename=\"pixel.png\"", &png_fixture()).await;
+    assert_eq!(att_resp.status, 201, "body: {}", att_resp.body);
+    let att_json = att_resp.json();
+    assert_eq!(att_json["isImage"], true);
+
+    // Unknown agent type is rejected.
+    let bogus = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[json_ct],
+        Some(
+            &json!({
+                "workspacePath": ws_str,
+                "prompt": "hi",
+                "agentType": "bogus"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(bogus.status, 400);
+    assert_eq!(bogus.json()["code"], "unsupported_agent");
+
+    // Cursor/Devin reject parent/branch requests.
+    let cursor_parent = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[json_ct],
+        Some(
+            &json!({
+                "workspacePath": ws_str,
+                "prompt": "hi",
+                "agentType": "cursor",
+                "parentSessionId": "s-existing"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(cursor_parent.status, 400);
+    assert_eq!(cursor_parent.json()["code"], "unsupported_agent");
+    let devin_branch = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[json_ct],
+        Some(
+            &json!({
+                "workspacePath": ws_str,
+                "prompt": "hi",
+                "agentType": "devin",
+                "branchFromSessionId": "s-existing",
+                "branchFromStepIndex": 0
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(devin_branch.status, 400);
+    assert_eq!(devin_branch.json()["code"], "unsupported_agent");
+
+    // Cursor accepts an image attachment and persists its session/messages.
+    let cursor_create = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[json_ct],
+        Some(
+            &json!({
+                "workspacePath": ws_str,
+                "prompt": "hello cursor",
+                "agentType": "cursor",
+                "attachments": [att_json]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(cursor_create.status, 202, "body: {}", cursor_create.body);
+    let cursor_id = "cursor-raw-api-cursor";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let resp = send_http(
+            addr,
+            "GET",
+            &format!("/api/sessions/{cursor_id}/messages"),
+            &[],
+            None,
+        )
+        .await;
+        if resp.status == 200 {
+            let msgs = resp.json()["messages"].as_array().cloned().unwrap_or_default();
+            if msgs
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["content"] == "cursor reply")
+            {
+                assert!(msgs.iter().any(|m| m["role"] == "user"));
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for cursor turn");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let state_json = send_http(addr, "GET", "/api/state", &[], None).await.json();
+    let cursor_sess = state_json["sessions"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|s| s["id"] == cursor_id))
+        .unwrap_or_else(|| panic!("cursor session missing in /api/state: {state_json}"));
+    assert_eq!(cursor_sess["agentType"], "cursor");
+    assert_eq!(cursor_sess["title"], "hello cursor");
+
+    // Follow-up prompt routes to the Cursor manager.
+    let prompt_resp = send_http(
+        addr,
+        "POST",
+        &format!("/api/sessions/{cursor_id}/prompt"),
+        &[json_ct],
+        Some(&json!({ "prompt": "second cursor" }).to_string()),
+    )
+    .await;
+    assert_eq!(prompt_resp.status, 202, "body: {}", prompt_resp.body);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let resp = send_http(
+            addr,
+            "GET",
+            &format!("/api/sessions/{cursor_id}/messages"),
+            &[],
+            None,
+        )
+        .await;
+        let msgs = resp.json()["messages"].as_array().cloned().unwrap_or_default();
+        let has_user = msgs
+            .iter()
+            .any(|m| m["role"] == "user" && m["content"] == "second cursor");
+        let assistant_count = msgs.iter().filter(|m| m["role"] == "assistant").count();
+        if has_user && assistant_count >= 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for cursor follow-up");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Devin session create + reply.
+    let devin_create = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[json_ct],
+        Some(
+            &json!({
+                "workspacePath": ws_str,
+                "prompt": "hello devin",
+                "agentType": "devin"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(devin_create.status, 202, "body: {}", devin_create.body);
+    let devin_id = "devin-raw-api-devin";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let resp = send_http(
+            addr,
+            "GET",
+            &format!("/api/sessions/{devin_id}/messages"),
+            &[],
+            None,
+        )
+        .await;
+        if resp.status == 200 {
+            let msgs = resp.json()["messages"].as_array().cloned().unwrap_or_default();
+            if msgs
+                .iter()
+                .any(|m| m["role"] == "assistant" && m["content"] == "devin reply")
+            {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for devin turn");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let state_json = send_http(addr, "GET", "/api/state", &[], None).await.json();
+    let devin_sess = state_json["sessions"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|s| s["id"] == devin_id))
+        .unwrap_or_else(|| panic!("devin session missing in /api/state: {state_json}"));
+    assert_eq!(devin_sess["agentType"], "devin");
+
+    handle.shutdown();
+    runtime.shutdown();
+}

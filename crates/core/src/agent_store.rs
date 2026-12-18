@@ -212,26 +212,6 @@ pub fn record_agent_session_created(
     save_agent_session(store, &session)
 }
 
-/// Backwards-compatible wrapper for Cline session creation.
-pub fn record_cline_session_created(
-    store: &SettingsStore,
-    session_id: &str,
-    workspace_path: &str,
-    project_name: &str,
-    prompt: &str,
-    now_ms: i64,
-) -> Result<(), CoreError> {
-    record_agent_session_created(
-        store,
-        &AgentType::Cline,
-        session_id,
-        workspace_path,
-        project_name,
-        prompt,
-        now_ms,
-    )
-}
-
 /// Persists one ACP event for an app-managed session (Cline, Cursor, Devin) into `state.db`.
 ///
 /// Events for other session ids (Antigravity) are ignored. Errors are returned so
