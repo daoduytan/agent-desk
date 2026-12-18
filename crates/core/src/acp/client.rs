@@ -40,6 +40,18 @@ impl fmt::Debug for AcpTransport {
 /// Abstraction for starting an `agy acp` subprocess (injectable for in-memory tests).
 pub trait AcpStarter: Send + Sync {
     fn start(&self, binary: &str, args: &[String]) -> Result<AcpTransport, CoreError>;
+
+    /// Starts the subprocess with extra environment variables. Starters that do
+    /// not need env support keep the default delegation to [`Self::start`].
+    fn start_with_env(
+        &self,
+        binary: &str,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Result<AcpTransport, CoreError> {
+        let _ = env;
+        self.start(binary, args)
+    }
 }
 
 /// Production [`AcpStarter`] backed by `std::process::Command`.
@@ -48,8 +60,21 @@ pub struct DefaultAcpStarter;
 
 impl AcpStarter for DefaultAcpStarter {
     fn start(&self, binary: &str, args: &[String]) -> Result<AcpTransport, CoreError> {
-        let mut child = Command::new(binary)
-            .args(args)
+        self.start_with_env(binary, args, &[])
+    }
+
+    fn start_with_env(
+        &self,
+        binary: &str,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Result<AcpTransport, CoreError> {
+        let mut command = Command::new(binary);
+        command.args(args);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -184,6 +209,84 @@ pub fn resolve_cline_binary(home_dir: Option<&Path>, path_env: Option<&OsStr>) -
         }
     }
     None
+}
+
+const FALLBACK_BIN_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+
+fn resolve_named_binaries(
+    home_dir: Option<&Path>,
+    path_env: Option<&OsStr>,
+    names: &[&str],
+) -> Option<PathBuf> {
+    for name in names {
+        if let Some(home) = home_dir
+            && !home.as_os_str().is_empty()
+        {
+            let candidate = home.join(".local/bin").join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+        if let Some(paths) = path_env {
+            for dir in std::env::split_paths(paths) {
+                if dir.as_os_str().is_empty() {
+                    continue;
+                }
+                let candidate = dir.join(name);
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        for dir in FALLBACK_BIN_DIRS {
+            let candidate = Path::new(dir).join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the Grok Build (Cursor) binary: `grok` then `cursor-agent` across
+/// `~/.local/bin`, `PATH`, `/opt/homebrew/bin`, `/usr/local/bin`. The generic
+/// `agent` binary name is never accepted.
+pub fn resolve_cursor_binary(
+    home_dir: Option<&Path>,
+    path_env: Option<&OsStr>,
+) -> Option<PathBuf> {
+    resolve_named_binaries(home_dir, path_env, &["grok", "cursor-agent"])
+}
+
+/// Resolves the Devin CLI binary `devin` across `~/.local/bin`, `PATH`,
+/// `/opt/homebrew/bin`, `/usr/local/bin`.
+pub fn resolve_devin_binary(home_dir: Option<&Path>, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    resolve_named_binaries(home_dir, path_env, &["devin"])
+}
+
+/// Builds the ACP subprocess arguments for Grok Build (`grok agent stdio`) or
+/// legacy Cursor CLI (`cursor-agent acp`).
+pub fn build_cursor_acp_args(binary_path: &Path) -> Vec<String> {
+    let base = binary_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "grok" | "grok.exe" | "grok.cmd" | "grok.bat" => {
+            vec!["agent".to_string(), "stdio".to_string()]
+        }
+        _ => vec!["acp".to_string()],
+    }
+}
+
+/// Builds the ACP subprocess arguments for Devin CLI.
+pub fn build_devin_acp_args() -> Vec<String> {
+    vec![
+        "acp".to_string(),
+        "--process-model".to_string(),
+        "in-process".to_string(),
+    ]
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -928,6 +1031,116 @@ mod tests {
             resolve_cline_binary(Some(&home_dir), Some(OsString::new().as_os_str())),
             Some(home_dir.join(".local/bin/cline"))
         );
+    }
+
+    #[test]
+    fn resolve_cursor_binary_prefers_grok_then_cursor_agent() {
+        let temp = TempDir::new("resolve-cursor");
+        let home_dir = temp.path().join("home");
+        let path_dir = temp.path().join("bin");
+        let cursor_agent = path_dir.join("cursor-agent");
+        let grok = path_dir.join("grok");
+        write_test_file(&cursor_agent, true);
+        let joined_path = std::env::join_paths([&path_dir]).expect("join PATH");
+
+        // `cursor-agent` only.
+        assert_eq!(
+            resolve_cursor_binary(Some(&home_dir), Some(joined_path.as_os_str())),
+            Some(cursor_agent)
+        );
+        // `grok` wins when both are present.
+        write_test_file(&grok, true);
+        assert_eq!(
+            resolve_cursor_binary(Some(&home_dir), Some(joined_path.as_os_str())),
+            Some(grok)
+        );
+        // Non-executable `grok` in ~/.local/bin is skipped; generic `agent` is never accepted.
+        let non_exec_home_grok = home_dir.join(".local/bin/grok");
+        write_test_file(&non_exec_home_grok, false);
+        let agent_bin = path_dir.join("agent");
+        write_test_file(&agent_bin, true);
+        assert!(
+            resolve_cursor_binary(Some(&home_dir), Some(OsString::new().as_os_str())).is_none()
+        );
+        // Executable `cursor-agent` in ~/.local/bin is picked up.
+        let home_cursor = home_dir.join(".local/bin/cursor-agent");
+        write_test_file(&home_cursor, true);
+        assert_eq!(
+            resolve_cursor_binary(Some(&home_dir), Some(OsString::new().as_os_str())),
+            Some(home_cursor)
+        );
+    }
+
+    #[test]
+    fn resolve_devin_binary_finds_home_then_path() {
+        let temp = TempDir::new("resolve-devin");
+        let home_dir = temp.path().join("home");
+        let path_dir = temp.path().join("bin");
+        let path_bin = path_dir.join("devin");
+        let home_bin = home_dir.join(".local/bin/devin");
+        write_test_file(&path_bin, true);
+        let joined_path = std::env::join_paths([&path_dir]).expect("join PATH");
+
+        assert_eq!(
+            resolve_devin_binary(Some(&home_dir), Some(joined_path.as_os_str())),
+            Some(path_bin.clone())
+        );
+        write_test_file(&home_bin, true);
+        assert_eq!(
+            resolve_devin_binary(Some(&home_dir), Some(joined_path.as_os_str())),
+            Some(home_bin)
+        );
+    }
+
+    #[test]
+    fn cursor_and_devin_acp_args_match_binary() {
+        assert_eq!(
+            build_cursor_acp_args(Path::new("/usr/local/bin/grok")),
+            vec!["agent".to_string(), "stdio".to_string()]
+        );
+        assert_eq!(
+            build_cursor_acp_args(Path::new("/usr/local/bin/GROK.exe")),
+            vec!["agent".to_string(), "stdio".to_string()]
+        );
+        assert_eq!(
+            build_cursor_acp_args(Path::new("/usr/local/bin/cursor-agent")),
+            vec!["acp".to_string()]
+        );
+        assert_eq!(
+            build_devin_acp_args(),
+            vec![
+                "acp".to_string(),
+                "--process-model".to_string(),
+                "in-process".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn starter_with_env_defaults_to_start_and_default_starter_injects_env() {
+        struct LegacyStarter;
+        impl AcpStarter for LegacyStarter {
+            fn start(&self, _binary: &str, _args: &[String]) -> Result<AcpTransport, CoreError> {
+                Err(CoreError::Acp("legacy start used".to_string()))
+            }
+        }
+        let err = LegacyStarter
+            .start_with_env("bin", &[], &[("K".into(), "V".into())])
+            .expect_err("legacy starter error");
+        assert!(err.to_string().contains("legacy start used"));
+
+        let transport = DefaultAcpStarter
+            .start_with_env(
+                "/bin/sh",
+                &["-c".to_string(), "printf %s \"$TEST_ACP_ENV\"".to_string()],
+                &[("TEST_ACP_ENV".to_string(), "yes".to_string())],
+            )
+            .expect("spawn sh");
+        let mut out = String::new();
+        let mut stdout = transport.stdout;
+        stdout.read_to_string(&mut out).expect("read stdout");
+        assert_eq!(out, "yes");
+        (transport.shutdown)();
     }
 
     #[test]
