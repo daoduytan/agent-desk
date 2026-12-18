@@ -180,6 +180,8 @@ pub struct NewSessionDraft {
     pub group_id: Option<String>,
     pub group_name: Option<String>,
     pub branch_source: Option<BranchDraftSource>,
+    /// Coding agent used when creating this new session (Antigravity or Cline).
+    pub agent_type: AgentType,
 }
 
 /// Queued follow-up prompt waiting for the active local ACP turn to finish cleanly.
@@ -2052,6 +2054,7 @@ impl WorkspaceState {
             group_id,
             group_name,
             branch_source: None,
+            agent_type: AgentType::Antigravity,
         });
         self.chat_view_mode = ChatViewMode::Chat;
         self.subagent_loading = None;
@@ -2120,6 +2123,7 @@ impl WorkspaceState {
             group_id: None,
             group_name: None,
             branch_source: None,
+            agent_type: AgentType::Antigravity,
         });
         self.chat_view_mode = ChatViewMode::Chat;
         self.subagent_loading = None;
@@ -2190,6 +2194,7 @@ impl WorkspaceState {
                 preview_snippet,
                 snapshot_count,
             }),
+            agent_type: AgentType::Antigravity,
         });
         self.chat_view_mode = ChatViewMode::Chat;
         self.subagent_loading = None;
@@ -2200,6 +2205,43 @@ impl WorkspaceState {
         self.active_header_popover = ActiveHeaderPopover::None;
         self.inline_rename = None;
         true
+    }
+
+    /// Selects the agent for the active new-session draft (only for plain new sessions, not sub/branch drafts).
+    pub fn set_draft_agent_type(&mut self, agent: AgentType) {
+        if let Some(draft) = &mut self.new_session_draft
+            && !draft.submitting
+            && draft.parent_session_id.is_none()
+            && draft.branch_source.is_none()
+        {
+            draft.agent_type = agent;
+        }
+    }
+
+    /// Returns the agent selected for the active new-session draft (Antigravity when none).
+    pub fn draft_agent_type(&self) -> AgentType {
+        self.new_session_draft
+            .as_ref()
+            .map(|draft| draft.agent_type.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the coding agent for a session id, falling back to the `cline-` prefix
+    /// when the session is not in the snapshot yet.
+    pub fn session_agent_type(&self, session_id: &str) -> AgentType {
+        self.snapshot
+            .sessions
+            .iter()
+            .chain(self.synthetic_sessions.values())
+            .find(|sess| sess.id == session_id)
+            .map(|sess| sess.agent_type.clone())
+            .unwrap_or_else(|| {
+                if session_id.trim().starts_with("cline-") {
+                    AgentType::Cline
+                } else {
+                    AgentType::Antigravity
+                }
+            })
     }
 
     /// Cancels the active new-session draft, closes composer pickers, clears any draft error, and returns Column 3 to the previously selected session.
@@ -2241,7 +2283,7 @@ impl WorkspaceState {
                 ComposerEligibility::Enabled
             }
         } else if let Some(session) = self.active_session() {
-            if session.agent_type != AgentType::Antigravity {
+            if !matches!(session.agent_type, AgentType::Antigravity | AgentType::Cline) {
                 ComposerEligibility::DisabledNonAntigravity
             } else if session.is_multi_agent {
                 ComposerEligibility::DisabledMultiAgent
@@ -2487,8 +2529,19 @@ impl WorkspaceState {
                 attachments,
                 ..
             } => {
+                let draft_agent_type = self
+                    .new_session_draft
+                    .as_ref()
+                    .map(|draft| draft.agent_type.clone());
                 let active_draft = self.new_session_draft.take();
                 let was_draft = active_draft.is_some();
+                let synthetic_agent_type = draft_agent_type.unwrap_or_else(|| {
+                    if session_id.starts_with("cline-") {
+                        AgentType::Cline
+                    } else {
+                        AgentType::Antigravity
+                    }
+                });
                 let transferred_model = if was_draft {
                     self.draft_selected_model
                         .take()
@@ -2547,7 +2600,7 @@ impl WorkspaceState {
                 };
                 let synthetic = Session {
                     id: session_id.clone(),
-                    agent_type: AgentType::Antigravity,
+                    agent_type: synthetic_agent_type,
                     workspace_path,
                     project_name: resolved_project,
                     title: title_from_prompt(&prompt),
@@ -6561,7 +6614,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         use agent_desk_core::acp::{
-            AcpConfig, AcpEvent, AcpManager, AcpStarter, AcpTransport, AgentModelInfo, RpcIncoming,
+            AcpConfig, AcpEvent, AgentRuntime, AcpStarter, AcpTransport, AgentModelInfo, RpcIncoming,
             parse_rpc_line,
         };
         use agent_desk_core::models::{
@@ -6882,10 +6935,11 @@ mod tests {
                 ComposerEligibility::DisabledCreatingSession
             );
 
-            let (manager, rx) = AcpManager::new(AcpConfig {
+            let (manager, rx) = AgentRuntime::new(AcpConfig {
                 binary_path: Some(PathBuf::from("/fake/agy")),
                 app_data_dir: "antigravity".to_string(),
                 disable_sandbox: false,
+                agent_type: AgentType::Antigravity,
                 starter: starter.clone(),
             });
 
@@ -7077,10 +7131,11 @@ mod tests {
                     "spawn failed: permission denied".to_string(),
                 ))
             });
-            let (mgr_spawn_fail, rx_spawn_fail) = AcpManager::new(AcpConfig {
+            let (mgr_spawn_fail, rx_spawn_fail) = AgentRuntime::new(AcpConfig {
                 binary_path: Some(PathBuf::from("/fake/agy")),
                 app_data_dir: "antigravity".to_string(),
                 disable_sandbox: false,
+                agent_type: AgentType::Antigravity,
                 starter: spawn_fail_starter.clone(),
             });
 
@@ -7153,10 +7208,11 @@ mod tests {
                     while read_rpc_line(&mut reader).is_some() {}
                 }))
             });
-            let (mgr_rpc_err, rx_rpc_err) = AcpManager::new(AcpConfig {
+            let (mgr_rpc_err, rx_rpc_err) = AgentRuntime::new(AcpConfig {
                 binary_path: Some(PathBuf::from("/fake/agy")),
                 app_data_dir: "antigravity".to_string(),
                 disable_sandbox: false,
+                agent_type: AgentType::Antigravity,
                 starter: rpc_err_starter.clone(),
             });
 
@@ -7401,10 +7457,11 @@ mod tests {
             );
             state.mark_draft_submitting();
 
-            let (manager, rx) = AcpManager::new(AcpConfig {
+            let (manager, rx) = AgentRuntime::new(AcpConfig {
                 binary_path: Some(PathBuf::from("/fake/agy")),
                 app_data_dir: "antigravity".to_string(),
                 disable_sandbox: false,
+                agent_type: AgentType::Antigravity,
                 starter: starter.clone(),
             });
 
@@ -8155,6 +8212,95 @@ mod tests {
             ComposerEligibility::DisabledNoWorkspacePath
         );
         assert!(!state.composer_eligibility().is_editable());
+    }
+
+    #[test]
+    fn composer_eligibility_allows_cline_and_blocks_other_non_antigravity_agents() {
+        let mut cline = make_session("cline-1");
+        cline.agent_type = AgentType::Cline;
+        cline.workspace_path = "/tmp/cline-ws".into();
+        let mut codex = make_session("codex-1");
+        codex.agent_type = AgentType::Codex;
+        codex.workspace_path = "/tmp/codex-ws".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![cline, codex],
+            ..WorkspaceSnapshot::default()
+        });
+
+        state.select_session("cline-1".into());
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+
+        state.select_session("codex-1".into());
+        assert_eq!(
+            state.composer_eligibility(),
+            ComposerEligibility::DisabledNonAntigravity
+        );
+    }
+
+    #[test]
+    fn draft_agent_type_defaults_to_antigravity_and_cline_selection_applies_to_plain_draft() {
+        let mut sess = make_session("s1");
+        sess.workspace_path = "/tmp/ws-s1".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![sess],
+            ..WorkspaceSnapshot::default()
+        });
+
+        assert_eq!(state.draft_agent_type(), AgentType::Antigravity);
+        assert!(state.begin_new_session_draft().is_ok());
+        assert_eq!(state.draft_agent_type(), AgentType::Antigravity);
+
+        state.set_draft_agent_type(AgentType::Cline);
+        assert_eq!(state.draft_agent_type(), AgentType::Cline);
+
+        // Sub-session drafts always stay on Antigravity.
+        assert!(state.begin_sub_session_draft("s1"));
+        state.set_draft_agent_type(AgentType::Cline);
+        assert_eq!(state.draft_agent_type(), AgentType::Antigravity);
+    }
+
+    #[test]
+    fn session_agent_type_resolves_from_snapshot_and_cline_prefix_fallback() {
+        let mut ag = make_session("ag-1");
+        ag.agent_type = AgentType::Antigravity;
+        let mut cline = make_session("cline-1");
+        cline.agent_type = AgentType::Cline;
+        let state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![ag, cline],
+            ..WorkspaceSnapshot::default()
+        });
+
+        assert_eq!(state.session_agent_type("cline-1"), AgentType::Cline);
+        assert_eq!(state.session_agent_type("ag-1"), AgentType::Antigravity);
+        assert_eq!(state.session_agent_type("cline-unknown"), AgentType::Cline);
+        assert_eq!(state.session_agent_type("unknown"), AgentType::Antigravity);
+    }
+
+    #[test]
+    fn session_created_for_cline_prefix_creates_cline_synthetic_session() {
+        let mut sess = make_session("ag-seed");
+        sess.workspace_path = "/tmp/ws-cline".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![sess],
+            ..WorkspaceSnapshot::default()
+        });
+        assert!(state.begin_new_session_draft().is_ok());
+        state.set_draft_agent_type(AgentType::Cline);
+        let _ = state.apply_acp_event(
+            AcpEvent::SessionCreated {
+                session_id: "cline-abc".into(),
+                workspace_path: "/tmp/ws-cline".into(),
+                project_name: "ClineProj".into(),
+                prompt: "hello".into(),
+                attachments: Vec::new(),
+            },
+            100,
+        );
+        let sess = state
+            .active_session()
+            .expect("synthetic cline session active");
+        assert_eq!(sess.id, "cline-abc");
+        assert_eq!(sess.agent_type, AgentType::Cline);
     }
 
     #[test]

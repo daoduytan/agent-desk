@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::AppInfo;
-use agent_desk_core::acp::{AcpConfig, AcpManager, ResolvedSubagentParent};
+use agent_desk_core::acp::{AcpConfig, AgentRuntime, ResolvedSubagentParent};
 use agent_desk_core::auto_approve::AutoApproveManager;
 use agent_desk_core::hooks::{
     default_antigravity_hooks_path, hook_timeout_for_event, install_antigravity_hooks,
@@ -272,11 +272,12 @@ fn run_gui_app() {
             .and_then(|store| store.get_auto_approve_config().ok())
             .unwrap_or_default();
         let auto_approve = Arc::new(AutoApproveManager::new(initial_auto_approve));
-        let (acp_manager, acp_rx) = AcpManager::with_auto_approve(
+        let (acp_runtime, acp_rx) = AgentRuntime::from_configs(
             AcpConfig::default_antigravity(Some(&home_dir)),
+            Some(AcpConfig::default_cline(Some(&home_dir))),
             Some(Arc::clone(&auto_approve)),
         );
-        let acp_manager = Arc::new(acp_manager);
+        let acp_manager = Arc::new(acp_runtime);
         let resolver_paths = paths.clone();
         acp_manager.set_subagent_resolver(Arc::new(move |conversation_id: &str| {
             resolve_subagent_parent_with_name(&resolver_paths, conversation_id)

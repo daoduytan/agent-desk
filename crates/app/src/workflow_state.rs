@@ -3991,6 +3991,7 @@ mod tests {
             group_id: Some("  grp-1  ".into()),
             group_name: Some("Group 1".into()),
             branch_source: None,
+            agent_type: AgentType::Antigravity,
         });
 
         let target = state
