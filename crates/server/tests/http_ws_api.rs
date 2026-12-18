@@ -12056,10 +12056,10 @@ async fn models_refresh_endpoint_updates_state_db_ws_ui_and_forwards_models() {
 
     impl AcpStarter for ModelRefreshFakeStarter {
         fn start(&self, _binary: &str, _args: &[String]) -> Result<AcpTransport, CoreError> {
-            let (client_in, server_in) = UnixStream::pair()
-                .map_err(|err| CoreError::Acp(format!("stdin pair: {err}")))?;
-            let (server_out, client_out) = UnixStream::pair()
-                .map_err(|err| CoreError::Acp(format!("stdout pair: {err}")))?;
+            let (client_in, server_in) =
+                UnixStream::pair().map_err(|err| CoreError::Acp(format!("stdin pair: {err}")))?;
+            let (server_out, client_out) =
+                UnixStream::pair().map_err(|err| CoreError::Acp(format!("stdout pair: {err}")))?;
             let in_shutdown = client_in
                 .try_clone()
                 .map_err(|err| CoreError::Acp(format!("stdin clone: {err}")))?;
@@ -12099,7 +12099,9 @@ async fn models_refresh_endpoint_updates_state_db_ws_ui_and_forwards_models() {
                     match (kind, method) {
                         (_, "initialize") => {
                             if let Some(id) = id {
-                                send(json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 1 } }));
+                                send(
+                                    json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 1 } }),
+                                );
                             }
                         }
                         ("cursor", "cursor/list_available_models") => {
@@ -12137,7 +12139,9 @@ async fn models_refresh_endpoint_updates_state_db_ws_ui_and_forwards_models() {
                         }
                         ("cursor", "session/prompt") => {
                             if let Some(id) = id {
-                                send(json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }));
+                                send(
+                                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                                );
                             }
                         }
                         ("codex", "model/list") => {
@@ -12156,13 +12160,20 @@ async fn models_refresh_endpoint_updates_state_db_ws_ui_and_forwards_models() {
                         }
                         ("codex", "thread/start") | ("codex", "thread/resume") => {
                             if let Some(id) = id {
-                                let m = params.get("model").and_then(Value::as_str).unwrap_or("gpt-5-codex");
-                                send(json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "th-m", "model": m } } }));
+                                let m = params
+                                    .get("model")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("gpt-5-codex");
+                                send(
+                                    json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "th-m", "model": m } } }),
+                                );
                             }
                         }
                         ("codex", "turn/start") => {
                             if let Some(id) = id {
-                                send(json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn-m" } } }));
+                                send(
+                                    json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn-m" } } }),
+                                );
                             }
                             send(json!({
                                 "jsonrpc": "2.0",
@@ -12381,12 +12392,10 @@ async fn models_refresh_endpoint_updates_state_db_ws_ui_and_forwards_models() {
     let idle_deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let st = send_http(addr, "GET", "/api/state", &[auth], None).await;
-        let idle = st.json()["sessions"]
-            .as_array()
-            .is_some_and(|arr| {
-                arr.iter()
-                    .any(|s| s["id"] == "codex-th-m" && s["status"] == "idle")
-            });
+        let idle = st.json()["sessions"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|s| s["id"] == "codex-th-m" && s["status"] == "idle")
+        });
         if idle {
             break;
         }

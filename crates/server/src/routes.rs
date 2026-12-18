@@ -1038,9 +1038,10 @@ async fn refresh_models_handler(
     });
 
     let acp = Arc::clone(&state.acp);
-    let catalog = tokio::task::spawn_blocking(move || acp.refresh_models(probe_workspace.as_deref()))
-        .await
-        .map_err(|err| ApiError::internal(format!("refresh models task failed: {err}")))?;
+    let catalog =
+        tokio::task::spawn_blocking(move || acp.refresh_models(probe_workspace.as_deref()))
+            .await
+            .map_err(|err| ApiError::internal(format!("refresh models task failed: {err}")))?;
 
     if let Some(store) = state.settings_store.clone() {
         let to_save = catalog.clone();
