@@ -218,6 +218,26 @@ pub fn upsert_workflow_run(store: &SettingsStore, run: &WorkflowRun) -> Result<(
     )
 }
 
+/// Persists/updates a workflow run inside an existing transaction.
+pub(crate) fn upsert_workflow_run_in_tx(
+    tx: &SettingsTx<'_>,
+    run: &WorkflowRun,
+) -> Result<(), WorkflowError> {
+    let rid = run.id.trim();
+    if rid.is_empty() {
+        return Err(WorkflowError::InvalidInput {
+            code: "invalid_run_id",
+            message: "Workflow run id is required".to_string(),
+        });
+    }
+    let mut normalized = run.clone();
+    normalized.id = rid.to_string();
+    let payload = serialize_json(&normalized, BUCKET_WORKFLOW_RUN)?;
+    tx.delete_kv(BUCKET_DELETED_WORKFLOW_RUN, rid)?;
+    tx.set_kv(BUCKET_WORKFLOW_RUN, rid, &payload)?;
+    Ok(())
+}
+
 /// Deletes a terminal workflow run atomically in `state.db` with a tombstone, rejecting active
 /// runs with [`WorkflowError::Conflict`].
 pub fn delete_workflow_run(
