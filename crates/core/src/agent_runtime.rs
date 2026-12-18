@@ -16,12 +16,14 @@ use crate::models::{AgentType, CoreError};
 const CLINE_SESSION_PREFIX: &str = "cline-";
 const CURSOR_SESSION_PREFIX: &str = "cursor-";
 const DEVIN_SESSION_PREFIX: &str = "devin-";
+const OPENCODE_SESSION_PREFIX: &str = "opencode-";
 
 struct RuntimeInner {
     antigravity: Arc<AcpManager>,
     cline: Option<Arc<AcpManager>>,
     cursor: Option<Arc<AcpManager>>,
     devin: Option<Arc<AcpManager>>,
+    opencode: Option<Arc<AcpManager>>,
     subscribers: Mutex<Vec<mpsc::Sender<AcpEvent>>>,
     forwarders: Mutex<Vec<JoinHandle<()>>>,
     shutting_down: AtomicBool,
@@ -51,6 +53,7 @@ impl fmt::Debug for AgentRuntime {
             .field("has_cline", &self.inner.cline.is_some())
             .field("has_cursor", &self.inner.cursor.is_some())
             .field("has_devin", &self.inner.devin.is_some())
+            .field("has_opencode", &self.inner.opencode.is_some())
             .field(
                 "shutting_down",
                 &self.inner.shutting_down.load(Ordering::Acquire),
@@ -79,15 +82,16 @@ impl AgentRuntime {
         cline_cfg: Option<AcpConfig>,
         auto_approve: Option<Arc<AutoApproveManager>>,
     ) -> (Self, mpsc::Receiver<AcpEvent>) {
-        Self::from_all_configs(antigravity_cfg, cline_cfg, None, None, auto_approve)
+        Self::from_all_configs(antigravity_cfg, cline_cfg, None, None, None, auto_approve)
     }
 
-    /// Creates a runtime from Antigravity and optional Cline/Cursor/Devin configs.
+    /// Creates a runtime from Antigravity and optional Cline/Cursor/Devin/OpenCode configs.
     pub fn from_all_configs(
         antigravity_cfg: AcpConfig,
         cline_cfg: Option<AcpConfig>,
         cursor_cfg: Option<AcpConfig>,
         devin_cfg: Option<AcpConfig>,
+        opencode_cfg: Option<AcpConfig>,
         auto_approve: Option<Arc<AutoApproveManager>>,
     ) -> (Self, mpsc::Receiver<AcpEvent>) {
         let (antigravity, _ag_initial_rx) =
@@ -99,13 +103,14 @@ impl AgentRuntime {
         };
         let cline = cline_cfg.map(&mut build_manager);
         let cursor = cursor_cfg.map(&mut build_manager);
-        let devin = devin_cfg.map(build_manager);
-        Self::build(antigravity, cline, cursor, devin)
+        let devin = devin_cfg.map(&mut build_manager);
+        let opencode = opencode_cfg.map(build_manager);
+        Self::build(antigravity, cline, cursor, devin, opencode)
     }
 
     /// Wraps an existing Antigravity manager (used by tests and legacy callers).
     pub fn from_manager(antigravity: Arc<AcpManager>) -> (Self, mpsc::Receiver<AcpEvent>) {
-        Self::build(antigravity, None, None, None)
+        Self::build(antigravity, None, None, None, None)
     }
 
     fn build(
@@ -113,6 +118,7 @@ impl AgentRuntime {
         cline: Option<Arc<AcpManager>>,
         cursor: Option<Arc<AcpManager>>,
         devin: Option<Arc<AcpManager>>,
+        opencode: Option<Arc<AcpManager>>,
     ) -> (Self, mpsc::Receiver<AcpEvent>) {
         let (event_tx, event_rx) = mpsc::channel();
         let inner = Arc::new(RuntimeInner {
@@ -120,6 +126,7 @@ impl AgentRuntime {
             cline,
             cursor,
             devin,
+            opencode,
             subscribers: Mutex::new(vec![event_tx]),
             forwarders: Mutex::new(Vec::new()),
             shutting_down: AtomicBool::new(false),
@@ -136,7 +143,10 @@ impl AgentRuntime {
             handles.push(spawn_forwarder(weak.clone(), cursor_mgr.subscribe()));
         }
         if let Some(devin_mgr) = &inner.devin {
-            handles.push(spawn_forwarder(weak, devin_mgr.subscribe()));
+            handles.push(spawn_forwarder(weak.clone(), devin_mgr.subscribe()));
+        }
+        if let Some(opencode_mgr) = &inner.opencode {
+            handles.push(spawn_forwarder(weak, opencode_mgr.subscribe()));
         }
         *lock_unpoisoned(&inner.forwarders) = handles;
 
@@ -162,11 +172,12 @@ impl AgentRuntime {
             AgentType::Cline => self.inner.cline.as_ref().map(Arc::clone),
             AgentType::Cursor => self.inner.cursor.as_ref().map(Arc::clone),
             AgentType::Devin => self.inner.devin.as_ref().map(Arc::clone),
+            AgentType::OpenCode => self.inner.opencode.as_ref().map(Arc::clone),
             _ => None,
         }
     }
 
-    /// Returns an ordered list of enabled managers (Antigravity, Cline, Cursor, Devin).
+    /// Returns an ordered list of enabled managers (Antigravity, Cline, Cursor, Devin, OpenCode).
     fn managers(&self) -> Vec<Arc<AcpManager>> {
         let mut out = vec![Arc::clone(&self.inner.antigravity)];
         if let Some(cline) = &self.inner.cline {
@@ -177,6 +188,9 @@ impl AgentRuntime {
         }
         if let Some(devin) = &self.inner.devin {
             out.push(Arc::clone(devin));
+        }
+        if let Some(opencode) = &self.inner.opencode {
+            out.push(Arc::clone(opencode));
         }
         out
     }
@@ -189,6 +203,8 @@ impl AgentRuntime {
             self.inner.cursor.as_ref().map(Arc::clone)
         } else if id.starts_with(DEVIN_SESSION_PREFIX) {
             self.inner.devin.as_ref().map(Arc::clone)
+        } else if id.starts_with(OPENCODE_SESSION_PREFIX) {
+            self.inner.opencode.as_ref().map(Arc::clone)
         } else {
             Some(Arc::clone(&self.inner.antigravity))
         }
@@ -475,6 +491,16 @@ mod tests {
         }
     }
 
+    fn opencode_cfg(starter: Arc<FailingStarter>) -> AcpConfig {
+        AcpConfig {
+            binary_path: Some(PathBuf::from("fake-opencode")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            starter,
+            agent_type: AgentType::OpenCode,
+        }
+    }
+
     fn recv_until<F>(rx: &mpsc::Receiver<AcpEvent>, timeout: Duration, mut pred: F) -> Vec<AcpEvent>
     where
         F: FnMut(&AcpEvent) -> bool,
@@ -606,6 +632,7 @@ mod tests {
             Some(cursor_cfg(cursor_starter.clone())),
             Some(devin_cfg(devin_starter.clone())),
             None,
+            None,
         );
         let ws = temp.path().join("proj");
         std::fs::create_dir_all(&ws).unwrap();
@@ -657,14 +684,17 @@ mod tests {
             Some(cline_cfg(FailingStarter::new())),
             Some(cursor_cfg(FailingStarter::new())),
             Some(devin_cfg(FailingStarter::new())),
+            Some(opencode_cfg(FailingStarter::new())),
             None,
         );
         runtime.cancel_session("agy-1").expect("antigravity cancel");
         runtime.cancel_session("cline-abc").expect("cline cancel");
         runtime.cancel_session("cursor-abc").expect("cursor cancel");
         runtime.cancel_session("devin-abc").expect("devin cancel");
+        runtime.cancel_session("opencode-abc").expect("opencode cancel");
         assert!(runtime.manager_for(&AgentType::Cursor).is_some());
         assert!(runtime.manager_for(&AgentType::Devin).is_some());
+        assert!(runtime.manager_for(&AgentType::OpenCode).is_some());
         runtime.shutdown();
         assert!(rx.recv_timeout(Duration::from_secs(2)).is_err());
 
@@ -683,6 +713,10 @@ mod tests {
             .expect_err("devin not enabled");
         assert!(err.to_string().contains("not enabled"));
         let err = legacy
+            .cancel_session("opencode-abc")
+            .expect_err("opencode not enabled");
+        assert!(err.to_string().contains("not enabled"));
+        let err = legacy
             .start_session_for_agent(
                 AgentType::Cursor,
                 "/tmp".to_string(),
@@ -692,6 +726,41 @@ mod tests {
             .expect_err("cursor not enabled");
         assert!(err.to_string().contains("not enabled"));
         legacy.shutdown();
+    }
+
+    #[test]
+    fn from_all_configs_routes_start_for_opencode() {
+        let temp = TempDir::new("route-oc");
+        let ag_starter = FailingStarter::new();
+        let opencode_starter = FailingStarter::new();
+        let (runtime, rx) = AgentRuntime::from_all_configs(
+            antigravity_cfg(ag_starter.clone()),
+            None,
+            None,
+            None,
+            Some(opencode_cfg(opencode_starter.clone())),
+            None,
+        );
+        let ws = temp.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        runtime
+            .start_session_for_agent(
+                AgentType::OpenCode,
+                ws.to_string_lossy().to_string(),
+                "hello opencode".to_string(),
+                StartSessionOptions::default(),
+            )
+            .expect("dispatch accepted");
+        let events = recv_until(&rx, Duration::from_secs(3), |ev| {
+            matches!(ev, AcpEvent::SessionCreateFailed { .. })
+        });
+        assert!(matches!(&events[0], AcpEvent::SessionCreateFailed { .. }));
+        let calls = opencode_starter.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "fake-opencode");
+        assert_eq!(calls[0].1, vec!["acp".to_string()]);
+        assert!(ag_starter.calls().is_empty());
+        runtime.shutdown();
     }
 
     #[test]
