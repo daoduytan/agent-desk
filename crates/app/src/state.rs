@@ -2293,6 +2293,7 @@ impl WorkspaceState {
                     | AgentType::Cursor
                     | AgentType::Devin
                     | AgentType::OpenCode
+                    | AgentType::Codex
             ) {
                 ComposerEligibility::DisabledNonAntigravity
             } else if session.is_multi_agent {
@@ -8222,18 +8223,18 @@ mod tests {
         let mut cline = make_session("cline-1");
         cline.agent_type = AgentType::Cline;
         cline.workspace_path = "/tmp/cline-ws".into();
-        let mut codex = make_session("codex-1");
-        codex.agent_type = AgentType::Codex;
-        codex.workspace_path = "/tmp/codex-ws".into();
+        let mut other = make_session("other-1");
+        other.agent_type = AgentType::Other("unknown".into());
+        other.workspace_path = "/tmp/other-ws".into();
         let mut state = WorkspaceState::new(WorkspaceSnapshot {
-            sessions: vec![cline, codex],
+            sessions: vec![cline, other],
             ..WorkspaceSnapshot::default()
         });
 
         state.select_session("cline-1".into());
         assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
 
-        state.select_session("codex-1".into());
+        state.select_session("other-1".into());
         assert_eq!(
             state.composer_eligibility(),
             ComposerEligibility::DisabledNonAntigravity
@@ -8350,11 +8351,11 @@ mod tests {
         let mut devin = make_session("devin-1");
         devin.agent_type = AgentType::Devin;
         devin.workspace_path = "/tmp/devin-ws".into();
-        let mut codex = make_session("codex-1");
-        codex.agent_type = AgentType::Codex;
-        codex.workspace_path = "/tmp/codex-ws".into();
+        let mut other = make_session("other-1");
+        other.agent_type = AgentType::Other("unknown".into());
+        other.workspace_path = "/tmp/other-ws".into();
         let mut state = WorkspaceState::new(WorkspaceSnapshot {
-            sessions: vec![cursor, devin, codex],
+            sessions: vec![cursor, devin, other],
             ..WorkspaceSnapshot::default()
         });
 
@@ -8362,7 +8363,7 @@ mod tests {
         assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
         state.select_session("devin-1".into());
         assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
-        state.select_session("codex-1".into());
+        state.select_session("other-1".into());
         assert_eq!(
             state.composer_eligibility(),
             ComposerEligibility::DisabledNonAntigravity
@@ -8464,6 +8465,66 @@ mod tests {
             .find(|s| s.id == sid)
             .expect("synthetic session recorded");
         assert_eq!(sess.agent_type, AgentType::OpenCode);
+    }
+
+    #[test]
+    fn session_agent_type_derives_codex_from_prefix() {
+        let state = WorkspaceState::new(WorkspaceSnapshot::default());
+        assert_eq!(state.session_agent_type("codex-unknown"), AgentType::Codex);
+    }
+
+    #[test]
+    fn composer_eligibility_allows_codex_sessions() {
+        let mut codex = make_session("codex-1");
+        codex.agent_type = AgentType::Codex;
+        codex.workspace_path = "/tmp/codex-ws".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![codex],
+            ..WorkspaceSnapshot::default()
+        });
+        state.select_session("codex-1".into());
+        assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+    }
+
+    #[test]
+    fn draft_agent_type_accepts_codex_selection() {
+        let mut state_seed = make_session("s-codex");
+        state_seed.workspace_path = "/tmp/ws-codex".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![state_seed],
+            ..WorkspaceSnapshot::default()
+        });
+        assert!(state.begin_new_session_draft().is_ok());
+        state.set_draft_agent_type(AgentType::Codex);
+        assert_eq!(state.draft_agent_type(), AgentType::Codex);
+    }
+
+    #[test]
+    fn session_created_for_codex_prefix_creates_matching_synthetic_session() {
+        let mut seed = make_session("ag-seed");
+        seed.workspace_path = "/tmp/ws".into();
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![seed],
+            ..WorkspaceSnapshot::default()
+        });
+        let sid = "codex-abc";
+        let _ = state.apply_acp_event(
+            AcpEvent::SessionCreated {
+                session_id: sid.into(),
+                workspace_path: "/tmp/ws".into(),
+                project_name: "Proj".into(),
+                prompt: "hello".into(),
+                attachments: Vec::new(),
+            },
+            100,
+        );
+        let sess = state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == sid)
+            .expect("synthetic session recorded");
+        assert_eq!(sess.agent_type, AgentType::Codex);
     }
 
     #[test]
