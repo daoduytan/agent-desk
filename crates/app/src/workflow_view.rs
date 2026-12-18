@@ -1561,10 +1561,10 @@ impl AgentDeskView {
     ) -> Option<String> {
         let state = &self.state;
         let (prior, steps): (&[WorkflowStepDraft], &[WorkflowStepDraft]) = match target {
-            WorkflowStepEditorTarget::RunEditor => match state.workflows.run_editor.as_ref() {
-                Some(ed) => (&ed.locked_steps, &ed.steps),
-                None => return None,
-            },
+            WorkflowStepEditorTarget::RunEditor => {
+                let ed = state.workflows.run_editor.as_ref()?;
+                (&ed.locked_steps, &ed.steps)
+            }
             _ => {
                 let (steps, _, _) = self.wf_step_editor_steps(target);
                 (&[][..], steps)
