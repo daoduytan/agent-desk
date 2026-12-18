@@ -3,7 +3,9 @@ use std::path::Path;
 
 use agent_desk_core::AppInfo;
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
+use agent_desk_core::agent_store::agent_type_from_session_id;
 use agent_desk_core::auto_approve::AutoApproveConfig;
+use agent_desk_core::model_catalog::AgentModelCatalog;
 use agent_desk_core::models::{
     AgentType, PromptAttachment, Session, SessionLifecycleState, SessionStatus,
 };
@@ -41,10 +43,16 @@ pub enum WsServerMessage {
         streaming_turns: Vec<ServerStreamingTurn>,
         available_models: Vec<AgentModelInfo>,
         default_model_id: Option<String>,
+        models_catalog: AgentModelCatalog,
         session_errors: HashMap<String, String>,
         keep_awake: bool,
         remote_intercept: bool,
         auto_approve: AutoApproveConfig,
+    },
+    ModelsCatalogUpdated {
+        models_catalog: AgentModelCatalog,
+        available_models: Vec<AgentModelInfo>,
+        default_model_id: Option<String>,
     },
     AcpEvent {
         event: AcpEvent,
@@ -69,12 +77,32 @@ pub struct ServerLiveState {
     pub pending_permissions: HashMap<String, PendingPermissionInfo>,
     pub available_models: Vec<AgentModelInfo>,
     pub default_model_id: Option<String>,
+    pub models_catalog: AgentModelCatalog,
     pub session_errors: HashMap<String, String>,
     pub stopped_subagents: HashMap<String, i64>,
     pub last_completed_outputs: HashMap<String, String>,
 }
 
 impl ServerLiveState {
+    /// Replaces the cached per-agent model catalog and mirrors Antigravity's slice
+    /// into legacy `available_models` / `default_model_id` fields.
+    pub fn apply_models_catalog(&mut self, catalog: AgentModelCatalog) {
+        self.models_catalog = catalog;
+        self.available_models = self.models_catalog.antigravity.clone();
+        if let Some(default_id) = self
+            .models_catalog
+            .default_model_id_for(&AgentType::Antigravity)
+        {
+            self.default_model_id = Some(default_id);
+        } else if self
+            .default_model_id
+            .as_deref()
+            .is_some_and(|id| !self.available_models.iter().any(|m| m.id == id))
+        {
+            self.default_model_id = None;
+        }
+    }
+
     /// Applies one [`AcpEvent`] from `AcpManager` into the in-memory overlay.
     pub fn apply_acp_event(&mut self, event: &AcpEvent, now_ms: i64) {
         match event {
@@ -96,7 +124,8 @@ impl ServerLiveState {
                 };
                 let synthetic = Session {
                     id: session_id.clone(),
-                    agent_type: AgentType::Antigravity,
+                    agent_type: agent_type_from_session_id(session_id)
+                        .unwrap_or(AgentType::Antigravity),
                     workspace_path: workspace_path.clone(),
                     project_name: resolved_project,
                     title: title_from_prompt_or_attachments(prompt, attachments),
@@ -207,27 +236,50 @@ impl ServerLiveState {
                 }
             }
             AcpEvent::ModelsDiscovered {
-                session_id: _,
+                agent_type,
+                session_id,
                 models,
                 current_model_id,
             } => {
+                let effective_agent = agent_type
+                    .clone()
+                    .or_else(|| session_id.as_deref().and_then(agent_type_from_session_id))
+                    .unwrap_or(AgentType::Antigravity);
                 if !models.is_empty() {
-                    self.available_models = models.clone();
+                    self.models_catalog.set_models_for(
+                        &effective_agent,
+                        models.clone(),
+                        current_model_id.as_deref(),
+                        Some(now_ms),
+                    );
                 }
                 let normalized_current = current_model_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|id| !id.is_empty())
                     .map(str::to_string);
-                if let Some(cur) = normalized_current {
-                    self.default_model_id = Some(cur);
-                } else if let Some(default_id) = self
-                    .available_models
-                    .iter()
-                    .find(|model| model.is_default)
-                    .map(|model| model.id.clone())
+                if let (Some(sid), Some(cur)) =
+                    (session_id.as_deref(), normalized_current.as_deref())
+                    && let Some(synth) = self.synthetic_sessions.get_mut(sid)
                 {
-                    self.default_model_id = Some(default_id);
+                    synth.model = cur.to_string();
+                }
+                if effective_agent == AgentType::Antigravity {
+                    if !models.is_empty() {
+                        self.available_models = self.models_catalog.antigravity.clone();
+                    }
+                    if session_id.is_none() || !models.is_empty() {
+                        if let Some(cur) = normalized_current {
+                            self.default_model_id = Some(cur);
+                        } else if let Some(default_id) = self
+                            .available_models
+                            .iter()
+                            .find(|model| model.is_default)
+                            .map(|model| model.id.clone())
+                        {
+                            self.default_model_id = Some(default_id);
+                        }
+                    }
                 }
             }
             AcpEvent::ProcessExited { reason } => {
@@ -356,6 +408,7 @@ impl ServerLiveState {
             streaming_turns: self.sorted_streaming_turns(),
             available_models: self.available_models.clone(),
             default_model_id: self.default_model_id.clone(),
+            models_catalog: self.models_catalog.clone(),
             session_errors: self.session_errors.clone(),
             keep_awake,
             remote_intercept,
@@ -724,16 +777,19 @@ mod tests {
         // 8. ModelsDiscovered updates models and default_model_id.
         live.apply_acp_event(
             &AcpEvent::ModelsDiscovered {
+                agent_type: Some(AgentType::Antigravity),
                 session_id: Some("s-blank".to_string()),
                 models: vec![
                     AgentModelInfo {
                         id: "m-1".to_string(),
                         name: "Model One".to_string(),
+                        provider: String::new(),
                         is_default: false,
                     },
                     AgentModelInfo {
                         id: "m-2".to_string(),
                         name: "Model Two".to_string(),
+                        provider: String::new(),
                         is_default: true,
                     },
                 ],
@@ -746,6 +802,7 @@ mod tests {
 
         live.apply_acp_event(
             &AcpEvent::ModelsDiscovered {
+                agent_type: Some(AgentType::Antigravity),
                 session_id: None,
                 models: vec![],
                 current_model_id: Some(" m-1 ".to_string()),
@@ -930,6 +987,7 @@ mod tests {
         live.available_models.push(AgentModelInfo {
             id: "claude-sonnet".to_string(),
             name: "Claude Sonnet".to_string(),
+            provider: String::new(),
             is_default: true,
         });
         live.default_model_id = Some("claude-sonnet".to_string());
@@ -1221,5 +1279,99 @@ mod tests {
             );
             assert!(!live.last_completed_outputs.contains_key("s-live"));
         }
+    }
+
+    #[test]
+    fn models_discovered_isolates_agents_and_session_created_infers_prefix() {
+        let mut live = ServerLiveState::default();
+        live.apply_acp_event(
+            &AcpEvent::SessionCreated {
+                session_id: "codex-1".to_string(),
+                workspace_path: "/ws".to_string(),
+                project_name: "ws".to_string(),
+                prompt: "hi".to_string(),
+                attachments: Vec::new(),
+            },
+            1_000,
+        );
+        assert_eq!(
+            live.synthetic_sessions
+                .get("codex-1")
+                .map(|s| &s.agent_type),
+            Some(&AgentType::Codex)
+        );
+
+        live.apply_acp_event(
+            &AcpEvent::ModelsDiscovered {
+                agent_type: Some(AgentType::Antigravity),
+                session_id: None,
+                models: vec![AgentModelInfo {
+                    id: "agy-1".to_string(),
+                    name: "AGY 1".to_string(),
+                    provider: String::new(),
+                    is_default: true,
+                }],
+                current_model_id: Some("agy-1".to_string()),
+            },
+            1_100,
+        );
+        live.apply_acp_event(
+            &AcpEvent::ModelsDiscovered {
+                agent_type: Some(AgentType::Codex),
+                session_id: Some("codex-1".to_string()),
+                models: vec![AgentModelInfo {
+                    id: "gpt-5-codex".to_string(),
+                    name: "GPT-5 Codex".to_string(),
+                    provider: "openai".to_string(),
+                    is_default: true,
+                }],
+                current_model_id: Some("gpt-5-codex".to_string()),
+            },
+            1_200,
+        );
+        live.apply_acp_event(
+            &AcpEvent::ModelsDiscovered {
+                agent_type: Some(AgentType::Cline),
+                session_id: Some("cline-1".to_string()),
+                models: vec![AgentModelInfo {
+                    id: "anthropic/claude".to_string(),
+                    name: "Claude".to_string(),
+                    provider: "anthropic".to_string(),
+                    is_default: true,
+                }],
+                current_model_id: Some("anthropic/claude".to_string()),
+            },
+            1_300,
+        );
+
+        assert_eq!(live.available_models.len(), 1);
+        assert_eq!(live.available_models[0].id, "agy-1");
+        assert_eq!(live.default_model_id.as_deref(), Some("agy-1"));
+        assert_eq!(live.models_catalog.codex[0].id, "gpt-5-codex");
+        assert_eq!(live.models_catalog.cline[0].id, "anthropic/claude");
+        assert_eq!(
+            live.synthetic_sessions
+                .get("codex-1")
+                .map(|s| s.model.as_str()),
+            Some("gpt-5-codex")
+        );
+
+        // Session-only update for codex-1 updates session.model without wiping catalog.
+        live.apply_acp_event(
+            &AcpEvent::ModelsDiscovered {
+                agent_type: Some(AgentType::Codex),
+                session_id: Some("codex-1".to_string()),
+                models: Vec::new(),
+                current_model_id: Some("gpt-5-mini".to_string()),
+            },
+            1_400,
+        );
+        assert_eq!(live.models_catalog.codex.len(), 1);
+        assert_eq!(
+            live.synthetic_sessions
+                .get("codex-1")
+                .map(|s| s.model.as_str()),
+            Some("gpt-5-mini")
+        );
     }
 }

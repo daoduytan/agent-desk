@@ -45,6 +45,7 @@ use agent_desk_core::metadata::{
     set_session_group, set_session_labels, set_session_lifecycle, set_session_parent,
     set_session_pin, set_session_project, set_session_title, update_label,
 };
+use agent_desk_core::model_catalog::{AgentModelCatalog, save_cached_model_catalog};
 use agent_desk_core::models::{
     AgentType, ChatMessage, CoreError, Project, PromptAttachment, Session, SessionBranchOrigin,
     SessionGroup, SessionLabel, SessionStatus, SubagentInfo, WorkspaceSnapshot,
@@ -111,6 +112,7 @@ pub enum ServerUiEvent {
     AutoApproveChanged(AutoApproveConfig),
     HookPermissionRequested(PendingPermissionInfo),
     HookPermissionResolved { perm_id: String, session_id: String },
+    ModelsCatalogUpdated(AgentModelCatalog),
     WorkspaceMetadataChanged,
 }
 
@@ -237,6 +239,7 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         )
         .route("/api/groups/{id}/sessions", put(set_group_sessions_handler))
         .route("/api/skills", get(get_skills))
+        .route("/api/models/refresh", post(refresh_models_handler))
         .route("/api/settings/keep-awake", post(set_keep_awake))
         .route("/api/settings/remote-intercept", post(set_remote_intercept))
         .route("/api/settings/auto-approve", post(set_auto_approve))
@@ -861,6 +864,7 @@ struct StateResponse {
     streaming_turns: Vec<ServerStreamingTurn>,
     available_models: Vec<AgentModelInfo>,
     default_model_id: Option<String>,
+    models_catalog: AgentModelCatalog,
     session_errors: HashMap<String, String>,
     warnings: Vec<String>,
     keep_awake: bool,
@@ -919,6 +923,7 @@ async fn get_state(
         streaming_turns,
         available_models,
         default_model_id,
+        models_catalog,
         session_errors,
     ) = {
         let mut live = write_unpoisoned(&state.live);
@@ -940,6 +945,7 @@ async fn get_state(
         let streaming_turns = live.sorted_streaming_turns();
         let available_models = live.available_models.clone();
         let default_model_id = live.default_model_id.clone();
+        let models_catalog = live.models_catalog.clone();
         let session_errors = live.session_errors.clone();
         (
             sessions,
@@ -947,6 +953,7 @@ async fn get_state(
             streaming_turns,
             available_models,
             default_model_id,
+            models_catalog,
             session_errors,
         )
     };
@@ -997,6 +1004,7 @@ async fn get_state(
         streaming_turns,
         available_models,
         default_model_id,
+        models_catalog,
         session_errors,
         warnings: snapshot.warnings,
         keep_awake,
@@ -1009,6 +1017,52 @@ async fn get_state(
         automation_jobs,
         automation_runs,
     }))
+}
+
+async fn refresh_models_handler(
+    State(state): State<Arc<AppServerState>>,
+) -> Result<Json<AgentModelCatalog>, ApiError> {
+    let probe_workspace = load_workspace_snapshot_with_aliases_blocking(
+        state.paths.clone(),
+        state.settings_store.clone(),
+        now_epoch_ms(),
+    )
+    .await
+    .ok()
+    .and_then(|(meta, _, _)| {
+        meta.snapshot
+            .projects
+            .into_iter()
+            .map(|p| p.path.trim().to_string())
+            .find(|p| !p.is_empty())
+    });
+
+    let acp = Arc::clone(&state.acp);
+    let catalog = tokio::task::spawn_blocking(move || acp.refresh_models(probe_workspace.as_deref()))
+        .await
+        .map_err(|err| ApiError::internal(format!("refresh models task failed: {err}")))?;
+
+    if let Some(store) = state.settings_store.clone() {
+        let to_save = catalog.clone();
+        if let Ok(Err(err)) =
+            tokio::task::spawn_blocking(move || save_cached_model_catalog(&store, &to_save)).await
+        {
+            eprintln!("[agent-desk-server] warning: failed to save cached model catalog: {err}");
+        }
+    }
+
+    let (available_models, default_model_id) = {
+        let mut live = write_unpoisoned(&state.live);
+        live.apply_models_catalog(catalog.clone());
+        (live.available_models.clone(), live.default_model_id.clone())
+    };
+    let _ = state.ws_tx.send(WsServerMessage::ModelsCatalogUpdated {
+        models_catalog: catalog.clone(),
+        available_models,
+        default_model_id,
+    });
+    state.emit_ui_event(ServerUiEvent::ModelsCatalogUpdated(catalog.clone()));
+    Ok(Json(catalog))
 }
 
 #[derive(Serialize)]

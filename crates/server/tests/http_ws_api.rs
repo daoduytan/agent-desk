@@ -12044,3 +12044,384 @@ async fn codex_sessions_create_prompt_persist_and_allow_images() {
     handle.shutdown();
     runtime.shutdown();
 }
+
+#[tokio::test]
+async fn models_refresh_endpoint_updates_state_db_ws_ui_and_forwards_models() {
+    use agent_desk_core::model_catalog::load_cached_model_catalog;
+
+    struct ModelRefreshFakeStarter {
+        kind: &'static str,
+        recorded: Arc<Mutex<Vec<(String, Value)>>>,
+    }
+
+    impl AcpStarter for ModelRefreshFakeStarter {
+        fn start(&self, _binary: &str, _args: &[String]) -> Result<AcpTransport, CoreError> {
+            let (client_in, server_in) = UnixStream::pair()
+                .map_err(|err| CoreError::Acp(format!("stdin pair: {err}")))?;
+            let (server_out, client_out) = UnixStream::pair()
+                .map_err(|err| CoreError::Acp(format!("stdout pair: {err}")))?;
+            let in_shutdown = client_in
+                .try_clone()
+                .map_err(|err| CoreError::Acp(format!("stdin clone: {err}")))?;
+            let out_shutdown = client_out
+                .try_clone()
+                .map_err(|err| CoreError::Acp(format!("stdout clone: {err}")))?;
+            let kind = self.kind;
+            let recorded = Arc::clone(&self.recorded);
+
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(server_in);
+                let mut writer = server_out;
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line) {
+                    if n == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim().to_string();
+                    line.clear();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(&trimmed) else {
+                        continue;
+                    };
+                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                    let id = msg.get("id").cloned();
+                    recorded
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push((method.to_string(), params.clone()));
+                    let mut send = |value: Value| {
+                        let _ = writer.write_all(format!("{value}\n").as_bytes());
+                        let _ = writer.flush();
+                    };
+                    match (kind, method) {
+                        (_, "initialize") => {
+                            if let Some(id) = id {
+                                send(json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 1 } }));
+                            }
+                        }
+                        ("cursor", "cursor/list_available_models") => {
+                            if let Some(id) = id {
+                                send(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "models": [
+                                            { "value": "default", "name": "Auto" },
+                                            { "value": "grok-4", "name": "Grok 4" }
+                                        ]
+                                    }
+                                }));
+                            }
+                        }
+                        ("cursor", "session/new") => {
+                            if let Some(id) = id {
+                                send(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "sessionId": "raw-cur-1",
+                                        "configOptions": [{
+                                            "id": "model",
+                                            "currentValue": "default",
+                                            "options": [
+                                                { "value": "default", "name": "Auto" },
+                                                { "value": "grok-4", "name": "Grok 4" }
+                                            ]
+                                        }]
+                                    }
+                                }));
+                            }
+                        }
+                        ("cursor", "session/prompt") => {
+                            if let Some(id) = id {
+                                send(json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }));
+                            }
+                        }
+                        ("codex", "model/list") => {
+                            if let Some(id) = id {
+                                send(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "data": [
+                                            { "model": "gpt-5-codex", "displayName": "GPT-5 Codex", "isDefault": true },
+                                            { "model": "gpt-5-mini", "displayName": "GPT-5 Mini" }
+                                        ]
+                                    }
+                                }));
+                            }
+                        }
+                        ("codex", "thread/start") | ("codex", "thread/resume") => {
+                            if let Some(id) = id {
+                                let m = params.get("model").and_then(Value::as_str).unwrap_or("gpt-5-codex");
+                                send(json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": "th-m", "model": m } } }));
+                            }
+                        }
+                        ("codex", "turn/start") => {
+                            if let Some(id) = id {
+                                send(json!({ "jsonrpc": "2.0", "id": id, "result": { "turn": { "id": "turn-m" } } }));
+                            }
+                            send(json!({
+                                "jsonrpc": "2.0",
+                                "method": "turn/completed",
+                                "params": { "threadId": "th-m", "turn": { "id": "turn-m", "status": "completed" } }
+                            }));
+                        }
+                        _ => {
+                            if let Some(id) = id {
+                                send(json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+                            }
+                        }
+                    }
+                }
+            });
+
+            Ok(AcpTransport {
+                stdin: Box::new(client_in),
+                stdout: Box::new(client_out),
+                stderr: None,
+                shutdown: Box::new(move || {
+                    let _ = in_shutdown.shutdown(std::net::Shutdown::Both);
+                    let _ = out_shutdown.shutdown(std::net::Shutdown::Both);
+                }),
+            })
+        }
+    }
+
+    let temp = TempDir::new("models-refresh-api");
+    let paths = WorkspacePaths::from_home(temp.path());
+    let proj = temp.path().join("repos").join("ModelsProj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let store = Arc::new(
+        SettingsStore::open(temp.path().join(".agent-desk").join("state.db"))
+            .expect("temp settings store should open"),
+    );
+    let cursor_calls = Arc::new(Mutex::new(Vec::new()));
+    let codex_calls = Arc::new(Mutex::new(Vec::new()));
+    let (runtime, _rx) = AgentRuntime::from_all_configs(
+        AcpConfig {
+            home_dir: None,
+            binary_path: None,
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: true,
+            starter: Arc::new(FakeAcpStarter::new("s-unused", "unused")),
+            agent_type: AgentType::Antigravity,
+        },
+        None,
+        Some(AcpConfig {
+            home_dir: None,
+            binary_path: Some(PathBuf::from("fake-grok")),
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            starter: Arc::new(ModelRefreshFakeStarter {
+                kind: "cursor",
+                recorded: Arc::clone(&cursor_calls),
+            }),
+            agent_type: AgentType::Cursor,
+        }),
+        None,
+        None,
+        Some(CodexConfig {
+            home_dir: None,
+            binary_path: Some(PathBuf::from("fake-codex")),
+            starter: Arc::new(ModelRefreshFakeStarter {
+                kind: "codex",
+                recorded: Arc::clone(&codex_calls),
+            }),
+            decision_timeout: Duration::from_secs(5),
+        }),
+        Some(make_default_auto_approve()),
+    );
+    let runtime = Arc::new(runtime);
+    let (keep_awake, _) = make_fake_keep_awake();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: Some("secret-pin".to_string()),
+        home_dir: Some(temp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&runtime),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let ui_rx = handle.subscribe_ui_events();
+    let auth = ("Authorization", "Bearer secret-pin");
+    let json_ct = ("Content-Type", "application/json");
+
+    // 401 without PIN token, 405 for GET.
+    let unauth = send_http(addr, "POST", "/api/models/refresh", &[], None).await;
+    assert_eq!(unauth.status, 401);
+    let wrong_method = send_http(addr, "GET", "/api/models/refresh", &[auth], None).await;
+    assert_eq!(wrong_method.status, 405);
+
+    // Connect WS and consume initial hello frame.
+    let mut ws = RawWsClient::connect(addr, "/ws?token=secret-pin")
+        .await
+        .expect("ws should connect");
+    let hello: Value = serde_json::from_str(&ws.read_text_frame().await).expect("hello json");
+    assert_eq!(hello["type"], "hello");
+    assert!(hello.get("modelsCatalog").is_some());
+
+    // Authorized POST /api/models/refresh returns catalog and broadcasts updates.
+    let refresh = send_http(addr, "POST", "/api/models/refresh", &[auth], None).await;
+    assert_eq!(refresh.status, 200, "body: {}", refresh.body);
+    let catalog_json = refresh.json();
+    assert_eq!(catalog_json["cursor"][0]["id"], "default");
+    assert_eq!(catalog_json["cursor"][1]["id"], "grok-4");
+    assert_eq!(catalog_json["codex"][0]["id"], "gpt-5-codex");
+    assert_eq!(catalog_json["codex"][1]["id"], "gpt-5-mini");
+
+    let state_resp = send_http(addr, "GET", "/api/state", &[auth], None).await;
+    assert_eq!(state_resp.status, 200);
+    assert_eq!(
+        state_resp.json()["modelsCatalog"]["codex"][0]["id"],
+        "gpt-5-codex"
+    );
+
+    let persisted = load_cached_model_catalog(&store);
+    assert_eq!(persisted.cursor.len(), 2);
+    assert_eq!(persisted.codex.len(), 2);
+
+    let mut saw_ws_catalog = false;
+    let ws_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < ws_deadline {
+        let frame = tokio::time::timeout(Duration::from_secs(2), ws.read_text_frame())
+            .await
+            .expect("ws frame before timeout");
+        let msg: Value = serde_json::from_str(&frame).expect("ws json");
+        if msg["type"] == "modelsCatalogUpdated" {
+            assert_eq!(msg["modelsCatalog"]["codex"][0]["id"], "gpt-5-codex");
+            saw_ws_catalog = true;
+            break;
+        }
+    }
+    assert!(saw_ws_catalog, "expected modelsCatalogUpdated WS frame");
+
+    let mut saw_ui_event = false;
+    while let Ok(ev) = ui_rx.recv_timeout(Duration::from_millis(250)) {
+        if let ServerUiEvent::ModelsCatalogUpdated(cat) = ev
+            && cat.codex.len() == 2
+        {
+            saw_ui_event = true;
+            break;
+        }
+    }
+    assert!(saw_ui_event, "expected ServerUiEvent::ModelsCatalogUpdated");
+
+    // Forward explicit model for Cursor & Codex on create + follow-up prompt.
+    let ws_str = proj.display().to_string();
+    let create_cursor = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth, json_ct],
+        Some(
+            &json!({
+                "workspacePath": ws_str,
+                "prompt": "hi cursor",
+                "agentType": "cursor",
+                "model": "grok-4"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(create_cursor.status, 202, "body: {}", create_cursor.body);
+
+    let create_codex = send_http(
+        addr,
+        "POST",
+        "/api/sessions",
+        &[auth, json_ct],
+        Some(
+            &json!({
+                "workspacePath": ws_str,
+                "prompt": "hi codex",
+                "agentType": "codex",
+                "model": "gpt-5-mini"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(create_codex.status, 202, "body: {}", create_codex.body);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let cur_ok = cursor_calls.lock().unwrap().iter().any(|(m, p)| {
+            m == "session/set_config_option" && p["configId"] == "model" && p["value"] == "grok-4"
+        });
+        let codex_ok = codex_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p)| m == "thread/start" && p["model"] == "gpt-5-mini");
+        if cur_ok && codex_ok {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for forwarded models"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Wait for codex-th-m to become idle, then forward a follow-up model on /prompt.
+    let idle_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = send_http(addr, "GET", "/api/state", &[auth], None).await;
+        let idle = st.json()["sessions"]
+            .as_array()
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|s| s["id"] == "codex-th-m" && s["status"] == "idle")
+            });
+        if idle {
+            break;
+        }
+        assert!(
+            Instant::now() < idle_deadline,
+            "codex session did not settle idle"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let follow_codex = send_http(
+        addr,
+        "POST",
+        "/api/sessions/codex-th-m/prompt",
+        &[auth, json_ct],
+        Some(&json!({ "prompt": "switch model", "model": "gpt-5-codex" }).to_string()),
+    )
+    .await;
+    assert_eq!(follow_codex.status, 202, "body: {}", follow_codex.body);
+    let follow_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let ok = codex_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p)| m == "turn/start" && p["model"] == "gpt-5-codex");
+        if ok {
+            break;
+        }
+        assert!(
+            Instant::now() < follow_deadline,
+            "follow-up model not forwarded"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    handle.shutdown();
+    runtime.shutdown();
+}
