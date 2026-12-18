@@ -1,7 +1,7 @@
 # Stage 2F-5 — Codex ngang Cline — Design Spec
 
 **Ngày:** 2026-12-18
-**Trạng thái:** Đã duyệt
+**Trạng thái:** Hoàn thành (Đã triển khai 2026-12-18)
 **Phạm vi:** Nhịp thứ năm của Chặng 2F (Đa Coding Agent): thêm **Codex** (OpenAI Codex CLI)
 vào cùng mức tính năng với Cline/Grok Build/Devin/OpenCode trên `agent-desk-core`,
 `agent-desk-server`, `agent-desk-app` (GPUI) và `web/` (PWA).
