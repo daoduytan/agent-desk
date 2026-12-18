@@ -5303,6 +5303,7 @@ impl AgentDeskView {
                             None,
                             None,
                             None,
+                            None,
                         )
                         .map_err(|err| (is_permanent_attachment_error(&err), err.to_string()))
                     }
@@ -5790,6 +5791,7 @@ impl AgentDeskView {
                             None,
                             None,
                             Some(&session_id_bg),
+                            None,
                         )
                         .map_err(|err| (is_permanent_attachment_error(&err), err.to_string()))?;
                         let baseline = match session_for_load.as_ref() {
@@ -6052,6 +6054,7 @@ impl AgentDeskView {
                             None,
                             None,
                             Some(&session_id_bg),
+                            None,
                         )
                         .map_err(|err| (is_permanent_attachment_error(&err), err.to_string()))?;
                         let baseline = match session_for_load.as_ref() {
@@ -19894,34 +19897,23 @@ mod tests {
 
             fn start_new_session(
                 &self,
-                _agent_type: AgentType,
-                _workspace_path: &str,
-                _prompt: String,
-                _model: Option<String>,
-                _hidden_context: Option<String>,
-                _session_title: Option<String>,
-                _parent_session_id: Option<String>,
-                _group_id: Option<String>,
+                _params: agent_desk_core::workflow::WorkflowStartSessionParams,
             ) -> Result<String, WorkflowError> {
                 Ok("sess-created".into())
             }
 
             fn send_prompt(
                 &self,
-                session_id: &str,
-                _workspace_path: &str,
-                prompt: String,
-                _model: Option<String>,
-                _hidden_context: Option<String>,
+                params: agent_desk_core::workflow::WorkflowSendPromptParams,
             ) -> Result<(), WorkflowError> {
                 self.busy_sessions
                     .lock()
                     .unwrap()
-                    .insert(session_id.to_string());
+                    .insert(params.session_id.clone());
                 self.sent_prompts
                     .lock()
                     .unwrap()
-                    .push((session_id.to_string(), prompt));
+                    .push((params.session_id, params.prompt));
                 Ok(())
             }
 
