@@ -4,8 +4,8 @@ use std::fs;
 
 use serde_json::{Value, json};
 
-use crate::acp::wire::{AcpUpdateKind, PendingPermissionInfo, build_acp_prompt_text};
 use crate::acp::AcpEvent;
+use crate::acp::wire::{AcpUpdateKind, PendingPermissionInfo, build_acp_prompt_text};
 use crate::attachments::{
     ATTACHMENT_KIND_UPLOAD, MAX_IMAGE_ATTACHMENT_BYTES, MAX_TEXT_ATTACHMENT_BYTES,
     ResolvedPromptAttachment,
@@ -52,34 +52,31 @@ pub fn build_turn_input(
             image_paths.push(item.abs_path.to_string_lossy().to_string());
             continue;
         }
-        match att.kind.as_str() {
-            ATTACHMENT_KIND_UPLOAD => {
-                check_attachment_file(&item.abs_path, MAX_TEXT_ATTACHMENT_BYTES)?;
-                let bytes = fs::read(&item.abs_path).map_err(|err| {
-                    CoreError::Acp(format!(
-                        "failed to read attachment {}: {err}",
-                        item.abs_path.display()
-                    ))
-                })?;
-                if bytes.contains(&0x00) {
-                    return Err(CoreError::Acp(format!(
-                        "uploaded attachment {:?} contains NUL bytes",
-                        att.name
-                    )));
-                }
-                let content = std::str::from_utf8(&bytes).map_err(|_| {
-                    CoreError::Acp(format!(
-                        "uploaded attachment {:?} is not valid UTF-8 text",
-                        att.name
-                    ))
-                })?;
-                text.push_str("\n\nAttached file: ");
-                text.push_str(att.name.trim());
-                text.push_str("\n```\n");
-                text.push_str(content);
-                text.push_str("\n```");
+        if att.kind.as_str() == ATTACHMENT_KIND_UPLOAD {
+            check_attachment_file(&item.abs_path, MAX_TEXT_ATTACHMENT_BYTES)?;
+            let bytes = fs::read(&item.abs_path).map_err(|err| {
+                CoreError::Acp(format!(
+                    "failed to read attachment {}: {err}",
+                    item.abs_path.display()
+                ))
+            })?;
+            if bytes.contains(&0x00) {
+                return Err(CoreError::Acp(format!(
+                    "uploaded attachment {:?} contains NUL bytes",
+                    att.name
+                )));
             }
-            _ => {}
+            let content = std::str::from_utf8(&bytes).map_err(|_| {
+                CoreError::Acp(format!(
+                    "uploaded attachment {:?} is not valid UTF-8 text",
+                    att.name
+                ))
+            })?;
+            text.push_str("\n\nAttached file: ");
+            text.push_str(att.name.trim());
+            text.push_str("\n```\n");
+            text.push_str(content);
+            text.push_str("\n```");
         }
     }
 
@@ -109,11 +106,7 @@ fn update_event(session_id: &str, kind: AcpUpdateKind, text: String) -> Option<A
 }
 
 /// Maps a Codex streaming notification to an [`AcpEvent::Update`].
-pub fn map_update_notification(
-    session_id: &str,
-    method: &str,
-    params: &Value,
-) -> Option<AcpEvent> {
+pub fn map_update_notification(session_id: &str, method: &str, params: &Value) -> Option<AcpEvent> {
     let delta = || {
         params
             .get("delta")
@@ -506,7 +499,12 @@ mod tests {
         }
     }
 
-    fn resolved_attachment(path: PathBuf, kind: &str, name: &str, is_image: bool) -> ResolvedPromptAttachment {
+    fn resolved_attachment(
+        path: PathBuf,
+        kind: &str,
+        name: &str,
+        is_image: bool,
+    ) -> ResolvedPromptAttachment {
         ResolvedPromptAttachment {
             attachment: PromptAttachment {
                 id: format!("att-{name}"),
@@ -553,7 +551,12 @@ mod tests {
         assert!(err.to_string().contains("attachment"), "{err}");
 
         let missing_image = temp.path().join("missing.png");
-        let images = vec![resolved_attachment(missing_image, "upload", "missing.png", true)];
+        let images = vec![resolved_attachment(
+            missing_image,
+            "upload",
+            "missing.png",
+            true,
+        )];
         let err = build_turn_input("hello", &images).expect_err("missing image");
         assert!(err.to_string().contains("attachment"), "{err}");
     }
@@ -575,7 +578,10 @@ mod tests {
             }
         );
 
-        for method in ["item/reasoning/summaryTextDelta", "item/reasoning/textDelta"] {
+        for method in [
+            "item/reasoning/summaryTextDelta",
+            "item/reasoning/textDelta",
+        ] {
             let update = map_update_notification(
                 "codex-th-1",
                 method,
@@ -584,7 +590,10 @@ mod tests {
             .expect("reasoning update");
             assert!(matches!(
                 update,
-                AcpEvent::Update { kind: AcpUpdateKind::AgentThoughtChunk, .. }
+                AcpEvent::Update {
+                    kind: AcpUpdateKind::AgentThoughtChunk,
+                    ..
+                }
             ));
         }
 
@@ -595,7 +604,11 @@ mod tests {
         )
         .expect("command update");
         match cmd {
-            AcpEvent::Update { kind: AcpUpdateKind::ToolActivity, text, .. } => {
+            AcpEvent::Update {
+                kind: AcpUpdateKind::ToolActivity,
+                text,
+                ..
+            } => {
                 assert_eq!(text, "Đang chạy lệnh: cargo test");
             }
             other => panic!("unexpected {other:?}"),
@@ -610,7 +623,11 @@ mod tests {
         )
         .expect("file update");
         match file {
-            AcpEvent::Update { kind: AcpUpdateKind::ToolActivity, text, .. } => {
+            AcpEvent::Update {
+                kind: AcpUpdateKind::ToolActivity,
+                text,
+                ..
+            } => {
                 assert_eq!(text, "Đang sửa tệp: src/a.rs, src/b.rs");
             }
             other => panic!("unexpected {other:?}"),
@@ -645,15 +662,17 @@ mod tests {
         )
         .expect("output delta");
         match out {
-            AcpEvent::Update { kind: AcpUpdateKind::ToolActivity, text, .. } => {
+            AcpEvent::Update {
+                kind: AcpUpdateKind::ToolActivity,
+                text,
+                ..
+            } => {
                 assert_eq!(text, "done");
             }
             other => panic!("unexpected {other:?}"),
         }
 
-        assert!(
-            map_update_notification("codex-th-1", "turn/started", &json!({})).is_none()
-        );
+        assert!(map_update_notification("codex-th-1", "turn/started", &json!({})).is_none());
     }
 
     #[test]
@@ -766,8 +785,14 @@ mod tests {
             .is_none()
         );
         assert!(
-            parse_approval_request("unknown/method", &json!({ "threadId": "th-1" }), "p", "codex-th-1", 0)
-                .is_none()
+            parse_approval_request(
+                "unknown/method",
+                &json!({ "threadId": "th-1" }),
+                "p",
+                "codex-th-1",
+                0
+            )
+            .is_none()
         );
     }
 

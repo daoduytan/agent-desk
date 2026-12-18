@@ -77,8 +77,15 @@ pub fn build_codex_app_server_args() -> Vec<String> {
 /// Incoming server-initiated message from `codex app-server`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodexIncoming {
-    Notification { method: String, params: Value },
-    ServerRequest { id: Value, method: String, params: Value },
+    Notification {
+        method: String,
+        params: Value,
+    },
+    ServerRequest {
+        id: Value,
+        method: String,
+        params: Value,
+    },
 }
 
 /// Callback handling notifications and server requests.
@@ -191,7 +198,10 @@ impl ClientInner {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let pending: Vec<_> = lock_unpoisoned(&self.pending).drain().map(|(_, tx)| tx).collect();
+        let pending: Vec<_> = lock_unpoisoned(&self.pending)
+            .drain()
+            .map(|(_, tx)| tx)
+            .collect();
         let err = self.dead_error();
         for tx in pending {
             let _ = tx.send(Err(CoreError::Acp(err.to_string())));
@@ -224,9 +234,10 @@ impl CodexClient {
         };
         let binary = binary_path.to_string_lossy().to_string();
         let args = build_codex_app_server_args();
-        let transport = cfg.starter.start(&binary, &args).map_err(|err| {
-            CoreError::Acp(format!("{CODEX_MISSING_BINARY_MESSAGE} ({err})"))
-        })?;
+        let transport = cfg
+            .starter
+            .start(&binary, &args)
+            .map_err(|err| CoreError::Acp(format!("{CODEX_MISSING_BINARY_MESSAGE} ({err})")))?;
         Self::from_transport(transport)
     }
 
@@ -639,8 +650,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = if executable { 0o755 } else { 0o644 };
-            fs::set_permissions(path, fs::Permissions::from_mode(mode))
-                .expect("set permissions");
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set permissions");
         }
         #[cfg(not(unix))]
         let _ = executable;
@@ -769,12 +779,18 @@ mod tests {
         }));
 
         let result = client
-            .call("initialize", json!({ "clientInfo": { "name": "test" } }), Duration::from_secs(3))
+            .call(
+                "initialize",
+                json!({ "clientInfo": { "name": "test" } }),
+                Duration::from_secs(3),
+            )
             .expect("initialize response");
         assert_eq!(result["userAgent"], "fake/1");
         assert_eq!(starter.start_count(), 1);
 
-        let first = rx.recv_timeout(Duration::from_secs(3)).expect("notification");
+        let first = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("notification");
         match first {
             CodexIncoming::Notification { method, params } => {
                 assert_eq!(method, "turn/started");
@@ -782,7 +798,9 @@ mod tests {
             }
             other => panic!("expected notification, got {other:?}"),
         }
-        let second = rx.recv_timeout(Duration::from_secs(3)).expect("server request");
+        let second = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("server request");
         match second {
             CodexIncoming::ServerRequest { id, method, params } => {
                 assert_eq!(id, json!(99));
@@ -794,7 +812,9 @@ mod tests {
             }
             other => panic!("expected server request, got {other:?}"),
         }
-        let echo = rx.recv_timeout(Duration::from_secs(3)).expect("echo notification");
+        let echo = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("echo notification");
         match echo {
             CodexIncoming::Notification { method, params } => {
                 assert_eq!(method, "test/echo");
@@ -811,7 +831,7 @@ mod tests {
             Ok(Box::new(|_idx, mut reader, mut writer| {
                 // Read one request and never respond; wait until stdin closes.
                 let _ = read_json_line(&mut reader);
-                let _ = write_json_line(&mut writer, &json!({ "jsonrpc": "2.0" }));
+                write_json_line(&mut writer, &json!({ "jsonrpc": "2.0" }));
                 loop {
                     if read_json_line(&mut reader).is_none() {
                         break;
@@ -835,6 +855,9 @@ mod tests {
         let err = client
             .notify("initialized", json!({}))
             .expect_err("notify after close must fail");
-        assert!(err.to_string().contains("codex app-server đã dừng"), "{err}");
+        assert!(
+            err.to_string().contains("codex app-server đã dừng"),
+            "{err}"
+        );
     }
 }
