@@ -1,0 +1,108 @@
+import { COMPOSER_FILE_ACCEPT, validateDeviceFile } from "./attachments.ts";
+import type { AgentType } from "../types.ts";
+
+export type SelectableAgentType = "antigravity" | "cline";
+
+export const CLINE_IMAGE_UNSUPPORTED_MESSAGE =
+  "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.";
+
+const IMAGE_ACCEPT_TOKENS = new Set([
+  "image/*",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".gif",
+]);
+
+/** Returns true for agents the composer can send prompts to. */
+export function isPromptCapableAgent(agentType: AgentType): boolean {
+  return agentType === "antigravity" || agentType === "cline";
+}
+
+/** Reports whether the agent accepts raster image attachments in prompts. */
+export function supportsImagesForAgent(agentType: AgentType): boolean {
+  return agentType === "antigravity";
+}
+
+/** Returns the file input `accept` string for the given agent. */
+export function fileAcceptForAgent(agentType: AgentType): string {
+  if (supportsImagesForAgent(agentType)) return COMPOSER_FILE_ACCEPT;
+  return COMPOSER_FILE_ACCEPT.split(",")
+    .map((token) => token.trim())
+    .filter(
+      (token) =>
+        token.length > 0 &&
+        !token.startsWith("image/") &&
+        !IMAGE_ACCEPT_TOKENS.has(token.toLowerCase())
+    )
+    .join(",");
+}
+
+/**
+ * Splits picked/pasted/dropped files into those allowed for the agent and the
+ * number of image files rejected because the agent cannot read images.
+ */
+export function partitionDeviceFilesForAgent(
+  agentType: AgentType,
+  files: File[]
+): { allowed: File[]; rejectedImageCount: number } {
+  if (supportsImagesForAgent(agentType)) {
+    return { allowed: files, rejectedImageCount: 0 };
+  }
+  const allowed: File[] = [];
+  let rejectedImageCount = 0;
+  for (const file of files) {
+    if (validateDeviceFile(file).isImage) {
+      rejectedImageCount += 1;
+    } else {
+      allowed.push(file);
+    }
+  }
+  return { allowed, rejectedImageCount };
+}
+
+/** Reports whether any attachment chip is an image. */
+export function hasImageAttachment(
+  items: Array<{ isImage?: boolean }>
+): boolean {
+  return items.some((item) => Boolean(item.isImage));
+}
+
+/** Builds the agent-related fields for `POST /api/sessions`. */
+export function buildCreateSessionAgentFields(
+  agentType: SelectableAgentType,
+  model: string
+): { agentType: SelectableAgentType; model?: string } {
+  if (agentType === "cline") {
+    return { agentType };
+  }
+  const trimmed = model.trim();
+  return trimmed ? { agentType, model: trimmed } : { agentType };
+}
+
+const CLINE_PERMISSION_TOOL_LABELS: Record<string, string> = {
+  execute_command: "Chạy lệnh",
+  run_command: "Chạy lệnh",
+  read_file: "Đọc tệp",
+  write_to_file: "Ghi tệp",
+  write_file: "Ghi tệp",
+  replace_in_file: "Sửa tệp",
+  edit_file: "Sửa tệp",
+  apply_patch: "Sửa tệp",
+  search_files: "Tìm kiếm tệp",
+  find_files: "Tìm kiếm tệp",
+  list_files: "Tìm kiếm tệp",
+  list_dir: "Tìm kiếm tệp",
+  web_fetch: "Truy cập web",
+  web_search: "Truy cập web",
+  browser_action: "Truy cập web",
+};
+
+/** Returns a short Vietnamese label for common Cline permission tool names. */
+export function permissionToolLabel(toolName: string): string {
+  const trimmed = String(toolName ?? "").trim();
+  if (!trimmed) return "Công cụ Cline";
+  const normalized = trimmed.toLowerCase().replace(/[\s-]+/g, "_");
+  return CLINE_PERMISSION_TOOL_LABELS[normalized] ?? trimmed;
+}

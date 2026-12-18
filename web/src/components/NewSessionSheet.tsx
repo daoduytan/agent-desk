@@ -16,11 +16,18 @@ import {
   uploadAttachment,
 } from "../api";
 import {
-  COMPOSER_FILE_ACCEPT,
   extractClipboardFiles,
   hasTransferFiles,
   type ComposerAttachmentItem,
 } from "../lib/attachments";
+import {
+  buildCreateSessionAgentFields,
+  CLINE_IMAGE_UNSUPPORTED_MESSAGE,
+  fileAcceptForAgent,
+  hasImageAttachment,
+  partitionDeviceFilesForAgent,
+  type SelectableAgentType,
+} from "../lib/agents";
 import { useComposerAttachments } from "../lib/useComposerAttachments";
 import { useFileMentionPicker } from "../lib/useFileMentionPicker";
 import {
@@ -68,6 +75,7 @@ export function NewSessionSheet({
   const [workspacePath, setWorkspacePath] = useState("");
   const [groupId, setGroupId] = useState("");
   const [model, setModel] = useState("");
+  const [agentType, setAgentType] = useState<SelectableAgentType>("antigravity");
   const [prompt, setPrompt] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -102,6 +110,7 @@ export function NewSessionSheet({
     wasOpenRef.current = open;
     if (open && !wasOpen) {
       setLocalError(null);
+      setAgentType("antigravity");
       setSubmitting(false);
       wsComposingRef.current = false;
       if (presetParentSession) {
@@ -180,6 +189,7 @@ export function NewSessionSheet({
 
   const displayedError = localError ?? pendingCreateError;
   const isSubSession = Boolean(presetParentSession);
+  const isClineAgent = !isSubSession && agentType === "cline";
   const parentTitle = presetParentSession
     ? sessionDisplayTitle(presetParentSession)
     : "";
@@ -212,6 +222,10 @@ export function NewSessionSheet({
       setLocalError("Vui lòng đợi tải lên xong hoặc xóa các tệp bị lỗi.");
       return;
     }
+    if (isClineAgent && hasImageAttachment(readyAttachments)) {
+      setLocalError(CLINE_IMAGE_UNSUPPORTED_MESSAGE);
+      return;
+    }
 
     setSubmitting(true);
     setLocalError(null);
@@ -219,10 +233,14 @@ export function NewSessionSheet({
     onMarkSubmitting(true);
 
     try {
+      const agentFields = buildCreateSessionAgentFields(
+        isClineAgent ? "cline" : "antigravity",
+        model
+      );
       await createSession({
         workspacePath: ws,
         prompt: trimmedPrompt,
-        model: model || undefined,
+        ...agentFields,
         parentSessionId: presetParentSession
           ? presetParentSession.id
           : undefined,
@@ -270,14 +288,31 @@ export function NewSessionSheet({
     [mention, prompt, att]
   );
 
+  const addDeviceFilesForAgent = useCallback(
+    (files: File[]) => {
+      if (files.length === 0) return;
+      const { allowed, rejectedImageCount } = partitionDeviceFilesForAgent(
+        isClineAgent ? "cline" : "antigravity",
+        files
+      );
+      if (rejectedImageCount > 0) {
+        setLocalError(CLINE_IMAGE_UNSUPPORTED_MESSAGE);
+      }
+      if (allowed.length > 0) {
+        void att.addDeviceFiles(allowed);
+      }
+    },
+    [isClineAgent, att]
+  );
+
   const handlePromptPaste = useCallback(
     (e: ClipboardEvent<HTMLTextAreaElement>) => {
       const files = extractClipboardFiles(e.clipboardData);
       if (files.length === 0) return;
       e.preventDefault();
-      void att.addDeviceFiles(files);
+      addDeviceFilesForAgent(files);
     },
-    [att]
+    [addDeviceFilesForAgent]
   );
 
   const handlePromptDragOver = useCallback((e: DragEvent) => {
@@ -292,9 +327,9 @@ export function NewSessionSheet({
       const files = Array.from(e.dataTransfer?.files ?? []);
       if (files.length === 0) return;
       e.preventDefault();
-      void att.addDeviceFiles(files);
+      addDeviceFilesForAgent(files);
     },
-    [att]
+    [addDeviceFilesForAgent]
   );
 
   const insertAtTrigger = useCallback(() => {
@@ -323,13 +358,21 @@ export function NewSessionSheet({
         className="sheet"
         role="dialog"
         aria-label={
-          isSubSession ? "Tạo phiên con mới" : "Tạo phiên Antigravity mới"
+          isSubSession
+            ? "Tạo phiên con mới"
+            : isClineAgent
+              ? "Tạo phiên Cline mới"
+              : "Tạo phiên Antigravity mới"
         }
       >
         <div className="sheet-handle" />
         <div className="sheet-header">
           <h3 className="sheet-title">
-            {isSubSession ? "Tạo phiên con mới" : "Tạo phiên mới"}
+            {isSubSession
+              ? "Tạo phiên con mới"
+              : isClineAgent
+                ? "Tạo phiên Cline mới"
+                : "Tạo phiên mới"}
           </h3>
           <button
             type="button"
@@ -354,6 +397,45 @@ export function NewSessionSheet({
               <span>
                 ↳ Phiên con của <strong>{parentTitle}</strong>
               </span>
+            </div>
+          )}
+
+          {!isSubSession && (
+            <div className="field-group">
+              <span className="field-label">Agent</span>
+              <div className="chip-row" role="radiogroup" aria-label="Chọn agent">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={agentType === "antigravity"}
+                  className={`chip ${
+                    agentType === "antigravity" ? "chip--active" : ""
+                  }`}
+                  disabled={submitting}
+                  onClick={() => setAgentType("antigravity")}
+                >
+                  Antigravity
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={agentType === "cline"}
+                  className={`chip ${agentType === "cline" ? "chip--active" : ""}`}
+                  disabled={submitting}
+                  onClick={() => {
+                    setAgentType("cline");
+                    setModel("");
+                    setAttItems((items) => items.filter((item) => !item.isImage));
+                  }}
+                >
+                  Cline
+                </button>
+              </div>
+              {isClineAgent && (
+                <span className="detail-header-hint">
+                  Cline chỉ nhận tệp văn bản, không nhận ảnh. Model dùng mặc định của Cline.
+                </span>
+              )}
             </div>
           )}
 
@@ -433,7 +515,7 @@ export function NewSessionSheet({
             </div>
           )}
 
-          {availableModels.length > 0 && (
+          {!isClineAgent && availableModels.length > 0 && (
             <div className="field-group">
               <label className="field-label" htmlFor="new-model-select">
                 Model (tùy chọn)
@@ -503,10 +585,14 @@ export function NewSessionSheet({
                 type="button"
                 className="composer-pill"
                 disabled={submitting}
-                title="Đính kèm ảnh hoặc tệp"
+                title={
+                  isClineAgent
+                    ? "Đính kèm tệp văn bản (Cline không nhận ảnh)"
+                    : "Đính kèm ảnh hoặc tệp"
+                }
                 onClick={() => fileInputRef.current?.click()}
               >
-                <span>📎 Ảnh/Tệp</span>
+                <span>{isClineAgent ? "📎 Tệp" : "📎 Ảnh/Tệp"}</span>
               </button>
               <button
                 type="button"
@@ -524,14 +610,16 @@ export function NewSessionSheet({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept={COMPOSER_FILE_ACCEPT}
+                accept={fileAcceptForAgent(
+                  isClineAgent ? "cline" : "antigravity"
+                )}
                 multiple
                 hidden
                 onChange={(e) => {
                   const files = e.target.files;
                   e.target.value = "";
                   if (files && files.length > 0) {
-                    void att.addDeviceFiles(files);
+                    addDeviceFilesForAgent(Array.from(files));
                   }
                 }}
               />
@@ -541,7 +629,11 @@ export function NewSessionSheet({
               ref={promptRef}
               className="text-area"
               rows={4}
-              placeholder="Mô tả công việc bạn muốn Antigravity thực hiện..."
+              placeholder={
+                isClineAgent
+                  ? "Mô tả công việc bạn muốn Cline thực hiện..."
+                  : "Mô tả công việc bạn muốn Antigravity thực hiện..."
+              }
               value={prompt}
               onChange={(e) => {
                 const next = e.target.value;
