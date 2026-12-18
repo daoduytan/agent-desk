@@ -567,6 +567,14 @@ pub fn build_session_set_config_option_params(
     })
 }
 
+/// Builds `session/set_mode` params (`sessionId`, `modeId`).
+pub fn build_session_set_mode_params(session_id: &str, mode_id: &str) -> Value {
+    json!({
+        "sessionId": session_id,
+        "modeId": mode_id,
+    })
+}
+
 /// Parses an ACP `session/new` or `session/load` result's `models` catalog.
 pub fn parse_acp_models(result: &Value) -> ParsedAcpModels {
     let payload = match result.get("models") {
@@ -2005,6 +2013,17 @@ mod tests {
                 "sessionId": "s1",
                 "configId": "model",
                 "value": "claude",
+            })
+        );
+    }
+
+    #[test]
+    fn build_session_set_mode_params_has_expected_shape() {
+        assert_eq!(
+            build_session_set_mode_params("s1", "accept-edits"),
+            json!({
+                "sessionId": "s1",
+                "modeId": "accept-edits",
             })
         );
     }
