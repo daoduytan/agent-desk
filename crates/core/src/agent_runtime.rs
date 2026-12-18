@@ -691,7 +691,9 @@ mod tests {
         runtime.cancel_session("cline-abc").expect("cline cancel");
         runtime.cancel_session("cursor-abc").expect("cursor cancel");
         runtime.cancel_session("devin-abc").expect("devin cancel");
-        runtime.cancel_session("opencode-abc").expect("opencode cancel");
+        runtime
+            .cancel_session("opencode-abc")
+            .expect("opencode cancel");
         assert!(runtime.manager_for(&AgentType::Cursor).is_some());
         assert!(runtime.manager_for(&AgentType::Devin).is_some());
         assert!(runtime.manager_for(&AgentType::OpenCode).is_some());
