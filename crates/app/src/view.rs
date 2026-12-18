@@ -9899,7 +9899,8 @@ impl AgentDeskView {
         } else if draft.agent_type == AgentType::Cline {
             "Nhập prompt bên dưới và nhấn Enter (hoặc Gửi) để bắt đầu phiên Cline mới. Cline chỉ nhận tệp văn bản, không nhận ảnh.".to_string()
         } else {
-            "Nhập prompt bên dưới và nhấn Enter (hoặc Gửi) để bắt đầu phiên Antigravity mới.".to_string()
+            "Nhập prompt bên dưới và nhấn Enter (hoặc Gửi) để bắt đầu phiên Antigravity mới."
+                .to_string()
         };
         let mut card = div()
             .w_full()

@@ -3135,8 +3135,8 @@ mod tests {
         let paths = WorkspacePaths::from_home(home.path());
         let hub = create_hub_db(&paths.hub_db);
         drop(hub);
-        let store = SettingsStore::open(crate::settings_store::default_state_db_path(home.path()))
-            .unwrap();
+        let store =
+            SettingsStore::open(crate::settings_store::default_state_db_path(home.path())).unwrap();
 
         let cline_sess = Session {
             id: "cline-raw-1".to_string(),

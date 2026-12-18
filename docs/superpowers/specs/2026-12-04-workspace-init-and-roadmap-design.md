@@ -95,7 +95,7 @@ agent-desk-with-rust/
 
 ## 6. Danh sách Feature & Task toàn dự án (đối chiếu từ `agent-manager`)
 
-Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** để triển khai và brainstorm dần từng chặng một *(cập nhật trạng thái ngày 2026-12-17)*:
+Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** để triển khai và brainstorm dần từng chặng một *(cập nhật trạng thái ngày 2026-12-18)*:
 
 ### Chặng 0 — Khởi tạo Workspace & Cửa sổ GPUI tối giản *(Hoàn thành)*
 - [x] Tạo Cargo workspace root + `.gitignore`
@@ -111,9 +111,9 @@ Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** 
 - [x] `app`: Khung giao diện 3 cột GPUI (Sidebar Project, Session Inbox có filter/pin/label + tìm nhanh qua Spotlight `Cmd+K` & ô search trên Mobile PWA, Chat Stream viewer)
 - [x] `app`: Hiển thị lịch sử tin nhắn (user/assistant, khối thinking, tool calls, phân trang tải thêm tin nhắn cũ)
 
-### Chặng 2 — Điều phối Agent (6 Coding Agents) & Tương tác Chat *(Đang triển khai — đã xong luồng Antigravity)*
+### Chặng 2 — Điều phối Agent (6 Coding Agents) & Tương tác Chat *(Đang triển khai — đã xong Antigravity + Cline)*
 - [x] `core`: Lõi **ACP JSON-RPC over stdio** cho **Antigravity** (`crates/core/src/acp/`)
-- [ ] `core`: Mở rộng ACP runner cho **Cline**, **Grok Build (`cursor`)**, **Devin**
+- [ ] `core`: Mở rộng ACP runner cho **Cline**, **Grok Build (`cursor`)**, **Devin** — *nhịp **2F-1** đã xong nền ACP đa agent + **Cline** đầu-cuối (`AcpConfig` đa agent, `AgentRuntime` facade, `agent_store` lưu phiên/tin nhắn Cline trong `state.db`, chặn ảnh Cline, Desktop GPUI + Mobile PWA chọn agent; còn Grok Build/Cursor & Devin)*
 - [x] `core`: **Antigravity Hooks CLI** (`agent-desk hook [Event]`, `install-hooks`, `uninstall-hooks` ghi key `"agent-desk"` vào `~/.gemini/config/hooks.json`)
 - [x] `core`: **Antigravity Language Server client** *(dừng cascade/steps ở Chặng 4A-2b; permission interaction polling để phần LS mở rộng)*
 - [ ] `core`: Adapter **OpenCode** và **Codex** (CLI/server runner, đồng bộ phiên, stream kết quả, danh sách model)

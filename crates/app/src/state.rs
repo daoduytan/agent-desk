@@ -2283,7 +2283,10 @@ impl WorkspaceState {
                 ComposerEligibility::Enabled
             }
         } else if let Some(session) = self.active_session() {
-            if !matches!(session.agent_type, AgentType::Antigravity | AgentType::Cline) {
+            if !matches!(
+                session.agent_type,
+                AgentType::Antigravity | AgentType::Cline
+            ) {
                 ComposerEligibility::DisabledNonAntigravity
             } else if session.is_multi_agent {
                 ComposerEligibility::DisabledMultiAgent
@@ -6614,8 +6617,8 @@ mod tests {
         use std::time::{Duration, Instant};
 
         use agent_desk_core::acp::{
-            AcpConfig, AcpEvent, AgentRuntime, AcpStarter, AcpTransport, AgentModelInfo, RpcIncoming,
-            parse_rpc_line,
+            AcpConfig, AcpEvent, AcpStarter, AcpTransport, AgentModelInfo, AgentRuntime,
+            RpcIncoming, parse_rpc_line,
         };
         use agent_desk_core::models::{
             AgentType, CoreError, Project, SessionStatus, WorkspaceSnapshot,

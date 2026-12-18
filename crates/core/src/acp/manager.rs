@@ -37,9 +37,11 @@ const ACP_CLOSING_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const RPC_ERR_METHOD_NOT_FOUND: i64 = -32601;
 const RPC_ERR_INVALID_PARAMS: i64 = -32602;
 const CLINE_SESSION_PREFIX: &str = "cline-";
-const CLINE_MISSING_BINARY_MESSAGE: &str = "Không tìm thấy cline CLI. Cài bằng `npm install -g cline` rồi chạy `cline auth`.";
+const CLINE_MISSING_BINARY_MESSAGE: &str =
+    "Không tìm thấy cline CLI. Cài bằng `npm install -g cline` rồi chạy `cline auth`.";
 const CLINE_INCOMPATIBLE_PROTOCOL_MESSAGE: &str = "Cline CLI không tương thích ACP";
-const CLINE_AUTH_REQUIRED_MESSAGE: &str = "Cline chưa đăng nhập. Chạy `cline auth` trong terminal rồi thử lại.";
+const CLINE_AUTH_REQUIRED_MESSAGE: &str =
+    "Cline chưa đăng nhập. Chạy `cline auth` trong terminal rồi thử lại.";
 
 /// Configuration for [`AcpManager`].
 #[derive(Clone)]
@@ -1362,9 +1364,11 @@ fn ensure_session_model(
                 ACP_HANDSHAKE_TIMEOUT,
             )
             .map_err(|err| {
-                CoreError::Acp(inner.map_agent_error_text(&format!(
-                    "acp session/set_config_option model: {err}"
-                )))
+                CoreError::Acp(
+                    inner.map_agent_error_text(&format!(
+                        "acp session/set_config_option model: {err}"
+                    )),
+                )
             })?;
     } else {
         managed
@@ -1489,10 +1493,7 @@ fn ensure_process(
         }
     }
 
-    let binary = resolve_binary_str(
-        inner.cfg.binary_path.as_deref(),
-        &inner.cfg.agent_type,
-    )?;
+    let binary = resolve_binary_str(inner.cfg.binary_path.as_deref(), &inner.cfg.agent_type)?;
     let args = inner.cfg.acp_args();
     let transport = inner.cfg.starter.start(&binary, &args)?;
     let proc_seq = inner.next_seq.fetch_add(1, Ordering::Relaxed);
@@ -1906,7 +1907,10 @@ fn cancel_and_emit_permissions(inner: &Arc<ManagerInner>, perms: Vec<(String, Pe
     }
 }
 
-fn resolve_binary_str(binary_path: Option<&Path>, agent_type: &AgentType) -> Result<String, CoreError> {
+fn resolve_binary_str(
+    binary_path: Option<&Path>,
+    agent_type: &AgentType,
+) -> Result<String, CoreError> {
     let Some(path) = binary_path else {
         if *agent_type == AgentType::Cline {
             return Err(CoreError::Acp(CLINE_MISSING_BINARY_MESSAGE.to_string()));
