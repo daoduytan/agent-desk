@@ -2,6 +2,7 @@ import {
   MAX_GROUP_NAME_CHARS,
   type AcceptedResponse,
   type AgentModelCatalog,
+  type AgentType,
   type AskQuestionAnswer,
   type AutoApproveResponse,
   type AutoApproveScope,
@@ -332,7 +333,12 @@ export function stopSubagent(
 
 export function sendSessionPrompt(
   sessionId: string,
-  params: { prompt: string; model?: string; attachments?: PromptAttachment[] }
+  params: {
+    prompt: string;
+    agentType?: AgentType;
+    model?: string;
+    attachments?: PromptAttachment[];
+  }
 ): Promise<AcceptedResponse> {
   return requestJson<AcceptedResponse>(
     `/api/sessions/${encodeURIComponent(sessionId)}/prompt`,
@@ -340,6 +346,10 @@ export function sendSessionPrompt(
       method: "POST",
       body: JSON.stringify({
         prompt: params.prompt,
+        agentType:
+          params.agentType && params.agentType.trim().length > 0
+            ? params.agentType.trim()
+            : undefined,
         model: params.model && params.model.trim().length > 0 ? params.model.trim() : undefined,
         attachments:
           params.attachments && params.attachments.length > 0

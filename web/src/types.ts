@@ -380,6 +380,8 @@ export interface ChatMessage {
   toolArgs: string;
   agentType: AgentType | null;
   model: string;
+  backendSessionId?: string;
+  sourceStepIndex?: number;
   isBranchContext: boolean;
   createdAt: number;
 }

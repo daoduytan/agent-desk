@@ -132,6 +132,34 @@ export function mergeDiscoveredModelsIntoCatalog(
   };
 }
 
+export const SUPPORTED_AGENT_OPTIONS: ReadonlyArray<{
+  value: SelectableAgentType;
+  label: string;
+}> = [
+  { value: "antigravity", label: "Antigravity" },
+  { value: "cline", label: "Cline" },
+  { value: "cursor", label: "Grok Build" },
+  { value: "devin", label: "Devin" },
+  { value: "opencode", label: "OpenCode" },
+  { value: "codex", label: "Codex" },
+];
+
+/** Resolves the effective model id for a target agent mid-session without leaking the old agent's model id. */
+export function resolveSessionModelForTargetAgent(
+  catalog: AgentModelCatalog | null | undefined,
+  session: { agentType: AgentType; model: string },
+  targetAgent: AgentType,
+  selectedModel: string,
+  fallbackDefaultModelId: string | null = null
+): string {
+  const explicit = selectedModel.trim();
+  if (explicit) return explicit;
+  if (targetAgent === session.agentType && session.model.trim()) {
+    return session.model.trim();
+  }
+  return defaultModelIdForAgent(catalog, targetAgent, fallbackDefaultModelId) ?? "";
+}
+
 /** Formats a readable `<select>` option label including provider when present. */
 export function formatModelOptionLabel(model: AgentModelInfo): string {
   const base = (model.name || "").trim() || model.id;

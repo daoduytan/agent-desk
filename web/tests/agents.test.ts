@@ -16,6 +16,8 @@ import {
   modelsForAgent,
   partitionDeviceFilesForAgent,
   permissionToolLabel,
+  resolveSessionModelForTargetAgent,
+  SUPPORTED_AGENT_OPTIONS,
   supportsImagesForAgent,
 } from "../src/lib/agents.ts";
 
@@ -205,5 +207,38 @@ test("permissionToolLabel maps common Cline tool names to Vietnamese", () => {
   assert.equal(
     CLINE_IMAGE_UNSUPPORTED_MESSAGE,
     "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh."
+  );
+});
+
+test("resolveSessionModelForTargetAgent never leaks old agent model across agent switch", () => {
+  assert.equal(SUPPORTED_AGENT_OPTIONS.length, 6);
+  const catalog = {
+    antigravity: [
+      { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", isDefault: true },
+    ],
+    codex: [{ id: "gpt-5-codex", name: "GPT-5 Codex", isDefault: true }],
+    opencode: [],
+    cline: [],
+    cursor: [],
+    devin: [],
+    updatedAtMs: 1,
+  };
+  const session = { agentType: "antigravity" as const, model: "gemini-2.5-pro" };
+
+  assert.equal(
+    resolveSessionModelForTargetAgent(catalog, session, "antigravity", ""),
+    "gemini-2.5-pro"
+  );
+  assert.equal(
+    resolveSessionModelForTargetAgent(catalog, session, "codex", ""),
+    "gpt-5-codex"
+  );
+  assert.equal(
+    resolveSessionModelForTargetAgent(catalog, session, "codex", "gpt-5-mini"),
+    "gpt-5-mini"
+  );
+  assert.equal(
+    resolveSessionModelForTargetAgent(catalog, session, "opencode", ""),
+    ""
   );
 });

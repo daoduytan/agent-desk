@@ -49,6 +49,8 @@ import {
   isPromptCapableAgent,
   modelsForAgent,
   partitionDeviceFilesForAgent,
+  resolveSessionModelForTargetAgent,
+  SUPPORTED_AGENT_OPTIONS,
   supportsImagesForAgent,
 } from "../lib/agents";
 import { useComposerAttachments } from "../lib/useComposerAttachments";
@@ -94,6 +96,7 @@ import {
   sessionDisplayTitle,
   type AgentModelCatalog,
   type AgentModelInfo,
+  type AgentType,
   type AskQuestionAnswer,
   type AutoApproveConfig,
   type AutoApproveScope,
@@ -495,6 +498,7 @@ export function SessionDetail({
     name: string;
   } | null>(null);
   const [branchAttItems, setBranchAttItems] = useState<ComposerAttachmentItem[]>([]);
+  const [selectedAgent, setSelectedAgent] = useState<AgentType>(session.agentType);
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -505,6 +509,7 @@ export function SessionDetail({
   const [togglingAutoApprove, setTogglingAutoApprove] = useState(false);
   const [workflowActionBusy, setWorkflowActionBusy] = useState(false);
 
+  const [agentSheetOpen, setAgentSheetOpen] = useState(false);
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
   const [skillSheetOpen, setSkillSheetOpen] = useState(false);
   const [skills, setSkills] = useState<SkillInfo[]>([]);
@@ -550,13 +555,14 @@ export function SessionDetail({
   const projectSectionRef = useRef<HTMLDivElement | null>(null);
   const deleteSectionRef = useRef<HTMLDivElement | null>(null);
 
+  const targetAgent = selectedAgent;
+  const isHandoffTarget = targetAgent !== session.agentType;
   const canSendPrompt =
     isPromptCapableAgent(session.agentType) &&
-    !session.isMultiAgent &&
     session.workspacePath.trim().length > 0;
-  const isModelLocked = isModelReadOnlyAgent(session.agentType);
-  const sessionAgentName = agentDisplayName(session.agentType);
-  const sessionSupportsImages = supportsImagesForAgent(session.agentType);
+  const isModelLocked = isModelReadOnlyAgent(targetAgent);
+  const targetAgentName = agentDisplayName(targetAgent);
+  const targetSupportsImages = supportsImagesForAgent(targetAgent);
 
   const isRunning = Boolean(streamingTurn) || session.status === "running";
 
@@ -631,12 +637,18 @@ export function SessionDetail({
     setIdleSubagentsExpanded(false);
     setFinishedSubagentsExpanded(false);
     setTab("chat");
+    setSelectedAgent(session.agentType);
     setSelectedModel(session.model || "");
+    setAgentSheetOpen(false);
     void loadLatestMessages();
     return () => {
       loadGenRef.current += 1;
     };
   }, [session.id, loadLatestMessages]);
+
+  useEffect(() => {
+    setSelectedAgent(session.agentType);
+  }, [session.id, session.agentType]);
 
   useEffect(() => {
     if (refreshSignal > 0) {
@@ -818,6 +830,7 @@ export function SessionDetail({
   }, [rootSession.groupId, eligibleGroups, groups]);
 
   const canBranchFromSession =
+    !session.isMultiAgent &&
     canBranchOrCreateSubSession(session.agentType) &&
     session.workspacePath.trim().length > 0 &&
     !session.workspacePath.includes("\0");
@@ -1268,7 +1281,7 @@ export function SessionDetail({
     async (files: File[]) => {
       if (files.length === 0) return;
       const { allowed, rejectedImageCount } = partitionDeviceFilesForAgent(
-        session.agentType,
+        targetAgent,
         files
       );
       if (rejectedImageCount > 0) {
@@ -1278,7 +1291,7 @@ export function SessionDetail({
         await composerAtt.addDeviceFiles(allowed);
       }
     },
-    [session.agentType, composerAtt]
+    [targetAgent, composerAtt]
   );
 
   const handleComposerFilesPicked = useCallback(
@@ -1542,7 +1555,7 @@ export function SessionDetail({
     const prompt = draft.trim();
     const readyAttachments = composerAtt.readyAttachments;
     if (!prompt && readyAttachments.length === 0) return;
-    if (session.agentType === "cline" && hasImageAttachment(readyAttachments)) {
+    if (targetAgent === "cline" && hasImageAttachment(readyAttachments)) {
       setLocalError(CLINE_IMAGE_UNSUPPORTED_MESSAGE);
       return;
     }
@@ -1552,6 +1565,7 @@ export function SessionDetail({
     try {
       await sendSessionPrompt(session.id, {
         prompt,
+        agentType: targetAgent,
         model: isModelLocked ? undefined : selectedModel || undefined,
         attachments: readyAttachments.length > 0 ? readyAttachments : undefined,
       });
@@ -1735,22 +1749,33 @@ export function SessionDetail({
   }, [skills, skillSearch]);
 
   const agentModels = useMemo(
-    () => modelsForAgent(modelsCatalog, session.agentType, availableModels),
-    [modelsCatalog, session.agentType, availableModels]
+    () => modelsForAgent(modelsCatalog, targetAgent, availableModels),
+    [modelsCatalog, targetAgent, availableModels]
   );
   const agentDefaultModelId = useMemo(
-    () =>
-      defaultModelIdForAgent(modelsCatalog, session.agentType, defaultModelId),
-    [modelsCatalog, session.agentType, defaultModelId]
+    () => defaultModelIdForAgent(modelsCatalog, targetAgent, defaultModelId),
+    [modelsCatalog, targetAgent, defaultModelId]
   );
 
   const activeModelLabel = useMemo(() => {
-    const effective =
-      selectedModel || session.model || agentDefaultModelId || "";
+    const effective = resolveSessionModelForTargetAgent(
+      modelsCatalog,
+      session,
+      targetAgent,
+      selectedModel,
+      defaultModelId
+    );
     if (!effective) return "Model: Mặc định";
     const found = agentModels.find((m) => m.id === effective);
     return found ? found.name : effective;
-  }, [selectedModel, session.model, agentDefaultModelId, agentModels]);
+  }, [
+    modelsCatalog,
+    session,
+    targetAgent,
+    selectedModel,
+    defaultModelId,
+    agentModels,
+  ]);
 
   const showStreamingUserPrompt = useMemo(() => {
     if (!streamingTurn || !streamingTurn.userPrompt.trim()) return false;
@@ -1768,11 +1793,8 @@ export function SessionDetail({
     if (!isPromptCapableAgent(session.agentType)) {
       return `Phiên ${session.agentType} chỉ xem lịch sử — hiện chỉ hỗ trợ gửi prompt cho Antigravity, Cline, Grok Build, Devin, OpenCode và Codex.`;
     }
-    if (session.isMultiAgent) {
-      return "Phiên multi-agent chỉ ở chế độ xem trên mobile.";
-    }
     return "Phiên này không có đường dẫn workspace để gửi prompt.";
-  }, [session.agentType, session.isMultiAgent]);
+  }, [session.agentType]);
 
   return (
     <>
@@ -2143,6 +2165,13 @@ export function SessionDetail({
                       {msg.isBranchContext && (
                         <span className="branch-context-badge">Nhánh cha</span>
                       )}
+                      {msg.agentType &&
+                        (session.isMultiAgent ||
+                          msg.agentType !== session.agentType) && (
+                          <span className="msg-agent-badge">
+                            {agentDisplayName(msg.agentType)}
+                          </span>
+                        )}
                       {!isUser && msg.model && <span>{msg.model}</span>}
                       {msg.createdAt > 0 && <span>{formatTime(msg.createdAt)}</span>}
                       {canBranchFromSession && (
@@ -2304,13 +2333,25 @@ export function SessionDetail({
             ) : (
               <>
                 <div className="composer-toolbar">
+                  <button
+                    type="button"
+                    className={`composer-pill ${
+                      isHandoffTarget ? "composer-pill--handoff" : ""
+                    }`}
+                    onClick={() => setAgentSheetOpen(true)}
+                  >
+                    <span>⚡ {targetAgentName}</span>
+                  </button>
                   {isModelLocked ? (
                     <span
                       className="composer-pill"
-                      title={`Model hiện tại của phiên ${sessionAgentName} (chỉ đọc)`}
+                      title={`Model hiện tại của phiên ${targetAgentName} (chỉ đọc)`}
                     >
                       <span>
-                        🤖 {session.model.trim() || `Mặc định ${sessionAgentName}`}
+                        🤖{" "}
+                        {targetAgent === session.agentType && session.model.trim()
+                          ? session.model.trim()
+                          : `Mặc định ${targetAgentName}`}
                       </span>
                     </span>
                   ) : (
@@ -2337,7 +2378,9 @@ export function SessionDetail({
                       sending ||
                       workflowLocked ||
                       !canSendPrompt ||
-                      hasActiveWorkflow
+                      hasActiveWorkflow ||
+                      session.isMultiAgent ||
+                      targetAgent !== "antigravity"
                     }
                     onClick={() => setAttachMenuOpen((prev) => !prev)}
                   />
@@ -2346,13 +2389,13 @@ export function SessionDetail({
                     className="composer-pill"
                     disabled={sending}
                     title={
-                      !sessionSupportsImages
+                      !targetSupportsImages
                         ? "Đính kèm tệp văn bản (Cline không nhận ảnh)"
                         : "Đính kèm ảnh hoặc tệp"
                     }
                     onClick={() => composerFileInputRef.current?.click()}
                   >
-                    <span>{!sessionSupportsImages ? "📎 Tệp" : "📎 Ảnh/Tệp"}</span>
+                    <span>{!targetSupportsImages ? "📎 Tệp" : "📎 Ảnh/Tệp"}</span>
                   </button>
                   <button
                     type="button"
@@ -2366,7 +2409,7 @@ export function SessionDetail({
                   <input
                     ref={composerFileInputRef}
                     type="file"
-                    accept={fileAcceptForAgent(session.agentType)}
+                    accept={fileAcceptForAgent(targetAgent)}
                     multiple
                     hidden
                     onChange={(e) => {
@@ -2502,6 +2545,62 @@ export function SessionDetail({
         </>
       )}
 
+      {agentSheetOpen && (
+        <div
+          className="sheet-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setAgentSheetOpen(false);
+          }}
+        >
+          <div className="sheet" role="dialog" aria-label="Chọn Agent">
+            <div className="sheet-handle" />
+            <div className="sheet-header">
+              <h3 className="sheet-title">Chọn Agent cho lượt gửi này</h3>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Đóng"
+                onClick={() => setAgentSheetOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="sheet-body">
+              <div className="option-list">
+                {SUPPORTED_AGENT_OPTIONS.map((opt) => {
+                  const isSelected = targetAgent === opt.value;
+                  const isCurrent = session.agentType === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      className={`option-item ${
+                        isSelected ? "option-item--selected" : ""
+                      }`}
+                      onClick={() => {
+                        setSelectedAgent(opt.value);
+                        setSelectedModel("");
+                        setAgentSheetOpen(false);
+                      }}
+                    >
+                      <div className="option-main">
+                        <span className="option-name">{opt.label}</span>
+                        <span className="option-desc">
+                          {isCurrent
+                            ? "Agent hiện tại của phiên"
+                            : "Tự động bàn giao ngữ cảnh delta khi gửi"}
+                        </span>
+                      </div>
+                      {isSelected && <span className="option-check">✓</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {modelSheetOpen && (
         <div
           className="sheet-backdrop"
@@ -2512,7 +2611,7 @@ export function SessionDetail({
           <div className="sheet" role="dialog" aria-label="Chọn Model">
             <div className="sheet-handle" />
             <div className="sheet-header">
-              <h3 className="sheet-title">Chọn Model · {sessionAgentName}</h3>
+              <h3 className="sheet-title">Chọn Model · {targetAgentName}</h3>
               <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                 {onRefreshModels && (
                   <button
@@ -2551,7 +2650,7 @@ export function SessionDetail({
                     <span className="option-desc">
                       {agentDefaultModelId
                         ? `Hiện tại: ${agentDefaultModelId}`
-                        : `Theo cấu hình ${sessionAgentName}`}
+                        : `Theo cấu hình ${targetAgentName}`}
                     </span>
                   </div>
                   {selectedModel === "" && <span>✓</span>}
@@ -2583,7 +2682,7 @@ export function SessionDetail({
 
                 {agentModels.length === 0 && (
                   <p className="empty-state-desc" style={{ margin: "6px 2px" }}>
-                    Chưa có danh sách model cho {sessionAgentName}. Bấm Làm mới để tải danh sách từ CLI.
+                    Chưa có danh sách model cho {targetAgentName}. Bấm Làm mới để tải danh sách từ CLI.
                   </p>
                 )}
               </div>
