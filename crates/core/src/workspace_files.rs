@@ -986,6 +986,7 @@ fn validate_workspace_attachment_content(
 /// Resolves prompt attachments into verified on-disk references with trusted
 /// server-side metadata (client-supplied `name`/`mimeType`/`sizeBytes`/`isImage`
 /// are always overwritten).
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_prompt_attachments(
     store_opt: Option<&SettingsStore>,
     hub_db: Option<&Path>,
@@ -994,6 +995,7 @@ pub fn resolve_prompt_attachments(
     allowed_roots: Option<&[PathBuf]>,
     home_dir: Option<&Path>,
     target_session_id: Option<&str>,
+    target_workflow_run_id: Option<&str>,
 ) -> Result<Vec<ResolvedPromptAttachment>, AttachmentError> {
     if attachments.len() > MAX_PROMPT_ATTACHMENTS {
         return Err(invalid(
@@ -1039,13 +1041,19 @@ pub fn resolve_prompt_attachments(
                 let Some((rec, attachments_dir)) = lookup else {
                     return Err(not_found(format!("attachment {id:?} not found")));
                 };
-                if rec.status == AttachmentStatus::Bound
-                    && (target_session_id.is_none()
-                        || target_session_id != Some(rec.session_id.as_str()))
-                {
-                    return Err(conflict(format!(
-                        "attachment {id:?} is already bound to another session"
-                    )));
+                if rec.status == AttachmentStatus::Bound {
+                    let sid = rec.session_id.trim();
+                    let wrid = rec.workflow_run_id.trim();
+                    let allowed = match (target_workflow_run_id, target_session_id) {
+                        (Some(target_run), _) => !wrid.is_empty() && wrid == target_run,
+                        (None, Some(target_sid)) => !sid.is_empty() && sid == target_sid,
+                        (None, None) => false,
+                    };
+                    if !allowed {
+                        return Err(conflict(format!(
+                            "Attachment '{id}' is already bound to another session"
+                        )));
+                    }
                 }
                 // Verifies containment inside attachments_dir, regular-file
                 // status, and the per-kind byte bound before trusting metadata.
@@ -1411,6 +1419,69 @@ mod tests {
     }
 
     #[test]
+    fn resolve_upload_allows_workflow_owned_attachment_for_same_run() {
+        let dir = TempDir::new("resolve-workflow-owned");
+        let store = open_store(&dir);
+        let saved = save_uploaded_attachment(&store, "a.png", &png_bytes(), 1000).unwrap();
+        store
+            .with_transaction(|tx| {
+                crate::attachments::bind_attachments_to_workflow_run_in_tx(
+                    tx,
+                    "wfr-1",
+                    std::slice::from_ref(&saved.attachment.id),
+                )
+            })
+            .unwrap()
+            .unwrap();
+
+        let resolved = resolve_prompt_attachments(
+            Some(&store),
+            None,
+            None,
+            &[PromptAttachment {
+                id: saved.attachment.id.clone(),
+                kind: ATTACHMENT_KIND_UPLOAD.to_string(),
+                name: "x".into(),
+                rel_path: String::new(),
+                mime_type: "x".into(),
+                size_bytes: 1,
+                is_image: false,
+            }],
+            None,
+            None,
+            None,
+            Some("wfr-1"),
+        )
+        .unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].attachment.id, saved.attachment.id);
+
+        let err = resolve_prompt_attachments(
+            Some(&store),
+            None,
+            None,
+            &[PromptAttachment {
+                id: saved.attachment.id.clone(),
+                kind: ATTACHMENT_KIND_UPLOAD.to_string(),
+                name: "x".into(),
+                rel_path: String::new(),
+                mime_type: "x".into(),
+                size_bytes: 1,
+                is_image: false,
+            }],
+            None,
+            None,
+            None,
+            Some("wfr-2"),
+        )
+        .unwrap_err();
+        match err {
+            AttachmentError::Conflict { code, .. } => assert_eq!(code, "attachment_bound"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
     fn resolve_prompt_attachments_normalizes_server_metadata_and_checks_ownership() {
         let dir = TempDir::new("resolve");
         let store = open_store(&dir);
@@ -1428,9 +1499,17 @@ mod tests {
             size_bytes: 1,
             is_image: true,
         };
-        let resolved =
-            resolve_prompt_attachments(Some(&store), None, None, &[spoofed], None, None, None)
-                .unwrap();
+        let resolved = resolve_prompt_attachments(
+            Some(&store),
+            None,
+            None,
+            &[spoofed],
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].attachment, rec_txt.attachment);
         assert!(resolved[0].abs_path.is_absolute());
@@ -1445,9 +1524,17 @@ mod tests {
             size_bytes: 999,
             is_image: false,
         };
-        let resolved =
-            resolve_prompt_attachments(Some(&store), None, None, &[spoofed_png], None, None, None)
-                .unwrap();
+        let resolved = resolve_prompt_attachments(
+            Some(&store),
+            None,
+            None,
+            &[spoofed_png],
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(resolved[0].attachment, rec_png.attachment);
         assert!(resolved[0].attachment.is_image);
 
@@ -1472,6 +1559,7 @@ mod tests {
                 None,
                 None,
                 target.as_deref(),
+                None,
             )
             .unwrap_err();
             assert!(
@@ -1487,6 +1575,7 @@ mod tests {
             None,
             None,
             Some("sess-a"),
+            None,
         )
         .unwrap();
         assert_eq!(ok.len(), 1);
@@ -1497,18 +1586,34 @@ mod tests {
             kind: ATTACHMENT_KIND_UPLOAD.to_string(),
             ..Default::default()
         };
-        let err =
-            resolve_prompt_attachments(Some(&store), None, None, &[missing], None, None, None)
-                .unwrap_err();
+        let err = resolve_prompt_attachments(
+            Some(&store),
+            None,
+            None,
+            &[missing],
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
         assert!(matches!(err, AttachmentError::NotFound { .. }));
 
         let bad_kind = PromptAttachment {
             kind: "bogus".to_string(),
             ..Default::default()
         };
-        let err =
-            resolve_prompt_attachments(Some(&store), None, None, &[bad_kind], None, None, None)
-                .unwrap_err();
+        let err = resolve_prompt_attachments(
+            Some(&store),
+            None,
+            None,
+            &[bad_kind],
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
         assert!(matches!(err, AttachmentError::Invalid { .. }));
 
         let many: Vec<PromptAttachment> = (0..=MAX_PROMPT_ATTACHMENTS)
@@ -1518,8 +1623,9 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let err = resolve_prompt_attachments(Some(&store), None, None, &many, None, None, None)
-            .unwrap_err();
+        let err =
+            resolve_prompt_attachments(Some(&store), None, None, &many, None, None, None, None)
+                .unwrap_err();
         assert!(matches!(err, AttachmentError::Invalid { .. }));
 
         // Workspace attachments: normalized metadata from trusted disk state.
@@ -1559,6 +1665,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(resolved.len(), 2);
@@ -1584,6 +1691,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap_err();
         assert!(matches!(err, AttachmentError::Invalid { .. }));
@@ -1603,6 +1711,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .unwrap_err();
         assert!(matches!(err, AttachmentError::Forbidden { .. }));
@@ -1617,6 +1726,7 @@ mod tests {
                 rel_path: "docs/guide.md".to_string(),
                 ..Default::default()
             }],
+            None,
             None,
             None,
             None,

@@ -525,6 +525,53 @@ export function promptAttachmentsEqual(
   return true;
 }
 
+let stepAttachmentClientSeq = 0;
+
+function nextStepAttachmentClientId(): string {
+  return `step-att-${++stepAttachmentClientSeq}`;
+}
+
+/**
+ * Converts persisted step `PromptAttachment`s into composer-style items so the
+ * shared `AttachmentStrip`/`useComposerAttachments` stack can edit them.
+ * `workspaceOnly` drops `upload` entries (used by template editors).
+ */
+export function promptAttachmentsToComposerItems(
+  attachments: readonly PromptAttachment[] | null | undefined,
+  opts?: { workspaceOnly?: boolean }
+): ComposerAttachmentItem[] {
+  if (!Array.isArray(attachments) || attachments.length === 0) return [];
+  const items: ComposerAttachmentItem[] = [];
+  for (const att of attachments) {
+    if (!att) continue;
+    const kind = String(att.kind || "").trim().toLowerCase();
+    if (opts?.workspaceOnly && kind === "upload") continue;
+    items.push({
+      clientId: nextStepAttachmentClientId(),
+      status: "ready",
+      attachment: { ...att },
+      name: att.name || att.relPath || "attachment",
+      isImage: Boolean(att.isImage),
+      sizeBytes: att.sizeBytes,
+    });
+  }
+  return items;
+}
+
+/** Returns the ready `PromptAttachment`s carried by composer items, in order. */
+export function readyComposerAttachments(
+  items: readonly ComposerAttachmentItem[] | null | undefined
+): PromptAttachment[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const out: PromptAttachment[] = [];
+  for (const item of items) {
+    if (item.status === "ready" && item.attachment) {
+      out.push(item.attachment);
+    }
+  }
+  return out;
+}
+
 /** Builds a `Ready` workspace-kind PromptAttachment for an `@` mention entry. */
 export function workspaceEntryToAttachment(
   entry: { relPath: string; name: string; mimeType: string; sizeBytes: number; isImage: boolean }

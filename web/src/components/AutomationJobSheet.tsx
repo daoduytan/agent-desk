@@ -1545,6 +1545,7 @@ export function AutomationJobSheet({
             minSteps={0}
             maxSteps={MAX_AUTOMATION_FOLLOW_UP_STEPS}
             emptyHint="Chưa có bước tùy chỉnh tiếp nối. Nhấn nút ở trên nếu muốn nối thêm bước sau bước chính."
+            attachmentMode="none"
           />
 
           {chainPreview && (

@@ -8,21 +8,35 @@ import {
 } from "react";
 import {
   createWorkflowTemplate,
+  deleteAttachment,
   formatApiError,
   updateWorkflowTemplate,
+  uploadAttachment,
 } from "../api";
 import {
   appendVariableToken,
   buildWorkflowTemplateInput,
   collectWorkflowProjectOptions,
   makeDefaultStepSpec,
-  sanitizeStepsForTemplate,
+  stripUploadAttachmentsFromSteps,
   WORKFLOW_TEMPLATE_VARIABLES,
   workflowSessionModeLabel,
   workflowStepDisplayTitle,
   workflowStepKindLabel,
+  type WorkflowStepAttachmentMode,
   type WorkflowTargetSession,
 } from "../lib/workflows";
+import {
+  COMPOSER_FILE_ACCEPT,
+  extractClipboardFiles,
+  hasTransferFiles,
+  promptAttachmentsEqual,
+  promptAttachmentsToComposerItems,
+  readyComposerAttachments,
+  type ComposerAttachmentItem,
+} from "../lib/attachments";
+import { useComposerAttachments } from "../lib/useComposerAttachments";
+import { useFileMentionPicker } from "../lib/useFileMentionPicker";
 import {
   countUnicodeChars,
   MAX_WORKFLOW_NAME_CHARS,
@@ -30,12 +44,16 @@ import {
   sessionDisplayTitle,
   type AgentModelInfo,
   type Project,
+  type PromptAttachment,
   type Session,
   type WorkflowSessionMode,
   type WorkflowStepKind,
   type WorkflowStepSpec,
   type WorkflowTemplate,
 } from "../types";
+import { AttachmentStrip } from "./AttachmentStrip";
+import { FileMentionPicker } from "./FileMentionPicker";
+import { ImageLightboxModal } from "./ImageLightboxModal";
 
 export interface WorkflowStepEditorProps {
   steps: WorkflowStepSpec[];
@@ -52,6 +70,10 @@ export interface WorkflowStepEditorProps {
   minSteps?: number;
   maxSteps?: number;
   emptyHint?: string;
+  /** Stage 2E-2: attachment capability for agent_prompt steps. */
+  attachmentMode?: WorkflowStepAttachmentMode;
+  /** Fallback workspace used for `@` mention lookup and upload previews. */
+  workspacePath?: string;
 }
 
 const EDITABLE_SESSION_MODES: readonly WorkflowSessionMode[] = [
@@ -88,6 +110,8 @@ export function WorkflowStepEditor({
   minSteps: minStepsProp,
   maxSteps,
   emptyHint,
+  attachmentMode = "none",
+  workspacePath = "",
 }: WorkflowStepEditorProps) {
   const lockedCount = lockedSteps.length;
   const minSteps = minStepsProp ?? (lockedCount > 0 ? 0 : 1);
@@ -97,6 +121,115 @@ export function WorkflowStepEditor({
     activeStepIndex >= 0 && activeStepIndex < steps.length ? activeStepIndex : 0;
   const activeStep = steps[safeActiveIdx];
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
+  const stepFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // -- Stage 2E-2: per-step attachments -------------------------------------
+  const [attItems, setAttItems] = useState<ComposerAttachmentItem[]>([]);
+  const [attError, setAttError] = useState<string | null>(null);
+  const [attNotice, setAttNotice] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<{
+    src: string;
+    name: string;
+  } | null>(null);
+  const attSyncRef = useRef<{
+    idx: number;
+    attachments: PromptAttachment[];
+  } | null>(null);
+
+  const canAttachStep =
+    attachmentMode !== "none" && activeStep?.kind === "agent_prompt";
+
+  // `@` mention resolves against the step's effective workspace: an `existing`
+  // target session's workspace wins, otherwise the editor-level workspacePath.
+  const effectiveWorkspacePath = useMemo(() => {
+    const step = activeStep;
+    if (
+      step?.kind === "agent_prompt" &&
+      (step.sessionMode ?? "continue") === "existing"
+    ) {
+      const sid = step.targetSessionId?.trim() ?? "";
+      if (sid) {
+        const found = targetSessions.find(
+          (item) => item.session.id === sid
+        );
+        const ws = found?.session.workspacePath?.trim() ?? "";
+        if (ws) return ws;
+      }
+    }
+    return workspacePath.trim();
+  }, [activeStep, targetSessions, workspacePath]);
+
+  const stepMention = useFileMentionPicker({
+    workspacePath: effectiveWorkspacePath,
+    enabled: canAttachStep === true,
+    onError: (msg) => setAttError(msg),
+  });
+
+  // Close stale mention results when the effective workspace changes.
+  useEffect(() => {
+    stepMention.dismiss();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveWorkspacePath]);
+
+  const stepAtt = useComposerAttachments({
+    items: attItems,
+    onChange: setAttItems,
+    uploadAttachment,
+    deleteAttachment,
+    onError: (msg) => setAttError(msg),
+  });
+
+  // External step.attachments -> composer items (only when content changed).
+  useEffect(() => {
+    if (!canAttachStep || !activeStep) {
+      attSyncRef.current = null;
+      setAttItems((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    const incoming = (activeStep.attachments ?? []).filter(
+      (att) =>
+        attachmentMode !== "workspace_only" ||
+        (att.kind ?? "").trim().toLowerCase() !== "upload"
+    );
+    const prev = attSyncRef.current;
+    if (
+      prev &&
+      prev.idx === safeActiveIdx &&
+      promptAttachmentsEqual(prev.attachments, incoming)
+    ) {
+      return;
+    }
+    attSyncRef.current = { idx: safeActiveIdx, attachments: incoming };
+    setAttItems(
+      promptAttachmentsToComposerItems(incoming, {
+        workspaceOnly: attachmentMode === "workspace_only",
+      })
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    canAttachStep,
+    safeActiveIdx,
+    activeStep?.attachments,
+    activeStep?.kind,
+    attachmentMode,
+  ]);
+
+  // Composer items -> step.attachments (only when the ready set changed).
+  useEffect(() => {
+    if (!canAttachStep || !activeStep) return;
+    const ready = readyComposerAttachments(attItems).filter(
+      (att) =>
+        attachmentMode !== "workspace_only" ||
+        (att.kind ?? "").trim().toLowerCase() !== "upload"
+    );
+    const current = activeStep.attachments ?? [];
+    if (promptAttachmentsEqual(ready, current)) return;
+    attSyncRef.current = { idx: safeActiveIdx, attachments: ready };
+    patchActiveStep({
+      attachments: ready.length > 0 ? ready : undefined,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [attItems, canAttachStep, safeActiveIdx, activeStep?.attachments, attachmentMode]);
 
   const addStep = (kind: WorkflowStepKind) => {
     const next = [...steps, makeDefaultStepSpec(kind)];
@@ -105,6 +238,27 @@ export function WorkflowStepEditor({
 
   const removeStep = (idx: number) => {
     if (steps.length <= minSteps || idx < 0 || idx >= steps.length) return;
+    // Best-effort cleanup of draft uploads referenced only by the removed step.
+    const removed = steps[idx];
+    if (removed?.kind === "agent_prompt") {
+      const stillReferenced = new Set(
+        steps
+          .filter((_, i) => i !== idx)
+          .flatMap((s) => s.attachments ?? [])
+          .filter((att) => (att.kind ?? "").trim().toLowerCase() === "upload")
+          .map((att) => (att.id ?? "").trim())
+      );
+      for (const att of removed.attachments ?? []) {
+        const id = (att.id ?? "").trim();
+        if (
+          (att.kind ?? "").trim().toLowerCase() === "upload" &&
+          id &&
+          !stillReferenced.has(id)
+        ) {
+          void Promise.resolve(deleteAttachment(id)).catch(() => {});
+        }
+      }
+    }
     const next = steps.filter((_, i) => i !== idx);
     let nextActive = safeActiveIdx;
     if (next.length === 0) {
@@ -142,6 +296,100 @@ export function WorkflowStepEditor({
     const nextPrompt = appendVariableToken(activeStep.prompt ?? "", token);
     patchActiveStep({ prompt: nextPrompt });
     window.setTimeout(() => promptRef.current?.focus(), 30);
+  };
+
+  // -- Stage 2E-2: step attachment interactions ------------------------------
+  const syncStepMention = () => {
+    const el = promptRef.current;
+    if (!el) return;
+    stepMention.syncCursor(
+      activeStep?.prompt ?? "",
+      el.selectionStart ?? (activeStep?.prompt ?? "").length
+    );
+  };
+
+  const insertStepMentionTrigger = () => {
+    if (!activeStep || activeStep.kind !== "agent_prompt") return;
+    const el = promptRef.current;
+    const current = activeStep.prompt ?? "";
+    const pos = el?.selectionStart ?? current.length;
+    const nextText = `${current.slice(0, pos)}@${current.slice(pos)}`;
+    patchActiveStep({ prompt: nextText });
+    window.requestAnimationFrame(() => {
+      const ta = promptRef.current;
+      if (ta) {
+        ta.focus();
+        ta.setSelectionRange(pos + 1, pos + 1);
+        stepMention.syncCursor(nextText, pos + 1);
+      }
+    });
+  };
+
+  const handleStepPromptKeyDown = (
+    e: React.KeyboardEvent<HTMLTextAreaElement>
+  ) => {
+    if (e.key === "Enter" && (e.nativeEvent.isComposing || e.keyCode === 229)) {
+      return;
+    }
+    if (!stepMention.handleKeyDown(e.key)) return;
+    e.preventDefault();
+    if (e.key !== "Enter" && e.key !== "Tab") return;
+    const current = activeStep?.prompt ?? "";
+    const selection = stepMention.confirmSelection(current);
+    if (!selection) return;
+    stepMention.dismiss();
+    stepAtt.addWorkspaceFile(selection.entry);
+    patchActiveStep({ prompt: selection.text });
+    window.requestAnimationFrame(() => {
+      const el = promptRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(selection.cursor, selection.cursor);
+      }
+    });
+  };
+
+  const handleStepPromptPaste = (e: React.ClipboardEvent) => {
+    const files = extractClipboardFiles(e.clipboardData);
+    if (files.length === 0) return;
+    if (attachmentMode === "workspace_only") {
+      e.preventDefault();
+      setAttNotice(
+        "Template chỉ hỗ trợ @ tệp workspace — không đính kèm tệp tải lên."
+      );
+      return;
+    }
+    if (attachmentMode !== "full") return;
+    e.preventDefault();
+    setAttNotice(null);
+    void stepAtt.addDeviceFiles(files);
+  };
+
+  const handleStepDragOver = (e: React.DragEvent) => {
+    if (!canAttachStep || !hasTransferFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+
+  const handleStepDrop = (e: React.DragEvent) => {
+    if (!canAttachStep) return;
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length === 0) return;
+    e.preventDefault();
+    if (attachmentMode === "workspace_only") {
+      setAttNotice(
+        "Template chỉ hỗ trợ @ tệp workspace — không đính kèm tệp tải lên."
+      );
+      return;
+    }
+    setAttNotice(null);
+    void stepAtt.addDeviceFiles(files);
+  };
+
+  const handleStepFilesPicked = (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setAttNotice(null);
+    void stepAtt.addDeviceFiles(fileList);
   };
 
   const customModel = activeStep?.model?.trim() ?? "";
@@ -269,7 +517,11 @@ export function WorkflowStepEditor({
       )}
 
       {activeStep && (
-        <div className="wf-step-inspector">
+        <div
+          className="wf-step-inspector"
+          onDragOver={handleStepDragOver}
+          onDrop={handleStepDrop}
+        >
           <div className="wf-step-inspector-title">
             Chi tiết Bước {lockedCount + safeActiveIdx + 1}
           </div>
@@ -435,7 +687,9 @@ export function WorkflowStepEditor({
                   className="field-label"
                   htmlFor={`${idPrefix}-step-prompt`}
                 >
-                  Prompt cho Agent *
+                  {canAttachStep
+                    ? "Prompt cho Agent (hoặc chỉ đính kèm tệp)"
+                    : "Prompt cho Agent *"}
                 </label>
                 <textarea
                   ref={promptRef}
@@ -445,9 +699,121 @@ export function WorkflowStepEditor({
                   placeholder="Nhập prompt... có thể dùng {{title}}, {{description}}, {{prev_output}}, {{checkpoint_note}}"
                   value={activeStep.prompt ?? ""}
                   disabled={disabled}
-                  onChange={(e) => patchActiveStep({ prompt: e.target.value })}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    patchActiveStep({ prompt: next });
+                    stepMention.syncCursor(
+                      next,
+                      e.target.selectionStart ?? next.length
+                    );
+                  }}
+                  onSelect={syncStepMention}
+                  onKeyUp={syncStepMention}
+                  onClick={syncStepMention}
+                  onKeyDown={handleStepPromptKeyDown}
+                  onPaste={handleStepPromptPaste}
                 />
               </div>
+
+              {canAttachStep && (
+                <div className="field-group wf-step-attachments">
+                  <span className="field-label">Tệp đính kèm</span>
+                  <div className="chip-row">
+                    {attachmentMode === "full" && (
+                      <>
+                        <button
+                          type="button"
+                          className="chip"
+                          disabled={disabled}
+                          onClick={() => stepFileInputRef.current?.click()}
+                        >
+                          + Tệp
+                        </button>
+                        <input
+                          ref={stepFileInputRef}
+                          type="file"
+                          accept={COMPOSER_FILE_ACCEPT}
+                          multiple
+                          hidden
+                          onChange={(e) => {
+                            const files = e.target.files;
+                            e.target.value = "";
+                            handleStepFilesPicked(files);
+                          }}
+                        />
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      className="chip"
+                      disabled={disabled || !effectiveWorkspacePath}
+                      title={
+                        effectiveWorkspacePath
+                          ? "Chèn tham chiếu tệp workspace (@)"
+                          : "Chọn dự án để gợi ý @ tệp"
+                      }
+                      onClick={insertStepMentionTrigger}
+                    >
+                      @ Tệp
+                    </button>
+                  </div>
+                  {!effectiveWorkspacePath && (
+                    <p className="setting-hint">
+                      Chọn dự án để gợi ý @ tệp workspace.
+                    </p>
+                  )}
+                  <AttachmentStrip
+                    items={attItems}
+                    workspacePath={effectiveWorkspacePath}
+                    disabled={disabled}
+                    onRemove={stepAtt.removeAttachment}
+                    onRetry={(clientId) =>
+                      void stepAtt.retryAttachment(clientId)
+                    }
+                    onPreviewImage={(image) => setLightboxImage(image)}
+                  />
+                  {stepMention.isOpen && (
+                    <FileMentionPicker
+                      files={stepMention.files}
+                      loading={stepMention.loading}
+                      error={stepMention.error}
+                      truncated={stepMention.truncated}
+                      selectedIndex={stepMention.selectedIndex}
+                      query={stepMention.query?.query}
+                      onSelect={() => {
+                        const current = activeStep.prompt ?? "";
+                        const selection =
+                          stepMention.confirmSelection(current);
+                        stepMention.dismiss();
+                        if (selection) {
+                          stepAtt.addWorkspaceFile(selection.entry);
+                          patchActiveStep({ prompt: selection.text });
+                          window.requestAnimationFrame(() => {
+                            const el = promptRef.current;
+                            if (el) {
+                              el.focus();
+                              el.setSelectionRange(
+                                selection.cursor,
+                                selection.cursor
+                              );
+                            }
+                          });
+                        }
+                      }}
+                    />
+                  )}
+                  {attError && (
+                    <div className="banner banner--error" role="alert">
+                      <span>{attError}</span>
+                    </div>
+                  )}
+                  {attNotice && (
+                    <div className="banner banner--info" role="status">
+                      <span>{attNotice}</span>
+                    </div>
+                  )}
+                </div>
+              )}
             </>
           ) : (
             <p className="setting-hint">
@@ -457,6 +823,11 @@ export function WorkflowStepEditor({
           )}
         </div>
       )}
+
+      <ImageLightboxModal
+        image={lightboxImage}
+        onClose={() => setLightboxImage(null)}
+      />
     </div>
   );
 }
@@ -496,6 +867,7 @@ export function WorkflowTemplateSheet({
   const [activeStepIndex, setActiveStepIndex] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [attStripNotice, setAttStripNotice] = useState<string | null>(null);
 
   const wasOpenRef = useRef(false);
   const composingRef = useRef(false);
@@ -504,6 +876,31 @@ export function WorkflowTemplateSheet({
     () => collectWorkflowProjectOptions(projects, sessions),
     [projects, sessions]
   );
+
+  // Workspace used for `@` mention lookup inside template step editors.
+  const templateWorkspacePath = useMemo(() => {
+    const preferred = defaultProjectName.trim();
+    if (preferred) {
+      const matched = projectOptions.find(
+        (opt) =>
+          normalizeProjectKey(opt.projectName) ===
+          normalizeProjectKey(preferred)
+      );
+      if (matched) return matched.workspacePath;
+    }
+    return projectOptions[0]?.workspacePath ?? "";
+  }, [defaultProjectName, projectOptions]);
+
+  const applySanitizedSteps = (raw: readonly WorkflowStepSpec[] | null | undefined) => {
+    const { steps: cleaned, strippedUploadCount } =
+      stripUploadAttachmentsFromSteps(raw);
+    setSteps(cleaned);
+    setAttStripNotice(
+      strippedUploadCount > 0
+        ? `Đã loại ${strippedUploadCount} tệp tải lên — template chỉ hỗ trợ @ tệp workspace.`
+        : null
+    );
+  };
 
   useEffect(() => {
     const wasOpen = wasOpenRef.current;
@@ -517,21 +914,23 @@ export function WorkflowTemplateSheet({
         setDescription(initialTemplate.description ?? "");
         setDefaultProjectName(initialTemplate.defaultProjectName ?? "");
         setAutoApprove(Boolean(initialTemplate.autoApprove));
-        setSteps(sanitizeStepsForTemplate(initialTemplate.steps));
+        applySanitizedSteps(initialTemplate.steps);
         setActiveStepIndex(0);
       } else {
         setName(initialName);
         setDescription("");
         setDefaultProjectName("");
         setAutoApprove(false);
-        setSteps(
-          initialSteps && initialSteps.length > 0
-            ? sanitizeStepsForTemplate(initialSteps)
-            : [makeDefaultStepSpec("agent_prompt")]
-        );
+        if (initialSteps && initialSteps.length > 0) {
+          applySanitizedSteps(initialSteps);
+        } else {
+          setSteps([makeDefaultStepSpec("agent_prompt")]);
+          setAttStripNotice(null);
+        }
         setActiveStepIndex(0);
       }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, initialTemplate, initialSteps, initialName]);
 
   if (!open) return null;
@@ -617,6 +1016,11 @@ export function WorkflowTemplateSheet({
           {error && (
             <div className="banner banner--error" style={{ margin: 0 }} role="alert">
               <span>{error}</span>
+            </div>
+          )}
+          {attStripNotice && (
+            <div className="banner banner--info" role="status">
+              <span>{attStripNotice}</span>
             </div>
           )}
 
@@ -736,6 +1140,8 @@ export function WorkflowTemplateSheet({
             defaultModelId={defaultModelId}
             disabled={submitting}
             idPrefix="wf-tpl"
+            attachmentMode="workspace_only"
+            workspacePath={templateWorkspacePath}
           />
 
           <div className="action-btn-row">

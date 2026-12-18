@@ -502,6 +502,7 @@ fn start_inner(
     let session_runner = Arc::new(ServerWorkflowRunner {
         paths: paths.clone(),
         allowed_roots: config.allowed_roots.clone(),
+        home_dir: config.home_dir.clone(),
         settings_store: settings_store.clone(),
         acp: Arc::clone(&acp),
         hook_bridge: Arc::clone(&hook_bridge),
@@ -1370,8 +1371,9 @@ mod tests {
         use agent_desk_core::models::{AgentType, SessionStatus};
         use agent_desk_core::workflow::{
             StartRunInput, WorkflowEngine, WorkflowEngineConfig, WorkflowError, WorkflowNotifier,
-            WorkflowPushAlert, WorkflowRunStatus, WorkflowSessionMode, WorkflowSessionRef,
-            WorkflowSessionRunner, WorkflowStepKind, WorkflowStepSpec, WorkflowStepStatus,
+            WorkflowPushAlert, WorkflowRunStatus, WorkflowSendPromptParams, WorkflowSessionMode,
+            WorkflowSessionRef, WorkflowSessionRunner, WorkflowStartSessionParams,
+            WorkflowStepKind, WorkflowStepSpec, WorkflowStepStatus,
         };
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1423,28 +1425,14 @@ mod tests {
 
             fn start_new_session(
                 &self,
-                _agent_type: AgentType,
-                _workspace_path: &str,
-                prompt: String,
-                _model: Option<String>,
-                _hidden_context: Option<String>,
-                _session_title: Option<String>,
-                _parent_session_id: Option<String>,
-                _group_id: Option<String>,
+                params: WorkflowStartSessionParams,
             ) -> Result<String, WorkflowError> {
-                self.prompts_sent.lock().unwrap().push(prompt);
+                self.prompts_sent.lock().unwrap().push(params.prompt);
                 Ok("s-bridge".to_string())
             }
 
-            fn send_prompt(
-                &self,
-                _session_id: &str,
-                _workspace_path: &str,
-                prompt: String,
-                _model: Option<String>,
-                _hidden_context: Option<String>,
-            ) -> Result<(), WorkflowError> {
-                self.prompts_sent.lock().unwrap().push(prompt);
+            fn send_prompt(&self, params: WorkflowSendPromptParams) -> Result<(), WorkflowError> {
+                self.prompts_sent.lock().unwrap().push(params.prompt);
                 Ok(())
             }
 

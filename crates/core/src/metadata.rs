@@ -716,17 +716,27 @@ pub fn delete_session(
             tx.delete_kv(bucket, sid)?;
         }
 
-        // Remove this session's upload records that are not claimed by a workflow run
-        // (workflow-bound records are preserved for Stage 2E-2 cleanup).
+        // Remove/detach this session's upload records.
+        // - If bound to a workflow run: detach session_id (workflow owns lifecycle/cleanup).
+        // - If unbound workflow-wise: delete record+dir when not referenced elsewhere.
         let mut removed_ids = Vec::new();
         for (att_id, raw) in tx.list_bucket(crate::attachments::BUCKET_ATTACHMENT)? {
-            let Ok(rec) = serde_json::from_str::<crate::attachments::AttachmentRecord>(&raw) else {
+            let Ok(mut rec) = serde_json::from_str::<crate::attachments::AttachmentRecord>(&raw)
+            else {
                 continue;
             };
-            if rec.session_id.trim() == sid && rec.workflow_run_id.trim().is_empty() {
-                tx.delete_kv(crate::attachments::BUCKET_ATTACHMENT, &att_id)?;
-                removed_ids.push(att_id);
+            if rec.session_id.trim() != sid {
+                continue;
             }
+            if !rec.workflow_run_id.trim().is_empty() {
+                rec.session_id.clear();
+                if let Ok(payload) = serde_json::to_string(&rec) {
+                    tx.set_kv(crate::attachments::BUCKET_ATTACHMENT, &att_id, &payload)?;
+                }
+                continue;
+            }
+            tx.delete_kv(crate::attachments::BUCKET_ATTACHMENT, &att_id)?;
+            removed_ids.push(att_id);
         }
         Ok(removed_ids)
     })?;

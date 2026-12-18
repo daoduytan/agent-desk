@@ -14,8 +14,8 @@ use agent_desk_core::acp::{
     AcpConfig, AcpManager, AcpStarter, AcpTransport, PendingPermissionInfo, build_acp_prompt_text,
 };
 use agent_desk_core::attachments::{
-    EMPTY_ATTACHMENT_PROMPT_FALLBACK, ResolvedPromptAttachment, get_attachment_record,
-    save_uploaded_attachment,
+    AttachmentStatus, EMPTY_ATTACHMENT_PROMPT_FALLBACK, ResolvedPromptAttachment,
+    get_attachment_record, save_uploaded_attachment,
 };
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use agent_desk_core::branch::{build_branch_handoff_prompt, filter_messages_up_to_step};
@@ -10769,6 +10769,178 @@ async fn session_create_prompt_branch_rehydrate_and_delete_cleanup() {
     assert_eq!(resp.status, 200, "body: {}", resp.body);
     assert!(get_attachment_record(&store, &att3_id).unwrap().is_none());
     assert!(!attachments_dir.join(&att3_id).exists());
+
+    handle.shutdown();
+    acp.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workflow_run_attachment_only_step_binds_upload_and_cleans_up_on_cancel() {
+    let temp = TempDir::new("wf-attach-api");
+    let home = temp.path().to_path_buf();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let store =
+        Arc::new(SettingsStore::open(temp.path().join(".agent-desk").join("state.db")).unwrap());
+    let paths = WorkspacePaths::from_home(&home);
+    let acp = make_fake_acp("s-wf-att", "done");
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        access_token: None,
+        allowed_roots: Some(vec![temp.path().to_path_buf()]),
+        home_dir: Some(home.clone()),
+    };
+    let (keep_awake, _) = make_fake_keep_awake();
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&acp),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+    )
+    .expect("server should start");
+    let addr = handle.local_addr();
+    let ws = repo.display().to_string();
+
+    // 1. Upload two draft attachments.
+    let up1 = upload_attachment_http(addr, "bnd-wf1", "filename=\"one.txt\"", b"one").await;
+    assert_eq!(up1.status, 201, "body: {}", up1.body);
+    let id1 = up1.json()["id"].as_str().unwrap().to_string();
+    let up2 = upload_attachment_http(addr, "bnd-wf2", "filename=\"two.txt\"", b"two").await;
+    assert_eq!(up2.status, 201, "body: {}", up2.body);
+    let id2 = up2.json()["id"].as_str().unwrap().to_string();
+
+    // 2. POST run whose first step is attachment-only (empty prompt + upload).
+    let start_resp = send_http(
+        addr,
+        "POST",
+        "/api/workflows/runs",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "name": "WF Attach Run",
+                "workspacePath": ws,
+                "steps": [
+                    {
+                        "kind": "agent_prompt",
+                        "prompt": "",
+                        "attachments": [{ "kind": "upload", "id": id1, "name": "one.txt" }]
+                    },
+                    { "kind": "checkpoint" }
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(start_resp.status, 201, "body: {}", start_resp.body);
+    let run_json = start_resp.json();
+    let run_id = run_json["id"].as_str().unwrap().to_string();
+
+    // Upload is bound to the workflow run atomically during start_run.
+    let rec1 = get_attachment_record(&store, &id1)
+        .unwrap()
+        .expect("attachment record");
+    assert_eq!(rec1.workflow_run_id, run_id);
+    assert_eq!(rec1.status, AttachmentStatus::Bound);
+
+    // Wait for async dispatch: session attach + checkpoint park.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let rec = get_attachment_record(&store, &id1).unwrap().unwrap();
+        let run_resp = send_http(
+            addr,
+            "GET",
+            &format!("/api/workflows/runs/{run_id}"),
+            &[],
+            None,
+        )
+        .await;
+        let waiting = run_resp
+            .json()
+            .get("status")
+            .and_then(Value::as_str)
+            .map(|s| s == "waiting_checkpoint")
+            .unwrap_or(false);
+        if rec.session_id == "s-wf-att" && waiting {
+            break;
+        }
+        assert!(Instant::now() < deadline, "run never reached checkpoint");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 3. Bound upload still serves content and refuses DELETE with 409.
+    let content = send_http(
+        addr,
+        "GET",
+        &format!("/api/attachments/{id1}/content"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(content.status, 200, "body: {}", content.body);
+    assert_eq!(content.body_bytes, b"one");
+
+    let del = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/attachments/{id1}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(del.status, 409, "body: {}", del.body);
+    assert!(del.body.contains("attachment_bound"), "body: {}", del.body);
+
+    // 4. PATCH steps appends another attachment-only step -> second upload binds.
+    let patch_resp = send_http(
+        addr,
+        "PATCH",
+        &format!("/api/workflows/runs/{run_id}/steps"),
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "steps": [
+                    {
+                        "kind": "agent_prompt",
+                        "prompt": "",
+                        "attachments": [{ "kind": "upload", "id": id2, "name": "two.txt" }]
+                    }
+                ]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(patch_resp.status, 200, "body: {}", patch_resp.body);
+    let rec2 = get_attachment_record(&store, &id2)
+        .unwrap()
+        .expect("attachment record 2");
+    assert_eq!(rec2.workflow_run_id, run_id);
+    assert_eq!(rec2.status, AttachmentStatus::Bound);
+
+    // 5. Cancel -> never-dispatched id2 is cleaned up; session-bound id1 survives.
+    let cancel_resp = send_http(
+        addr,
+        "POST",
+        &format!("/api/workflows/runs/{run_id}/cancel"),
+        &[("Content-Type", "application/json")],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(cancel_resp.status, 200, "body: {}", cancel_resp.body);
+
+    assert!(
+        get_attachment_record(&store, &id2).unwrap().is_none(),
+        "unbound workflow upload should be deleted on cancel"
+    );
+    assert!(
+        get_attachment_record(&store, &id1).unwrap().is_some(),
+        "session-referenced upload must be preserved"
+    );
 
     handle.shutdown();
     acp.shutdown();

@@ -20,7 +20,8 @@ use crate::hub_reader::{load_hub_attachment_record, load_hub_message_attachment_
 use crate::models::{
     ChatMessage, CoreError, PromptAttachment, deserialize_null_default, deserialize_timestamp_ms,
 };
-use crate::settings_store::SettingsStore;
+use crate::settings_store::{SettingsStore, SettingsTx};
+use crate::workflow::{WorkflowStepRun, WorkflowStepSpec};
 
 /// `kind` value for uploaded prompt attachments stored under `~/.agent-desk/attachments/`.
 pub const ATTACHMENT_KIND_UPLOAD: &str = "upload";
@@ -578,6 +579,268 @@ pub fn read_verified_upload_attachment(
     Ok(buf)
 }
 
+/// Collects deduped upload attachment IDs referenced by workflow step specs.
+pub fn collect_upload_attachment_ids(steps: &[WorkflowStepSpec]) -> Vec<String> {
+    let mut out = Vec::new();
+    for step in steps {
+        for att in &step.attachments {
+            if att.kind != ATTACHMENT_KIND_UPLOAD {
+                continue;
+            }
+            let id = att.id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            if !out.iter().any(|existing: &String| existing == id) {
+                out.push(id.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Collects upload attachment IDs referenced by workflow step runs.
+pub fn collect_upload_ids_from_step_runs(steps: &[WorkflowStepRun]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for step in steps {
+        for att in &step.spec.attachments {
+            if att.kind != ATTACHMENT_KIND_UPLOAD {
+                continue;
+            }
+            let id = att.id.trim();
+            if !id.is_empty() {
+                out.insert(id.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Binds upload attachment IDs to a workflow run inside an existing transaction.
+/// Allows draft unowned records or records already bound to the same workflow run.
+/// Returns nested Result so callers inside `SettingsStore::with_transaction` can propagate.
+pub fn bind_attachments_to_workflow_run_in_tx(
+    tx: &SettingsTx<'_>,
+    workflow_run_id: &str,
+    ids: &[String],
+) -> Result<Result<(), AttachmentError>, CoreError> {
+    let wrid = workflow_run_id.trim();
+    if wrid.is_empty() {
+        return Ok(Err(invalid(
+            "invalid_workflow_run_id",
+            "Workflow run id is required",
+        )));
+    }
+    let mut unique: Vec<String> = Vec::new();
+    for id in ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !unique.iter().any(|u| u == trimmed) {
+            unique.push(trimmed.to_string());
+        }
+    }
+    for id in &unique {
+        let Some(raw) = tx.get_kv(BUCKET_ATTACHMENT, id)? else {
+            return Ok(Err(not_found(format!("Attachment '{id}' not found"))));
+        };
+        let mut rec = match parse_attachment_record(&raw) {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(e)),
+        };
+        let rec_session = rec.session_id.trim().to_string();
+        let rec_run = rec.workflow_run_id.trim().to_string();
+        let is_unowned_draft =
+            rec.status == AttachmentStatus::Draft && rec_session.is_empty() && rec_run.is_empty();
+        let is_same_run = rec_run == wrid;
+        if !(is_unowned_draft || is_same_run) {
+            return Ok(Err(conflict(format!(
+                "Attachment '{id}' is already bound to another session"
+            ))));
+        }
+        if rec_run.is_empty() || rec.status == AttachmentStatus::Draft {
+            rec.status = AttachmentStatus::Bound;
+            rec.workflow_run_id = wrid.to_string();
+            let payload = match attachment_record_json(&rec) {
+                Ok(p) => p,
+                Err(e) => return Ok(Err(e)),
+            };
+            tx.set_kv(BUCKET_ATTACHMENT, id, &payload)?;
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// Binds upload attachment IDs to a workflow run (non-transactional wrapper).
+pub fn bind_attachments_to_workflow_run(
+    store: &SettingsStore,
+    workflow_run_id: &str,
+    ids: &[String],
+) -> Result<(), AttachmentError> {
+    store.with_transaction(|tx| bind_attachments_to_workflow_run_in_tx(tx, workflow_run_id, ids))?
+}
+
+/// Marks workflow-owned uploads as belonging to `session_id` when they were not yet linked.
+pub fn attach_workflow_uploads_to_session(
+    store: &SettingsStore,
+    workflow_run_id: &str,
+    session_id: &str,
+    ids: &[String],
+) -> Result<(), AttachmentError> {
+    let wrid = workflow_run_id.trim();
+    let sid = session_id.trim();
+    if wrid.is_empty() || sid.is_empty() {
+        return Ok(());
+    }
+    let mut unique: Vec<String> = Vec::new();
+    for id in ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !unique.iter().any(|u| u == trimmed) {
+            unique.push(trimmed.to_string());
+        }
+    }
+    if unique.is_empty() {
+        return Ok(());
+    }
+    store.with_transaction(|tx| {
+        for id in &unique {
+            let Some(raw) = tx.get_kv(BUCKET_ATTACHMENT, id)? else {
+                return Ok(Err(not_found(format!("Attachment '{id}' not found"))));
+            };
+            let mut rec = match parse_attachment_record(&raw) {
+                Ok(r) => r,
+                Err(e) => return Ok(Err(e)),
+            };
+            if rec.workflow_run_id.trim() != wrid {
+                return Ok(Err(conflict(format!(
+                    "Attachment '{id}' is already bound to another session"
+                ))));
+            }
+            if rec.session_id.trim().is_empty() {
+                rec.status = AttachmentStatus::Bound;
+                rec.session_id = sid.to_string();
+                let payload = match attachment_record_json(&rec) {
+                    Ok(p) => p,
+                    Err(e) => return Ok(Err(e)),
+                };
+                tx.set_kv(BUCKET_ATTACHMENT, id, &payload)?;
+            }
+        }
+        Ok(Ok(()))
+    })?
+}
+
+/// Releases workflow-run bindings back to `Draft` for the given upload IDs.
+/// Used to roll back `bind_attachments_to_workflow_run*` when run creation fails
+/// after binding. Only touches records still owned by `workflow_run_id` with no
+/// session link; records already attached to a session are left untouched.
+pub fn unbind_workflow_uploads(
+    store: &SettingsStore,
+    workflow_run_id: &str,
+    ids: &[String],
+) -> Result<(), AttachmentError> {
+    let wrid = workflow_run_id.trim();
+    if wrid.is_empty() {
+        return Ok(());
+    }
+    let mut unique: Vec<String> = Vec::new();
+    for id in ids {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !unique.iter().any(|u| u == trimmed) {
+            unique.push(trimmed.to_string());
+        }
+    }
+    if unique.is_empty() {
+        return Ok(());
+    }
+    store.with_transaction(|tx| {
+        for id in &unique {
+            let Some(raw) = tx.get_kv(BUCKET_ATTACHMENT, id)? else {
+                continue;
+            };
+            let mut rec = match parse_attachment_record(&raw) {
+                Ok(r) => r,
+                Err(e) => return Ok(Err(e)),
+            };
+            if rec.workflow_run_id.trim() != wrid || !rec.session_id.trim().is_empty() {
+                continue;
+            }
+            rec.status = AttachmentStatus::Draft;
+            rec.workflow_run_id.clear();
+            let payload = match attachment_record_json(&rec) {
+                Ok(p) => p,
+                Err(e) => return Ok(Err(e)),
+            };
+            tx.set_kv(BUCKET_ATTACHMENT, id, &payload)?;
+        }
+        Ok(Ok(()))
+    })?
+}
+
+/// Deletes workflow-owned uploads that are no longer referenced by the run and not referenced by any live session.
+pub fn delete_unbound_workflow_attachments(
+    store: &SettingsStore,
+    workflow_run_id: &str,
+    keep_ids: &HashSet<String>,
+) -> Result<usize, AttachmentError> {
+    let wrid = workflow_run_id.trim();
+    if wrid.is_empty() {
+        return Ok(0);
+    }
+    let deleted_ids = store.with_transaction(|tx| {
+        let deleted_session_ids: HashSet<String> = tx
+            .list_bucket(BUCKET_DELETED_SESSION)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        // collect attachment ids referenced by live (non-deleted) session message bindings
+        let mut live_referenced: HashSet<String> = HashSet::new();
+        for (sid, raw) in tx.list_bucket(BUCKET_SESSION_MSG_ATTACHMENTS)? {
+            if deleted_session_ids.contains(&sid) {
+                continue;
+            }
+            if let Ok(bindings) = serde_json::from_str::<Vec<MessageAttachmentBinding>>(&raw) {
+                for b in bindings {
+                    for att in b.attachments {
+                        let id = att.id.trim();
+                        if !id.is_empty() {
+                            live_referenced.insert(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut removed = Vec::new();
+        for (id, raw) in tx.list_bucket(BUCKET_ATTACHMENT)? {
+            let Ok(rec) = parse_attachment_record(&raw) else {
+                continue;
+            };
+            if rec.workflow_run_id.trim() != wrid {
+                continue;
+            }
+            if keep_ids.contains(id.as_str()) || keep_ids.contains(rec.attachment.id.trim()) {
+                continue;
+            }
+            let rec_sid = rec.session_id.trim().to_string();
+            let session_live = !rec_sid.is_empty() && !deleted_session_ids.contains(&rec_sid);
+            let referenced = live_referenced.contains(id.as_str())
+                || live_referenced.contains(rec.attachment.id.trim());
+            if session_live || referenced {
+                continue;
+            }
+            // also keep nothing else; delete record
+            tx.delete_kv(BUCKET_ATTACHMENT, &id)?;
+            removed.push(id);
+        }
+        Ok(removed)
+    })?;
+
+    let attachments_dir = store.attachments_dir();
+    for id in &deleted_ids {
+        let _ = remove_managed_attachment_dir(&attachments_dir, id);
+    }
+    Ok(deleted_ids.len())
+}
+
 /// Atomically marks the given upload IDs as `Bound` to `session_id`.
 pub fn bind_attachments_to_session(
     store: &SettingsStore,
@@ -1004,6 +1267,147 @@ mod tests {
             size_bytes: 16,
             is_image: true,
         }
+    }
+
+    fn sample_upload_record(id: &str, name: &str, status: AttachmentStatus) -> AttachmentRecord {
+        AttachmentRecord {
+            attachment: sample_attachment(id, name),
+            disk_path: String::new(),
+            status,
+            session_id: String::new(),
+            workflow_run_id: String::new(),
+            created_at_ms: 1,
+        }
+    }
+
+    fn write_upload(store: &SettingsStore, rec: &AttachmentRecord) {
+        let payload = serde_json::to_string(rec).unwrap();
+        store
+            .set_kv(BUCKET_ATTACHMENT, &rec.attachment.id, &payload)
+            .unwrap();
+    }
+
+    #[test]
+    fn bind_upload_to_workflow_run_allows_same_run_and_rejects_other_owner() {
+        let dir = TempDir::new("bind-workflow");
+        let store = open_store(&dir);
+        let mut rec = sample_upload_record("att-1", "a.png", AttachmentStatus::Draft);
+        // create a backing file so no filesystem assumptions break future checks
+        let att_dir = store.attachments_dir().join("att-1");
+        std::fs::create_dir_all(&att_dir).unwrap();
+        let disk = att_dir.join("a.png");
+        std::fs::write(&disk, png_bytes()).unwrap();
+        rec.disk_path = disk.to_string_lossy().into_owned();
+        write_upload(&store, &rec);
+
+        store
+            .with_transaction(|tx| {
+                bind_attachments_to_workflow_run_in_tx(tx, "wfr-1", &[String::from("att-1")])
+            })
+            .unwrap()
+            .unwrap();
+
+        let got = get_attachment_record(&store, "att-1").unwrap().unwrap();
+        assert_eq!(got.status, AttachmentStatus::Bound);
+        assert_eq!(got.workflow_run_id, "wfr-1");
+        assert_eq!(got.session_id, "");
+
+        // idempotent for same run
+        store
+            .with_transaction(|tx| {
+                bind_attachments_to_workflow_run_in_tx(tx, "wfr-1", &[String::from("att-1")])
+            })
+            .unwrap()
+            .unwrap();
+
+        let err = store
+            .with_transaction(|tx| {
+                bind_attachments_to_workflow_run_in_tx(tx, "wfr-2", &[String::from("att-1")])
+            })
+            .unwrap()
+            .unwrap_err();
+        match err {
+            AttachmentError::Conflict { code, .. } => assert_eq!(code, "attachment_bound"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn attach_workflow_uploads_to_session_sets_session_only_when_empty() {
+        let dir = TempDir::new("attach-session");
+        let store = open_store(&dir);
+        let mut rec = sample_upload_record("att-2", "b.png", AttachmentStatus::Bound);
+        rec.workflow_run_id = "wfr-1".into();
+        rec.session_id = "".into();
+        write_upload(&store, &rec);
+
+        attach_workflow_uploads_to_session(&store, "wfr-1", "sess-1", &[String::from("att-2")])
+            .unwrap();
+        let got = get_attachment_record(&store, "att-2").unwrap().unwrap();
+        assert_eq!(got.session_id, "sess-1");
+        assert_eq!(got.workflow_run_id, "wfr-1");
+
+        // does not overwrite existing session id
+        attach_workflow_uploads_to_session(&store, "wfr-1", "sess-2", &[String::from("att-2")])
+            .unwrap();
+        let got = get_attachment_record(&store, "att-2").unwrap().unwrap();
+        assert_eq!(got.session_id, "sess-1");
+    }
+
+    #[test]
+    fn delete_unbound_workflow_attachments_keeps_live_session_refs_and_deletes_orphans() {
+        let dir = TempDir::new("delete-unbound");
+        let store = open_store(&dir);
+
+        // orphan bound to workflow, no session
+        let mut orphan = sample_upload_record("att-orphan", "o.png", AttachmentStatus::Bound);
+        orphan.workflow_run_id = "wfr-1".into();
+        let orphan_dir = store.attachments_dir().join("att-orphan");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        let orphan_disk = orphan_dir.join("o.png");
+        std::fs::write(&orphan_disk, png_bytes()).unwrap();
+        orphan.disk_path = orphan_disk.to_string_lossy().into_owned();
+        write_upload(&store, &orphan);
+
+        // referenced by live session message binding
+        let mut live = sample_upload_record("att-live", "l.png", AttachmentStatus::Bound);
+        live.workflow_run_id = "wfr-1".into();
+        live.session_id = "sess-live".into();
+        let live_dir = store.attachments_dir().join("att-live");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        let live_disk = live_dir.join("l.png");
+        std::fs::write(&live_disk, png_bytes()).unwrap();
+        live.disk_path = live_disk.to_string_lossy().into_owned();
+        write_upload(&store, &live);
+        store
+            .set_kv(
+                BUCKET_SESSION_MSG_ATTACHMENTS,
+                "sess-live",
+                &serde_json::to_string(&vec![MessageAttachmentBinding {
+                    id: "b1".into(),
+                    session_id: "sess-live".into(),
+                    clean_content: "hi".into(),
+                    dispatched_content: "hi".into(),
+                    normalized_match_keys: vec!["hi".into()],
+                    baseline_user_count: 0,
+                    attachments: vec![live.attachment.clone()],
+                    created_at_ms: 1,
+                }])
+                .unwrap(),
+            )
+            .unwrap();
+
+        let removed =
+            delete_unbound_workflow_attachments(&store, "wfr-1", &HashSet::new()).unwrap();
+        assert_eq!(removed, 1);
+        assert!(
+            get_attachment_record(&store, "att-orphan")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!orphan_dir.exists());
+        assert!(get_attachment_record(&store, "att-live").unwrap().is_some());
+        assert!(live_disk.exists());
     }
 
     #[test]
