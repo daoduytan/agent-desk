@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use crate::project_manager_state::ProjectManagerState;
 use crate::remote_access_state::RemoteAccessModalState;
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
 use agent_desk_core::agent_store::agent_type_from_session_id;
@@ -15,8 +16,9 @@ use agent_desk_core::metadata::{
 };
 use agent_desk_core::model_catalog::AgentModelCatalog;
 use agent_desk_core::models::{
-    AgentType, ChatMessage, Project, PromptAttachment, Session, SessionBranchOrigin, SessionGroup,
-    SessionLabel, SessionLifecycleState, SessionStatus, SubagentInfo, WorkspaceSnapshot,
+    AgentType, ChatMessage, EditorsSnapshot, Project, ProjectCloneJob, PromptAttachment, Session,
+    SessionBranchOrigin, SessionGroup, SessionLabel, SessionLifecycleState, SessionStatus,
+    SubagentInfo, WorkspaceSnapshot,
 };
 use agent_desk_core::questions::{
     AskQuestionAnswer, AskQuestionItem, format_ask_question_answers_summary,
@@ -271,6 +273,7 @@ pub enum ActiveModal {
     AutomationDeleteConfirm,
     RemoteAccess,
     Shortcuts,
+    ProjectManager,
 }
 
 /// Fullscreen image lightbox state, rendered as an overlay independent of
@@ -289,6 +292,7 @@ pub enum ActiveHeaderPopover {
     Lifecycle,
     Labels,
     Group,
+    EditorPicker,
 }
 
 /// Quick actions surfaced inside the Spotlight modal (`Cmd+K`).
@@ -301,6 +305,10 @@ pub enum SpotlightActionKind {
     ToggleGlobalAutoApprove,
     OpenRemoteAccess,
     OpenShortcuts,
+    OpenProjectManager,
+    CleanIdleProjects,
+    OpenActiveProjectInEditor,
+    OpenActiveProjectInFinder,
 }
 
 /// Typed payload for each selectable row inside Spotlight.
@@ -606,6 +614,12 @@ pub struct WorkspaceState {
     pub workflows: WorkflowUiState,
     pub automations: AutomationUiState,
     pub remote_access: RemoteAccessModalState,
+    pub project_manager: ProjectManagerState,
+    pub editors: EditorsSnapshot,
+    pub project_clone_jobs: Vec<ProjectCloneJob>,
+    pub hidden_projects: Vec<String>,
+    pub default_workspace_dir: String,
+    pub editor_feedback: Option<(bool, String)>,
     pub quote_reply: QuoteReplyState,
     pub shortcut_overrides: ShortcutOverrides,
     pub shortcuts_modal: ShortcutsModalState,
@@ -697,6 +711,12 @@ impl WorkspaceState {
             workflows: WorkflowUiState::default(),
             automations: AutomationUiState::default(),
             remote_access: RemoteAccessModalState::default(),
+            project_manager: ProjectManagerState::default(),
+            editors: EditorsSnapshot::default(),
+            project_clone_jobs: Vec::new(),
+            hidden_projects: Vec::new(),
+            default_workspace_dir: String::new(),
+            editor_feedback: None,
             quote_reply: QuoteReplyState::default(),
             shortcut_overrides: ShortcutOverrides::new(),
             shortcuts_modal: ShortcutsModalState::default(),
@@ -4785,7 +4805,7 @@ fn spotlight_quick_actions(
     sidebar_collapsed: bool,
     keep_awake: bool,
     global_auto_approve: bool,
-) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 7] {
+) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 11] {
     [
         (
             SpotlightActionKind::NewSession,
@@ -4850,6 +4870,30 @@ fn spotlight_quick_actions(
             "Phím tắt & Tùy chỉnh".to_string(),
             "Xem bảng phím tắt và tùy chỉnh tổ hợp phím Desktop".to_string(),
             &["shortcuts", "phim tat", "hotkeys", "keybindings", "split"],
+        ),
+        (
+            SpotlightActionKind::OpenProjectManager,
+            "Quản lý Dự án & Editors".to_string(),
+            "Import, tạo mới, clone Git, dọn dự án và chọn editor mặc định".to_string(),
+            &["project", "du an", "import", "clone", "editor", "tao moi"],
+        ),
+        (
+            SpotlightActionKind::CleanIdleProjects,
+            "Dọn dự án nhàn rỗi".to_string(),
+            "Ẩn các dự án không còn phiên hoặc workflow đang chạy".to_string(),
+            &["clean", "idle", "don du an", "nhan roi", "hide"],
+        ),
+        (
+            SpotlightActionKind::OpenActiveProjectInEditor,
+            "Mở dự án hiện tại trong Editor".to_string(),
+            "Mở thư mục workspace của phiên đang chọn bằng editor mặc định".to_string(),
+            &["open editor", "mo editor", "vscode", "cursor", "zed"],
+        ),
+        (
+            SpotlightActionKind::OpenActiveProjectInFinder,
+            "Mở dự án hiện tại trong Finder".to_string(),
+            "Hiển thị thư mục workspace của phiên đang chọn trên macOS Finder".to_string(),
+            &["finder", "open folder", "mo thu muc", "reveal"],
         ),
     ]
 }
@@ -9722,9 +9766,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(counts_by_section, vec![6, 6, 6, 7]);
+        assert_eq!(counts_by_section, vec![6, 6, 6, 11]);
 
-        // Ensure quick actions contain all 7 expected SpotlightActionKind variants.
+        // Ensure quick actions contain all 11 expected SpotlightActionKind variants.
         let action_kinds: Vec<SpotlightActionKind> = empty_rows
             .iter()
             .filter_map(|row| match row.as_item() {
@@ -9745,6 +9789,10 @@ mod tests {
                 SpotlightActionKind::ToggleGlobalAutoApprove,
                 SpotlightActionKind::OpenRemoteAccess,
                 SpotlightActionKind::OpenShortcuts,
+                SpotlightActionKind::OpenProjectManager,
+                SpotlightActionKind::CleanIdleProjects,
+                SpotlightActionKind::OpenActiveProjectInEditor,
+                SpotlightActionKind::OpenActiveProjectInFinder,
             ]
         );
 
