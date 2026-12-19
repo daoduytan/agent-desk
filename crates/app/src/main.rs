@@ -14,6 +14,7 @@ mod project_manager_view;
 mod quote_reply;
 mod remote_access_state;
 mod remote_access_view;
+mod shell_layout;
 mod shortcuts;
 mod split_layout;
 mod state;
