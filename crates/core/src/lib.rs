@@ -10,6 +10,7 @@ pub mod branch;
 pub mod codex;
 pub mod editors;
 pub mod gitdiff;
+pub mod gitforge;
 pub mod handoff;
 pub mod hooks;
 pub mod hub_reader;
