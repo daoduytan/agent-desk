@@ -15,15 +15,27 @@ import {
   type AutomationsResponse,
   type CancelWorkflowRunInput,
   type CheckpointDecisionInput,
+  type CustomSubagent,
   type DeleteSessionResponse,
   type DirListing,
   type EditorsSnapshot,
+  type ExtensionModelBinding,
+  type ExtensionScope,
+  type ExtensionSkillRecord,
+  type ExtensionSyncTargets,
+  type ExtensionsSnapshot,
   type GitAccountPublic,
   type GitProvider,
   type GroupsResponse,
   type HealthResponse,
   type KeepAwakeResponse,
   type LabelsResponse,
+  type MCPImportJSONResult,
+  type MCPServerInput,
+  type MCPServerPublic,
+  type MCPTestResult,
+  type MCPTransport,
+  type ManagedSkillOverlay,
   type MessagesResponse,
   type OkResponse,
   type PRCherryPickInput,
@@ -42,6 +54,7 @@ import {
   type RemoteRepoCandidate,
   type RepoBranch,
   type ResumeWorkflowRunInput,
+  type SecretKVInput,
   type Session,
   type SessionDiffSummary,
   type SessionFileDiff,
@@ -49,10 +62,12 @@ import {
   type SessionLabel,
   type SessionLifecycleState,
   type SetGroupSessionsResponse,
+  type SkillContentResult,
   type SkillsResponse,
   type StartWorkflowRunInput,
   type StateResponse,
   type StopSubagentResponse,
+  type SubagentInput,
   type SubagentMessagesResponse,
   type UpdateWorkflowRunProjectInput,
   type VapidPublicKeyResponse,
@@ -266,6 +281,7 @@ export function createSession(params: {
   branchFromSessionId?: string;
   branchFromStepIndex?: number;
   attachments?: PromptAttachment[];
+  hiddenContext?: string;
 }): Promise<AcceptedResponse> {
   const payload: {
     workspacePath?: string;
@@ -277,6 +293,7 @@ export function createSession(params: {
     branchFromSessionId?: string;
     branchFromStepIndex?: number;
     attachments?: PromptAttachment[];
+    hiddenContext?: string;
   } = {
     prompt: params.prompt,
   };
@@ -306,6 +323,9 @@ export function createSession(params: {
   }
   if (params.attachments && params.attachments.length > 0) {
     payload.attachments = params.attachments;
+  }
+  if (params.hiddenContext && params.hiddenContext.trim().length > 0) {
+    payload.hiddenContext = params.hiddenContext.trim();
   }
 
   return requestJson<AcceptedResponse>("/api/sessions", {
@@ -364,6 +384,7 @@ export function sendSessionPrompt(
     agentType?: AgentType;
     model?: string;
     attachments?: PromptAttachment[];
+    hiddenContext?: string;
   }
 ): Promise<AcceptedResponse> {
   return requestJson<AcceptedResponse>(
@@ -380,6 +401,10 @@ export function sendSessionPrompt(
         attachments:
           params.attachments && params.attachments.length > 0
             ? params.attachments
+            : undefined,
+        hiddenContext:
+          params.hiddenContext && params.hiddenContext.trim().length > 0
+            ? params.hiddenContext.trim()
             : undefined,
       }),
     }
@@ -1501,6 +1526,266 @@ export async function cherryPickPullRequest(
 ): Promise<PRCherryPickResult> {
   return requestJson<PRCherryPickResult>(
     `/api/git/prs/${encodeURIComponent(repoId)}/${number}/cherry-pick`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+// --- Stage 5C: Extensions (Custom Subagents, Skills & Model Bindings, MCP Servers) ---
+
+export function fetchExtensionsSnapshot(): Promise<ExtensionsSnapshot> {
+  return requestJson<ExtensionsSnapshot>("/api/extensions");
+}
+
+export function rescanExtensions(): Promise<ExtensionsSnapshot> {
+  return requestJson<ExtensionsSnapshot>("/api/extensions/rescan", {
+    method: "POST",
+  });
+}
+
+export function createCustomSubagent(
+  input: SubagentInput
+): Promise<{ subagent: CustomSubagent }> {
+  return requestJson<{ subagent: CustomSubagent }>("/api/extensions/subagents", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateCustomSubagent(
+  id: string,
+  input: SubagentInput
+): Promise<{ subagent: CustomSubagent }> {
+  return requestJson<{ subagent: CustomSubagent }>(
+    `/api/extensions/subagents/${encodeURIComponent(id)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function deleteCustomSubagent(id: string): Promise<OkResponse> {
+  return requestJson<OkResponse>(
+    `/api/extensions/subagents/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function syncCustomSubagent(
+  id: string,
+  forceAdopt = false
+): Promise<{ subagent: CustomSubagent }> {
+  return requestJson<{ subagent: CustomSubagent }>(
+    `/api/extensions/subagents/${encodeURIComponent(id)}/sync`,
+    {
+      method: "POST",
+      body: JSON.stringify({ forceAdopt }),
+    }
+  );
+}
+
+export function importExternalSubagent(input: {
+  id?: string;
+  externalId?: string;
+  sourcePath?: string;
+  handle?: string;
+  name?: string;
+  permissionMode?: string;
+  modelBinding?: ExtensionModelBinding;
+  syncTargets?: ExtensionSyncTargets;
+  forceAdopt?: boolean;
+}): Promise<{ subagent: CustomSubagent }> {
+  return requestJson<{ subagent: CustomSubagent }>(
+    "/api/extensions/subagents/import",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function createSkill(input: {
+  slug: string;
+  description: string;
+  body: string;
+  scope: ExtensionScope;
+  projectId?: string;
+  workspacePath?: string;
+  modelBinding: ExtensionModelBinding;
+  syncTargets?: ExtensionSyncTargets;
+}): Promise<{ skill: ExtensionSkillRecord }> {
+  return requestJson<{ skill: ExtensionSkillRecord }>(
+    "/api/extensions/skills",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function updateSkill(input: {
+  path: string;
+  description: string;
+  body: string;
+  modelBinding: ExtensionModelBinding;
+  syncTargets?: ExtensionSyncTargets;
+}): Promise<{ skill: ExtensionSkillRecord }> {
+  return requestJson<{ skill: ExtensionSkillRecord }>(
+    "/api/extensions/skills",
+    {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function deleteSkill(skillPath: string): Promise<OkResponse> {
+  return requestJson<OkResponse>(
+    `/api/extensions/skills?path=${encodeURIComponent(skillPath)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function readSkillContent(skillPath: string): Promise<SkillContentResult> {
+  return requestJson<SkillContentResult>(
+    `/api/extensions/skills/content?path=${encodeURIComponent(skillPath)}`
+  );
+}
+
+export function updateSkillOverlay(input: {
+  overlayKey?: string;
+  scope: ExtensionScope;
+  projectId?: string;
+  workspacePath?: string;
+  slug: string;
+  modelBinding: ExtensionModelBinding;
+  syncTargets?: ExtensionSyncTargets;
+}): Promise<{ overlay: ManagedSkillOverlay }> {
+  return requestJson<{ overlay: ManagedSkillOverlay }>(
+    "/api/extensions/skills/overlay",
+    {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function duplicateSkill(input: {
+  sourcePath: string;
+  sourceSlug?: string;
+  targetSlug: string;
+  targetScope: ExtensionScope;
+  targetProjectId?: string;
+  targetWorkspacePath?: string;
+}): Promise<{ skill: ExtensionSkillRecord }> {
+  return requestJson<{ skill: ExtensionSkillRecord }>(
+    "/api/extensions/skills/duplicate",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function createMcpServer(
+  input: MCPServerInput
+): Promise<{ mcpServer: MCPServerPublic }> {
+  return requestJson<{ mcpServer: MCPServerPublic }>("/api/extensions/mcp", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateMcpServer(
+  id: string,
+  input: MCPServerInput
+): Promise<{ mcpServer: MCPServerPublic }> {
+  return requestJson<{ mcpServer: MCPServerPublic }>(
+    `/api/extensions/mcp/${encodeURIComponent(id)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function deleteMcpServer(id: string): Promise<OkResponse> {
+  return requestJson<OkResponse>(
+    `/api/extensions/mcp/${encodeURIComponent(id)}`,
+    { method: "DELETE" }
+  );
+}
+
+export function syncMcpServer(
+  id: string,
+  opts?: { forceAdopt?: boolean; forceAdoptCli?: AgentType }
+): Promise<{ mcpServer: MCPServerPublic }> {
+  return requestJson<{ mcpServer: MCPServerPublic }>(
+    `/api/extensions/mcp/${encodeURIComponent(id)}/sync`,
+    {
+      method: "POST",
+      body: JSON.stringify(opts ?? {}),
+    }
+  );
+}
+
+export function testMcpServer(
+  id: string
+): Promise<{ result: MCPTestResult; mcpServer: MCPServerPublic }> {
+  return requestJson<{ result: MCPTestResult; mcpServer: MCPServerPublic }>(
+    `/api/extensions/mcp/${encodeURIComponent(id)}/test`,
+    { method: "POST" }
+  );
+}
+
+export function testMcpDraft(input: {
+  sourceServerId?: string;
+  name?: string;
+  transport: MCPTransport;
+  command?: string;
+  args?: string[];
+  envEntries?: SecretKVInput[];
+  url?: string;
+  headerEntries?: SecretKVInput[];
+}): Promise<{ result: MCPTestResult }> {
+  return requestJson<{ result: MCPTestResult }>(
+    "/api/extensions/mcp/test-draft",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export function importMcpJson(input: {
+  raw: string;
+  scope: ExtensionScope;
+  projectId?: string;
+  workspacePath?: string;
+  syncTargets?: ExtensionSyncTargets;
+  dryRun?: boolean;
+  forceAdopt?: boolean;
+}): Promise<MCPImportJSONResult> {
+  return requestJson<MCPImportJSONResult>("/api/extensions/mcp/import-json", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export function importExternalMcp(input: {
+  id?: string;
+  externalId?: string;
+  sourcePath?: string;
+  name?: string;
+  envEntries?: SecretKVInput[];
+  headerEntries?: SecretKVInput[];
+  syncTargets?: ExtensionSyncTargets;
+}): Promise<{ mcpServer: MCPServerPublic }> {
+  return requestJson<{ mcpServer: MCPServerPublic }>(
+    "/api/extensions/mcp/import-external",
     {
       method: "POST",
       body: JSON.stringify(input),

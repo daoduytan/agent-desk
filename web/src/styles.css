@@ -5580,3 +5580,362 @@ button:disabled {
   gap: 8px;
   font-size: 0.86rem;
 }
+
+/* --- Stage 5C: Extensions View --- */
+.ext-view {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  background: var(--bg);
+}
+
+.ext-tabs-bar {
+  display: flex;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+}
+
+.ext-tab-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ext-tab-btn.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.ext-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  align-items: center;
+}
+
+.ext-scope-select {
+  min-width: 130px;
+  flex: 0 0 auto;
+}
+
+.ext-search-input {
+  flex: 1 1 150px;
+  min-width: 120px;
+}
+
+.ext-toolbar-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.ext-list-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ext-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ext-card--external {
+  border-style: dashed;
+}
+
+.ext-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ext-card-actions {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.ext-card-desc {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.ext-muted {
+  font-size: 12px;
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.ext-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--surface-alt, rgba(255, 255, 255, 0.08));
+  color: var(--text-muted);
+}
+
+.ext-badge--ro {
+  background: rgba(245, 158, 11, 0.16);
+  color: #f59e0b;
+}
+
+.ext-badge--ok {
+  background: rgba(16, 185, 129, 0.16);
+  color: #10b981;
+}
+
+.ext-badge--err {
+  background: rgba(239, 68, 68, 0.16);
+  color: #ef4444;
+}
+
+.ext-sync-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.ext-sync-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+.ext-sync-chip--synced {
+  border-color: rgba(16, 185, 129, 0.4);
+  color: #10b981;
+}
+
+.ext-sync-chip--conflict {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #f59e0b;
+}
+
+.ext-sync-chip--error {
+  border-color: rgba(239, 68, 68, 0.55);
+  color: #ef4444;
+}
+
+.ext-chip-action {
+  border: none;
+  background: rgba(255, 255, 255, 0.12);
+  color: inherit;
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ext-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.ext-section-title {
+  margin: 0;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.ext-notice {
+  margin: 8px 12px 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(16, 185, 129, 0.14);
+  color: #10b981;
+  font-size: 13px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.ext-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ext-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ext-per-agent-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ext-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ext-fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.ext-seg-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ext-seg-btn {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ext-seg-btn.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.ext-kv-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.ext-kv-row {
+  display: grid;
+  grid-template-columns: 1fr 1.4fr auto auto;
+  gap: 6px;
+  align-items: center;
+}
+
+.ext-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ext-modal-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+
+.ext-probe-panel {
+  margin-top: 6px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ext-probe-panel--ok {
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+.ext-probe-panel--err {
+  border-color: rgba(239, 68, 68, 0.45);
+}
+
+.ext-probe-head {
+  display: flex;
+  justify-content: space-between;
+}
+
+.ext-probe-error {
+  color: #ef4444;
+}
+
+.ext-tools-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ext-tool-item {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.ext-tool-desc {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.ext-probe-stderr {
+  margin: 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.3);
+  font-size: 11px;
+  overflow-x: auto;
+  max-height: 140px;
+}
+
+.ext-composer-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-bottom: 6px;
+  border-radius: 8px;
+  background: rgba(59, 130, 246, 0.14);
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  font-size: 12px;
+}
+
+.ext-composer-pill--subagent {
+  background: rgba(168, 85, 247, 0.14);
+  border-color: rgba(168, 85, 247, 0.35);
+}

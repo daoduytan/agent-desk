@@ -55,6 +55,16 @@ import {
   SUPPORTED_AGENT_OPTIONS,
   supportsImagesForAgent,
 } from "../lib/agents";
+import {
+  buildSubagentHiddenContext,
+  extensionAgentLabel,
+  formatModelBindingSummary,
+  getScopedSubagents,
+  parseLeadingSubagentMention,
+  resolveExtensionModelBinding,
+  resolveSkillModelAutoApply,
+  type SkillModelHint,
+} from "../lib/extensions";
 import { useComposerAttachments } from "../lib/useComposerAttachments";
 import { useFileMentionPicker } from "../lib/useFileMentionPicker";
 import { formatJsonPretty, formatTime, mergeMessages } from "../lib/format";
@@ -104,6 +114,7 @@ import {
   type AutoApproveScope,
   type ChatMessage,
   type EditorsSnapshot,
+  type ExtensionsSummary,
   type LabelColor,
   type PendingPermissionInfo,
   type Project,
@@ -164,6 +175,7 @@ interface SessionDetailProps {
   workflowRuns: WorkflowRun[];
   workflowTemplates: WorkflowTemplate[];
   editors?: EditorsSnapshot | null;
+  extensionsSummary?: ExtensionsSummary;
   pendingCreateError: string | null;
   onClearPendingCreateError: () => void;
   onMarkBranchSubmitting: (active: boolean) => void;
@@ -459,6 +471,7 @@ export function SessionDetail({
   workflowRuns,
   workflowTemplates,
   editors,
+  extensionsSummary,
   pendingCreateError,
   onClearPendingCreateError,
   onMarkBranchSubmitting,
@@ -521,6 +534,8 @@ export function SessionDetail({
   const [loadingSkills, setLoadingSkills] = useState(false);
   const [skillsError, setSkillsError] = useState<string | null>(null);
   const [skillSearch, setSkillSearch] = useState("");
+  const [skillModelHint, setSkillModelHint] = useState<SkillModelHint | null>(null);
+  const [dismissedSubagentPrompt, setDismissedSubagentPrompt] = useState<string | null>(null);
 
   const [actionsSheetOpen, setActionsSheetOpen] = useState(false);
   const [sheetFocusSection, setSheetFocusSection] =
@@ -1564,17 +1579,42 @@ export function SessionDetail({
       setLocalError(CLINE_IMAGE_UNSUPPORTED_MESSAGE);
       return;
     }
+    const scopedSubs = getScopedSubagents(
+      extensionsSummary?.subagents ?? [],
+      session.workspacePath
+    );
+    const mentionMatch =
+      dismissedSubagentPrompt === draft
+        ? null
+        : parseLeadingSubagentMention(prompt, scopedSubs);
+    const effectivePrompt = mentionMatch ? mentionMatch.body || prompt : prompt;
+    const hiddenContext = mentionMatch
+      ? buildSubagentHiddenContext(mentionMatch.subagent)
+      : undefined;
+    const subBinding = mentionMatch
+      ? resolveExtensionModelBinding(
+          mentionMatch.subagent.modelBinding,
+          targetAgent
+        )
+      : null;
+    const submitAgent = subBinding ? subBinding.agentType : targetAgent;
+    const submitModel = isModelLocked
+      ? undefined
+      : subBinding?.model || selectedModel || undefined;
     setSending(true);
     setLocalError(null);
     onClearSessionError();
     try {
       await sendSessionPrompt(session.id, {
-        prompt,
-        agentType: targetAgent,
-        model: isModelLocked ? undefined : selectedModel || undefined,
+        prompt: effectivePrompt,
+        agentType: submitAgent,
+        model: submitModel,
         attachments: readyAttachments.length > 0 ? readyAttachments : undefined,
+        hiddenContext,
       });
       setDraft("");
+      setSkillModelHint(null);
+      setDismissedSubagentPrompt(null);
       // Attachments are now bound server-side — clear chips without deleting drafts.
       composerAtt.clearAttachments();
     } catch (err) {
@@ -1732,16 +1772,37 @@ export function SessionDetail({
     }
   };
 
-  const insertSkill = (skillName: string) => {
-    const token = `/${skillName} `;
+  const insertSkill = (skill: SkillInfo) => {
+    const token = `/${skill.name} `;
     setDraft((prev) => {
       if (!prev.trim()) return token;
       const sep = prev.endsWith(" ") || prev.endsWith("\n") ? "" : " ";
       return `${prev}${sep}${token}`;
     });
+    const hint = resolveSkillModelAutoApply({
+      skill,
+      overlays: extensionsSummary?.skillOverlays,
+      currentAgent: targetAgent,
+      currentModel: selectedModel,
+      existingHint: skillModelHint,
+    });
+    if (hint) {
+      setSelectedAgent(hint.appliedAgent);
+      setSelectedModel(hint.appliedModel);
+      setSkillModelHint(hint);
+    }
     setSkillSheetOpen(false);
     window.setTimeout(() => textareaRef.current?.focus(), 50);
   };
+
+  const activeSubagentMention = useMemo(() => {
+    if (dismissedSubagentPrompt === draft) return null;
+    const scoped = getScopedSubagents(
+      extensionsSummary?.subagents ?? [],
+      session.workspacePath
+    );
+    return parseLeadingSubagentMention(draft, scoped);
+  }, [dismissedSubagentPrompt, draft, extensionsSummary, session.workspacePath]);
 
   const filteredSkills = useMemo(() => {
     const q = skillSearch.trim().toLowerCase();
@@ -2527,6 +2588,54 @@ export function SessionDetail({
                   />
                 )}
 
+                {skillModelHint && (
+                  <div className="ext-composer-pill">
+                    <span>
+                      Model từ <code>/{skillModelHint.skillName}</code>:{" "}
+                      <strong>
+                        {extensionAgentLabel(skillModelHint.appliedAgent)}
+                        {skillModelHint.appliedModel
+                          ? ` (${skillModelHint.appliedModel})`
+                          : ""}
+                      </strong>
+                    </span>
+                    <button
+                      type="button"
+                      className="ext-chip-action"
+                      onClick={() => {
+                        setSelectedAgent(skillModelHint.prevAgent);
+                        setSelectedModel(skillModelHint.prevModel);
+                        setSkillModelHint(null);
+                      }}
+                    >
+                      Hoàn tác
+                    </button>
+                  </div>
+                )}
+
+                {activeSubagentMention && (
+                  <div className="ext-composer-pill ext-composer-pill--subagent">
+                    <span>
+                      Chuyển tới{" "}
+                      <strong>
+                        @{activeSubagentMention.subagent.handle}
+                      </strong>{" "}
+                      · {activeSubagentMention.subagent.name}
+                      {activeSubagentMention.subagent.permissionMode ===
+                        "read_only" && (
+                        <span className="ext-badge ext-badge--ro">Read-only</span>
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      className="ext-chip-action"
+                      onClick={() => setDismissedSubagentPrompt(draft)}
+                    >
+                      Gửi dạng text thường
+                    </button>
+                  </div>
+                )}
+
                 <div className="composer-row">
                   <textarea
                     ref={textareaRef}
@@ -2784,13 +2893,19 @@ export function SessionDetail({
                     key={`${skill.source}:${skill.name}:${skill.path}`}
                     type="button"
                     className="option-item"
-                    onClick={() => insertSkill(skill.name)}
+                    onClick={() => insertSkill(skill)}
                   >
                     <div className="option-main">
                       <span className="option-name mono">/{skill.name}</span>
                       {skill.description && (
                         <span className="option-desc">{skill.description}</span>
                       )}
+                      {skill.modelBinding &&
+                        skill.modelBinding.mode !== "inherit" && (
+                          <span className="ext-badge">
+                            {formatModelBindingSummary(skill.modelBinding)}
+                          </span>
+                        )}
                     </div>
                     <span className="project-tag">{skill.source}</span>
                   </button>
