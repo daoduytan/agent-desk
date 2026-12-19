@@ -256,6 +256,8 @@ pub enum ProjectCloneStatus {
 pub struct ProjectCloneJob {
     pub id: String,
     pub provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub git_account_id: String,
     pub remote_url: String,
     pub remote_full_name: String,
     pub target_path: String,

@@ -4997,3 +4997,586 @@ button:disabled {
   text-decoration: underline;
 }
 
+
+
+/* --- Stage 5B: GitHub & GitLab PR/MR (GitForge) --- */
+
+.pr-screen {
+  display: flex;
+  flex-direction: column;
+  min-height: 100dvh;
+  background: var(--bg, #0d1117);
+  color: var(--text, #e6edf3);
+}
+
+.pr-list-shell,
+.pr-detail-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  max-width: 920px;
+  width: 100%;
+  margin: 0 auto;
+  padding-bottom: 24px;
+}
+
+.pr-screen .top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+  position: sticky;
+  top: 0;
+  background: var(--bg, #0d1117);
+  z-index: 10;
+}
+
+.pr-screen .top-bar-title {
+  font-weight: 600;
+  font-size: 0.95rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pr-screen .top-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pr-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+}
+
+.pr-repo-select {
+  max-width: 260px;
+}
+
+.pr-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+}
+
+.pr-card {
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.12));
+  border-radius: 10px;
+  background: var(--surface, rgba(255, 255, 255, 0.03));
+  overflow: hidden;
+}
+
+.pr-card.context-parent {
+  opacity: 0.9;
+  border-style: dashed;
+}
+
+.pr-card-body {
+  padding: 12px 14px;
+  cursor: pointer;
+}
+
+.pr-card-title {
+  font-weight: 600;
+  font-size: 0.96rem;
+  margin: 4px 0;
+  line-height: 1.35;
+}
+
+.pr-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.pr-branch-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.8rem;
+  color: var(--muted, #8b949e);
+  margin-top: 4px;
+}
+
+.pr-branch-line code {
+  background: rgba(127, 127, 127, 0.15);
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 0.78rem;
+}
+
+.pr-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border, rgba(255, 255, 255, 0.07));
+  background: rgba(127, 127, 127, 0.04);
+}
+
+.pr-card-actions.compact {
+  border-top: none;
+  background: transparent;
+  padding: 0;
+}
+
+.pr-children-list {
+  border-top: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  padding: 6px 12px 8px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: rgba(127, 127, 127, 0.03);
+}
+
+.pr-child-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+}
+
+.pr-child-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 0.84rem;
+}
+
+.pr-child-title {
+  font-weight: 500;
+}
+
+.git-provider-badge {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+}
+
+.git-provider-badge.github {
+  color: #58a6ff;
+}
+
+.git-provider-badge.gitlab {
+  color: #f97316;
+}
+
+.pr-state-pill {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(127, 127, 127, 0.16);
+}
+
+.pr-state-pill.open {
+  color: #3fb950;
+  background: rgba(63, 185, 80, 0.15);
+}
+
+.pr-state-pill.merged {
+  color: #a371f7;
+  background: rgba(163, 113, 247, 0.16);
+}
+
+.pr-state-pill.closed {
+  color: #f85149;
+  background: rgba(248, 81, 73, 0.15);
+}
+
+.pr-stat-chip {
+  font-size: 0.73rem;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(127, 127, 127, 0.14);
+}
+
+.pr-stat-chip.ci-success {
+  color: #3fb950;
+}
+
+.pr-stat-chip.ci-failed,
+.pr-stat-chip.merge-conflicting {
+  color: #f85149;
+}
+
+.pr-stat-chip.ci-pending,
+.pr-stat-chip.merge-blocked {
+  color: #d29922;
+}
+
+.pr-stages-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.pr-stage-dot {
+  font-size: 0.72rem;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
+}
+
+.pr-stage-dot.status-success {
+  color: #3fb950;
+  border-color: rgba(63, 185, 80, 0.4);
+}
+
+.pr-stage-dot.status-failed {
+  color: #f85149;
+  border-color: rgba(248, 81, 73, 0.45);
+}
+
+.pr-stage-dot.status-pending {
+  color: #d29922;
+  border-color: rgba(210, 153, 34, 0.45);
+}
+
+.pr-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 14px;
+}
+
+.pr-detail-summary-card,
+.pr-lineage-card,
+.pr-description-box,
+.pr-checks-box,
+.pr-comment-card,
+.pr-comment-composer {
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.11));
+  border-radius: 10px;
+  padding: 12px;
+  background: var(--surface, rgba(255, 255, 255, 0.03));
+}
+
+.pr-detail-title {
+  margin: 6px 0 4px;
+  font-size: 1.05rem;
+}
+
+.pr-status-strip,
+.pr-detail-actions,
+.pr-detail-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.pr-lineage-title {
+  font-weight: 600;
+  font-size: 0.85rem;
+  margin-bottom: 6px;
+}
+
+.pr-lineage-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 7px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  margin-top: 4px;
+}
+
+.pr-pre-wrap {
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0;
+  font-family: inherit;
+  font-size: 0.88rem;
+  line-height: 1.45;
+}
+
+.pr-check-row,
+.pr-commit-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.06));
+}
+
+.pr-commit-sha {
+  font-size: 0.78rem;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(127, 127, 127, 0.16);
+}
+
+.pr-comment-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 0.84rem;
+}
+
+.pr-textarea {
+  width: 100%;
+  margin: 8px 0;
+  resize: vertical;
+}
+
+.pr-diff-file-card {
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+  border-radius: 8px;
+  margin-bottom: 8px;
+  overflow: hidden;
+}
+
+.pr-diff-file-header {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  background: rgba(127, 127, 127, 0.06);
+  color: inherit;
+  border: none;
+  cursor: pointer;
+  text-align: left;
+}
+
+.pr-diff-file-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.82rem;
+  word-break: break-all;
+}
+
+.pr-diff-file-body {
+  padding: 8px;
+  overflow-x: auto;
+}
+
+.pr-toast {
+  margin: 8px 14px 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(63, 185, 80, 0.16);
+  border: 1px solid rgba(63, 185, 80, 0.4);
+  color: #3fb950;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.pr-branch-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+  margin: 8px 0;
+}
+
+.pr-branch-option {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.pr-branch-option.active {
+  border-color: var(--accent, #58a6ff);
+  background: rgba(88, 166, 255, 0.14);
+}
+
+.gitforge-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.git-form-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+  background: rgba(127, 127, 127, 0.04);
+}
+
+.git-provider-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.git-subblock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.git-subblock-title {
+  font-size: 0.82rem;
+  font-weight: 600;
+  opacity: 0.9;
+}
+
+.git-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.git-list-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+}
+
+.git-list-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.git-list-item-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.86rem;
+}
+
+.git-list-item-actions {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.git-search-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.git-local-badge {
+  font-size: 0.7rem;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(63, 185, 80, 0.15);
+  color: #3fb950;
+}
+
+.git-muted {
+  color: var(--muted, #8b949e);
+}
+
+.git-muted-small {
+  color: var(--muted, #8b949e);
+  font-size: 0.78rem;
+}
+
+.git-error-inline {
+  color: #f85149;
+  font-size: 0.78rem;
+}
+
+.git-inline-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.git-inline-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.6);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 60;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 460px;
+  border-radius: 12px;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.14));
+  background: var(--bg, #161b22);
+  color: var(--text, #e6edf3);
+  overflow: hidden;
+}
+
+.modal-header,
+.modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+}
+
+.modal-footer {
+  border-bottom: none;
+  border-top: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  justify-content: flex-end;
+}
+
+.modal-body {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.86rem;
+}

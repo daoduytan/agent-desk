@@ -341,6 +341,7 @@ export type ProjectCloneStatus = "cloning" | "done" | "failed";
 export interface ProjectCloneJob {
   id: string;
   provider: string;
+  gitAccountId?: string;
   remoteUrl: string;
   remoteFullName: string;
   targetPath: string;
@@ -689,6 +690,9 @@ export type WsServerMessage =
       projectCloneJobs: ProjectCloneJob[];
     }
   | {
+      type: "gitForgeUpdated";
+    }
+  | {
       type: "resync";
     };
 
@@ -726,6 +730,167 @@ export interface StateResponse {
   projectCloneJobs?: ProjectCloneJob[];
   editors?: EditorsSnapshot;
   hiddenProjects?: string[];
+  openPrCount?: number;
+  gitAccounts?: GitAccountPublic[];
+  watchedRepos?: WatchedRepo[];
+}
+
+export type GitProvider = "github" | "gitlab";
+
+export interface GitAccountPublic {
+  id: string;
+  provider: GitProvider;
+  label: string;
+  baseUrl: string;
+  webUrl: string;
+  username: string;
+  avatarUrl?: string;
+  lastError?: string;
+  createdAt: number;
+}
+
+export interface WatchedRepo {
+  id: string;
+  accountId: string;
+  provider: GitProvider;
+  fullName: string;
+  defaultBranch?: string;
+  webUrl?: string;
+  notifyNewPr: boolean;
+  openPrCount?: number;
+  createdAt: number;
+}
+
+export interface RemoteRepoCandidate {
+  fullName: string;
+  defaultBranch?: string;
+  webUrl?: string;
+  private: boolean;
+  alreadyWatched: boolean;
+  localProjectName?: string;
+}
+
+export interface PullRequestStage {
+  stage: string;
+  status: string;
+  rawStatus?: string;
+}
+
+export interface PullRequestSummary {
+  id: string;
+  watchedRepoId: string;
+  accountId: string;
+  provider: GitProvider;
+  repoFullName: string;
+  number: number;
+  title: string;
+  state: string;
+  draft: boolean;
+  author: string;
+  authorAvatar?: string;
+  sourceBranch: string;
+  targetBranch: string;
+  headSha?: string;
+  mergeCommitSha?: string;
+  ciStatus?: string;
+  pipelineStatus?: string;
+  pipelineStages?: PullRequestStage[];
+  mergeable?: string;
+  webUrl: string;
+  createdAt: number;
+  updatedAt: number;
+  mergedAt?: number | null;
+  cherryPickOfNumber?: number;
+  cherryPicks?: PullRequestSummary[];
+  isContextParent?: boolean;
+}
+
+export interface PullRequestCommit {
+  sha: string;
+  shortSha: string;
+  message: string;
+  authorName: string;
+  authorUsername?: string;
+  createdAt: number;
+}
+
+export interface PullRequestComment {
+  id: string;
+  author: string;
+  authorAvatar?: string;
+  body: string;
+  kind: string;
+  createdAt: number;
+}
+
+export interface PullRequestCheck {
+  name: string;
+  stage?: string;
+  status: string;
+  rawStatus?: string;
+  webUrl?: string;
+}
+
+export interface PullRequestDetail extends PullRequestSummary {
+  body: string;
+  approvedCount: number;
+  approvedByMe: boolean;
+  commentsCount: number;
+  commits: PullRequestCommit[];
+  comments: PullRequestComment[];
+  checks: PullRequestCheck[];
+  files: DiffFileSummary[];
+  diffTruncated: boolean;
+  totalFiles: number;
+  totalAdditions: number;
+  totalDeletions: number;
+  allowedMergeMethods: string[];
+  canDeleteSourceBranch: boolean;
+  parentPr?: PullRequestSummary | null;
+  siblingCherryPicks?: PullRequestSummary[];
+}
+
+export interface PRReviewInput {
+  action: "approve" | "request_changes" | "comment";
+  body?: string;
+}
+
+export interface PRMergeInput {
+  method?: string;
+  deleteBranch?: boolean;
+  commitMessage?: string;
+  headSha?: string;
+}
+
+export interface PRMergeResult {
+  merged: boolean;
+  sha?: string;
+  message?: string;
+  deletedBranch?: boolean;
+  warning?: string;
+}
+
+export interface RepoBranch {
+  name: string;
+  default: boolean;
+  protected: boolean;
+}
+
+export interface PRCherryPickInput {
+  targetBranch: string;
+  createMergeRequest: boolean;
+  message?: string;
+}
+
+export interface PRCherryPickResult {
+  cherryPicked: boolean;
+  targetBranch: string;
+  branchName?: string;
+  commitSha?: string;
+  commitWebUrl?: string;
+  mergeRequestNumber?: number;
+  mergeRequestWebUrl?: string;
+  message?: string;
 }
 
 export type WorkflowStepKind =

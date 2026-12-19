@@ -21,13 +21,16 @@ import {
   type AppInfo,
   type AutoApproveConfig,
   type AutoApproveScope,
+  type GitAccountPublic,
   type LabelColor,
   type Project,
   type Session,
   type SessionGroup,
   type SessionLabel,
+  type WatchedRepo,
   type WsConnectionStatus,
 } from "../types";
+import { GitSettingsSection } from "./GitSettingsSection";
 import { LabelColorPicker } from "./LabelColorPicker";
 
 interface SettingsSheetProps {
@@ -41,6 +44,8 @@ interface SettingsSheetProps {
   sessions: Session[];
   labels: SessionLabel[];
   groups: SessionGroup[];
+  gitAccounts: GitAccountPublic[];
+  watchedRepos: WatchedRepo[];
   pushSupported: boolean;
   pushSubscribed: boolean;
   pushBusy: boolean;
@@ -137,6 +142,8 @@ export function SettingsSheet({
   sessions,
   labels,
   groups,
+  gitAccounts,
+  watchedRepos,
   pushSupported,
   pushSubscribed,
   pushBusy,
@@ -1213,6 +1220,12 @@ export function SettingsSheet({
               </p>
             )}
           </div>
+
+          <GitSettingsSection
+            accounts={gitAccounts}
+            watchedRepos={watchedRepos}
+            onChanged={onMetadataUpdated}
+          />
 
           <div className="field-group">
             <span className="field-label">Địa chỉ truy cập điện thoại</span>

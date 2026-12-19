@@ -18,18 +18,29 @@ import {
   type DeleteSessionResponse,
   type DirListing,
   type EditorsSnapshot,
+  type GitAccountPublic,
+  type GitProvider,
   type GroupsResponse,
   type HealthResponse,
   type KeepAwakeResponse,
   type LabelsResponse,
   type MessagesResponse,
   type OkResponse,
+  type PRCherryPickInput,
+  type PRCherryPickResult,
+  type PRMergeInput,
+  type PRMergeResult,
+  type PRReviewInput,
   type Project,
   type ProjectCloneJob,
   type PromptAttachment,
+  type PullRequestDetail,
+  type PullRequestSummary,
   type PushSubscriptionPayload,
   type PushTestResponse,
   type RemoteInterceptResponse,
+  type RemoteRepoCandidate,
+  type RepoBranch,
   type ResumeWorkflowRunInput,
   type Session,
   type SessionDiffSummary,
@@ -45,6 +56,7 @@ import {
   type SubagentMessagesResponse,
   type UpdateWorkflowRunProjectInput,
   type VapidPublicKeyResponse,
+  type WatchedRepo,
   type WorkflowRun,
   type WorkflowRunsResponse,
   type WorkflowStepSpec,
@@ -1199,6 +1211,7 @@ export async function cloneGitProject(input: {
   parentDir: string;
   folderName?: string;
   token?: string;
+  gitAccountId?: string;
 }): Promise<{ job: ProjectCloneJob }> {
   return requestJson<{ job: ProjectCloneJob }>("/api/projects/clone", {
     method: "POST",
@@ -1299,4 +1312,198 @@ export async function openProjectFolder(input: {
     method: "POST",
     body: JSON.stringify(input),
   });
+}
+
+// --- Stage 5B: GitHub & GitLab PR/MR (GitForge) ---
+
+export async function listGitAccounts(): Promise<GitAccountPublic[]> {
+  const res = await requestJson<{ accounts: GitAccountPublic[] }>(
+    "/api/git/accounts"
+  );
+  return res.accounts ?? [];
+}
+
+export async function addGitAccount(input: {
+  provider: GitProvider;
+  label: string;
+  baseUrl?: string;
+  token: string;
+}): Promise<GitAccountPublic> {
+  return requestJson<GitAccountPublic>("/api/git/accounts", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updateGitAccount(
+  accountId: string,
+  input: { label?: string; token?: string }
+): Promise<GitAccountPublic> {
+  return requestJson<GitAccountPublic>(
+    `/api/git/accounts/${encodeURIComponent(accountId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export async function deleteGitAccount(accountId: string): Promise<OkResponse> {
+  return requestJson<OkResponse>(
+    `/api/git/accounts/${encodeURIComponent(accountId)}`,
+    { method: "DELETE" }
+  );
+}
+
+export async function listRemoteRepos(
+  accountId: string,
+  query?: string
+): Promise<RemoteRepoCandidate[]> {
+  const params = new URLSearchParams();
+  if (query && query.trim()) params.set("q", query.trim());
+  const qs = params.toString();
+  const res = await requestJson<{ repos: RemoteRepoCandidate[] }>(
+    `/api/git/accounts/${encodeURIComponent(accountId)}/remote-repos${qs ? `?${qs}` : ""}`
+  );
+  return res.repos ?? [];
+}
+
+export async function listWatchedRepos(): Promise<WatchedRepo[]> {
+  const res = await requestJson<{ repos: WatchedRepo[] }>("/api/git/repos");
+  return res.repos ?? [];
+}
+
+export async function addWatchedRepo(input: {
+  accountId: string;
+  fullName: string;
+  notifyNewPr?: boolean;
+}): Promise<WatchedRepo> {
+  return requestJson<WatchedRepo>("/api/git/repos", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function updateWatchedRepo(
+  repoId: string,
+  notifyNewPr: boolean
+): Promise<WatchedRepo> {
+  return requestJson<WatchedRepo>(
+    `/api/git/repos/${encodeURIComponent(repoId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify({ notifyNewPr }),
+    }
+  );
+}
+
+export async function deleteWatchedRepo(repoId: string): Promise<OkResponse> {
+  return requestJson<OkResponse>(
+    `/api/git/repos/${encodeURIComponent(repoId)}`,
+    { method: "DELETE" }
+  );
+}
+
+export async function listRepoBranches(
+  repoId: string,
+  query?: string
+): Promise<RepoBranch[]> {
+  const params = new URLSearchParams();
+  if (query && query.trim()) params.set("q", query.trim());
+  const qs = params.toString();
+  const res = await requestJson<{ branches: RepoBranch[] }>(
+    `/api/git/repos/${encodeURIComponent(repoId)}/branches${qs ? `?${qs}` : ""}`
+  );
+  return res.branches ?? [];
+}
+
+export async function listPullRequests(options?: {
+  repoId?: string;
+  state?: "open" | "merged" | "all";
+  refresh?: boolean;
+}): Promise<PullRequestSummary[]> {
+  const params = new URLSearchParams();
+  if (options?.repoId) params.set("repoId", options.repoId);
+  if (options?.state) params.set("state", options.state);
+  if (options?.refresh) params.set("refresh", "1");
+  const qs = params.toString();
+  const res = await requestJson<{ prs: PullRequestSummary[] }>(
+    `/api/git/prs${qs ? `?${qs}` : ""}`
+  );
+  return res.prs ?? [];
+}
+
+export async function getPullRequestDetail(
+  repoId: string,
+  number: number
+): Promise<PullRequestDetail> {
+  return requestJson<PullRequestDetail>(
+    `/api/git/prs/${encodeURIComponent(repoId)}/${number}`
+  );
+}
+
+export async function getPullRequestFileDiff(
+  repoId: string,
+  number: number,
+  path: string
+): Promise<SessionFileDiff> {
+  return requestJson<SessionFileDiff>(
+    `/api/git/prs/${encodeURIComponent(repoId)}/${number}/diff?path=${encodeURIComponent(path)}`
+  );
+}
+
+export async function commentPullRequest(
+  repoId: string,
+  number: number,
+  body: string
+): Promise<OkResponse> {
+  return requestJson<OkResponse>(
+    `/api/git/prs/${encodeURIComponent(repoId)}/${number}/comment`,
+    {
+      method: "POST",
+      body: JSON.stringify({ body }),
+    }
+  );
+}
+
+export async function reviewPullRequest(
+  repoId: string,
+  number: number,
+  input: PRReviewInput
+): Promise<OkResponse> {
+  return requestJson<OkResponse>(
+    `/api/git/prs/${encodeURIComponent(repoId)}/${number}/review`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export async function mergePullRequest(
+  repoId: string,
+  number: number,
+  input: PRMergeInput
+): Promise<PRMergeResult> {
+  return requestJson<PRMergeResult>(
+    `/api/git/prs/${encodeURIComponent(repoId)}/${number}/merge`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+}
+
+export async function cherryPickPullRequest(
+  repoId: string,
+  number: number,
+  input: PRCherryPickInput
+): Promise<PRCherryPickResult> {
+  return requestJson<PRCherryPickResult>(
+    `/api/git/prs/${encodeURIComponent(repoId)}/${number}/cherry-pick`,
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
 }
