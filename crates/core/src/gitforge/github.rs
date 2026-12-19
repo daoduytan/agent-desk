@@ -90,8 +90,8 @@ impl GitHubProvider {
         repo: &WatchedRepo,
         etag: &str,
     ) -> Result<OpenPRsResult, GitForgeError> {
-        let (owner, name) = split_github_repo_full_name(&repo.full_name)
-            .map_err(GitForgeError::InvalidInput)?;
+        let (owner, name) =
+            split_github_repo_full_name(&repo.full_name).map_err(GitForgeError::InvalidInput)?;
         let path = format!(
             "/repos/{}/{}/pulls?state=open&sort=updated&direction=desc&per_page=50",
             url_encode_path_segment(&owner),
@@ -135,8 +135,8 @@ impl GitHubProvider {
         acc: &GitAccountRecord,
         repo: &WatchedRepo,
     ) -> Result<Vec<PullRequestSummary>, GitForgeError> {
-        let (owner, name) = split_github_repo_full_name(&repo.full_name)
-            .map_err(GitForgeError::InvalidInput)?;
+        let (owner, name) =
+            split_github_repo_full_name(&repo.full_name).map_err(GitForgeError::InvalidInput)?;
         let path = format!(
             "/repos/{}/{}/pulls?state=closed&sort=updated&direction=desc&per_page=30",
             url_encode_path_segment(&owner),
@@ -170,8 +170,8 @@ impl GitHubProvider {
         repo: &WatchedRepo,
         number: i64,
     ) -> Result<PullRequestSummary, GitForgeError> {
-        let (owner, name) = split_github_repo_full_name(&repo.full_name)
-            .map_err(GitForgeError::InvalidInput)?;
+        let (owner, name) =
+            split_github_repo_full_name(&repo.full_name).map_err(GitForgeError::InvalidInput)?;
         let path = format!(
             "/repos/{}/{}/pulls/{number}",
             url_encode_path_segment(&owner),
@@ -188,8 +188,8 @@ impl GitHubProvider {
         repo: &WatchedRepo,
         number: i64,
     ) -> Result<PRDetailBundle, GitForgeError> {
-        let (owner, name) = split_github_repo_full_name(&repo.full_name)
-            .map_err(GitForgeError::InvalidInput)?;
+        let (owner, name) =
+            split_github_repo_full_name(&repo.full_name).map_err(GitForgeError::InvalidInput)?;
         let enc_owner = url_encode_path_segment(&owner);
         let enc_name = url_encode_path_segment(&name);
 
@@ -197,7 +197,8 @@ impl GitHubProvider {
         let (pr, _headers, _status): (GhPullRequest, _, _) =
             self.do_json(acc, "GET", &pr_path, "", None, ACTION_TIMEOUT)?;
 
-        let commits_path = format!("/repos/{enc_owner}/{enc_name}/pulls/{number}/commits?per_page=100");
+        let commits_path =
+            format!("/repos/{enc_owner}/{enc_name}/pulls/{number}/commits?per_page=100");
         let gh_commits: Vec<GhCommit> = self
             .do_json(acc, "GET", &commits_path, "", None, ACTION_TIMEOUT)
             .map(|(v, _, _)| v)
@@ -275,37 +276,31 @@ impl GitHubProvider {
         }
 
         let repo_path = format!("/repos/{enc_owner}/{enc_name}");
-        let allowed_merge_methods = match self.do_json::<GhRepo>(
-            acc,
-            "GET",
-            &repo_path,
-            "",
-            None,
-            ACTION_TIMEOUT,
-        ) {
-            Ok((r, _, _)) => {
-                let mut methods = Vec::new();
-                if r.allow_merge_commit.unwrap_or(true) {
-                    methods.push("merge".to_string());
+        let allowed_merge_methods =
+            match self.do_json::<GhRepo>(acc, "GET", &repo_path, "", None, ACTION_TIMEOUT) {
+                Ok((r, _, _)) => {
+                    let mut methods = Vec::new();
+                    if r.allow_merge_commit.unwrap_or(true) {
+                        methods.push("merge".to_string());
+                    }
+                    if r.allow_squash_merge.unwrap_or(true) {
+                        methods.push("squash".to_string());
+                    }
+                    if r.allow_rebase_merge.unwrap_or(true) {
+                        methods.push("rebase".to_string());
+                    }
+                    if methods.is_empty() {
+                        vec!["merge".to_string()]
+                    } else {
+                        methods
+                    }
                 }
-                if r.allow_squash_merge.unwrap_or(true) {
-                    methods.push("squash".to_string());
-                }
-                if r.allow_rebase_merge.unwrap_or(true) {
-                    methods.push("rebase".to_string());
-                }
-                if methods.is_empty() {
-                    vec!["merge".to_string()]
-                } else {
-                    methods
-                }
-            }
-            Err(_) => vec![
-                "merge".to_string(),
-                "squash".to_string(),
-                "rebase".to_string(),
-            ],
-        };
+                Err(_) => vec![
+                    "merge".to_string(),
+                    "squash".to_string(),
+                    "rebase".to_string(),
+                ],
+            };
 
         let commits: Vec<PullRequestCommit> = gh_commits
             .into_iter()
@@ -351,14 +346,17 @@ impl GitHubProvider {
             let kind = match state_upper.as_str() {
                 "APPROVED" => {
                     if !reviewer.is_empty() {
-                        latest_review_state.insert(reviewer.to_ascii_lowercase(), "APPROVED".to_string());
+                        latest_review_state
+                            .insert(reviewer.to_ascii_lowercase(), "APPROVED".to_string());
                     }
                     "approved"
                 }
                 "CHANGES_REQUESTED" => {
                     if !reviewer.is_empty() {
-                        latest_review_state
-                            .insert(reviewer.to_ascii_lowercase(), "CHANGES_REQUESTED".to_string());
+                        latest_review_state.insert(
+                            reviewer.to_ascii_lowercase(),
+                            "CHANGES_REQUESTED".to_string(),
+                        );
                     }
                     "changes_requested"
                 }
@@ -382,7 +380,11 @@ impl GitHubProvider {
                 created_at: parse_ts(&rev.submitted_at).unwrap_or(0),
             });
         }
-        comments.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        comments.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
 
         let approved_count = latest_review_state
             .values()
@@ -395,7 +397,8 @@ impl GitHubProvider {
                 .is_some_and(|s| s == "APPROVED");
 
         let mut files = Vec::with_capacity(gh_files.len());
-        let mut file_patches: HashMap<String, SessionFileDiff> = HashMap::with_capacity(gh_files.len());
+        let mut file_patches: HashMap<String, SessionFileDiff> =
+            HashMap::with_capacity(gh_files.len());
         let mut total_additions = 0_usize;
         let mut total_deletions = 0_usize;
 
@@ -431,8 +434,8 @@ impl GitHubProvider {
 
         let ci_status = aggregate_checks_ci_status(&checks);
         let mergeable = map_github_mergeable(pr.mergeable, &pr.mergeable_state);
-        let can_delete_source_branch = is_same_github_repo(&pr.head, &pr.base)
-            && !pr.head.ref_name.trim().is_empty();
+        let can_delete_source_branch =
+            is_same_github_repo(&pr.head, &pr.base) && !pr.head.ref_name.trim().is_empty();
 
         let mut summary = to_pull_request_summary(acc, repo, &pr);
         summary.ci_status = ci_status;
@@ -478,8 +481,8 @@ impl GitHubProvider {
                 "comment body is required".to_string(),
             ));
         }
-        let (owner, name) = split_github_repo_full_name(&repo.full_name)
-            .map_err(GitForgeError::InvalidInput)?;
+        let (owner, name) =
+            split_github_repo_full_name(&repo.full_name).map_err(GitForgeError::InvalidInput)?;
         let path = format!(
             "/repos/{}/{}/issues/{number}/comments",
             url_encode_path_segment(&owner),
@@ -526,8 +529,8 @@ impl GitHubProvider {
             }
         };
 
-        let (owner, name) = split_github_repo_full_name(&repo.full_name)
-            .map_err(GitForgeError::InvalidInput)?;
+        let (owner, name) =
+            split_github_repo_full_name(&repo.full_name).map_err(GitForgeError::InvalidInput)?;
         let path = format!(
             "/repos/{}/{}/pulls/{number}/reviews",
             url_encode_path_segment(&owner),
@@ -551,8 +554,8 @@ impl GitHubProvider {
         number: i64,
         input: &PRMergeInput,
     ) -> Result<PRMergeResult, GitForgeError> {
-        let (owner, name) = split_github_repo_full_name(&repo.full_name)
-            .map_err(GitForgeError::InvalidInput)?;
+        let (owner, name) =
+            split_github_repo_full_name(&repo.full_name).map_err(GitForgeError::InvalidInput)?;
         let enc_owner = url_encode_path_segment(&owner);
         let enc_name = url_encode_path_segment(&name);
 
@@ -579,7 +582,10 @@ impl GitHubProvider {
         }
 
         let mut body_map = serde_json::Map::new();
-        body_map.insert("merge_method".to_string(), Value::String(method.to_string()));
+        body_map.insert(
+            "merge_method".to_string(),
+            Value::String(method.to_string()),
+        );
         if !input.head_sha.trim().is_empty() {
             body_map.insert(
                 "sha".to_string(),
@@ -786,7 +792,10 @@ impl GitHubProvider {
 
         let mut headers = vec![
             ("Accept".to_string(), GITHUB_ACCEPT_HEADER.to_string()),
-            ("X-GitHub-Api-Version".to_string(), GITHUB_API_VERSION.to_string()),
+            (
+                "X-GitHub-Api-Version".to_string(),
+                GITHUB_API_VERSION.to_string(),
+            ),
             ("User-Agent".to_string(), GITFORGE_USER_AGENT.to_string()),
         ];
         if !acc.token.trim().is_empty() {
@@ -1065,8 +1074,7 @@ fn map_github_file_status(status: &str) -> DiffFileStatus {
 fn is_same_github_repo(head: &GhBranchRef, base: &GhBranchRef) -> bool {
     match (&head.repo, &base.repo) {
         (Some(h), Some(b)) => {
-            !h.full_name.trim().is_empty()
-                && h.full_name.eq_ignore_ascii_case(b.full_name.trim())
+            !h.full_name.trim().is_empty() && h.full_name.eq_ignore_ascii_case(b.full_name.trim())
         }
         _ => false,
     }
@@ -1311,7 +1319,9 @@ mod tests {
 
     use super::*;
 
-    type HandlerFn = Box<dyn Fn(&GitForgeHttpRequest) -> Result<GitForgeHttpResponse, GitForgeError> + Send + Sync>;
+    type HandlerFn = Box<
+        dyn Fn(&GitForgeHttpRequest) -> Result<GitForgeHttpResponse, GitForgeError> + Send + Sync,
+    >;
 
     struct MockTransport {
         handler: HandlerFn,
@@ -1334,7 +1344,10 @@ mod tests {
     }
 
     impl GitForgeHttpTransport for MockTransport {
-        fn send(&self, request: GitForgeHttpRequest) -> Result<GitForgeHttpResponse, GitForgeError> {
+        fn send(
+            &self,
+            request: GitForgeHttpRequest,
+        ) -> Result<GitForgeHttpResponse, GitForgeError> {
             self.seen.lock().unwrap().push(request.clone());
             (self.handler)(&request)
         }
@@ -1379,7 +1392,11 @@ mod tests {
     fn github_list_open_prs_supports_etag_304_and_redacts_token_on_error() {
         let transport = MockTransport::new(|req| {
             if req.url.contains("/pulls?state=open") {
-                if req.headers.iter().any(|(k, v)| k == "If-None-Match" && v == "\"etag-1\"") {
+                if req
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k == "If-None-Match" && v == "\"etag-1\"")
+                {
                     return Ok(json_response(304, "", vec![("etag", "\"etag-1\"")]));
                 }
                 return Ok(json_response(

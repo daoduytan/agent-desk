@@ -12,8 +12,8 @@ use crate::gitforge::lineage::{extract_cherry_pick_parent_number, parse_pr_unifi
 use crate::gitforge::models::{
     GitAccountRecord, GitProvider, OpenPRsResult, PRCherryPickInput, PRCherryPickResult,
     PRDetailBundle, PRMergeInput, PRMergeResult, PRReviewInput, PullRequestCheck,
-    PullRequestComment, PullRequestCommit, PullRequestDetail, PullRequestStage,
-    PullRequestSummary, RemoteRepoCandidate, RepoBranch, WatchedRepo, now_epoch_ms, redact_token,
+    PullRequestComment, PullRequestCommit, PullRequestDetail, PullRequestStage, PullRequestSummary,
+    RemoteRepoCandidate, RepoBranch, WatchedRepo, now_epoch_ms, redact_token,
     resolve_same_origin_url, url_encode_path_segment, url_encode_query_value,
 };
 use crate::gitforge::transport::{
@@ -211,8 +211,7 @@ impl GitLabProvider {
             .map(|(v, _, _)| v)
             .unwrap_or_default();
 
-        let approvals_path =
-            format!("/projects/{project_path}/merge_requests/{number}/approvals");
+        let approvals_path = format!("/projects/{project_path}/merge_requests/{number}/approvals");
         let gl_approvals: Option<GlApprovalsResponse> = self
             .do_json(acc, "GET", &approvals_path, "", None, ACTION_TIMEOUT)
             .map(|(v, _, _)| v)
@@ -294,9 +293,12 @@ impl GitLabProvider {
             .into_iter()
             .filter(|n| !n.system)
             .map(|n| {
-                let (kind, body) = if let Some(rest) = n.body.strip_prefix(GITLAB_REQUEST_CHANGES_PREFIX) {
+                let (kind, body) = if let Some(rest) =
+                    n.body.strip_prefix(GITLAB_REQUEST_CHANGES_PREFIX)
+                {
                     ("changes_requested".to_string(), rest.to_string())
-                } else if let Some(rest) = n.body.strip_prefix(LEGACY_GITLAB_REQUEST_CHANGES_PREFIX) {
+                } else if let Some(rest) = n.body.strip_prefix(LEGACY_GITLAB_REQUEST_CHANGES_PREFIX)
+                {
                     ("changes_requested".to_string(), rest.to_string())
                 } else {
                     ("comment".to_string(), n.body)
@@ -347,8 +349,10 @@ impl GitLabProvider {
             } else {
                 df.old_path.clone()
             };
-            let is_binary = df.diff.contains("Binary files ") || df.diff.contains("GIT binary patch");
-            let mut parsed = parse_pr_unified_patch(&path, &df.old_path, status, &df.diff, is_binary);
+            let is_binary =
+                df.diff.contains("Binary files ") || df.diff.contains("GIT binary patch");
+            let mut parsed =
+                parse_pr_unified_patch(&path, &df.old_path, status, &df.diff, is_binary);
             if df.too_large || df.collapsed {
                 parsed.truncated = true;
             }
@@ -541,9 +545,11 @@ impl GitLabProvider {
             .collect();
         if trimmed_q.is_empty() {
             branches.sort_by(|a, b| {
-                b.default
-                    .cmp(&a.default)
-                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                b.default.cmp(&a.default).then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
             });
         }
         Ok(branches)
@@ -585,8 +591,13 @@ impl GitLabProvider {
         let short_sha8: String = commit_sha.chars().take(8).collect();
 
         if !input.create_merge_request {
-            let picked =
-                self.execute_gitlab_cherry_pick(acc, &project_path, &commit_sha, target_branch, &input.message)?;
+            let picked = self.execute_gitlab_cherry_pick(
+                acc,
+                &project_path,
+                &commit_sha,
+                target_branch,
+                &input.message,
+            )?;
             return Ok(PRCherryPickResult {
                 cherry_picked: true,
                 target_branch: target_branch.to_string(),
@@ -1130,7 +1141,8 @@ fn apply_gitlab_pipeline_to_summary(
     mr: &GlMergeRequest,
     pipelines_by_sha: &HashMap<String, GlPipeline>,
 ) -> i64 {
-    let preferred_sha = if summary.state == "merged" && !summary.merge_commit_sha.trim().is_empty() {
+    let preferred_sha = if summary.state == "merged" && !summary.merge_commit_sha.trim().is_empty()
+    {
         summary.merge_commit_sha.trim()
     } else {
         summary.head_sha.trim()
@@ -1221,7 +1233,12 @@ fn map_gitlab_mergeable(mr: &GlMergeRequest) -> String {
     if mr.has_conflicts {
         return "conflicting".to_string();
     }
-    match mr.detailed_merge_status.trim().to_ascii_lowercase().as_str() {
+    match mr
+        .detailed_merge_status
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "mergeable" => return "mergeable".to_string(),
         "conflict" => return "conflicting".to_string(),
         "draft_status"
@@ -1476,7 +1493,10 @@ mod tests {
     }
 
     impl GitForgeHttpTransport for MockTransport {
-        fn send(&self, request: GitForgeHttpRequest) -> Result<GitForgeHttpResponse, GitForgeError> {
+        fn send(
+            &self,
+            request: GitForgeHttpRequest,
+        ) -> Result<GitForgeHttpResponse, GitForgeError> {
             self.requests.lock().unwrap().push(request.clone());
             (self.handler)(&request)
         }
@@ -1532,7 +1552,11 @@ mod tests {
                     r#"{"message":"Sorry, we cannot cherry-pick this commit automatically due to conflict"}"#,
                 ));
             }
-            if req.method == "DELETE" && req.url.contains("/repository/branches/cherry-pick-deadbeef") {
+            if req.method == "DELETE"
+                && req
+                    .url
+                    .contains("/repository/branches/cherry-pick-deadbeef")
+            {
                 return Ok(json_response(204, ""));
             }
             Ok(json_response(404, r#"{"message":"not found"}"#))

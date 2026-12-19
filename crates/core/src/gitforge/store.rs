@@ -19,7 +19,8 @@ pub const BUCKET_GIT_PR_LINKS: &str = "git_pr_links";
 pub const BUCKET_DELETED_GIT_ACCOUNT: &str = "deleted_git_account";
 pub const BUCKET_DELETED_GIT_REPO: &str = "deleted_git_repo";
 
-const HUB_GITFORGE_BUCKETS_SQL: &str = "SELECT bucket, id, payload FROM kv_records WHERE bucket IN (
+const HUB_GITFORGE_BUCKETS_SQL: &str =
+    "SELECT bucket, id, payload FROM kv_records WHERE bucket IN (
     'git_account',
     'git_repo',
     'git_pr_seen',
@@ -84,7 +85,11 @@ impl GitForgeStore {
     pub fn list_accounts(&self) -> Result<Vec<GitAccountRecord>, GitForgeError> {
         let snap = self.load_snapshot()?;
         let mut out: Vec<GitAccountRecord> = snap.accounts.into_values().collect();
-        out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        out.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         Ok(out)
     }
 
@@ -168,7 +173,11 @@ impl GitForgeStore {
     pub fn list_watched_repos(&self) -> Result<Vec<WatchedRepo>, GitForgeError> {
         let snap = self.load_snapshot()?;
         let mut out: Vec<WatchedRepo> = snap.repos.into_values().collect();
-        out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        out.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         Ok(out)
     }
 
@@ -180,10 +189,7 @@ impl GitForgeStore {
         Ok(self.load_snapshot()?.repos.remove(clean_id))
     }
 
-    pub fn upsert_watched_repo(
-        &self,
-        mut repo: WatchedRepo,
-    ) -> Result<WatchedRepo, GitForgeError> {
+    pub fn upsert_watched_repo(&self, mut repo: WatchedRepo) -> Result<WatchedRepo, GitForgeError> {
         repo.id = repo.id.trim().to_string();
         if repo.id.is_empty() {
             return Err(GitForgeError::InvalidInput(
@@ -422,12 +428,14 @@ fn merge_gitforge_buckets(hub: RawBuckets, state: RawBuckets) -> GitForgePersist
     }
 
     for (id, repo) in hub.repos {
-        if !state.deleted_repos.contains(&id) && !state.deleted_accounts.contains(&repo.account_id) {
+        if !state.deleted_repos.contains(&id) && !state.deleted_accounts.contains(&repo.account_id)
+        {
             snap.repos.insert(id, repo);
         }
     }
     for (id, repo) in state.repos {
-        if !state.deleted_repos.contains(&id) && !state.deleted_accounts.contains(&repo.account_id) {
+        if !state.deleted_repos.contains(&id) && !state.deleted_accounts.contains(&repo.account_id)
+        {
             snap.repos.insert(id, repo);
         }
     }
@@ -542,7 +550,10 @@ mod tests {
         assert!(store.get_seen_prs("repo-hub").unwrap().is_empty());
 
         let hub_after = std::fs::read(&hub_db).unwrap();
-        assert_eq!(hub_before, hub_after, "hub.db must remain strictly read-only");
+        assert_eq!(
+            hub_before, hub_after,
+            "hub.db must remain strictly read-only"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

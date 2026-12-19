@@ -1431,8 +1431,7 @@ fn start_inner(
                     None
                 };
 
-                let gitforge_poll_worker = if discover_network
-                    && let Some(gf_mgr) = poll_git_forge
+                let gitforge_poll_worker = if discover_network && let Some(gf_mgr) = poll_git_forge
                 {
                     Some(tokio::spawn(async move {
                         loop {

@@ -79,10 +79,13 @@ async fn execute_reqwest(
 ) -> Result<GitForgeHttpResponse, GitForgeError> {
     let method = reqwest::Method::from_bytes(request.method.as_bytes())
         .map_err(|err| GitForgeError::InvalidInput(format!("invalid HTTP method: {err}")))?;
-    let mut builder = client.request(method, &request.url).timeout(request.timeout);
+    let mut builder = client
+        .request(method, &request.url)
+        .timeout(request.timeout);
     for (k, v) in &request.headers {
-        let name = HeaderName::from_bytes(k.as_bytes())
-            .map_err(|err| GitForgeError::InvalidInput(format!("invalid header name '{k}': {err}")))?;
+        let name = HeaderName::from_bytes(k.as_bytes()).map_err(|err| {
+            GitForgeError::InvalidInput(format!("invalid header name '{k}': {err}"))
+        })?;
         let val = HeaderValue::from_str(v)
             .map_err(|err| GitForgeError::InvalidInput(format!("invalid header value: {err}")))?;
         builder = builder.header(name, val);
