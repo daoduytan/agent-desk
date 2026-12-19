@@ -8,6 +8,7 @@ mod extensions_state;
 mod extensions_view;
 mod gitforge_state;
 mod gitforge_view;
+mod icons;
 mod project_manager_state;
 mod project_manager_view;
 mod quote_reply;
@@ -333,153 +334,155 @@ fn main() {
 }
 
 fn run_gui_app(overrides: GuiLaunchOverrides) {
-    Application::new().run(move |cx: &mut App| {
-        cx.bind_keys(app_keybindings());
-        cx.set_menus(app_menus());
-        cx.on_action(|_: &Quit, cx| cx.quit());
+    Application::new()
+        .with_assets(crate::icons::AgentDeskAssets)
+        .run(move |cx: &mut App| {
+            cx.bind_keys(app_keybindings());
+            cx.set_menus(app_menus());
+            cx.on_action(|_: &Quit, cx| cx.quit());
 
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-
-        let app_info = AppInfo::default();
-        let home_dir = resolve_home_dir();
-        let paths = WorkspacePaths::from_home(&home_dir);
-        let settings_store = SettingsStore::open(default_state_db_path(&home_dir))
-            .ok()
-            .map(Arc::new);
-        if let Some(store) = settings_store.as_deref()
-            && let Err(err) = ensure_default_labels_seeded(store, &paths, now_epoch_ms())
-        {
-            eprintln!("warning: failed to seed default labels: {err}");
-        }
-        let initial_auto_approve = settings_store
-            .as_deref()
-            .and_then(|store| store.get_auto_approve_config().ok())
-            .unwrap_or_default();
-        let auto_approve = Arc::new(AutoApproveManager::new(initial_auto_approve));
-        let (acp_runtime, acp_rx) = AgentRuntime::from_all_configs(
-            AcpConfig::default_antigravity(Some(&home_dir)),
-            Some(AcpConfig::default_cline(Some(&home_dir))),
-            Some(AcpConfig::default_cursor(Some(&home_dir))),
-            Some(AcpConfig::default_devin(Some(&home_dir))),
-            Some(AcpConfig::default_opencode(Some(&home_dir))),
-            Some(CodexConfig::default_codex(Some(&home_dir))),
-            Some(Arc::clone(&auto_approve)),
-        );
-        let acp_manager = Arc::new(acp_runtime);
-        if let Some(store) = settings_store.as_ref() {
-            acp_manager.attach_settings_store(Arc::clone(store));
-            let _ = agent_desk_core::message_order::normalize_loaded_multi_agent_sessions(
-                store,
-                now_epoch_ms(),
-            );
-            acp_manager.seed_models_catalog(load_cached_model_catalog(store));
-        }
-        let resolver_paths = paths.clone();
-        acp_manager.set_subagent_resolver(Arc::new(move |conversation_id: &str| {
-            resolve_subagent_parent_with_name(&resolver_paths, conversation_id)
-                .ok()
-                .flatten()
-                .map(
-                    |(parent_session_id, subagent_name)| ResolvedSubagentParent {
-                        parent_session_id,
-                        subagent_name,
-                    },
-                )
-        }));
-
-        let persisted_server_settings = settings_store
-            .as_deref()
-            .and_then(|store| store.get_remote_server_settings().ok())
-            .flatten();
-        let cli_overrides = ServerConfigOverrides {
-            port: overrides.port,
-            token: overrides.token,
-            roots: overrides.roots,
-            name: overrides.name,
-            tunnel: overrides.tunnel,
-        };
-        let server_config = resolve_server_config_with_precedence(
-            persisted_server_settings.as_ref(),
-            |key| std::env::var(key).ok(),
-            &cli_overrides,
-            Some(&home_dir),
-        );
-        let keep_awake = Arc::new(KeepAwakeManager::new_default());
-        if settings_store
-            .as_deref()
-            .and_then(|store| store.get_keep_awake().ok())
-            == Some(true)
-        {
-            let _ = keep_awake.set_enabled(true);
-        }
-        let (server_handle, server_status) = match start_embedded_server(
-            server_config,
-            paths.clone(),
-            Arc::clone(&acp_manager),
-            app_info.clone(),
-            Arc::clone(&keep_awake),
-            settings_store.clone(),
-            Arc::clone(&auto_approve),
-        ) {
-            Ok(handle) => {
-                let status = handle.status();
-                (Some(Arc::new(handle)), status)
-            }
-            Err(err) => (None, ServerRuntimeStatus::Failed(err)),
-        };
-
-        cx.on_app_quit({
-            let quit_server_handle = server_handle.clone();
-            let quit_keep_awake = Arc::clone(&keep_awake);
-            let acp = Arc::clone(&acp_manager);
-            move |_| {
-                if let Some(handle) = &quit_server_handle {
-                    handle.shutdown();
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
                 }
-                quit_keep_awake.shutdown();
-                acp.shutdown();
-                async {}
+            })
+            .detach();
+
+            let app_info = AppInfo::default();
+            let home_dir = resolve_home_dir();
+            let paths = WorkspacePaths::from_home(&home_dir);
+            let settings_store = SettingsStore::open(default_state_db_path(&home_dir))
+                .ok()
+                .map(Arc::new);
+            if let Some(store) = settings_store.as_deref()
+                && let Err(err) = ensure_default_labels_seeded(store, &paths, now_epoch_ms())
+            {
+                eprintln!("warning: failed to seed default labels: {err}");
             }
-        })
-        .detach();
-
-        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
-
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(app_info.name.into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            |window, cx| {
-                cx.new(|cx| {
-                    AgentDeskView::new(
-                        paths,
-                        Arc::clone(&acp_manager),
-                        acp_rx,
-                        server_handle.clone(),
-                        server_status,
-                        Arc::clone(&keep_awake),
-                        settings_store,
-                        Arc::clone(&auto_approve),
-                        window,
-                        cx,
+            let initial_auto_approve = settings_store
+                .as_deref()
+                .and_then(|store| store.get_auto_approve_config().ok())
+                .unwrap_or_default();
+            let auto_approve = Arc::new(AutoApproveManager::new(initial_auto_approve));
+            let (acp_runtime, acp_rx) = AgentRuntime::from_all_configs(
+                AcpConfig::default_antigravity(Some(&home_dir)),
+                Some(AcpConfig::default_cline(Some(&home_dir))),
+                Some(AcpConfig::default_cursor(Some(&home_dir))),
+                Some(AcpConfig::default_devin(Some(&home_dir))),
+                Some(AcpConfig::default_opencode(Some(&home_dir))),
+                Some(CodexConfig::default_codex(Some(&home_dir))),
+                Some(Arc::clone(&auto_approve)),
+            );
+            let acp_manager = Arc::new(acp_runtime);
+            if let Some(store) = settings_store.as_ref() {
+                acp_manager.attach_settings_store(Arc::clone(store));
+                let _ = agent_desk_core::message_order::normalize_loaded_multi_agent_sessions(
+                    store,
+                    now_epoch_ms(),
+                );
+                acp_manager.seed_models_catalog(load_cached_model_catalog(store));
+            }
+            let resolver_paths = paths.clone();
+            acp_manager.set_subagent_resolver(Arc::new(move |conversation_id: &str| {
+                resolve_subagent_parent_with_name(&resolver_paths, conversation_id)
+                    .ok()
+                    .flatten()
+                    .map(
+                        |(parent_session_id, subagent_name)| ResolvedSubagentParent {
+                            parent_session_id,
+                            subagent_name,
+                        },
                     )
-                })
-            },
-        )
-        .expect("failed to open Agent Desk window");
+            }));
 
-        cx.activate(true);
-    });
+            let persisted_server_settings = settings_store
+                .as_deref()
+                .and_then(|store| store.get_remote_server_settings().ok())
+                .flatten();
+            let cli_overrides = ServerConfigOverrides {
+                port: overrides.port,
+                token: overrides.token,
+                roots: overrides.roots,
+                name: overrides.name,
+                tunnel: overrides.tunnel,
+            };
+            let server_config = resolve_server_config_with_precedence(
+                persisted_server_settings.as_ref(),
+                |key| std::env::var(key).ok(),
+                &cli_overrides,
+                Some(&home_dir),
+            );
+            let keep_awake = Arc::new(KeepAwakeManager::new_default());
+            if settings_store
+                .as_deref()
+                .and_then(|store| store.get_keep_awake().ok())
+                == Some(true)
+            {
+                let _ = keep_awake.set_enabled(true);
+            }
+            let (server_handle, server_status) = match start_embedded_server(
+                server_config,
+                paths.clone(),
+                Arc::clone(&acp_manager),
+                app_info.clone(),
+                Arc::clone(&keep_awake),
+                settings_store.clone(),
+                Arc::clone(&auto_approve),
+            ) {
+                Ok(handle) => {
+                    let status = handle.status();
+                    (Some(Arc::new(handle)), status)
+                }
+                Err(err) => (None, ServerRuntimeStatus::Failed(err)),
+            };
+
+            cx.on_app_quit({
+                let quit_server_handle = server_handle.clone();
+                let quit_keep_awake = Arc::clone(&keep_awake);
+                let acp = Arc::clone(&acp_manager);
+                move |_| {
+                    if let Some(handle) = &quit_server_handle {
+                        handle.shutdown();
+                    }
+                    quit_keep_awake.shutdown();
+                    acp.shutdown();
+                    async {}
+                }
+            })
+            .detach();
+
+            let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(app_info.name.into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    cx.new(|cx| {
+                        AgentDeskView::new(
+                            paths,
+                            Arc::clone(&acp_manager),
+                            acp_rx,
+                            server_handle.clone(),
+                            server_status,
+                            Arc::clone(&keep_awake),
+                            settings_store,
+                            Arc::clone(&auto_approve),
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            )
+            .expect("failed to open Agent Desk window");
+
+            cx.activate(true);
+        });
 }
 
 #[cfg(test)]
