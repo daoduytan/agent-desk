@@ -1,0 +1,2509 @@
+//! Desktop UX enhancements (Stage 4E):
+//! - Custom keyboard shortcuts help & customization modal
+//! - Quote Reply preview/editor bar and submission helpers
+//! - Recursive Split Panes grid, drag resizers, secondary session & subagent panes
+
+use std::collections::HashMap;
+
+use agent_desk_core::models::{AgentType, ChatMessage, SessionStatus};
+use gpui::{
+    AnyElement, App, Context, CursorStyle, Div, FontWeight, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, SharedString, Stateful, Window, div, prelude::*, px, relative,
+    rgb,
+};
+
+use crate::attachment_state::{ComposerAttachmentItem, can_submit_composer};
+use crate::quote_reply::{
+    QuotedSelection, quote_from_chat_message, quote_from_tool_output, quote_preview_snippet,
+};
+use crate::shortcuts::{
+    RecordBindingOutcome, SHORTCUT_CATEGORY_ORDER, SHORTCUT_DEFINITIONS, ShortcutActionId,
+    ShortcutsModalTab, binding_requires_non_input_focus, definition_for, format_binding_mac,
+    is_system_reserved_binding, is_text_editing_reserved_binding, keystroke_to_binding,
+    resolve_effective_bindings, save_shortcut_overrides,
+};
+use crate::split_layout::{SplitDirection, SplitLayoutNode, SplitLeafTarget, SplitWorkspaceLayout};
+use crate::state::{ActiveModal, ChatViewMode, format_relative_time};
+use crate::view::{
+    AgentDeskView, empty_state_card, header_button, is_subagent_active, now_epoch_ms, rgb_alpha,
+    role_display_name, status_badge_meta, subagent_display_name, subagent_status_badge_meta,
+    truncate_chars,
+};
+
+pub(crate) const SIDEBAR_WIDTH_PX: f32 = 240.0;
+pub(crate) const INBOX_WIDTH_PX: f32 = 320.0;
+pub(crate) const MIN_COLUMN3_WIDTH_PX: f32 = 320.0;
+pub(crate) const MIN_COLUMN3_HEIGHT_PX: f32 = 240.0;
+pub(crate) const SPLIT_DIVIDER_SIZE_PX: f32 = 6.0;
+const SECONDARY_PANE_MAX_MESSAGES: usize = 60;
+
+/// Active divider drag session for resizing adjacent split-pane siblings.
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveSplitDrag {
+    pub branch_id: String,
+    pub left_index: usize,
+    pub direction: SplitDirection,
+    pub start_pos_px: f32,
+    pub initial_left_pct: f32,
+    pub pair_total: f32,
+    pub axis_span_px: f32,
+}
+
+/// Computes the pixel span of a split branch along its drag axis, accounting
+/// for sidebar/inbox widths and nested ancestor split fractions.
+pub(crate) fn compute_split_axis_span_px(
+    viewport_w: f32,
+    viewport_h: f32,
+    sidebar_collapsed: bool,
+    direction: SplitDirection,
+    branch_axis_fraction: f32,
+) -> f32 {
+    let base_span = match direction {
+        SplitDirection::Column => {
+            let sidebar = if sidebar_collapsed {
+                0.0
+            } else {
+                SIDEBAR_WIDTH_PX
+            };
+            (viewport_w - sidebar - INBOX_WIDTH_PX).max(MIN_COLUMN3_WIDTH_PX)
+        }
+        SplitDirection::Row => (viewport_h - 40.0).max(MIN_COLUMN3_HEIGHT_PX),
+    };
+    let frac = if branch_axis_fraction.is_finite() && branch_axis_fraction > 0.0 {
+        branch_axis_fraction
+    } else {
+        1.0
+    };
+    (base_span * frac).max(120.0)
+}
+
+/// Translates the current cursor coordinate into the requested left sibling percentage.
+pub(crate) fn compute_drag_new_left_pct(drag: &ActiveSplitDrag, cursor_pos_px: f32) -> f32 {
+    let span = drag.axis_span_px.max(1.0);
+    let delta_pct = ((cursor_pos_px - drag.start_pos_px) / span) * 100.0;
+    (drag.initial_left_pct + delta_pct).clamp(0.0, drag.pair_total)
+}
+
+/// Decides which customizable shortcut action (if any) should dispatch for `ks`.
+pub(crate) fn resolve_shortcut_dispatch(
+    ks: &Keystroke,
+    effective: &HashMap<ShortcutActionId, Option<String>>,
+    active_modal: &ActiveModal,
+    text_input_focused: bool,
+    composing_ime: bool,
+) -> Option<ShortcutActionId> {
+    if composing_ime {
+        return None;
+    }
+    let pressed = keystroke_to_binding(ks)?;
+    for def in SHORTCUT_DEFINITIONS {
+        let Some(Some(binding)) = effective.get(&def.id) else {
+            continue;
+        };
+        if binding != &pressed {
+            continue;
+        }
+        if *active_modal != ActiveModal::None {
+            let allowed_in_modal = match def.id {
+                ShortcutActionId::OpenShortcutsHelp => *active_modal == ActiveModal::Shortcuts,
+                ShortcutActionId::OpenSpotlight => !binding_requires_non_input_focus(binding),
+                _ => false,
+            };
+            if !allowed_in_modal {
+                continue;
+            }
+        } else if text_input_focused
+            && (binding_requires_non_input_focus(binding)
+                || is_text_editing_reserved_binding(binding))
+        {
+            continue;
+        }
+        return Some(def.id);
+    }
+    None
+}
+
+/// Returns whether the composer should allow submitting empty prompt text
+/// (attachments, workflow attach, or a pending quote reply).
+pub(crate) fn composer_allows_empty_submit(
+    attachment_items: &[ComposerAttachmentItem],
+    has_attach: bool,
+    has_pending_quote: bool,
+) -> bool {
+    has_pending_quote || can_submit_composer("", attachment_items, has_attach)
+}
+
+/// Styled compact button used to trigger Quote Reply on chat messages & tool cards.
+pub(crate) fn render_quote_action_chip(id: SharedString, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(rgb_alpha(0x3b82f6, 0x44))
+        .bg(rgb_alpha(0x3b82f6, 0x14))
+        .hover(|style| style.bg(rgb_alpha(0x3b82f6, 0x2c)))
+        .cursor_pointer()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(0x93c5fd))
+        .child(label)
+}
+
+fn collect_visible_session_ids(node: &SplitLayoutNode, out: &mut Vec<String>) {
+    match node {
+        SplitLayoutNode::Leaf(leaf) => {
+            if let SplitLeafTarget::Session { session_id } = &leaf.target {
+                out.push(session_id.clone());
+            }
+        }
+        SplitLayoutNode::Split(branch) => {
+            for child in &branch.children {
+                collect_visible_session_ids(child, out);
+            }
+        }
+    }
+}
+
+fn collect_pane_ids(node: &SplitLayoutNode, out: &mut Vec<String>) {
+    match node {
+        SplitLayoutNode::Leaf(leaf) => out.push(leaf.id.clone()),
+        SplitLayoutNode::Split(branch) => {
+            for child in &branch.children {
+                collect_pane_ids(child, out);
+            }
+        }
+    }
+}
+
+fn collect_visible_subagents(node: &SplitLayoutNode, out: &mut Vec<(String, String)>) {
+    match node {
+        SplitLayoutNode::Leaf(leaf) => {
+            if let SplitLeafTarget::Subagent {
+                parent_session_id,
+                subagent_id,
+            } = &leaf.target
+            {
+                out.push((parent_session_id.clone(), subagent_id.clone()));
+            }
+        }
+        SplitLayoutNode::Split(branch) => {
+            for child in &branch.children {
+                collect_visible_subagents(child, out);
+            }
+        }
+    }
+}
+
+impl AgentDeskView {
+    pub(crate) fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        [
+            &self.composer,
+            &self.wizard_input,
+            &self.spotlight_input,
+            &self.rename_input,
+            &self.label_name_input,
+            &self.group_name_input,
+            &self.quote_edit_input,
+            &self.wf_checkpoint_note_input,
+            &self.wf_tpl_name_input,
+            &self.wf_tpl_desc_input,
+            &self.wf_run_name_input,
+            &self.wf_run_session_title_input,
+            &self.wf_run_input_title_input,
+            &self.wf_run_input_desc_input,
+            &self.wf_step_title_input,
+            &self.wf_step_prompt_input,
+            &self.wf_run_editor_workspace_input,
+            &self.aut_name_input,
+            &self.aut_once_datetime_input,
+            &self.aut_time_of_day_input,
+            &self.aut_days_of_month_input,
+            &self.aut_interval_minutes_input,
+            &self.aut_skip_date_from_input,
+            &self.aut_skip_date_to_input,
+            &self.aut_prompt_input,
+            &self.aut_input_title_input,
+            &self.aut_input_desc_input,
+        ]
+        .into_iter()
+        .any(|input| input.read(cx).focus_handle().is_focused(window))
+    }
+
+    pub(crate) fn persist_shortcuts(&self) {
+        if let Some(store) = self.settings_store.as_deref()
+            && let Err(err) = save_shortcut_overrides(store, &self.state.shortcut_overrides)
+        {
+            eprintln!("agent-desk: {err}");
+        }
+    }
+
+    pub(crate) fn persist_split_layouts(&self) {
+        if let Some(store) = self.settings_store.as_deref()
+            && let Err(err) = self.state.split_workspace.save_to_store(store)
+        {
+            eprintln!("agent-desk: {err}");
+        }
+    }
+
+    pub(crate) fn handle_composer_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.attachments.at_mention.query.is_some() {
+            self.state.attachments.at_mention.dismiss();
+            self.composer.update(cx, |composer, _cx| {
+                composer.set_popup_capture(false);
+            });
+            cx.notify();
+            return;
+        }
+        if self.state.agent_picker_open
+            || self.state.model_picker_open
+            || self.state.skill_picker_open
+            || self.state.workflows.attach_popover_open
+        {
+            self.state.close_composer_pickers();
+            cx.notify();
+            return;
+        }
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_shortcuts_recording_key(
+        &mut self,
+        ks: &Keystroke,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.state.active_modal != ActiveModal::Shortcuts
+            || self.state.shortcuts_modal.recording_action.is_none()
+        {
+            return false;
+        }
+        let mods = ks.modifiers;
+        let unmodified = !mods.platform && !mods.control && !mods.alt && !mods.shift;
+        if ks.key == "escape" && unmodified {
+            self.state.shortcuts_modal.cancel_recording();
+            cx.notify();
+            return true;
+        }
+        if matches!(ks.key.as_str(), "backspace" | "delete") && unmodified {
+            if let Some(action) = self.state.shortcuts_modal.recording_action {
+                self.state
+                    .shortcuts_modal
+                    .unassign(&mut self.state.shortcut_overrides, action);
+                self.persist_shortcuts();
+            }
+            cx.notify();
+            return true;
+        }
+        if let Some(binding) = keystroke_to_binding(ks) {
+            let outcome = self
+                .state
+                .shortcuts_modal
+                .apply_recorded_binding(&mut self.state.shortcut_overrides, &binding);
+            if outcome == RecordBindingOutcome::Assigned {
+                self.persist_shortcuts();
+            }
+            cx.notify();
+            return true;
+        }
+        true
+    }
+
+    pub(crate) fn open_shortcuts_modal(
+        &mut self,
+        tab: ShortcutsModalTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.capture_previous_focus(window, cx);
+        self.state.shortcuts_modal.open(tab);
+        self.state.open_modal(ActiveModal::Shortcuts);
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_shortcuts_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.active_modal == ActiveModal::Shortcuts {
+            self.close_active_modal(window, cx);
+        } else {
+            self.open_shortcuts_modal(ShortcutsModalTab::Help, window, cx);
+        }
+    }
+
+    pub(crate) fn execute_shortcut_action(
+        &mut self,
+        action: ShortcutActionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ShortcutActionId::ToggleSidebar => {
+                self.toggle_sidebar(cx);
+            }
+            ShortcutActionId::OpenSpotlight => {
+                self.toggle_spotlight_modal(window, cx);
+            }
+            ShortcutActionId::ToggleRunningFilter => {
+                self.update_selection_and_notify(cx, |state| state.toggle_only_active());
+            }
+            ShortcutActionId::OpenWorkflows => {
+                if self.state.chat_view_mode == ChatViewMode::Workflows {
+                    self.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
+                } else {
+                    self.handle_open_workflows(
+                        crate::workflow_state::WorkflowTab::Runs,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            ShortcutActionId::ToggleDiffView => {
+                if self.state.new_session_draft.is_none()
+                    && self.state.selected_session_id.is_some()
+                {
+                    let next = if self.state.chat_view_mode == ChatViewMode::Diff {
+                        ChatViewMode::Chat
+                    } else {
+                        ChatViewMode::Diff
+                    };
+                    self.handle_set_chat_view_mode(next, cx);
+                }
+            }
+            ShortcutActionId::FocusPrompt => {
+                if self.state.chat_view_mode != ChatViewMode::Chat {
+                    self.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
+                }
+                let focus = self.composer.read(cx).focus_handle().clone();
+                window.focus(&focus);
+            }
+            ShortcutActionId::NewSession => {
+                self.handle_begin_new_session_draft(window, cx);
+            }
+            ShortcutActionId::SplitRight => {
+                self.handle_split_focused_pane(SplitDirection::Column, None, cx);
+            }
+            ShortcutActionId::SplitDown => {
+                self.handle_split_focused_pane(SplitDirection::Row, None, cx);
+            }
+            ShortcutActionId::FocusNextPane => {
+                self.handle_cycle_split_pane(1, cx);
+            }
+            ShortcutActionId::ClosePane => {
+                self.handle_close_focused_split_pane(cx);
+            }
+            ShortcutActionId::OpenShortcutsHelp => {
+                self.toggle_shortcuts_modal(window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn render_shortcuts_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let modal_state = &self.state.shortcuts_modal;
+        let effective = resolve_effective_bindings(&self.state.shortcut_overrides);
+        let override_count = self.state.shortcut_overrides.len();
+
+        let help_tab = header_button(
+            "shortcuts-tab-help",
+            "Bảng phím tắt",
+            modal_state.tab == ShortcutsModalTab::Help,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.state.shortcuts_modal.set_tab(ShortcutsModalTab::Help);
+            cx.notify();
+        }));
+        let customize_tab = header_button(
+            "shortcuts-tab-customize",
+            "Tùy chỉnh",
+            modal_state.tab == ShortcutsModalTab::Customize,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.state
+                .shortcuts_modal
+                .set_tab(ShortcutsModalTab::Customize);
+            cx.notify();
+        }));
+
+        let header = div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(12.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xf4f4f5))
+                            .child("Phím tắt Desktop"),
+                    )
+                    .child(help_tab)
+                    .child(customize_tab),
+            )
+            .child(
+                header_button("shortcuts-modal-close-btn", "Đóng", false).on_click(cx.listener(
+                    |this, _event, window, cx| {
+                        this.close_active_modal(window, cx);
+                    },
+                )),
+            );
+
+        let mut content = div().w_full().flex().flex_col().gap(px(12.0));
+
+        if modal_state.tab == ShortcutsModalTab::Help {
+            content = content.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(0x27272a))
+                    .bg(rgb(0x111113))
+                    .text_xs()
+                    .text_color(rgb(0xa1a1aa))
+                    .child("Mẹo: Nhấn Esc khi đang ở ô soạn prompt để thoát focus và dùng các phím tắt đơn."),
+            );
+
+            for category in SHORTCUT_CATEGORY_ORDER {
+                let mut rows = div().w_full().flex().flex_col().gap(px(6.0));
+                for def in SHORTCUT_DEFINITIONS
+                    .iter()
+                    .filter(|d| d.category == *category)
+                {
+                    let display = effective
+                        .get(&def.id)
+                        .and_then(|opt| format_binding_mac(opt.as_deref()));
+                    let key_chip = if let Some(label) = display {
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(rgb(0x3f3f46))
+                            .bg(rgb(0x18181b))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xf4f4f5))
+                            .child(label)
+                    } else {
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(rgb(0x27272a))
+                            .text_xs()
+                            .text_color(rgb(0x71717a))
+                            .child("Chưa gán")
+                    };
+                    rows = rows.child(
+                        div()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(rgb(0x27272a))
+                            .bg(rgb(0x141417))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(0xf4f4f5))
+                                            .child(def.label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(rgb(0x71717a))
+                                            .child(def.description),
+                                    ),
+                            )
+                            .child(key_chip),
+                    );
+                }
+
+                content = content.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xa1a1aa))
+                                .child(category.label_vi()),
+                        )
+                        .child(rows),
+                );
+            }
+        } else {
+            let mut reset_all_btn = div()
+                .id("shortcuts-reset-all-btn")
+                .flex_shrink_0()
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .border_1()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM);
+            if override_count == 0 {
+                reset_all_btn = reset_all_btn
+                    .border_color(rgb(0x27272a))
+                    .bg(rgb(0x141417))
+                    .text_color(rgb(0x52525b))
+                    .child("Khôi phục mặc định");
+            } else {
+                reset_all_btn = reset_all_btn
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x18181b))
+                    .hover(|s| s.bg(rgb(0x27272a)))
+                    .cursor_pointer()
+                    .text_color(rgb(0xe4e4e7))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.state
+                            .shortcuts_modal
+                            .reset_all(&mut this.state.shortcut_overrides);
+                        this.persist_shortcuts();
+                        cx.notify();
+                    }))
+                    .child(format!("Khôi phục mặc định ({override_count})"));
+            }
+
+            content = content.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_xs()
+                            .text_color(rgb(0xa1a1aa))
+                            .child("Nhấn vào ô phím để ghi tổ hợp mới. Nhấn Backspace khi đang ghi để bỏ gán, hoặc Esc để hủy."),
+                    )
+                    .child(reset_all_btn),
+            );
+
+            if let Some(conflict) = modal_state.pending_conflict.clone() {
+                let target_label = definition_for(conflict.action).label;
+                let conflict_label = definition_for(conflict.conflicting_action).label;
+                let key_text =
+                    format_binding_mac(Some(&conflict.binding)).unwrap_or(conflict.binding.clone());
+                content = content.child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(rgb(0x92400e))
+                        .bg(rgb(0x271c0c))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_xs()
+                                .text_color(rgb(0xfcd34d))
+                                .child(format!(
+                                    "Phím {key_text} đang được gán cho \"{conflict_label}\". Chuyển sang \"{target_label}\"?"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id("shortcuts-conflict-reassign-btn")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(0xd97706))
+                                        .hover(|s| s.bg(rgb(0xb45309)))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xffffff))
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            if this
+                                                .state
+                                                .shortcuts_modal
+                                                .confirm_reassign(&mut this.state.shortcut_overrides)
+                                            {
+                                                this.persist_shortcuts();
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child("Gán lại"),
+                                )
+                                .child(
+                                    header_button("shortcuts-conflict-cancel-btn", "Hủy", false)
+                                        .on_click(cx.listener(|this, _event, _window, cx| {
+                                            this.state.shortcuts_modal.cancel_conflict();
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                );
+            }
+
+            for category in SHORTCUT_CATEGORY_ORDER {
+                let mut rows = div().w_full().flex().flex_col().gap(px(6.0));
+                for def in SHORTCUT_DEFINITIONS
+                    .iter()
+                    .filter(|d| d.category == *category)
+                {
+                    let action_id = def.id;
+                    let is_recording = modal_state.recording_action == Some(action_id);
+                    let is_modified = self.state.shortcut_overrides.contains_key(&action_id);
+                    let eff_opt = effective.get(&action_id).and_then(Option::as_deref);
+                    let display = format_binding_mac(eff_opt);
+                    let sys_warn = eff_opt.is_some_and(is_system_reserved_binding);
+
+                    let mut info = div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xf4f4f5))
+                                .child(def.label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(0x71717a))
+                                .child(def.description),
+                        );
+                    if sys_warn {
+                        info = info.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(rgb(0xfbbf24))
+                                .child("Cảnh báo: Tổ hợp này trùng phím hệ thống macOS."),
+                        );
+                    }
+
+                    let record_btn = div()
+                        .id(SharedString::from(format!("shortcut-rec-{action_id:?}")))
+                        .min_w(px(92.0))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(if is_recording {
+                            rgb(0x3b82f6)
+                        } else {
+                            rgb(0x3f3f46)
+                        })
+                        .bg(if is_recording {
+                            rgb_alpha(0x2563eb, 0x33)
+                        } else {
+                            rgb(0x18181b)
+                        })
+                        .hover(|s| s.bg(rgb(0x27272a)))
+                        .cursor_pointer()
+                        .flex()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if is_recording {
+                            rgb(0xbfdbfe)
+                        } else if display.is_some() {
+                            rgb(0xf4f4f5)
+                        } else {
+                            rgb(0x71717a)
+                        })
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.state.shortcuts_modal.start_recording(action_id);
+                            window.focus(&this.focus_handle);
+                            cx.notify();
+                        }))
+                        .child(if is_recording {
+                            "Nhấn phím...".to_string()
+                        } else {
+                            display.unwrap_or_else(|| "Chưa gán".to_string())
+                        });
+
+                    let mut reset_btn = div()
+                        .id(SharedString::from(format!("shortcut-rst-{action_id:?}")))
+                        .px(px(7.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .text_xs();
+                    if is_modified {
+                        reset_btn = reset_btn
+                            .border_color(rgb(0x3f3f46))
+                            .bg(rgb(0x18181b))
+                            .hover(|s| s.bg(rgb(0x27272a)))
+                            .cursor_pointer()
+                            .text_color(rgb(0xd4d4d8))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.state
+                                    .shortcuts_modal
+                                    .reset_one(&mut this.state.shortcut_overrides, action_id);
+                                this.persist_shortcuts();
+                                cx.notify();
+                            }))
+                            .child("↺");
+                    } else {
+                        reset_btn = reset_btn
+                            .border_color(rgb(0x27272a))
+                            .bg(rgb(0x141417))
+                            .text_color(rgb(0x52525b))
+                            .child("↺");
+                    }
+
+                    rows = rows.child(
+                        div()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(rgb(0x27272a))
+                            .bg(rgb(0x141417))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(info)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .flex_shrink_0()
+                                    .child(record_btn)
+                                    .child(reset_btn),
+                            ),
+                    );
+                }
+
+                content = content.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xa1a1aa))
+                                .child(category.label_vi()),
+                        )
+                        .child(rows),
+                );
+            }
+        }
+
+        let footer = div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(10.0))
+            .border_t_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x71717a))
+                    .child("Esc để đóng · Tự động lưu vào state.db"),
+            )
+            .when(modal_state.tab == ShortcutsModalTab::Help, |el| {
+                el.child(
+                    div()
+                        .id("shortcuts-go-customize-btn")
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(rgb(0x2563eb))
+                        .hover(|s| s.bg(rgb(0x1d4ed8)))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.state
+                                .shortcuts_modal
+                                .set_tab(ShortcutsModalTab::Customize);
+                            cx.notify();
+                        }))
+                        .child("Tùy chỉnh phím tắt"),
+                )
+            });
+
+        div()
+            .id("shortcuts-modal-dialog")
+            .w(px(640.0))
+            .max_h(px(620.0))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(rgb(0x3f3f46))
+            .bg(rgb(0x0d0d10))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header)
+            .child(
+                div()
+                    .id("shortcuts-modal-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .track_scroll(&self.shortcuts_modal_scroll)
+                    .p(px(16.0))
+                    .child(content),
+            )
+            .child(footer)
+    }
+
+    // ---------------------------------------------------------------------
+    // Quote Reply
+    // ---------------------------------------------------------------------
+
+    pub(crate) fn handle_set_quote_reply(
+        &mut self,
+        quote: QuotedSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.state.current_quote_target_key() else {
+            return;
+        };
+        if self.state.chat_view_mode != ChatViewMode::Chat {
+            self.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
+        }
+        self.state.quote_reply.set(key, quote);
+        self.sync_composer_state(cx);
+        let focus = self.composer.read(cx).focus_handle().clone();
+        window.focus(&focus);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_toggle_quote_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.quote_reply.is_editing() {
+            self.handle_cancel_quote_edit(window, cx);
+            return;
+        }
+        let Some(quote) = self.state.active_pending_quote().cloned() else {
+            return;
+        };
+        self.state.quote_reply.toggle_editing();
+        self.quote_edit_input.update(cx, |input, cx| {
+            input.restore_text(quote.text, cx);
+        });
+        let focus = self.quote_edit_input.read(cx).focus_handle().clone();
+        window.focus(&focus);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_save_quote_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.state.current_quote_target_key() else {
+            return;
+        };
+        let text = self.quote_edit_input.read(cx).content().to_string();
+        self.state.quote_reply.update_text(&key, &text);
+        self.state.quote_reply.close_editing();
+        self.sync_composer_state(cx);
+        let focus = self.composer.read(cx).focus_handle().clone();
+        window.focus(&focus);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_cancel_quote_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.quote_reply.close_editing();
+        let focus = self.composer.read(cx).focus_handle().clone();
+        window.focus(&focus);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_clear_quote_reply(&mut self, cx: &mut Context<Self>) {
+        if let Some(key) = self.state.current_quote_target_key() {
+            self.state.quote_reply.clear(&key);
+        }
+        self.sync_composer_state(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_branch_quote_to_subsession(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.new_session_draft.is_some() {
+            return;
+        }
+        let Some(sess) = self.state.active_session().cloned() else {
+            return;
+        };
+        let Some(quote) = self.state.active_pending_quote().cloned() else {
+            return;
+        };
+        let parent_key = self.state.current_quote_target_key();
+        self.handle_begin_sub_session_draft(sess.id, window, cx);
+        if self.state.new_session_draft.is_some() {
+            if let Some(key) = parent_key {
+                self.state.quote_reply.clear(&key);
+            }
+            self.state.quote_reply.set("draft", quote);
+            self.sync_composer_state(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn render_quote_reply_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let quote = self.state.active_pending_quote()?;
+        let is_editing = self.state.quote_reply.is_editing();
+        let author_label = quote
+            .author
+            .as_deref()
+            .filter(|a| !a.trim().is_empty())
+            .map(|a| format!("Trích dẫn · {a}"))
+            .unwrap_or_else(|| "Trích dẫn".to_string());
+        let can_branch_sub = self.state.new_session_draft.is_none()
+            && self.state.active_session().is_some_and(|sess| {
+                sess.agent_type == AgentType::Antigravity
+                    && !sess.is_multi_agent
+                    && !sess.workspace_path.trim().is_empty()
+                    && std::path::Path::new(sess.workspace_path.trim()).is_dir()
+            });
+
+        let mut bar = div()
+            .w_full()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb_alpha(0x3b82f6, 0x44))
+            .border_l_4()
+            .bg(rgb_alpha(0x1d4ed8, 0x16))
+            .flex()
+            .flex_col()
+            .gap(px(6.0));
+
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id("quote-edit-toggle-btn")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x18181b))
+                    .hover(|s| s.bg(rgb(0x27272a)))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xe4e4e7))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.handle_toggle_quote_edit(window, cx);
+                    }))
+                    .child(if is_editing {
+                        "Đóng sửa"
+                    } else {
+                        "Sửa đoạn"
+                    }),
+            );
+        if can_branch_sub && !is_editing {
+            actions = actions.child(
+                div()
+                    .id("quote-branch-sub-btn")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x06b6d4, 0x55))
+                    .bg(rgb_alpha(0x06b6d4, 0x18))
+                    .hover(|s| s.bg(rgb_alpha(0x06b6d4, 0x30)))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(rgb(0x67e8f9))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.handle_branch_quote_to_subsession(window, cx);
+                    }))
+                    .child("Tách phiên con"),
+            );
+        }
+        actions = actions.child(
+            div()
+                .id("quote-clear-btn")
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .hover(|s| s.bg(rgb_alpha(0xffffff, 0x14)))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(rgb(0xd4d4d8))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.handle_clear_quote_reply(cx);
+                }))
+                .child("×"),
+        );
+
+        bar = bar.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0x93c5fd))
+                                .child(author_label),
+                        )
+                        .when(!is_editing, |el| {
+                            el.child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(0xd4d4d8))
+                                    .child(quote_preview_snippet(quote, 140)),
+                            )
+                        }),
+                )
+                .child(actions),
+        );
+
+        if is_editing {
+            bar = bar.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(self.quote_edit_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(
+                                header_button("quote-edit-cancel-btn", "Hủy", false).on_click(
+                                    cx.listener(|this, _event, window, cx| {
+                                        this.handle_cancel_quote_edit(window, cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id("quote-edit-save-btn")
+                                    .px(px(10.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(rgb(0x2563eb))
+                                    .hover(|s| s.bg(rgb(0x1d4ed8)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .on_click(cx.listener(|this, _event, window, cx| {
+                                        this.handle_save_quote_edit(window, cx);
+                                    }))
+                                    .child("Lưu"),
+                            ),
+                    ),
+            );
+        }
+
+        Some(bar)
+    }
+
+    // ---------------------------------------------------------------------
+    // Split Panes
+    // ---------------------------------------------------------------------
+
+    pub(crate) fn ensure_visible_split_sessions_loaded(&mut self) {
+        let scope = self.state.active_split_scope();
+        let Some(layout) = self.state.split_workspace.layout_for_scope(&scope) else {
+            return;
+        };
+        let mut session_ids = Vec::new();
+        collect_visible_session_ids(&layout.root, &mut session_ids);
+        for sid in session_ids {
+            if self.state.messages_by_session.contains_key(&sid) {
+                continue;
+            }
+            let Some(session) = self
+                .state
+                .snapshot
+                .sessions
+                .iter()
+                .find(|s| s.id == sid)
+                .cloned()
+            else {
+                continue;
+            };
+            if let Ok(messages) = agent_desk_core::workspace::load_session_messages_with_store(
+                &self.paths,
+                &session,
+                self.settings_store.as_deref(),
+            ) {
+                self.state.set_messages(sid, messages);
+            }
+        }
+    }
+
+    pub(crate) fn sync_secondary_pane_scrolls(&mut self) {
+        let scope = self.state.active_split_scope();
+        let mut pane_ids = Vec::new();
+        if let Some(layout) = self.state.split_workspace.layout_for_scope(&scope) {
+            collect_pane_ids(&layout.root, &mut pane_ids);
+        }
+        self.secondary_pane_scrolls
+            .retain(|id, _| pane_ids.iter().any(|pid| pid == id));
+        for pid in pane_ids {
+            self.secondary_pane_scrolls.entry(pid).or_default();
+        }
+    }
+
+    pub(crate) fn has_active_subagent_in_split_layout(&self) -> bool {
+        let scope = self.state.active_split_scope();
+        let Some(layout) = self.state.split_workspace.layout_for_scope(&scope) else {
+            return false;
+        };
+        let mut pairs = Vec::new();
+        collect_visible_subagents(&layout.root, &mut pairs);
+        pairs.into_iter().any(|(parent_id, sub_id)| {
+            self.subagent_info_cache
+                .get(&sub_id)
+                .filter(|s| s.parent_id == parent_id)
+                .is_some_and(is_subagent_active)
+                || self
+                    .state
+                    .pending_permissions
+                    .values()
+                    .any(|p| p.session_id == sub_id)
+        })
+    }
+
+    fn current_active_split_layout(&self) -> Option<&SplitWorkspaceLayout> {
+        let scope = self.state.active_split_scope();
+        self.state.split_workspace.layout_for_scope(&scope)
+    }
+
+    pub(crate) fn handle_split_focused_pane(
+        &mut self,
+        direction: SplitDirection,
+        explicit_session_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_sid) = explicit_session_id
+            .or_else(|| self.state.selected_session_id.clone())
+            .or_else(|| self.state.snapshot.sessions.first().map(|s| s.id.clone()))
+        else {
+            return;
+        };
+        if self.state.chat_view_mode == ChatViewMode::Workflows {
+            self.state.set_chat_view_mode(ChatViewMode::Chat);
+        }
+        if self.state.new_session_draft.is_some() {
+            self.state.cancel_new_session_draft();
+        }
+        let now_ms = now_epoch_ms();
+        let scope = self.state.active_split_scope();
+        self.state.sync_split_layout_with_selection(now_ms);
+        let Some(layout) = self.state.split_workspace.ensure_scope_layout(
+            &scope,
+            self.state.selected_session_id.as_deref(),
+            now_ms,
+        ) else {
+            return;
+        };
+        let anchor_id = layout.focused_pane_id.clone();
+        match layout.split_pane(
+            &anchor_id,
+            direction,
+            SplitLeafTarget::Session {
+                session_id: target_sid.clone(),
+            },
+        ) {
+            Ok(_) => {
+                self.state.select_session(target_sid);
+                self.ensure_visible_split_sessions_loaded();
+                self.sync_secondary_pane_scrolls();
+                self.sync_chat_list_reset();
+                self.sync_composer_state(cx);
+                self.persist_split_layouts();
+            }
+            Err(msg) => {
+                self.state.load_error = Some(msg.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_open_session_in_right_split(
+        &mut self,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let scope = self.state.active_split_scope();
+        let now_ms = now_epoch_ms();
+        if let Some(existing) = self
+            .state
+            .split_workspace
+            .layout_for_scope(&scope)
+            .and_then(|layout| {
+                layout.find_leaf_by_target(&SplitLeafTarget::Session {
+                    session_id: session_id.clone(),
+                })
+            })
+            .map(|leaf| leaf.id.clone())
+        {
+            self.handle_focus_split_pane(existing, cx);
+            return;
+        }
+        if self.state.selected_session_id.is_none() {
+            self.update_selection_and_notify(cx, move |state| {
+                state.select_session(session_id);
+            });
+            return;
+        }
+        self.state.sync_split_layout_with_selection(now_ms);
+        self.handle_split_focused_pane(SplitDirection::Column, Some(session_id), cx);
+    }
+
+    pub(crate) fn handle_split_specific_pane(
+        &mut self,
+        pane_id: String,
+        direction: SplitDirection,
+        cx: &mut Context<Self>,
+    ) {
+        let scope = self.state.active_split_scope();
+        let now_ms = now_epoch_ms();
+        let Some(layout) = self
+            .state
+            .split_workspace
+            .layout_for_scope_mut(&scope, now_ms)
+        else {
+            return;
+        };
+        let Some(target) = layout.find_leaf_by_id(&pane_id).map(|l| l.target.clone()) else {
+            return;
+        };
+        match layout.split_pane(&pane_id, direction, target) {
+            Ok(_) => {
+                if let Some(sid) = layout.focused_session_id() {
+                    self.state.select_session(sid);
+                }
+                self.ensure_visible_split_sessions_loaded();
+                self.sync_secondary_pane_scrolls();
+                self.sync_chat_list_reset();
+                self.sync_composer_state(cx);
+                self.persist_split_layouts();
+            }
+            Err(msg) => {
+                self.state.load_error = Some(msg.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_focus_split_pane(&mut self, pane_id: String, cx: &mut Context<Self>) {
+        let scope = self.state.active_split_scope();
+        let now_ms = now_epoch_ms();
+        let Some(layout) = self
+            .state
+            .split_workspace
+            .layout_for_scope_mut(&scope, now_ms)
+        else {
+            return;
+        };
+        if !layout.focus_pane(&pane_id) {
+            return;
+        }
+        let target_sid = layout.focused_session_id();
+        if let Some(sid) = target_sid {
+            self.state.select_session(sid);
+        }
+        self.ensure_visible_split_sessions_loaded();
+        self.sync_chat_list_reset();
+        self.sync_inbox_list(false);
+        self.sync_composer_state(cx);
+        self.sync_subagent_polling(cx);
+        self.persist_split_layouts();
+        cx.notify();
+    }
+
+    pub(crate) fn handle_cycle_split_pane(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let scope = self.state.active_split_scope();
+        let now_ms = now_epoch_ms();
+        let Some(layout) = self
+            .state
+            .split_workspace
+            .layout_for_scope_mut(&scope, now_ms)
+        else {
+            return;
+        };
+        if !layout.is_split() {
+            return;
+        }
+        let Some(next_id) = layout.cycle_focus_pane(delta) else {
+            return;
+        };
+        self.handle_focus_split_pane(next_id, cx);
+    }
+
+    pub(crate) fn handle_close_split_pane(&mut self, pane_id: String, cx: &mut Context<Self>) {
+        let scope = self.state.active_split_scope();
+        let now_ms = now_epoch_ms();
+        let Some(layout) = self
+            .state
+            .split_workspace
+            .layout_for_scope_mut(&scope, now_ms)
+        else {
+            return;
+        };
+        if !layout.close_pane(&pane_id) {
+            return;
+        }
+        let next_sid = layout.focused_session_id();
+        if let Some(sid) = next_sid {
+            self.state.select_session(sid);
+        }
+        self.ensure_visible_split_sessions_loaded();
+        self.sync_secondary_pane_scrolls();
+        self.sync_chat_list_reset();
+        self.sync_inbox_list(false);
+        self.sync_composer_state(cx);
+        self.sync_subagent_polling(cx);
+        self.persist_split_layouts();
+        cx.notify();
+    }
+
+    pub(crate) fn handle_close_focused_split_pane(&mut self, cx: &mut Context<Self>) {
+        let Some(pane_id) = self
+            .current_active_split_layout()
+            .filter(|layout| layout.is_split())
+            .map(|layout| layout.focused_pane_id.clone())
+        else {
+            return;
+        };
+        self.handle_close_split_pane(pane_id, cx);
+    }
+
+    pub(crate) fn handle_maximize_split_pane(&mut self, pane_id: String, cx: &mut Context<Self>) {
+        let scope = self.state.active_split_scope();
+        let now_ms = now_epoch_ms();
+        let Some(layout) = self
+            .state
+            .split_workspace
+            .layout_for_scope_mut(&scope, now_ms)
+        else {
+            return;
+        };
+        if !layout.maximize_pane(&pane_id) {
+            return;
+        }
+        let next_sid = layout.focused_session_id();
+        if let Some(sid) = next_sid {
+            self.state.select_session(sid);
+        }
+        self.ensure_visible_split_sessions_loaded();
+        self.sync_secondary_pane_scrolls();
+        self.sync_chat_list_reset();
+        self.sync_inbox_list(false);
+        self.sync_composer_state(cx);
+        self.sync_subagent_polling(cx);
+        self.persist_split_layouts();
+        cx.notify();
+    }
+
+    pub(crate) fn handle_open_subagent_in_split(
+        &mut self,
+        parent_session_id: String,
+        subagent_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now_ms = now_epoch_ms();
+        let scope = self.state.active_split_scope();
+        self.state.sync_split_layout_with_selection(now_ms);
+        let Some(layout) = self.state.split_workspace.ensure_scope_layout(
+            &scope,
+            Some(parent_session_id.as_str()),
+            now_ms,
+        ) else {
+            self.handle_open_subagent(parent_session_id, subagent_id, window, cx);
+            return;
+        };
+        match layout.open_or_focus_subagent(parent_session_id.clone(), subagent_id.clone()) {
+            Ok(_) => {
+                self.state.select_session(parent_session_id.clone());
+                self.sync_secondary_pane_scrolls();
+                self.sync_chat_list_reset();
+                self.sync_composer_state(cx);
+                self.persist_split_layouts();
+                self.request_subagent_messages_load(parent_session_id, subagent_id, true, cx);
+                self.sync_subagent_polling(cx);
+                cx.notify();
+            }
+            Err(_) => {
+                self.handle_open_subagent(parent_session_id, subagent_id, window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn on_root_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.active_split_drag.clone() else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.active_split_drag = None;
+            self.persist_split_layouts();
+            cx.notify();
+            return;
+        }
+        let cursor_pos = match drag.direction {
+            SplitDirection::Column => f32::from(event.position.x),
+            SplitDirection::Row => f32::from(event.position.y),
+        };
+        let next_left_pct = compute_drag_new_left_pct(&drag, cursor_pos);
+        let scope = self.state.active_split_scope();
+        if let Some(layout) = self
+            .state
+            .split_workspace
+            .layout_for_scope_mut(&scope, now_epoch_ms())
+        {
+            layout.resize_branch_pair(&drag.branch_id, drag.left_index, next_left_pct);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn on_root_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_split_drag.take().is_some() {
+            self.persist_split_layouts();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn render_split_header_controls(
+        &self,
+        _session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let is_split = self
+            .current_active_split_layout()
+            .is_some_and(SplitWorkspaceLayout::is_split);
+        let focused_pane_id = self
+            .current_active_split_layout()
+            .map(|l| l.focused_pane_id.clone());
+
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0()
+            .child(
+                header_button("split-right-btn", "Chia phải", false).on_click(cx.listener(
+                    |this, _event, _window, cx| {
+                        this.handle_split_focused_pane(SplitDirection::Column, None, cx);
+                    },
+                )),
+            )
+            .child(
+                header_button("split-down-btn", "Chia dưới", false).on_click(cx.listener(
+                    |this, _event, _window, cx| {
+                        this.handle_split_focused_pane(SplitDirection::Row, None, cx);
+                    },
+                )),
+            );
+
+        if is_split && let Some(pid) = focused_pane_id {
+            let max_pid = pid.clone();
+            let close_pid = pid;
+            row = row
+                .child(
+                    header_button("split-maximize-btn", "Phóng to", false).on_click(cx.listener(
+                        move |this, _event, _window, cx| {
+                            this.handle_maximize_split_pane(max_pid.clone(), cx);
+                        },
+                    )),
+                )
+                .child(
+                    header_button("split-close-btn", "Đóng pane", false).on_click(cx.listener(
+                        move |this, _event, _window, cx| {
+                            this.handle_close_split_pane(close_pid.clone(), cx);
+                        },
+                    )),
+                );
+        }
+
+        row
+    }
+
+    pub(crate) fn render_split_workspace_grid(
+        &self,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(layout) = self.current_active_split_layout().cloned() else {
+            return self.render_chat(now_ms, cx).into_any_element();
+        };
+        if !layout.is_split() {
+            return self.render_chat(now_ms, cx).into_any_element();
+        }
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .h_full()
+            .bg(rgb(0x09090b))
+            .child(self.render_split_node(
+                &layout,
+                &layout.root,
+                &layout.focused_pane_id,
+                now_ms,
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    fn render_split_node(
+        &self,
+        layout: &SplitWorkspaceLayout,
+        node: &SplitLayoutNode,
+        focused_pane_id: &str,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            SplitLayoutNode::Leaf(leaf) => {
+                let is_focused = leaf.id == focused_pane_id;
+                let border_color = if is_focused {
+                    rgb(0x3b82f6)
+                } else {
+                    rgb(0x27272a)
+                };
+                let body: AnyElement = match &leaf.target {
+                    SplitLeafTarget::Session { session_id } => {
+                        if is_focused {
+                            self.render_chat(now_ms, cx).into_any_element()
+                        } else {
+                            self.render_secondary_session_pane(&leaf.id, session_id, now_ms, cx)
+                                .into_any_element()
+                        }
+                    }
+                    SplitLeafTarget::Subagent {
+                        parent_session_id,
+                        subagent_id,
+                    } => self
+                        .render_subagent_split_pane(
+                            &leaf.id,
+                            parent_session_id,
+                            subagent_id,
+                            is_focused,
+                            now_ms,
+                            cx,
+                        )
+                        .into_any_element(),
+                };
+                let focus_pid = leaf.id.clone();
+                div()
+                    .id(SharedString::from(format!("split-leaf-{}", leaf.id)))
+                    .size_full()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .border_1()
+                    .border_color(border_color)
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .when(!is_focused, |el| {
+                        el.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _event, _window, cx| {
+                                this.handle_focus_split_pane(focus_pid.clone(), cx);
+                            }),
+                        )
+                    })
+                    .child(body)
+                    .into_any_element()
+            }
+            SplitLayoutNode::Split(branch) => {
+                let is_col = branch.direction == SplitDirection::Column;
+                let mut container = div()
+                    .size_full()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .flex()
+                    .when(is_col, |el| el.flex_row())
+                    .when(!is_col, |el| el.flex_col());
+
+                let branch_frac = layout.branch_axis_fraction(&branch.id, branch.direction);
+                let count = branch.children.len();
+                for idx in 0..count {
+                    let pct = branch
+                        .sizes
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(100.0 / count as f32);
+                    let child = &branch.children[idx];
+                    container = container.child(
+                        div()
+                            .flex_basis(relative((pct / 100.0).clamp(0.05, 1.0)))
+                            .flex_grow()
+                            .flex_shrink()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .h_full()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(self.render_split_node(
+                                layout,
+                                child,
+                                focused_pane_id,
+                                now_ms,
+                                cx,
+                            )),
+                    );
+
+                    if idx + 1 < count {
+                        let is_dragging = self
+                            .active_split_drag
+                            .as_ref()
+                            .is_some_and(|d| d.branch_id == branch.id && d.left_index == idx);
+                        let drag_branch_id = branch.id.clone();
+                        let direction = branch.direction;
+                        let initial_left_pct = branch.sizes.get(idx).copied().unwrap_or(50.0);
+                        let initial_right_pct = branch.sizes.get(idx + 1).copied().unwrap_or(50.0);
+                        let pair_total = initial_left_pct + initial_right_pct;
+                        let divider_id =
+                            SharedString::from(format!("split-divider-{}-{idx}", branch.id));
+
+                        let cursor = if is_col {
+                            CursorStyle::ResizeLeftRight
+                        } else {
+                            CursorStyle::ResizeUpDown
+                        };
+                        let divider = div()
+                            .id(divider_id)
+                            .flex_shrink_0()
+                            .when(is_col, |el| el.w(px(SPLIT_DIVIDER_SIZE_PX)).h_full())
+                            .when(!is_col, |el| el.h(px(SPLIT_DIVIDER_SIZE_PX)).w_full())
+                            .bg(if is_dragging {
+                                rgb(0x3b82f6)
+                            } else {
+                                rgb(0x1f1f23)
+                            })
+                            .hover(|style| style.bg(rgb(0x3b82f6)))
+                            .cursor(cursor)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    if event.click_count >= 2 {
+                                        let scope = this.state.active_split_scope();
+                                        if let Some(layout) = this
+                                            .state
+                                            .split_workspace
+                                            .layout_for_scope_mut(&scope, now_epoch_ms())
+                                        {
+                                            layout.reset_branch_sizes(&drag_branch_id);
+                                            this.persist_split_layouts();
+                                            cx.notify();
+                                        }
+                                        return;
+                                    }
+                                    let vp = window.viewport_size();
+                                    let axis_span_px = compute_split_axis_span_px(
+                                        f32::from(vp.width),
+                                        f32::from(vp.height),
+                                        this.state.sidebar_collapsed,
+                                        direction,
+                                        branch_frac,
+                                    );
+                                    let start_pos_px = match direction {
+                                        SplitDirection::Column => f32::from(event.position.x),
+                                        SplitDirection::Row => f32::from(event.position.y),
+                                    };
+                                    this.active_split_drag = Some(ActiveSplitDrag {
+                                        branch_id: drag_branch_id.clone(),
+                                        left_index: idx,
+                                        direction,
+                                        start_pos_px,
+                                        initial_left_pct,
+                                        pair_total,
+                                        axis_span_px,
+                                    });
+                                    cx.notify();
+                                }),
+                            );
+                        container = container.child(divider);
+                    }
+                }
+
+                container.into_any_element()
+            }
+        }
+    }
+
+    fn render_secondary_session_pane(
+        &self,
+        pane_id: &str,
+        session_id: &str,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let sess_opt = self
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id);
+        let title = sess_opt
+            .map(|s| {
+                let t = s.title.trim();
+                if t.is_empty() { s.id.as_str() } else { t }
+            })
+            .unwrap_or(session_id)
+            .to_string();
+        let agent_label = sess_opt
+            .map(|s| s.agent_type.display_name().to_string())
+            .unwrap_or_default();
+        let status_meta = sess_opt
+            .map(|s| self.state.effective_session_status(s))
+            .map(|st| status_badge_meta(&st));
+        let pending_count = self
+            .state
+            .pending_permissions
+            .values()
+            .filter(|p| p.belongs_to_session(session_id))
+            .count();
+
+        let split_col_pid = pane_id.to_string();
+        let split_row_pid = pane_id.to_string();
+        let max_pid = pane_id.to_string();
+        let close_pid = pane_id.to_string();
+
+        let mut header = div()
+            .w_full()
+            .min_h(px(44.0))
+            .px(px(12.0))
+            .py(px(6.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x111113))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xe4e4e7))
+                            .child(title),
+                    )
+                    .when(!agent_label.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(0x27272a))
+                                .text_size(px(10.0))
+                                .text_color(rgb(0xa1a1aa))
+                                .child(agent_label),
+                        )
+                    })
+                    .when_some(status_meta, |el, (label, color)| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(999.0))
+                                .border_1()
+                                .border_color(rgb_alpha(color, 0x55))
+                                .bg(rgb_alpha(color, 0x20))
+                                .text_size(px(10.0))
+                                .text_color(rgb(color))
+                                .child(label),
+                        )
+                    })
+                    .when(pending_count > 0, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(999.0))
+                                .bg(rgb_alpha(0xf59e0b, 0x28))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xfcd34d))
+                                .child(format!("{pending_count} chờ duyệt")),
+                        )
+                    }),
+            );
+
+        let pane_controls = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0()
+            .child(
+                header_button(
+                    SharedString::from(format!("sec-split-r-{pane_id}")),
+                    "⊞|",
+                    false,
+                )
+                .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    cx.stop_propagation();
+                    this.handle_split_specific_pane(
+                        split_col_pid.clone(),
+                        SplitDirection::Column,
+                        cx,
+                    );
+                })),
+            )
+            .child(
+                header_button(
+                    SharedString::from(format!("sec-split-d-{pane_id}")),
+                    "⊞-",
+                    false,
+                )
+                .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    cx.stop_propagation();
+                    this.handle_split_specific_pane(split_row_pid.clone(), SplitDirection::Row, cx);
+                })),
+            )
+            .child(
+                header_button(SharedString::from(format!("sec-max-{pane_id}")), "□", false)
+                    .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        cx.stop_propagation();
+                        this.handle_maximize_split_pane(max_pid.clone(), cx);
+                    })),
+            )
+            .child(
+                header_button(
+                    SharedString::from(format!("sec-close-{pane_id}")),
+                    "×",
+                    false,
+                )
+                .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    cx.stop_propagation();
+                    this.handle_close_split_pane(close_pid.clone(), cx);
+                })),
+            );
+        header = header.child(pane_controls);
+
+        let msgs = self
+            .state
+            .messages_by_session
+            .get(session_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let start = msgs.len().saturating_sub(SECONDARY_PANE_MAX_MESSAGES);
+        let visible_msgs = &msgs[start..];
+
+        let mut msg_list = div().w_full().flex().flex_col().gap(px(8.0));
+        if visible_msgs.is_empty() {
+            msg_list = msg_list.child(empty_state_card("Chưa có tin nhắn trong phiên này."));
+        } else {
+            for (ix, msg) in visible_msgs.iter().enumerate() {
+                msg_list =
+                    msg_list.child(self.render_compact_pane_message(
+                        pane_id, session_id, ix, msg, now_ms, false, cx,
+                    ));
+            }
+        }
+        if let Some(turn) = self.state.streaming_turns.get(session_id) {
+            msg_list = msg_list.child(
+                div()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x22c55e, 0x55))
+                    .bg(rgb(0x141417))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x4ade80))
+                            .child("Đang phản hồi..."),
+                    )
+                    .child(div().text_xs().text_color(rgb(0xe4e4e7)).child(
+                        if turn.assistant_text.trim().is_empty() {
+                            "Đang suy nghĩ...".to_string()
+                        } else {
+                            turn.assistant_text.clone()
+                        },
+                    )),
+            );
+        }
+
+        let scroll_handle = self.secondary_pane_scrolls.get(pane_id);
+        let mut body_scroll = div()
+            .id(SharedString::from(format!("sec-pane-scroll-{pane_id}")))
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .p(px(12.0))
+            .child(msg_list);
+        if let Some(handle) = scroll_handle {
+            body_scroll = body_scroll.track_scroll(handle);
+        }
+
+        let footer = div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(7.0))
+            .border_t_1()
+            .border_color(rgb(0x27272a))
+            .bg(rgb(0x111113))
+            .text_xs()
+            .text_color(rgb(0x71717a))
+            .child("Nhấp vào pane này để soạn tin nhắn...");
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .bg(rgb(0x09090b))
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(body_scroll)
+            .child(footer)
+    }
+
+    fn render_subagent_split_pane(
+        &self,
+        pane_id: &str,
+        parent_session_id: &str,
+        subagent_id: &str,
+        is_focused: bool,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let sub_info = self
+            .subagent_info_cache
+            .get(subagent_id)
+            .filter(|cached| cached.parent_id == parent_session_id);
+        let name = subagent_display_name(subagent_id, sub_info);
+        let role = sub_info
+            .map(|s| s.role.trim())
+            .filter(|r| !r.is_empty())
+            .map(str::to_string);
+        let has_perm = self
+            .state
+            .pending_permissions
+            .values()
+            .any(|p| p.session_id == subagent_id);
+        let (status_text, status_color) = if has_perm {
+            ("Cần duyệt", 0xf59e0b)
+        } else if let Some(sub) = sub_info {
+            subagent_status_badge_meta(sub)
+        } else {
+            ("Rảnh", 0x71717a)
+        };
+        let can_stop = has_perm || sub_info.is_some_and(is_subagent_active);
+        let is_stopping = self.state.subagent_stopping_ids.contains(subagent_id);
+
+        let refresh_pid = parent_session_id.to_string();
+        let refresh_sid = subagent_id.to_string();
+        let stop_pid = parent_session_id.to_string();
+        let stop_sid = subagent_id.to_string();
+        let close_pane_id = pane_id.to_string();
+
+        let mut controls = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0()
+            .child(
+                header_button(
+                    SharedString::from(format!("sub-split-refresh-{pane_id}")),
+                    "Làm mới",
+                    false,
+                )
+                .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    cx.stop_propagation();
+                    this.request_subagent_messages_load(
+                        refresh_pid.clone(),
+                        refresh_sid.clone(),
+                        true,
+                        cx,
+                    );
+                    this.trigger_background_reload(false, cx);
+                })),
+            );
+        if can_stop {
+            let stop_btn = header_button(
+                SharedString::from(format!("sub-split-stop-{pane_id}")),
+                if is_stopping {
+                    "Đang dừng..."
+                } else {
+                    "■ Dừng"
+                },
+                false,
+            )
+            .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _e, _w, cx| {
+                cx.stop_propagation();
+                if !is_stopping {
+                    this.handle_stop_subagent(stop_pid.clone(), stop_sid.clone(), cx);
+                }
+            }));
+            controls = controls.child(stop_btn);
+        }
+        controls = controls.child(
+            header_button(
+                SharedString::from(format!("sub-split-close-{pane_id}")),
+                "×",
+                false,
+            )
+            .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _e, _w, cx| {
+                cx.stop_propagation();
+                this.handle_close_split_pane(close_pane_id.clone(), cx);
+            })),
+        );
+
+        let header = div()
+            .w_full()
+            .min_h(px(44.0))
+            .px(px(12.0))
+            .py(px(6.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .bg(if is_focused {
+                rgb(0x131926)
+            } else {
+                rgb(0x111113)
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(rgb_alpha(0x06b6d4, 0x22))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x67e8f9))
+                            .child("Subagent"),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xf4f4f5))
+                            .child(name),
+                    )
+                    .when_some(role, |el, r| {
+                        el.child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(rgb(0x71717a))
+                                .child(r),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(999.0))
+                            .border_1()
+                            .border_color(rgb_alpha(status_color, 0x55))
+                            .bg(rgb_alpha(status_color, 0x20))
+                            .text_size(px(10.0))
+                            .text_color(rgb(status_color))
+                            .child(status_text),
+                    ),
+            )
+            .child(controls);
+
+        let msgs = self
+            .state
+            .subagent_messages
+            .get(subagent_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut msg_list = div().w_full().flex().flex_col().gap(px(8.0));
+        if msgs.is_empty() {
+            let empty_msg = if self.state.subagent_loading.as_deref() == Some(subagent_id) {
+                "Đang tải tiến độ subagent..."
+            } else {
+                "Subagent này chưa ghi nhận tin nhắn nào."
+            };
+            msg_list = msg_list.child(empty_state_card(empty_msg));
+        } else {
+            let start = msgs.len().saturating_sub(SECONDARY_PANE_MAX_MESSAGES);
+            for (ix, msg) in msgs[start..].iter().enumerate() {
+                msg_list = msg_list.child(self.render_compact_pane_message(
+                    pane_id,
+                    parent_session_id,
+                    ix,
+                    msg,
+                    now_ms,
+                    true,
+                    cx,
+                ));
+            }
+        }
+
+        let scroll_handle = self.secondary_pane_scrolls.get(pane_id);
+        let mut body_scroll = div()
+            .id(SharedString::from(format!("sub-pane-scroll-{pane_id}")))
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .p(px(12.0))
+            .child(msg_list);
+        if let Some(handle) = scroll_handle {
+            body_scroll = body_scroll.track_scroll(handle);
+        }
+
+        let status_note = if sub_info.is_some_and(|s| s.status == SessionStatus::Running) {
+            "Chế độ chỉ đọc · Đang tự động cập nhật tiến độ"
+        } else {
+            "Chế độ chỉ đọc · Có thể bấm Trích dẫn để hỏi tiếp ở phiên cha"
+        };
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .bg(rgb(0x09090b))
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(body_scroll)
+            .child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .border_t_1()
+                    .border_color(rgb(0x27272a))
+                    .bg(rgb(0x111113))
+                    .text_xs()
+                    .text_color(rgb(0x71717a))
+                    .child(status_note),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_compact_pane_message(
+        &self,
+        pane_id: &str,
+        source_session_id: &str,
+        ix: usize,
+        msg: &ChatMessage,
+        now_ms: i64,
+        is_subagent: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let role_key = msg.role.trim().to_ascii_lowercase();
+        let is_user = role_key == "user";
+        let rel_time = format_relative_time(msg.created_at_ms, now_ms);
+        let quote_opt = quote_from_chat_message(msg, source_session_id)
+            .or_else(|| quote_from_tool_output(msg, source_session_id));
+
+        let mut meta_right = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+        if !rel_time.is_empty() {
+            meta_right = meta_right.child(
+                div()
+                    .text_size(px(10.0))
+                    .text_color(rgb(0x71717a))
+                    .child(rel_time),
+            );
+        }
+        if let Some(quote) = quote_opt {
+            let btn = render_quote_action_chip(
+                SharedString::from(format!("pane-quote-{pane_id}-{ix}-{}", msg.id)),
+                "Trích dẫn",
+            )
+            .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _e, window, cx| {
+                cx.stop_propagation();
+                this.handle_set_quote_reply(quote.clone(), window, cx);
+            }));
+            meta_right = meta_right.child(btn);
+        }
+
+        let body_text = if !msg.content.trim().is_empty() {
+            msg.content.clone()
+        } else if !msg.tool_name.trim().is_empty() {
+            format!(
+                "[Tool] {} — {}",
+                msg.tool_name,
+                truncate_chars(&msg.tool_args, 120)
+            )
+        } else {
+            String::new()
+        };
+
+        div()
+            .w_full()
+            .p(px(9.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(if is_user {
+                rgb(0x1e40af)
+            } else if is_subagent && role_key == "system" {
+                rgb_alpha(0x06b6d4, 0x44)
+            } else {
+                rgb(0x27272a)
+            })
+            .bg(if is_user {
+                rgb(0x172554)
+            } else {
+                rgb(0x141417)
+            })
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_user {
+                                rgb(0x93c5fd)
+                            } else {
+                                rgb(0xa1a1aa)
+                            })
+                            .child(role_display_name(&msg.role).to_string()),
+                    )
+                    .child(meta_right),
+            )
+            .when(!body_text.is_empty(), |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .text_xs()
+                        .text_color(rgb(0xe4e4e7))
+                        .child(body_text),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_desk_core::models::PromptAttachment;
+    use gpui::Modifiers;
+
+    fn ks(key: &str, key_char: Option<&str>, mods: Modifiers) -> Keystroke {
+        Keystroke {
+            modifiers: mods,
+            key: key.to_string(),
+            key_char: key_char.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn resolve_shortcut_dispatch_gates_inputs_ime_and_modals() {
+        let effective = resolve_effective_bindings(&HashMap::new());
+
+        // Single key fires outside text inputs when no modal is open.
+        let r_ks = ks("r", Some("r"), Modifiers::default());
+        assert_eq!(
+            resolve_shortcut_dispatch(&r_ks, &effective, &ActiveModal::None, false, false),
+            Some(ShortcutActionId::ToggleRunningFilter)
+        );
+        // Blocked inside focused text input or during IME composition.
+        assert_eq!(
+            resolve_shortcut_dispatch(&r_ks, &effective, &ActiveModal::None, true, false),
+            None
+        );
+        assert_eq!(
+            resolve_shortcut_dispatch(&r_ks, &effective, &ActiveModal::None, false, true),
+            None
+        );
+
+        // `Mod+K` fires even inside focused text input and inside other modals.
+        let cmd_k = ks(
+            "k",
+            None,
+            Modifiers {
+                platform: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(
+            resolve_shortcut_dispatch(&cmd_k, &effective, &ActiveModal::None, true, false),
+            Some(ShortcutActionId::OpenSpotlight)
+        );
+        assert_eq!(
+            resolve_shortcut_dispatch(&cmd_k, &effective, &ActiveModal::LabelManager, false, false),
+            Some(ShortcutActionId::OpenSpotlight)
+        );
+
+        // `?` toggles shortcuts modal closed when Shortcuts modal is open, blocked in other modals.
+        let q_ks = ks(
+            "/",
+            Some("?"),
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!(
+            resolve_shortcut_dispatch(&q_ks, &effective, &ActiveModal::Shortcuts, false, false),
+            Some(ShortcutActionId::OpenShortcutsHelp)
+        );
+        assert_eq!(
+            resolve_shortcut_dispatch(&q_ks, &effective, &ActiveModal::LabelManager, false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn split_drag_span_and_delta_compute_nested_pixels_accurately() {
+        let span = compute_split_axis_span_px(1560.0, 900.0, false, SplitDirection::Column, 0.5);
+        // (1560 - 240 - 320) * 0.5 = 500
+        assert!((span - 500.0).abs() < 0.01);
+
+        let collapsed_span =
+            compute_split_axis_span_px(1560.0, 900.0, true, SplitDirection::Column, 1.0);
+        assert!((collapsed_span - 1240.0).abs() < 0.01);
+
+        let drag = ActiveSplitDrag {
+            branch_id: "b1".to_string(),
+            left_index: 0,
+            direction: SplitDirection::Column,
+            start_pos_px: 400.0,
+            initial_left_pct: 50.0,
+            pair_total: 100.0,
+            axis_span_px: 500.0,
+        };
+        assert!((compute_drag_new_left_pct(&drag, 450.0) - 60.0).abs() < 0.01);
+        assert!((compute_drag_new_left_pct(&drag, 1200.0) - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn composer_allows_empty_submit_when_pending_quote_present() {
+        assert!(!composer_allows_empty_submit(&[], false, false));
+        assert!(composer_allows_empty_submit(&[], false, true));
+
+        let ready = vec![ComposerAttachmentItem::ready_upload(
+            1,
+            PromptAttachment::default(),
+            None,
+        )];
+        assert!(composer_allows_empty_submit(&ready, false, false));
+    }
+}

@@ -73,9 +73,9 @@ use gpui::{
 
 use crate::attachment_state::{
     AttachmentUiState, ComposerAttachmentItem, ComposerAttachmentStatus, ComposerDraftContext,
-    apply_at_mention_selection, can_submit_composer, extract_active_at_mention_query,
-    format_attachment_size, has_workspace_attachment_for, is_base_query_char,
-    is_valid_preceding_boundary, merge_queued_attachments,
+    apply_at_mention_selection, extract_active_at_mention_query, format_attachment_size,
+    has_workspace_attachment_for, is_base_query_char, is_valid_preceding_boundary,
+    merge_queued_attachments,
 };
 
 use crate::automation_state::{
@@ -83,6 +83,16 @@ use crate::automation_state::{
     automation_session_delete_guard_message,
 };
 use crate::composer::ComposerView;
+use crate::desktop_ux_view::{
+    ActiveSplitDrag, composer_allows_empty_submit, render_quote_action_chip,
+    resolve_shortcut_dispatch,
+};
+use crate::quote_reply::{
+    compose_prompt_with_quote, detect_leading_skill_token, quote_from_chat_message,
+    quote_from_tool_output,
+};
+use crate::shortcuts::{ShortcutsModalTab, load_shortcut_overrides, resolve_effective_bindings};
+use crate::split_layout::{SplitWorkspaceLayout, SplitWorkspaceManager};
 use crate::state::{
     ActiveHeaderPopover, ActiveModal, ChatRow, ChatViewMode, ComposerEligibility, DiffFilter,
     DiffRow, ImageLightboxState, InboxRow, InlineRenameState, NewSessionDraft, QueuedPrompt,
@@ -396,7 +406,7 @@ pub fn inbox_status_badge_meta(
     }
 }
 
-fn subagent_status_badge_meta(sub: &SubagentInfo) -> (&'static str, u32) {
+pub(crate) fn subagent_status_badge_meta(sub: &SubagentInfo) -> (&'static str, u32) {
     if sub.has_pending_permission || sub.status == SessionStatus::WaitingPermission {
         ("Cần duyệt", 0xf59e0b)
     } else if sub.status == SessionStatus::Running {
@@ -408,7 +418,7 @@ fn subagent_status_badge_meta(sub: &SubagentInfo) -> (&'static str, u32) {
     }
 }
 
-fn is_subagent_active(sub: &SubagentInfo) -> bool {
+pub(crate) fn is_subagent_active(sub: &SubagentInfo) -> bool {
     sub.has_pending_permission
         || matches!(
             sub.status,
@@ -420,7 +430,7 @@ fn truncate_prefix_raw(raw: &str, max_chars: usize) -> String {
     raw.chars().take(max_chars).collect()
 }
 
-fn subagent_display_name(sub_id: &str, sub: Option<&SubagentInfo>) -> String {
+pub(crate) fn subagent_display_name(sub_id: &str, sub: Option<&SubagentInfo>) -> String {
     if let Some(name) = sub.map(|s| s.name.trim()).filter(|name| !name.is_empty()) {
         return name.to_string();
     }
@@ -872,7 +882,7 @@ fn session_subtitle(session: &Session) -> String {
     parts.join(" · ")
 }
 
-fn role_display_name(role: &str) -> &str {
+pub(crate) fn role_display_name(role: &str) -> &str {
     match role.trim().to_ascii_lowercase().as_str() {
         "user" => "Bạn",
         "assistant" => "Assistant",
@@ -1831,7 +1841,7 @@ pub(crate) fn empty_state_card(message: &'static str) -> Div {
 
 /// Pure-GPUI 3-column desktop workspace view (`Sidebar | Session Inbox | Chat Stream`).
 pub struct AgentDeskView {
-    paths: WorkspacePaths,
+    pub(crate) paths: WorkspacePaths,
     pub(crate) state: WorkspaceState,
     acp: Arc<AgentRuntime>,
     pub(crate) server_handle: Option<Arc<EmbeddedServerHandle>>,
@@ -1846,11 +1856,12 @@ pub struct AgentDeskView {
     show_access_urls: bool,
     copied_url: Option<String>,
     pub(crate) composer: Entity<ComposerView>,
-    wizard_input: Entity<ComposerView>,
-    spotlight_input: Entity<ComposerView>,
-    rename_input: Entity<ComposerView>,
-    label_name_input: Entity<ComposerView>,
-    group_name_input: Entity<ComposerView>,
+    pub(crate) wizard_input: Entity<ComposerView>,
+    pub(crate) spotlight_input: Entity<ComposerView>,
+    pub(crate) rename_input: Entity<ComposerView>,
+    pub(crate) label_name_input: Entity<ComposerView>,
+    pub(crate) group_name_input: Entity<ComposerView>,
+    pub(crate) quote_edit_input: Entity<ComposerView>,
     pub(crate) wf_checkpoint_note_input: Entity<ComposerView>,
     pub(crate) wf_tpl_name_input: Entity<ComposerView>,
     pub(crate) wf_tpl_desc_input: Entity<ComposerView>,
@@ -1897,6 +1908,9 @@ pub struct AgentDeskView {
     pub(crate) wf_templates_scroll: ScrollHandle,
     pub(crate) wf_modal_scroll: ScrollHandle,
     pub(crate) aut_schedules_scroll: ScrollHandle,
+    pub(crate) shortcuts_modal_scroll: ScrollHandle,
+    pub(crate) secondary_pane_scrolls: HashMap<String, ScrollHandle>,
+    pub(crate) active_split_drag: Option<ActiveSplitDrag>,
     inbox_list: ListState,
     chat_list: ListState,
     diff_list: ListState,
@@ -1908,7 +1922,7 @@ pub struct AgentDeskView {
     skills_generation: u64,
     subagent_load_generation: u64,
     subagent_load_in_flight: bool,
-    subagent_info_cache: HashMap<String, SubagentInfo>,
+    pub(crate) subagent_info_cache: HashMap<String, SubagentInfo>,
     subagent_error_is_stop_warning: bool,
     subagent_error_from_stop: bool,
     expanded_idle_subagents_sessions: HashSet<String>,
@@ -1967,6 +1981,11 @@ impl AgentDeskView {
             };
         state.auto_approve = auto_approve.snapshot();
         state.apply_models_catalog(acp.models_catalog());
+        if let Some(store) = settings_store.as_deref() {
+            state.shortcut_overrides = load_shortcut_overrides(store);
+            state.split_workspace = SplitWorkspaceManager::load_from_store(store);
+        }
+        state.sync_split_layout_with_selection(init_now_ms);
         apply_workflow_engine_availability(&mut state.workflows, server_handle.is_some());
         apply_automation_engine_availability(&mut state.automations, server_handle.is_some());
 
@@ -1998,6 +2017,34 @@ impl AgentDeskView {
             input.set_on_navigate(move |delta, _window, cx| {
                 let _ = navigate_weak.update(cx, |this, cx| {
                     this.handle_at_mention_navigate(delta, cx);
+                });
+            });
+            let esc_weak = view_weak.clone();
+            input.set_on_escape(move |window, cx| {
+                let _ = esc_weak.update(cx, |this, cx| {
+                    this.handle_composer_escape(window, cx);
+                });
+            });
+            input
+        });
+
+        let quote_edit_save_weak = cx.entity().downgrade();
+        let quote_edit_esc_weak = cx.entity().downgrade();
+        let quote_edit_input = cx.new(|cx| {
+            let mut input = ComposerView::new(
+                "Chỉnh sửa đoạn trích dẫn...",
+                move |_prompt, window, cx| {
+                    let _ = quote_edit_save_weak.update(cx, |this, cx| {
+                        this.handle_save_quote_edit(window, cx);
+                    });
+                },
+                cx,
+            );
+            input.set_allow_empty_submit(true);
+            input.set_clear_on_submit(false);
+            input.set_on_escape(move |window, cx| {
+                let _ = quote_edit_esc_weak.update(cx, |this, cx| {
+                    this.handle_cancel_quote_edit(window, cx);
                 });
             });
             input
@@ -2426,6 +2473,7 @@ impl AgentDeskView {
             rename_input,
             label_name_input,
             group_name_input,
+            quote_edit_input,
             wf_checkpoint_note_input,
             wf_tpl_name_input,
             wf_tpl_desc_input,
@@ -2472,6 +2520,9 @@ impl AgentDeskView {
             wf_templates_scroll: ScrollHandle::new(),
             wf_modal_scroll: ScrollHandle::new(),
             aut_schedules_scroll: ScrollHandle::new(),
+            shortcuts_modal_scroll: ScrollHandle::new(),
+            secondary_pane_scrolls: HashMap::new(),
+            active_split_drag: None,
             inbox_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             chat_list: ListState::new(0, ListAlignment::Bottom, px(320.0)),
             diff_list: ListState::new(0, ListAlignment::Top, px(240.0)),
@@ -2500,6 +2551,8 @@ impl AgentDeskView {
             workspace_file_cache: Arc::new(WorkspaceFileCache::new()),
         };
         view.ensure_active_session_messages();
+        view.ensure_visible_split_sessions_loaded();
+        view.sync_secondary_pane_scrolls();
         view.rebuild_label_index();
         view.sync_inbox_list(true);
         view.sync_chat_list_reset();
@@ -2749,8 +2802,10 @@ impl AgentDeskView {
         }
     }
 
-    fn sync_subagent_polling(&mut self, cx: &mut Context<Self>) {
-        if !self.state.has_any_active_subagent_for_poll() {
+    pub(crate) fn sync_subagent_polling(&mut self, cx: &mut Context<Self>) {
+        let should_poll = self.state.has_any_active_subagent_for_poll()
+            || self.has_active_subagent_in_split_layout();
+        if !should_poll {
             self._subagent_poll_task = None;
             return;
         }
@@ -2761,7 +2816,9 @@ impl AgentDeskView {
             cx.background_executor().timer(SUBAGENT_POLL_INTERVAL).await;
             let _ = this.update(cx, |view, cx| {
                 view._subagent_poll_task = None;
-                if !view.state.has_any_active_subagent_for_poll() {
+                let still_poll = view.state.has_any_active_subagent_for_poll()
+                    || view.has_active_subagent_in_split_layout();
+                if !still_poll {
                     return;
                 }
                 if !view.reload_in_flight {
@@ -2968,7 +3025,7 @@ impl AgentDeskView {
         &self.focus_handle
     }
 
-    fn ensure_active_session_messages(&mut self) {
+    pub(crate) fn ensure_active_session_messages(&mut self) {
         ensure_active_session_messages_in(
             &self.paths,
             self.settings_store.as_deref(),
@@ -3008,6 +3065,7 @@ impl AgentDeskView {
             self.rename_input.read(cx).focus_handle(),
             self.label_name_input.read(cx).focus_handle(),
             self.group_name_input.read(cx).focus_handle(),
+            self.quote_edit_input.read(cx).focus_handle(),
             self.wf_tpl_name_input.read(cx).focus_handle(),
             self.wf_tpl_desc_input.read(cx).focus_handle(),
             self.wf_run_name_input.read(cx).focus_handle(),
@@ -3117,6 +3175,7 @@ impl AgentDeskView {
         }
         self.state
             .replace_snapshot_with_meta(meta, overrides.as_ref(), now_epoch_ms());
+        self.state.sync_split_layout_with_selection(now_epoch_ms());
         self.expanded_perm_args
             .retain(|id| self.state.pending_permissions.contains_key(id));
         if let (Some(prev_id), Some(prev_msgs)) = (prev_selected_id.as_deref(), prev_selected_msgs)
@@ -3128,6 +3187,8 @@ impl AgentDeskView {
         } else {
             self.ensure_active_session_messages();
         }
+        self.ensure_visible_split_sessions_loaded();
+        self.sync_secondary_pane_scrolls();
 
         self.rebuild_label_index();
         self.reconcile_label_input_after_reload(prev_editing_label, cx);
@@ -3275,7 +3336,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn toggle_spotlight_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_spotlight_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.active_modal == ActiveModal::Spotlight {
             self.close_active_modal(window, cx);
         } else {
@@ -3405,6 +3466,9 @@ impl AgentDeskView {
                     SpotlightActionKind::ToggleGlobalAutoApprove => {
                         let next = !self.state.auto_approve.global;
                         self.toggle_auto_approve(AutoApproveScope::Global, None, next, cx);
+                    }
+                    SpotlightActionKind::OpenShortcuts => {
+                        self.open_shortcuts_modal(ShortcutsModalTab::Help, window, cx);
                     }
                 }
             }
@@ -4207,6 +4271,7 @@ impl AgentDeskView {
                         view.expanded_perm_args
                             .retain(|id| view.state.pending_permissions.contains_key(id));
                         view.apply_metadata_reload(snapshot, overrides, cx);
+                        view.persist_split_layouts();
                         view.state.attachments.clear_key(&session_key);
                         view.cleanup_unreferenced_upload_attachments(&removed_attachments, cx);
                         view.sync_protected_attachment_ids();
@@ -4253,6 +4318,44 @@ impl AgentDeskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.handle_shortcuts_recording_key(&event.keystroke, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        let focused_composing = [
+            &self.composer,
+            &self.wizard_input,
+            &self.spotlight_input,
+            &self.rename_input,
+            &self.label_name_input,
+            &self.group_name_input,
+            &self.quote_edit_input,
+            &self.wf_checkpoint_note_input,
+            &self.wf_tpl_name_input,
+            &self.wf_tpl_desc_input,
+            &self.wf_run_name_input,
+            &self.wf_run_session_title_input,
+            &self.wf_run_input_title_input,
+            &self.wf_run_input_desc_input,
+            &self.wf_step_title_input,
+            &self.wf_step_prompt_input,
+            &self.wf_run_editor_workspace_input,
+            &self.aut_name_input,
+            &self.aut_once_datetime_input,
+            &self.aut_time_of_day_input,
+            &self.aut_days_of_month_input,
+            &self.aut_interval_minutes_input,
+            &self.aut_skip_date_from_input,
+            &self.aut_skip_date_to_input,
+            &self.aut_prompt_input,
+            &self.aut_input_title_input,
+            &self.aut_input_desc_input,
+        ]
+        .into_iter()
+        .any(|input| {
+            let view = input.read(cx);
+            view.focus_handle().is_focused(window) && view.is_composing_ime()
+        });
         let mods = event.keystroke.modifiers;
         if event.keystroke.key == "escape"
             && !mods.platform
@@ -4260,39 +4363,6 @@ impl AgentDeskView {
             && !mods.control
             && !mods.alt
         {
-            let focused_composing = [
-                &self.composer,
-                &self.wizard_input,
-                &self.spotlight_input,
-                &self.rename_input,
-                &self.label_name_input,
-                &self.group_name_input,
-                &self.wf_checkpoint_note_input,
-                &self.wf_tpl_name_input,
-                &self.wf_tpl_desc_input,
-                &self.wf_run_name_input,
-                &self.wf_run_session_title_input,
-                &self.wf_run_input_title_input,
-                &self.wf_run_input_desc_input,
-                &self.wf_step_title_input,
-                &self.wf_step_prompt_input,
-                &self.wf_run_editor_workspace_input,
-                &self.aut_name_input,
-                &self.aut_once_datetime_input,
-                &self.aut_time_of_day_input,
-                &self.aut_days_of_month_input,
-                &self.aut_interval_minutes_input,
-                &self.aut_skip_date_from_input,
-                &self.aut_skip_date_to_input,
-                &self.aut_prompt_input,
-                &self.aut_input_title_input,
-                &self.aut_input_desc_input,
-            ]
-            .into_iter()
-            .any(|input| {
-                let view = input.read(cx);
-                view.focus_handle().is_focused(window) && view.is_composing_ime()
-            });
             // Escape dismisses the independent image lightbox FIRST, without
             // touching `active_modal` / run editors / mention popups.
             if self.state.image_lightbox.is_some() && !focused_composing {
@@ -4352,6 +4422,20 @@ impl AgentDeskView {
                     cx.stop_propagation();
                 }
             }
+            return;
+        }
+
+        let effective = resolve_effective_bindings(&self.state.shortcut_overrides);
+        let text_input_focused = self.is_any_text_input_focused(window, cx);
+        if let Some(action) = resolve_shortcut_dispatch(
+            &event.keystroke,
+            &effective,
+            &self.state.active_modal,
+            text_input_focused,
+            focused_composing,
+        ) {
+            self.execute_shortcut_action(action, window, cx);
+            cx.stop_propagation();
         }
     }
 
@@ -4364,7 +4448,7 @@ impl AgentDeskView {
         }
     }
 
-    fn sync_chat_list_reset(&mut self) {
+    pub(crate) fn sync_chat_list_reset(&mut self) {
         let next_rows = self.state.build_chat_rows();
         let count = next_rows.len();
         self.chat_rows = next_rows;
@@ -4651,8 +4735,11 @@ impl AgentDeskView {
             self.state.attachments.sync_new_draft_workspace(&ws);
         }
         let attachment_items = composer_attachment_items(&self.state);
-        let allow_empty_submit =
-            can_submit_composer("", &attachment_items, self.state.workflows.attach.is_some());
+        let allow_empty_submit = composer_allows_empty_submit(
+            &attachment_items,
+            self.state.workflows.attach.is_some(),
+            self.state.active_pending_quote().is_some(),
+        );
         self.composer.update(cx, |composer, cx| {
             composer.set_allow_empty_submit(allow_empty_submit);
             composer.set_disabled(disabled, placeholder, cx);
@@ -4948,7 +5035,11 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn handle_begin_new_session_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn handle_begin_new_session_draft(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self
             .state
             .new_session_draft
@@ -4975,7 +5066,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn handle_begin_sub_session_draft(
+    pub(crate) fn handle_begin_sub_session_draft(
         &mut self,
         parent_session_id: String,
         window: &mut Window,
@@ -5094,7 +5185,9 @@ impl AgentDeskView {
             self.submit_prompt(prompt, window, cx);
         } else {
             let items = composer_attachment_items(&self.state);
-            if self.state.workflows.attach.is_some() || !ready_prompt_attachments(&items).is_empty()
+            if self.state.workflows.attach.is_some()
+                || !ready_prompt_attachments(&items).is_empty()
+                || self.state.active_pending_quote().is_some()
             {
                 self.submit_prompt(String::new(), window, cx);
             }
@@ -5259,33 +5352,50 @@ impl AgentDeskView {
         let has_error_chip = attachment_items
             .iter()
             .any(|item| item.status == ComposerAttachmentStatus::Error);
+        let quote_target_key = self.state.current_quote_target_key();
+        let pending_quote = self.state.take_active_pending_quote();
+        let raw_prompt = prompt.trim().to_string();
+
+        let restore_quote = |state: &mut WorkspaceState| {
+            if let (Some(key), Some(q)) = (quote_target_key.as_ref(), pending_quote.as_ref()) {
+                state.quote_reply.set(key.clone(), q.clone());
+            }
+        };
 
         if has_error_chip {
             self.report_attachment_error(
                 "Một số tệp đính kèm tải lên thất bại. Hãy xóa các chip lỗi trước khi gửi."
                     .to_string(),
             );
-            self.restore_composer_prompt_preserving_draft(&prompt, cx);
+            restore_quote(&mut self.state);
+            self.restore_composer_prompt_preserving_draft(&raw_prompt, cx);
             self.sync_composer_state(cx);
             cx.notify();
             return;
         }
 
+        let composed_prompt = compose_prompt_with_quote(
+            pending_quote.as_ref(),
+            &raw_prompt,
+            detect_leading_skill_token(&raw_prompt),
+        );
+
         // Stage 2E-2: composer attachments compose into the attached workflow
         // run (Step 0 for `Append`, first agent_prompt step for `TemplateVars`).
         if self.state.workflows.attach.is_some() {
-            self.submit_attach_run(prompt, window, cx);
+            self.submit_attach_run(composed_prompt, window, cx);
             return;
         }
-        let trimmed = prompt.trim();
-        if trimmed.is_empty() && ready_attachments.is_empty() {
+        if raw_prompt.is_empty() && ready_attachments.is_empty() && pending_quote.is_none() {
             return;
         }
-        let prompt = trimmed.to_string();
+        let prompt = composed_prompt;
         self.state.close_composer_pickers();
 
         if let Some(draft) = self.state.new_session_draft.clone() {
             if draft.submitting {
+                restore_quote(&mut self.state);
+                self.sync_composer_state(cx);
                 return;
             }
             if !agent_supports_images(&draft.agent_type)
@@ -5294,7 +5404,8 @@ impl AgentDeskView {
                 self.report_attachment_error(
                     "Cline chỉ hỗ trợ tệp văn bản, không hỗ trợ ảnh.".to_string(),
                 );
-                self.restore_composer_prompt_preserving_draft(&prompt, cx);
+                restore_quote(&mut self.state);
+                self.restore_composer_prompt_preserving_draft(&raw_prompt, cx);
                 self.sync_composer_state(cx);
                 cx.notify();
                 return;
@@ -5323,9 +5434,11 @@ impl AgentDeskView {
         let eligibility = self.state.composer_eligibility();
         if eligibility == ComposerEligibility::QueueWhileBusy {
             let Some(sess) = self.state.active_session().cloned() else {
+                restore_quote(&mut self.state);
                 self.composer.update(cx, |composer, cx| {
-                    composer.restore_text(prompt, cx);
+                    composer.restore_text(raw_prompt, cx);
                 });
+                self.sync_composer_state(cx);
                 cx.notify();
                 return;
             };
@@ -5343,6 +5456,7 @@ impl AgentDeskView {
                     self.state.attachments.clear_key(&key);
                 }
             }
+            self.sync_composer_state(cx);
             self.sync_protected_attachment_ids();
             self.sync_queued_sessions_to_server();
             cx.notify();
@@ -5350,17 +5464,21 @@ impl AgentDeskView {
         }
 
         if eligibility != ComposerEligibility::Enabled {
+            restore_quote(&mut self.state);
             self.composer.update(cx, |composer, cx| {
-                composer.restore_text(prompt, cx);
+                composer.restore_text(raw_prompt, cx);
             });
+            self.sync_composer_state(cx);
             cx.notify();
             return;
         }
 
         let Some(sess) = self.state.active_session().cloned() else {
+            restore_quote(&mut self.state);
             self.composer.update(cx, |composer, cx| {
-                composer.restore_text(prompt, cx);
+                composer.restore_text(raw_prompt, cx);
             });
+            self.sync_composer_state(cx);
             cx.notify();
             return;
         };
@@ -5369,9 +5487,11 @@ impl AgentDeskView {
 
         if let Some(handle) = self.server_handle.clone() {
             if !self.wf_prompt_guard_in_flight.insert(sess.id.clone()) {
+                restore_quote(&mut self.state);
                 self.composer.update(cx, |composer, cx| {
-                    composer.restore_text(prompt, cx);
+                    composer.restore_text(raw_prompt, cx);
                 });
+                self.sync_composer_state(cx);
                 cx.notify();
                 return;
             }
@@ -5379,6 +5499,9 @@ impl AgentDeskView {
             let sid = sess.id.clone();
             let sid_bg = sid.clone();
             let attachments_for_guard = ready_attachments.clone();
+            let quote_key_for_guard = quote_target_key.clone();
+            let pending_quote_for_guard = pending_quote.clone();
+            let raw_prompt_for_guard = raw_prompt.clone();
             cx.spawn(async move |this, cx| {
                 let locked = cx
                     .background_executor()
@@ -5396,9 +5519,17 @@ impl AgentDeskView {
                         } else {
                             view.state.metadata_error = Some(msg);
                         }
+                        if let (Some(key), Some(q)) = (
+                            quote_key_for_guard.as_ref(),
+                            pending_quote_for_guard.as_ref(),
+                        ) {
+                            view.state.quote_reply.set(key.clone(), q.clone());
+                        }
                         let existing = view.composer.read(cx).content().to_string();
-                        let restored =
-                            WorkspaceState::merge_queued_prompt_into_draft(&existing, &prompt);
+                        let restored = WorkspaceState::merge_queued_prompt_into_draft(
+                            &existing,
+                            &raw_prompt_for_guard,
+                        );
                         view.composer.update(cx, |composer, cx| {
                             composer.restore_text(restored, cx);
                         });
@@ -5435,6 +5566,7 @@ impl AgentDeskView {
                             }
                             view.sync_protected_attachment_ids();
                         }
+                        view.sync_composer_state(cx);
                         view.sync_queued_sessions_to_server();
                         cx.notify();
                         return;
@@ -5452,6 +5584,7 @@ impl AgentDeskView {
             return;
         }
 
+        self.sync_composer_state(cx);
         self.dispatch_manual_prompt_to_acp(sess.id, prompt, model, ready_attachments, cx);
     }
 
@@ -7550,7 +7683,7 @@ impl AgentDeskView {
         }
     }
 
-    fn handle_open_subagent(
+    pub(crate) fn handle_open_subagent(
         &mut self,
         parent_session_id: String,
         subagent_id: String,
@@ -7594,7 +7727,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn request_subagent_messages_load(
+    pub(crate) fn request_subagent_messages_load(
         &mut self,
         parent_session_id: String,
         subagent_id: String,
@@ -7716,7 +7849,7 @@ impl AgentDeskView {
         .detach();
     }
 
-    fn handle_stop_subagent(
+    pub(crate) fn handle_stop_subagent(
         &mut self,
         parent_session_id: String,
         subagent_id: String,
@@ -8206,6 +8339,9 @@ impl AgentDeskView {
             self.subagent_error_from_stop = false;
         }
         self.ensure_active_session_messages();
+        self.state.sync_split_layout_with_selection(now_epoch_ms());
+        self.ensure_visible_split_sessions_loaded();
+        self.sync_secondary_pane_scrolls();
         self.sync_inbox_list(false);
         if self.state.selected_session_id != prev_session_id
             || was_draft != self.state.new_session_draft.is_some()
@@ -8228,6 +8364,9 @@ impl AgentDeskView {
         self.sync_wizard_input_to_active_step(cx);
         self.sync_workflow_checkpoint_note_input(cx);
         self.sync_subagent_polling(cx);
+        if self.state.selected_session_id != prev_session_id {
+            self.persist_split_layouts();
+        }
         cx.notify();
     }
 
@@ -8985,6 +9124,16 @@ impl AgentDeskView {
             )
             .child(
                 header_button(
+                    "inbox-shortcuts-btn",
+                    "?",
+                    self.state.active_modal == ActiveModal::Shortcuts,
+                )
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.toggle_shortcuts_modal(window, cx);
+                })),
+            )
+            .child(
+                header_button(
                     "new-session-btn",
                     "+ Mới",
                     self.state.new_session_draft.is_some(),
@@ -9323,6 +9472,39 @@ impl AgentDeskView {
                     .child(rel_time),
             );
         }
+        {
+            let split_sid = sess.id.clone();
+            let split_entity = view_entity.clone();
+            top_row = top_row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "inbox-split-{section_prefix}-{idx}-{}",
+                        sess.id
+                    )))
+                    .flex_shrink_0()
+                    .px(px(4.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x18181b))
+                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .cursor_pointer()
+                    .text_size(px(10.0))
+                    .text_color(rgb(0xa1a1aa))
+                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        let sid = split_sid.clone();
+                        split_entity.update(cx, |this, cx| {
+                            this.handle_open_session_in_right_split(sid, cx);
+                        });
+                    })
+                    .child("⊞"),
+            );
+        }
 
         let mut left_meta = div()
             .flex()
@@ -9504,7 +9686,7 @@ impl AgentDeskView {
         card
     }
 
-    fn render_chat(&self, now_ms: i64, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_chat(&self, now_ms: i64, cx: &mut Context<Self>) -> Div {
         let draft = self.state.new_session_draft.as_ref();
         let active_session = if draft.is_some() {
             None
@@ -10177,7 +10359,12 @@ impl AgentDeskView {
                     })
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         cx.stop_propagation();
-                        this.handle_open_subagent(view_pid.clone(), view_sid.clone(), window, cx);
+                        this.handle_open_subagent_in_split(
+                            view_pid.clone(),
+                            view_sid.clone(),
+                            window,
+                            cx,
+                        );
                     }))
                     .child("Xem"),
             );
@@ -10241,7 +10428,7 @@ impl AgentDeskView {
             .justify_between()
             .gap(px(10.0))
             .on_click(cx.listener(move |this, _event, window, cx| {
-                this.handle_open_subagent(open_pid.clone(), open_sid.clone(), window, cx);
+                this.handle_open_subagent_in_split(open_pid.clone(), open_sid.clone(), window, cx);
             }))
             .child(
                 div()
@@ -11010,6 +11197,7 @@ impl AgentDeskView {
                     .child(diff_tab);
 
                 header_right = header_right.child(mode_segment);
+                header_right = header_right.child(self.render_split_header_controls(&sess.id, cx));
 
                 if is_diff_mode {
                     let refresh_session_id = sess.id.clone();
@@ -16199,6 +16387,9 @@ impl AgentDeskView {
             );
         }
 
+        if let Some(quote_bar) = self.render_quote_reply_bar(cx) {
+            bar = bar.child(quote_bar);
+        }
         bar = bar.child(toolbar_row);
         if let Some(strip) = self.render_composer_attachment_strip(cx) {
             bar = bar.child(strip);
@@ -16344,6 +16535,21 @@ impl AgentDeskView {
         if !rel_time.is_empty() {
             meta_right =
                 meta_right.child(div().text_xs().text_color(rgb(0x71717a)).child(rel_time));
+        }
+        if let Some(quote) = quote_from_chat_message(msg, &source_session_id) {
+            let quote_entity = view_entity.clone();
+            meta_right = meta_right.child(
+                render_quote_action_chip(
+                    SharedString::from(format!("msg-quote-btn-{row_ix}-{}", msg.id)),
+                    "Trích dẫn",
+                )
+                .on_click(move |_event, window, cx| {
+                    let q = quote.clone();
+                    quote_entity.update(cx, |this, cx| {
+                        this.handle_set_quote_reply(q, window, cx);
+                    });
+                }),
+            );
         }
         if can_branch_workspace && snapshot_count > 0 {
             let branch_sid = source_session_id.clone();
@@ -16514,6 +16720,35 @@ impl AgentDeskView {
         let msg_id = msg.id.clone();
         let summary = tool_summary_text(&msg.tool_name, &msg.tool_args);
         let indicator = if expanded { "▾" } else { "▸" };
+        let tool_quote = quote_from_tool_output(msg, &msg.session_id);
+        let quote_entity = view_entity.clone();
+
+        let mut header_right = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+        if let Some(quote) = tool_quote {
+            header_right = header_right.child(
+                render_quote_action_chip(
+                    SharedString::from(format!("tool-quote-btn-{row_ix}-{}", msg.id)),
+                    "Trích dẫn",
+                )
+                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_event, window, cx| {
+                    cx.stop_propagation();
+                    let q = quote.clone();
+                    quote_entity.update(cx, |this, cx| {
+                        this.handle_set_quote_reply(q, window, cx);
+                    });
+                }),
+            );
+        }
+        header_right = header_right.child(
+            div()
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(rgb(0x71717a))
+                .child(indicator),
+        );
 
         let mut tool_card = div()
             .id(SharedString::from(format!("tool-{row_ix}-{}", msg.id)))
@@ -16550,13 +16785,7 @@ impl AgentDeskView {
                             .text_color(rgb(0x93c5fd))
                             .child(summary),
                     )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .text_color(rgb(0x71717a))
-                            .child(indicator),
-                    ),
+                    .child(header_right),
             );
 
         if expanded {
@@ -16626,6 +16855,7 @@ impl AgentDeskView {
                 "automation-delete-confirm-backdrop",
                 self.render_automation_delete_confirm_modal(cx),
             ),
+            ActiveModal::Shortcuts => ("shortcuts-backdrop", self.render_shortcuts_modal(cx)),
         };
 
         Some(
@@ -18660,6 +18890,9 @@ impl Render for AgentDeskView {
             .key_context("AgentDesk")
             .track_focus(self.focus_handle())
             .on_key_down(cx.listener(Self::on_root_key_down))
+            .on_mouse_move(cx.listener(Self::on_root_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .on_action(cx.listener(|this, _: &ReloadWorkspace, _, cx| this.reload(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &ToggleSpotlight, window, cx| {
@@ -18671,10 +18904,19 @@ impl Render for AgentDeskView {
             root = root.child(self.render_sidebar(cx));
         }
 
-        let col3 = if self.state.chat_view_mode == ChatViewMode::Workflows {
-            self.render_workflows_view(now_ms, cx)
+        let is_split_active = self.state.chat_view_mode != ChatViewMode::Workflows
+            && self.state.new_session_draft.is_none()
+            && self
+                .state
+                .split_workspace
+                .layout_for_scope(&self.state.active_split_scope())
+                .is_some_and(SplitWorkspaceLayout::is_split);
+        let col3: AnyElement = if self.state.chat_view_mode == ChatViewMode::Workflows {
+            self.render_workflows_view(now_ms, cx).into_any_element()
+        } else if is_split_active {
+            self.render_split_workspace_grid(now_ms, cx)
         } else {
-            self.render_chat(now_ms, cx)
+            self.render_chat(now_ms, cx).into_any_element()
         };
         root = root.child(self.render_inbox(now_ms, cx)).child(col3);
 
