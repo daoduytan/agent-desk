@@ -17,6 +17,8 @@ mod shortcuts;
 mod split_layout;
 mod state;
 mod view;
+mod voice_state;
+mod voice_view;
 mod workflow_state;
 mod workflow_view;
 
