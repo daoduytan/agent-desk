@@ -4,6 +4,8 @@ mod automation_state;
 mod automation_view;
 mod composer;
 mod desktop_ux_view;
+mod project_manager_state;
+mod project_manager_view;
 mod quote_reply;
 mod remote_access_state;
 mod remote_access_view;
