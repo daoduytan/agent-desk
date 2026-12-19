@@ -11,13 +11,16 @@ use agent_desk_core::tunnel::TunnelState;
 use agent_desk_server::ServerRuntimeStatus;
 use gpui::{
     App, Bounds, Context, Div, Element, ElementId, FontWeight, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, Pixels, Stateful, Style, Window, div, fill, point, prelude::*, px, rgb,
-    size,
+    IntoElement, LayoutId, Pixels, Rgba, Stateful, Style, Window, div, fill, point, prelude::*, px,
+    relative, rgb, size,
 };
 
-use crate::remote_access_state::RemoteAccessTab;
+use crate::icons::IconName;
+use crate::remote_access_state::SettingsTab;
 use crate::state::ActiveModal;
-use crate::view::{AgentDeskView, rgb_alpha};
+use crate::theme::{self, ThemeTokens};
+use crate::ui_kit;
+use crate::view::AgentDeskView;
 
 const QR_QUIET_ZONE_MODULES: usize = 4;
 
@@ -25,6 +28,11 @@ fn resolve_home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Returns `color` with its alpha channel replaced (keeps RGB channels).
+fn token_alpha(color: Rgba, alpha: f32) -> Rgba {
+    Rgba { a: alpha, ..color }
 }
 
 struct QrCodeElement {
@@ -123,8 +131,17 @@ impl Element for QrCodeElement {
 }
 
 impl AgentDeskView {
-    pub(crate) fn open_remote_access_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the unified Settings modal on the given tab.
+    pub(crate) fn open_settings_modal(
+        &mut self,
+        tab: SettingsTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.capture_previous_focus(window, cx);
+        self.state.remote_access.active_tab = tab;
+        self.state.remote_access.error = None;
+        self.state.remote_access.notice = None;
         if let Some(handle) = &self.server_handle {
             let live = handle.live_settings();
             let running_port = handle.local_addr().port();
@@ -134,14 +151,21 @@ impl AgentDeskView {
                 .populate_from_live(&live, running_port);
         } else {
             self.state.remote_access.error = Some(
-                "Server nhúng hiện không chạy — kiểm tra cổng đang bị chiếm dụng rồi mở lại app."
+                "Embedded server is not running — check whether the port is already in use, then reopen the app."
                     .to_string(),
             );
         }
         self.sync_remote_access_inputs(cx);
-        self.state.open_modal(ActiveModal::RemoteAccess);
+        self.state.open_modal(ActiveModal::Settings);
         self.refresh_hooks_status(cx);
+        window.focus(&self.focus_handle);
         cx.notify();
+    }
+
+    /// Legacy entry point: opens the Settings modal straight on the
+    /// Remote Access & QR tab (chat header, spotlight, sidebar shortcuts).
+    pub(crate) fn open_remote_access_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_modal(SettingsTab::RemoteAccess, window, cx);
     }
 
     pub(crate) fn sync_remote_access_inputs(&mut self, cx: &mut Context<Self>) {
@@ -178,7 +202,7 @@ impl AgentDeskView {
                     }
                     Err(err) => {
                         view.state.remote_access.error =
-                            Some(format!("Không thể đọc hooks.json: {err}"));
+                            Some(format!("Could not read hooks.json: {err}"));
                     }
                 }
                 cx.notify();
@@ -291,7 +315,7 @@ impl AgentDeskView {
             return;
         }
         let Some(handle) = self.server_handle.clone() else {
-            self.state.remote_access.error = Some("Server nhúng hiện không chạy.".to_string());
+            self.state.remote_access.error = Some("Embedded server is not running.".to_string());
             cx.notify();
             return;
         };
@@ -330,11 +354,11 @@ impl AgentDeskView {
                         view.state.remote_access.name_draft = applied.settings.node_name.clone();
                         view.state.remote_access.notice = Some(if applied.port_restart_required {
                             format!(
-                                "Đã lưu và áp dụng nóng! Cổng mới {} sẽ áp dụng khi mở lại app.",
+                                "Saved and applied! The new port {} takes effect when you reopen the app.",
                                 applied.settings.configured_port
                             )
                         } else {
-                            "Đã lưu và áp dụng nóng cấu hình server.".to_string()
+                            "Server settings saved and applied.".to_string()
                         });
                     }
                     Err(err) => {
@@ -368,11 +392,11 @@ impl AgentDeskView {
                 .background_executor()
                 .spawn(async move {
                     let exe_path = std::env::current_exe()
-                        .map_err(|err| format!("Không xác định được đường dẫn app: {err}"))?;
+                        .map_err(|err| format!("Could not determine the app path: {err}"))?;
                     install_antigravity_hooks(&hooks_path, &exe_path, target_port)
-                        .map_err(|err| format!("Cài Hooks thất bại: {err}"))?;
+                        .map_err(|err| format!("Failed to install hooks: {err}"))?;
                     inspect_antigravity_hooks(&hooks_path)
-                        .map_err(|err| format!("Không đọc lại được Hooks: {err}"))
+                        .map_err(|err| format!("Could not re-read hooks: {err}"))
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -381,7 +405,7 @@ impl AgentDeskView {
                     Ok(status) => {
                         view.state.remote_access.hooks_status = Some(status);
                         view.state.remote_access.notice = Some(
-                            "Đã cài / cập nhật khóa \"agent-desk\" trong hooks.json.".to_string(),
+                            "Installed / updated the \"agent-desk\" key in hooks.json.".to_string(),
                         );
                     }
                     Err(err) => {
@@ -411,9 +435,9 @@ impl AgentDeskView {
                 .background_executor()
                 .spawn(async move {
                     let removed = uninstall_antigravity_hooks(&hooks_path)
-                        .map_err(|err| format!("Gỡ Hooks thất bại: {err}"))?;
+                        .map_err(|err| format!("Failed to uninstall hooks: {err}"))?;
                     let status = inspect_antigravity_hooks(&hooks_path)
-                        .map_err(|err| format!("Không đọc lại được Hooks: {err}"))?;
+                        .map_err(|err| format!("Could not re-read hooks: {err}"))?;
                     Ok::<_, String>((removed, status))
                 })
                 .await;
@@ -423,9 +447,9 @@ impl AgentDeskView {
                     Ok((removed, status)) => {
                         view.state.remote_access.hooks_status = Some(status);
                         view.state.remote_access.notice = Some(if removed {
-                            "Đã gỡ khóa \"agent-desk\" khỏi hooks.json.".to_string()
+                            "Removed the \"agent-desk\" key from hooks.json.".to_string()
                         } else {
-                            "Không tìm thấy khóa \"agent-desk\" trong hooks.json.".to_string()
+                            "No \"agent-desk\" key found in hooks.json.".to_string()
                         });
                     }
                     Err(err) => {
@@ -438,7 +462,12 @@ impl AgentDeskView {
         .detach();
     }
 
-    pub(crate) fn render_remote_access_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// Unified Settings modal: title **Settings**, `x` close button, three
+    /// pill tabs (`Appearance & General`, `Remote Access & QR`,
+    /// `Server & Hooks`) over a ~70vh scrolling body. All colors come from
+    /// `ThemeTokens` so a theme change restyles the open modal immediately.
+    pub(crate) fn render_settings_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let ra = &self.state.remote_access;
         let active_token = self
             .server_handle
@@ -459,7 +488,7 @@ impl AgentDeskView {
             .px(px(16.0))
             .py(px(12.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
+            .border_color(p.border_hairline)
             .flex()
             .items_center()
             .justify_between()
@@ -472,93 +501,89 @@ impl AgentDeskView {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf4f4f5))
-                            .child("Truy cập từ xa & Server"),
+                            .text_color(p.text_primary)
+                            .child("Settings"),
                     )
-                    .child(div().text_xs().text_color(rgb(0x71717a)).child(
+                    .child(div().text_xs().text_color(p.text_muted).child(
                         match &self.server_status {
                             ServerRuntimeStatus::Running {
                                 bind_addr,
                                 auth_enabled,
                                 ..
                             } => format!(
-                                "Đang chạy {bind_addr} · {}",
+                                "Running {bind_addr} · {}",
                                 if *auth_enabled {
-                                    "Bảo vệ PIN"
+                                    "PIN protected"
                                 } else {
-                                    "Chế độ Mở"
+                                    "Open access"
                                 }
                             ),
                             ServerRuntimeStatus::Failed(err) => {
-                                format!("Server lỗi: {err}")
+                                format!("Server error: {err}")
                             }
                         },
                     )),
             )
             .child(
-                div()
-                    .id("remote-access-close-btn")
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
-                    .hover(|style| style.bg(rgb(0x27272a)))
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(rgb(0xa1a1aa))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.close_active_modal(window, cx);
-                    }))
-                    .child("✕"),
+                ui_kit::icon_button(
+                    "settings-close-btn",
+                    IconName::X,
+                    px(28.0),
+                    px(15.0),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.close_active_modal(window, cx);
+                })),
             );
-
-        let tab_pill = |id: &'static str, label: &'static str, tab: RemoteAccessTab| {
-            let active = ra.active_tab == tab;
-            div()
-                .id(id)
-                .cursor_pointer()
-                .px(px(12.0))
-                .py(px(6.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(if active { rgb(0x3b82f6) } else { rgb(0x27272a) })
-                .bg(if active {
-                    rgb_alpha(0x2563eb, 0x26)
-                } else {
-                    rgb(0x18181b)
-                })
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if active { rgb(0x93c5fd) } else { rgb(0xa1a1aa) })
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.state.remote_access.active_tab = tab;
-                    this.state.remote_access.error = None;
-                    this.state.remote_access.notice = None;
-                    cx.notify();
-                }))
-                .child(label)
-        };
 
         let tabs = div()
             .px(px(16.0))
             .py(px(10.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
+            .border_color(p.border_hairline)
             .flex()
             .flex_row()
+            .flex_wrap()
             .gap(px(8.0))
-            .child(tab_pill(
-                "ra-tab-connect",
-                "Kết nối điện thoại",
-                RemoteAccessTab::Connect,
-            ))
-            .child(tab_pill(
-                "ra-tab-settings",
-                "Cấu hình Server & Hooks",
-                RemoteAccessTab::Settings,
-            ));
+            .children(SettingsTab::ALL.into_iter().enumerate().map(|(idx, tab)| {
+                let active = ra.active_tab == tab;
+                div()
+                    .id(("settings-tab", idx))
+                    .cursor_pointer()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(if active {
+                        p.accent_primary
+                    } else {
+                        p.border_strong
+                    })
+                    .bg(if active {
+                        token_alpha(p.accent_primary, 0.15)
+                    } else {
+                        p.bg_raised
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if active {
+                        p.accent_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.state.remote_access.active_tab = tab;
+                        this.state.remote_access.error = None;
+                        this.state.remote_access.notice = None;
+                        cx.notify();
+                    }))
+                    .child(tab.label())
+            }));
 
         let mut body = div()
-            .id("remote-access-scroll-body")
+            .id("settings-scroll-body")
             .track_scroll(&self.remote_access_scroll)
             .flex_1()
             .min_h_0()
@@ -575,10 +600,10 @@ impl AgentDeskView {
                     .py(px(8.0))
                     .rounded(px(7.0))
                     .border_1()
-                    .border_color(rgb_alpha(0xef4444, 0x66))
-                    .bg(rgb_alpha(0xef4444, 0x18))
+                    .border_color(p.status_negative_border)
+                    .bg(p.status_negative_surface)
                     .text_xs()
-                    .text_color(rgb(0xfca5a5))
+                    .text_color(p.status_negative_ink)
                     .child(err.clone()),
             );
         }
@@ -589,29 +614,33 @@ impl AgentDeskView {
                     .py(px(8.0))
                     .rounded(px(7.0))
                     .border_1()
-                    .border_color(rgb_alpha(0x22c55e, 0x66))
-                    .bg(rgb_alpha(0x22c55e, 0x18))
+                    .border_color(p.status_positive_border)
+                    .bg(p.status_positive_surface)
                     .text_xs()
-                    .text_color(rgb(0x86efac))
+                    .text_color(p.status_positive_ink)
                     .child(notice.clone()),
             );
         }
 
         body = match ra.active_tab {
-            RemoteAccessTab::Connect => self.append_connect_tab(body, active_token.as_deref(), cx),
-            RemoteAccessTab::Settings => {
-                self.append_settings_tab(body, running_port, live_configured_port, cx)
+            SettingsTab::Appearance => self.append_appearance_tab(body, p),
+            SettingsTab::RemoteAccess => {
+                self.append_remote_access_tab(body, active_token.as_deref(), p, cx)
+            }
+            SettingsTab::Server => {
+                self.append_server_tab(body, running_port, live_configured_port, p, cx)
             }
         };
 
         div()
-            .id("remote-access-modal")
-            .w(px(620.0))
-            .max_h(px(720.0))
+            .id("settings-modal")
+            .w(px(720.0))
+            .max_w(relative(0.92))
+            .max_h(relative(0.9))
             .rounded(px(12.0))
             .border_1()
-            .border_color(rgb(0x3f3f46))
-            .bg(rgb(0x111113))
+            .border_color(p.border_strong)
+            .bg(p.bg_card)
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -620,10 +649,27 @@ impl AgentDeskView {
             .child(body)
     }
 
-    fn append_connect_tab(
+    /// Placeholder for the Appearance & General tab — fully wired in Task 8.
+    fn append_appearance_tab(&self, mut body: Stateful<Div>, p: &ThemeTokens) -> Stateful<Div> {
+        body = body.child(
+            div()
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_raised)
+                .text_xs()
+                .text_color(p.text_muted)
+                .child("Appearance settings will appear here."),
+        );
+        body
+    }
+
+    fn append_remote_access_tab(
         &self,
         mut body: Stateful<Div>,
         active_token: Option<&str>,
+        p: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let ra = &self.state.remote_access;
@@ -645,20 +691,20 @@ impl AgentDeskView {
                     .rounded(px(999.0))
                     .border_1()
                     .border_color(if is_selected {
-                        rgb(0x3b82f6)
+                        p.accent_primary
                     } else {
-                        rgb(0x3f3f46)
+                        p.border_strong
                     })
                     .bg(if is_selected {
-                        rgb_alpha(0x2563eb, 0x28)
+                        token_alpha(p.accent_primary, 0.16)
                     } else {
-                        rgb(0x18181b)
+                        p.bg_raised
                     })
                     .text_xs()
                     .text_color(if is_selected {
-                        rgb(0xbfdbfe)
+                        p.accent_primary
                     } else {
-                        rgb(0xd4d4d8)
+                        p.text_secondary
                     })
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.state.remote_access.selected_kind = Some(kind);
@@ -674,8 +720,8 @@ impl AgentDeskView {
             .p(px(14.0))
             .rounded(px(10.0))
             .border_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x18181b))
+            .border_color(p.border_hairline)
+            .bg(p.bg_raised)
             .flex()
             .flex_row()
             .gap(px(16.0))
@@ -694,26 +740,26 @@ impl AgentDeskView {
                     .w(px(220.0))
                     .h(px(220.0))
                     .rounded(px(10.0))
-                    .bg(rgb(0x27272a))
+                    .bg(p.bg_deep)
                     .flex()
                     .items_center()
                     .justify_center()
                     .p(px(12.0))
                     .text_xs()
-                    .text_color(rgb(0xfca5a5))
+                    .text_color(p.status_negative_ink)
                     .child(err)
                     .into_any_element(),
                 None => div()
                     .w(px(220.0))
                     .h(px(220.0))
                     .rounded(px(10.0))
-                    .bg(rgb(0x27272a))
+                    .bg(p.bg_deep)
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_xs()
-                    .text_color(rgb(0x71717a))
-                    .child("Chưa có URL truy cập")
+                    .text_color(p.text_muted)
+                    .child("No access URL yet")
                     .into_any_element(),
             })
             .child({
@@ -723,7 +769,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x93c5fd))
+                            .text_color(p.accent_primary)
                             .child(ep.label.clone()),
                     );
                 }
@@ -736,10 +782,10 @@ impl AgentDeskView {
                                 .p(px(8.0))
                                 .rounded(px(6.0))
                                 .border_1()
-                                .border_color(rgb(0x27272a))
-                                .bg(rgb(0x111113))
+                                .border_color(p.border_hairline)
+                                .bg(p.bg_deep)
                                 .text_xs()
-                                .text_color(rgb(0xe4e4e7))
+                                .text_color(p.text_primary)
                                 .child(url.clone()),
                         )
                         .child(
@@ -751,30 +797,30 @@ impl AgentDeskView {
                                 .rounded(px(6.0))
                                 .border_1()
                                 .border_color(if is_copied {
-                                    rgb_alpha(0x22c55e, 0x66)
+                                    p.status_positive_border
                                 } else {
-                                    rgb(0x3f3f46)
+                                    p.border_strong
                                 })
                                 .bg(if is_copied {
-                                    rgb_alpha(0x22c55e, 0x22)
+                                    p.status_positive_surface
                                 } else {
-                                    rgb(0x27272a)
+                                    p.bg_raised
                                 })
-                                .hover(|s| s.bg(rgb(0x3f3f46)))
+                                .hover(|s| s.bg(p.bg_hover))
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if is_copied {
-                                    rgb(0x4ade80)
+                                    p.status_positive
                                 } else {
-                                    rgb(0xf4f4f5)
+                                    p.text_primary
                                 })
                                 .on_click(cx.listener(move |this, _event, _window, cx| {
                                     this.copy_access_url(copy_url.clone(), cx);
                                 }))
                                 .child(if is_copied {
-                                    "Đã chép liên kết"
+                                    "Link copied"
                                 } else {
-                                    "Copy liên kết"
+                                    "Copy link"
                                 }),
                         );
                 }
@@ -789,21 +835,21 @@ impl AgentDeskView {
                             .items_center()
                             .gap(px(6.0))
                             .text_xs()
-                            .text_color(rgb(0xd4d4d8))
+                            .text_color(p.text_secondary)
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.state.remote_access.embed_token_in_qr =
                                     !this.state.remote_access.embed_token_in_qr;
                                 cx.notify();
                             }))
                             .child(if embedded { "☑" } else { "☐" })
-                            .child("Nhúng mã PIN vào mã QR & link copy"),
+                            .child("Embed PIN in QR code & copied link"),
                     );
                 }
                 info_col = info_col.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0x71717a))
-                        .child("Mở camera trên iPhone hoặc Android quét mã QR để vào thẳng giao diện Mobile PWA."),
+                        .text_color(p.text_muted)
+                        .child("Open the camera on iPhone or Android and scan the QR code to jump straight into the Mobile PWA."),
                 );
                 info_col
             });
@@ -816,8 +862,8 @@ impl AgentDeskView {
                     .py(px(9.0))
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(rgb_alpha(0xf59e0b, 0x66))
-                    .bg(rgb_alpha(0xf59e0b, 0x1a))
+                    .border_color(p.accent_amber_border)
+                    .bg(p.accent_amber_surface)
                     .flex()
                     .flex_row()
                     .items_center()
@@ -827,8 +873,8 @@ impl AgentDeskView {
                         div()
                             .flex_1()
                             .text_xs()
-                            .text_color(rgb(0xfcd34d))
-                            .child("Tunnel công khai đang bật nhưng chưa đặt mã PIN. Ai có đường link đều truy cập được."),
+                            .text_color(p.accent_amber_ink)
+                            .child("A public tunnel is on but no PIN is set. Anyone with the link can connect."),
                     )
                     .child(
                         div()
@@ -838,31 +884,31 @@ impl AgentDeskView {
                             .px(px(10.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
-                            .bg(rgb(0xd97706))
-                            .hover(|s| s.bg(rgb(0xb45309)))
+                            .bg(p.accent_amber)
+                            .hover(|s| s.bg(p.accent_amber_hover))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
+                            .text_color(p.btn_primary_ink)
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.quick_generate_and_apply_pin(cx);
                             }))
-                            .child("Tạo PIN nhanh"),
+                            .child("Quick-generate PIN"),
                     ),
             );
         }
 
         let (tunnel_badge, badge_rgb, is_active) = match &self.tunnel_state {
-            TunnelState::Stopped => ("Tắt", 0x71717a, false),
-            TunnelState::Starting => ("Đang mở...", 0xf59e0b, true),
-            TunnelState::Running { .. } => ("Đang chạy", 0x22c55e, true),
-            TunnelState::Error { .. } => ("Lỗi", 0xef4444, false),
+            TunnelState::Stopped => ("Off", p.text_muted, false),
+            TunnelState::Starting => ("Starting...", p.accent_amber, true),
+            TunnelState::Running { .. } => ("Running", p.status_positive, true),
+            TunnelState::Error { .. } => ("Error", p.status_negative, false),
         };
         let mut tunnel_card = div()
             .p(px(12.0))
             .rounded(px(10.0))
             .border_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x18181b))
+            .border_color(p.border_hairline)
+            .bg(p.bg_raised)
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -888,7 +934,7 @@ impl AgentDeskView {
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xf4f4f5))
+                                            .text_color(p.text_primary)
                                             .child("ngrok HTTPS Tunnel"),
                                     )
                                     .child(
@@ -897,15 +943,15 @@ impl AgentDeskView {
                                             .py(px(1.0))
                                             .rounded(px(999.0))
                                             .border_1()
-                                            .border_color(rgb_alpha(badge_rgb, 0x66))
-                                            .bg(rgb_alpha(badge_rgb, 0x20))
+                                            .border_color(token_alpha(badge_rgb, 0.4))
+                                            .bg(token_alpha(badge_rgb, 0.12))
                                             .text_xs()
-                                            .text_color(rgb(badge_rgb))
+                                            .text_color(badge_rgb)
                                             .child(tunnel_badge),
                                     ),
                             )
-                            .child(div().text_xs().text_color(rgb(0x71717a)).child(
-                                "Truy cập từ điện thoại qua 4G/5G hoặc Wi-Fi ngoài mạng LAN.",
+                            .child(div().text_xs().text_color(p.text_muted).child(
+                                "Reach this Mac from your phone over 4G/5G or Wi-Fi outside your LAN.",
                             )),
                     )
                     .child(
@@ -917,29 +963,29 @@ impl AgentDeskView {
                             .py(px(6.0))
                             .rounded(px(7.0))
                             .bg(if is_active {
-                                rgb(0xdc2626)
+                                p.status_negative
                             } else {
-                                rgb(0x2563eb)
+                                p.btn_primary_bg
                             })
                             .hover(|s| {
                                 s.bg(if is_active {
-                                    rgb(0xb91c1c)
+                                    p.status_negative_border
                                 } else {
-                                    rgb(0x1d4ed8)
+                                    p.btn_primary_hover
                                 })
                             })
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
+                            .text_color(p.btn_primary_ink)
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.toggle_ngrok_tunnel(cx);
                             }))
                             .child(if ra.tunnel_busy {
-                                "Đang xử lý..."
+                                "Working..."
                             } else if is_active {
-                                "Tắt Tunnel"
+                                "Stop Tunnel"
                             } else {
-                                "Bật Tunnel"
+                                "Start Tunnel"
                             }),
                     ),
             );
@@ -950,10 +996,10 @@ impl AgentDeskView {
                     .p(px(8.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb_alpha(0xef4444, 0x55))
-                    .bg(rgb_alpha(0xef4444, 0x14))
+                    .border_color(p.status_negative_border)
+                    .bg(p.status_negative_surface)
                     .text_xs()
-                    .text_color(rgb(0xfca5a5))
+                    .text_color(p.status_negative_ink)
                     .child(message.clone()),
             );
         }
@@ -967,7 +1013,7 @@ impl AgentDeskView {
                 .items_center()
                 .gap(px(6.0))
                 .text_xs()
-                .text_color(rgb(0xd4d4d8))
+                .text_color(p.text_secondary)
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.toggle_auto_start_tunnel(cx);
                 }))
@@ -976,17 +1022,18 @@ impl AgentDeskView {
                 } else {
                     "☐"
                 })
-                .child("Tự bật Tunnel khi mở app"),
+                .child("Auto-start tunnel when the app opens"),
         );
 
         body.child(tunnel_card)
     }
 
-    fn append_settings_tab(
+    fn append_server_tab(
         &self,
         mut body: Stateful<Div>,
         running_port: u16,
         live_configured_port: u16,
+        p: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let ra = &self.state.remote_access;
@@ -996,8 +1043,8 @@ impl AgentDeskView {
             .p(px(12.0))
             .rounded(px(10.0))
             .border_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x18181b))
+            .border_color(p.border_hairline)
+            .bg(p.bg_raised)
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -1011,8 +1058,8 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf4f4f5))
-                            .child("Mã PIN / Access Token (áp dụng nóng)"),
+                            .text_color(p.text_primary)
+                            .child("PIN / Access Token (applies instantly)"),
                     )
                     .child(
                         div()
@@ -1027,20 +1074,16 @@ impl AgentDeskView {
                                     .py(px(3.0))
                                     .rounded(px(5.0))
                                     .border_1()
-                                    .border_color(rgb(0x3f3f46))
-                                    .bg(rgb(0x27272a))
+                                    .border_color(p.border_strong)
+                                    .bg(p.bg_hover)
                                     .text_xs()
-                                    .text_color(rgb(0xd4d4d8))
+                                    .text_color(p.text_secondary)
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.state.remote_access.show_pin =
                                             !this.state.remote_access.show_pin;
                                         cx.notify();
                                     }))
-                                    .child(if ra.show_pin {
-                                        "Ẩn"
-                                    } else {
-                                        "Hiện / Sửa"
-                                    }),
+                                    .child(if ra.show_pin { "Hide" } else { "Reveal / Edit" }),
                             )
                             .child(
                                 div()
@@ -1050,10 +1093,10 @@ impl AgentDeskView {
                                     .py(px(3.0))
                                     .rounded(px(5.0))
                                     .border_1()
-                                    .border_color(rgb(0x3f3f46))
-                                    .bg(rgb(0x27272a))
+                                    .border_color(p.border_strong)
+                                    .bg(p.bg_hover)
                                     .text_xs()
-                                    .text_color(rgb(0x93c5fd))
+                                    .text_color(p.accent_primary)
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         let pin = generate_access_pin();
                                         this.state.remote_access.pin_draft = pin.clone();
@@ -1063,7 +1106,7 @@ impl AgentDeskView {
                                         });
                                         cx.notify();
                                     }))
-                                    .child("Tạo ngẫu nhiên"),
+                                    .child("Generate"),
                             )
                             .child(
                                 div()
@@ -1073,10 +1116,10 @@ impl AgentDeskView {
                                     .py(px(3.0))
                                     .rounded(px(5.0))
                                     .border_1()
-                                    .border_color(rgb(0x3f3f46))
-                                    .bg(rgb(0x27272a))
+                                    .border_color(p.border_strong)
+                                    .bg(p.bg_hover)
                                     .text_xs()
-                                    .text_color(rgb(0xfca5a5))
+                                    .text_color(p.status_negative_ink)
                                     .on_click(cx.listener(|this, _event, _window, cx| {
                                         this.state.remote_access.pin_draft.clear();
                                         this.ra_pin_input.update(cx, |input, cx| {
@@ -1084,7 +1127,7 @@ impl AgentDeskView {
                                         });
                                         cx.notify();
                                     }))
-                                    .child("Tắt PIN"),
+                                    .child("Disable PIN"),
                             ),
                     ),
             )
@@ -1094,10 +1137,10 @@ impl AgentDeskView {
                     .py(px(6.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x111113))
+                    .border_color(p.border_strong)
+                    .bg(p.bg_deep)
                     .text_xs()
-                    .text_color(rgb(0xf4f4f5))
+                    .text_color(p.text_primary)
                     .child(self.ra_pin_input.clone())
                     .into_any_element()
             } else {
@@ -1106,14 +1149,14 @@ impl AgentDeskView {
                     .py(px(6.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb(0x27272a))
-                    .bg(rgb(0x111113))
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_deep)
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .child(if has_pin_draft {
-                        "•••••••• (đang đặt PIN)"
+                        "•••••••• (PIN set)"
                     } else {
-                        "Chưa đặt PIN — Chế độ Mở"
+                        "No PIN set — Open access"
                     })
                     .into_any_element()
             });
@@ -1131,8 +1174,8 @@ impl AgentDeskView {
                 .p(px(12.0))
                 .rounded(px(10.0))
                 .border_1()
-                .border_color(rgb(0x27272a))
-                .bg(rgb(0x18181b))
+                .border_color(p.border_hairline)
+                .bg(p.bg_raised)
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
@@ -1150,13 +1193,13 @@ impl AgentDeskView {
                                     div()
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xf4f4f5))
-                                        .child("Tên máy (Machine Name)"),
+                                        .text_color(p.text_primary)
+                                        .child("Machine Name"),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(0x71717a))
+                                        .text_color(p.text_muted)
                                         .child(format!("nodeId: {derived_node_id}")),
                                 ),
                         )
@@ -1166,10 +1209,10 @@ impl AgentDeskView {
                                 .py(px(6.0))
                                 .rounded(px(6.0))
                                 .border_1()
-                                .border_color(rgb(0x3f3f46))
-                                .bg(rgb(0x111113))
+                                .border_color(p.border_strong)
+                                .bg(p.bg_deep)
                                 .text_xs()
-                                .text_color(rgb(0xf4f4f5))
+                                .text_color(p.text_primary)
                                 .child(self.ra_name_input.clone()),
                         ),
                 )
@@ -1182,8 +1225,8 @@ impl AgentDeskView {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xf4f4f5))
-                                .child("Cổng lắng nghe (Port)"),
+                                .text_color(p.text_primary)
+                                .child("Listen Port"),
                         )
                         .child(
                             div()
@@ -1191,21 +1234,21 @@ impl AgentDeskView {
                                 .py(px(6.0))
                                 .rounded(px(6.0))
                                 .border_1()
-                                .border_color(rgb(0x3f3f46))
-                                .bg(rgb(0x111113))
+                                .border_color(p.border_strong)
+                                .bg(p.bg_deep)
                                 .text_xs()
-                                .text_color(rgb(0xf4f4f5))
+                                .text_color(p.text_primary)
                                 .child(self.ra_port_input.clone()),
                         )
                         .child(if port_changed || ra.port_restart_pending {
-                            div().text_xs().text_color(rgb(0xfcd34d)).child(format!(
-                                "Đang chạy ở cổng {running_port} — cổng mới áp dụng khi mở lại app."
+                            div().text_xs().text_color(p.accent_amber_ink).child(format!(
+                                "Currently running on port {running_port} — the new port applies when you reopen the app."
                             ))
                         } else {
                             div()
                                 .text_xs()
-                                .text_color(rgb(0x71717a))
-                                .child(format!("Cổng hiện tại: {running_port}"))
+                                .text_color(p.text_muted)
+                                .child(format!("Current port: {running_port}"))
                         }),
                 )
                 .child(
@@ -1217,8 +1260,8 @@ impl AgentDeskView {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xf4f4f5))
-                                .child("Thư mục Workspace cho phép (roots)"),
+                                .text_color(p.text_primary)
+                                .child("Allowed workspace roots"),
                         )
                         .child(
                             div()
@@ -1227,14 +1270,14 @@ impl AgentDeskView {
                                 .min_h(px(58.0))
                                 .rounded(px(6.0))
                                 .border_1()
-                                .border_color(rgb(0x3f3f46))
-                                .bg(rgb(0x111113))
+                                .border_color(p.border_strong)
+                                .bg(p.bg_deep)
                                 .text_xs()
-                                .text_color(rgb(0xf4f4f5))
+                                .text_color(p.text_primary)
                                 .child(self.ra_roots_input.clone()),
                         )
-                        .child(div().text_xs().text_color(rgb(0x71717a)).child(
-                            "Mỗi dòng hoặc phân cách dấu phẩy (để trống = không giới hạn).",
+                        .child(div().text_xs().text_color(p.text_muted).child(
+                            "One per line or comma-separated (empty = no restriction).",
                         )),
                 )
                 .child(
@@ -1246,25 +1289,31 @@ impl AgentDeskView {
                             .py(px(7.0))
                             .rounded(px(7.0))
                             .bg(if ra.saving {
-                                rgb(0x27272a)
+                                p.bg_hover
                             } else {
-                                rgb(0x2563eb)
+                                p.btn_primary_bg
                             })
-                            .hover(|s| if ra.saving { s } else { s.bg(rgb(0x1d4ed8)) })
+                            .hover(|s| {
+                                if ra.saving {
+                                    s
+                                } else {
+                                    s.bg(p.btn_primary_hover)
+                                }
+                            })
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if ra.saving {
-                                rgb(0x71717a)
+                                p.text_muted
                             } else {
-                                rgb(0xffffff)
+                                p.btn_primary_ink
                             })
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.save_remote_access_settings(cx);
                             }))
                             .child(if ra.saving {
-                                "Đang lưu..."
+                                "Saving..."
                             } else {
-                                "Lưu & Áp dụng"
+                                "Save & Apply"
                             }),
                     ),
                 );
@@ -1273,17 +1322,17 @@ impl AgentDeskView {
             Some(st) if st.installed => {
                 let port_txt = st
                     .configured_port
-                    .map(|p| format!("Đã cài · cổng {p}"))
-                    .unwrap_or_else(|| "Đã cài".to_string());
+                    .map(|p| format!("Installed · port {p}"))
+                    .unwrap_or_else(|| "Installed".to_string());
                 let color = if ra.hooks_port_mismatch(live_configured_port) {
-                    0xf59e0b
+                    p.accent_amber
                 } else {
-                    0x22c55e
+                    p.status_positive
                 };
                 (port_txt, color, true)
             }
-            Some(_) => ("Chưa cài".to_string(), 0x71717a, false),
-            None => ("Đang kiểm tra...".to_string(), 0x71717a, false),
+            Some(_) => ("Not installed".to_string(), p.text_muted, false),
+            None => ("Checking...".to_string(), p.text_muted, false),
         };
         let port_mismatch = ra.hooks_port_mismatch(live_configured_port);
 
@@ -1294,22 +1343,22 @@ impl AgentDeskView {
                 .px(px(10.0))
                 .py(px(5.0))
                 .rounded(px(6.0))
-                .bg(rgb(0x2563eb))
-                .hover(|s| s.bg(rgb(0x1d4ed8)))
+                .bg(p.btn_primary_bg)
+                .hover(|s| s.bg(p.btn_primary_hover))
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0xffffff))
+                .text_color(p.btn_primary_ink)
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.install_or_update_hooks_from_modal(cx);
                 }))
                 .child(if ra.hooks_busy {
-                    "Đang xử lý..."
+                    "Working..."
                 } else if port_mismatch {
-                    "Cập nhật sang cổng mới"
+                    "Update to new port"
                 } else if is_installed {
-                    "Cập nhật Hooks"
+                    "Update Hooks"
                 } else {
-                    "Cài Hooks"
+                    "Install Hooks"
                 }),
         );
         if is_installed {
@@ -1321,15 +1370,15 @@ impl AgentDeskView {
                     .py(px(5.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb_alpha(0xef4444, 0x55))
-                    .bg(rgb_alpha(0xef4444, 0x18))
-                    .hover(|s| s.bg(rgb_alpha(0xef4444, 0x28)))
+                    .border_color(p.status_negative_border)
+                    .bg(p.status_negative_surface)
+                    .hover(|s| s.bg(token_alpha(p.status_negative, 0.28)))
                     .text_xs()
-                    .text_color(rgb(0xfca5a5))
+                    .text_color(p.status_negative_ink)
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.uninstall_hooks_from_modal(cx);
                     }))
-                    .child("Gỡ Hooks"),
+                    .child("Remove Hooks"),
             );
         }
 
@@ -1337,8 +1386,8 @@ impl AgentDeskView {
             .p(px(12.0))
             .rounded(px(10.0))
             .border_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x18181b))
+            .border_color(p.border_hairline)
+            .bg(p.bg_raised)
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -1352,7 +1401,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf4f4f5))
+                            .text_color(p.text_primary)
                             .child("Antigravity Hooks (~/.gemini/config/hooks.json)"),
                     )
                     .child(
@@ -1361,18 +1410,18 @@ impl AgentDeskView {
                             .py(px(1.0))
                             .rounded(px(999.0))
                             .border_1()
-                            .border_color(rgb_alpha(hooks_rgb, 0x66))
-                            .bg(rgb_alpha(hooks_rgb, 0x20))
+                            .border_color(token_alpha(hooks_rgb, 0.4))
+                            .bg(token_alpha(hooks_rgb, 0.12))
                             .text_xs()
-                            .text_color(rgb(hooks_rgb))
+                            .text_color(hooks_rgb)
                             .child(hooks_badge),
                     ),
             )
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x71717a))
-                    .child("Chỉ quản lý khóa \"agent-desk\". Khóa \"agent-manager\" và các cấu hình khác luôn được giữ nguyên."),
+                    .text_color(p.text_muted)
+                    .child("Only manages the \"agent-desk\" key. The \"agent-manager\" key and all other config are always preserved."),
             )
             .child(hooks_actions);
 

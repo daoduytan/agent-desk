@@ -297,7 +297,7 @@ pub enum ActiveModal {
     WorkflowAttachEditor,
     AutomationJobEditor,
     AutomationDeleteConfirm,
-    RemoteAccess,
+    Settings,
     Shortcuts,
     ProjectManager,
     GitForgeAccounts,
