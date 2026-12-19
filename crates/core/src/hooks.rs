@@ -197,6 +197,73 @@ pub fn install_antigravity_hooks(
     write_json_atomic(hooks_path, &Value::Object(root))
 }
 
+/// Read-only inspection result for the `"agent-desk"` entry in `~/.gemini/config/hooks.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AntigravityHooksStatus {
+    pub installed: bool,
+    pub configured_port: Option<u16>,
+    pub command_preview: Option<String>,
+    pub hooks_path: PathBuf,
+}
+
+/// Inspects `hooks_path` read-only and reports whether the `"agent-desk"` entry is installed
+/// and which local HTTP port its commands target.
+pub fn inspect_antigravity_hooks(hooks_path: &Path) -> Result<AntigravityHooksStatus, CoreError> {
+    let hooks_path_buf = hooks_path.to_path_buf();
+    let Some(root) = read_hooks_object(hooks_path)? else {
+        return Ok(AntigravityHooksStatus {
+            installed: false,
+            configured_port: None,
+            command_preview: None,
+            hooks_path: hooks_path_buf,
+        });
+    };
+
+    let Some(entry) = root.get(HOOK_ENTRY_KEY) else {
+        return Ok(AntigravityHooksStatus {
+            installed: false,
+            configured_port: None,
+            command_preview: None,
+            hooks_path: hooks_path_buf,
+        });
+    };
+
+    let command_preview = entry
+        .get("PreToolUse")
+        .and_then(|v| v.get(0))
+        .and_then(|v| v.get("hooks"))
+        .and_then(|v| v.get(0))
+        .and_then(|v| v.get("command"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            entry
+                .get("SessionStart")
+                .and_then(|v| v.get(0))
+                .and_then(|v| v.get("command"))
+                .and_then(Value::as_str)
+        })
+        .map(ToString::to_string);
+
+    let configured_port = command_preview.as_deref().map(|cmd| {
+        if let Some(rest) = cmd.strip_prefix("AGENT_DESK_PORT=")
+            && let Some(port_str) = rest.split_whitespace().next()
+            && let Ok(port) = port_str.parse::<u16>()
+            && port > 0
+        {
+            port
+        } else {
+            DEFAULT_HOOK_PORT
+        }
+    });
+
+    Ok(AntigravityHooksStatus {
+        installed: true,
+        configured_port,
+        command_preview,
+        hooks_path: hooks_path_buf,
+    })
+}
+
 /// Removes only the `"agent-desk"` entry from `~/.gemini/config/hooks.json`.
 ///
 /// Returns `Ok(false)` as a clean no-op when `hooks_path` does not exist or does not
@@ -1140,5 +1207,52 @@ mod tests {
             ),
             "{}"
         );
+    }
+
+    #[test]
+    fn inspect_antigravity_hooks_reports_absent_other_key_default_custom_and_uninstalled() {
+        let dir = TempDir::new("inspect-hooks");
+        let hooks_path = dir.path().join("config").join("hooks.json");
+
+        // Missing file -> not installed.
+        let missing = inspect_antigravity_hooks(&hooks_path).unwrap();
+        assert!(!missing.installed);
+        assert_eq!(missing.configured_port, None);
+        assert_eq!(missing.command_preview, None);
+        assert_eq!(missing.hooks_path, hooks_path);
+
+        // File with only another entry -> not installed.
+        std::fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+        std::fs::write(&hooks_path, r#"{"agent-manager":{"enabled":true}}"#).unwrap();
+        let other_only = inspect_antigravity_hooks(&hooks_path).unwrap();
+        assert!(!other_only.installed);
+        assert_eq!(other_only.configured_port, None);
+
+        // Install default port (7420).
+        let exe = Path::new("/Applications/Agent Desk.app/Contents/MacOS/agent-desk");
+        install_antigravity_hooks(&hooks_path, exe, None).unwrap();
+        let installed_default = inspect_antigravity_hooks(&hooks_path).unwrap();
+        assert!(installed_default.installed);
+        assert_eq!(installed_default.configured_port, Some(DEFAULT_HOOK_PORT));
+        assert!(
+            installed_default
+                .command_preview
+                .as_deref()
+                .is_some_and(|cmd| cmd.contains("hook PreToolUse"))
+        );
+
+        // Update to custom port (8123).
+        install_antigravity_hooks(&hooks_path, exe, Some(8123)).unwrap();
+        let installed_custom = inspect_antigravity_hooks(&hooks_path).unwrap();
+        assert!(installed_custom.installed);
+        assert_eq!(installed_custom.configured_port, Some(8123));
+
+        // Uninstall removes agent-desk while preserving agent-manager.
+        assert!(uninstall_antigravity_hooks(&hooks_path).unwrap());
+        let after_uninstall = inspect_antigravity_hooks(&hooks_path).unwrap();
+        assert!(!after_uninstall.installed);
+        assert_eq!(after_uninstall.configured_port, None);
+        let raw = std::fs::read_to_string(&hooks_path).unwrap();
+        assert!(raw.contains("agent-manager"));
     }
 }

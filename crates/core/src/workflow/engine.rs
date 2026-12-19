@@ -220,7 +220,7 @@ pub struct WorkflowEngine {
 impl fmt::Debug for WorkflowEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WorkflowEngine")
-            .field("node_id", &self.inner.node_id)
+            .field("node_id", &self.current_node_id())
             .finish_non_exhaustive()
     }
 }
@@ -230,7 +230,7 @@ pub(crate) struct WorkflowEngineInner {
     pub(crate) settings_store: Option<Arc<SettingsStore>>,
     pub(crate) runner: Option<Arc<dyn WorkflowSessionRunner>>,
     pub(crate) notifier: Option<Arc<dyn WorkflowNotifier>>,
-    pub(crate) node_id: String,
+    pub(crate) node_id: RwLock<String>,
     pub(crate) mu: Mutex<EngineState>,
     pub(crate) auto_approve_sessions: Arc<RwLock<HashSet<String>>>,
 }
@@ -517,7 +517,7 @@ impl WorkflowEngine {
                 settings_store: cfg.settings_store,
                 runner: cfg.runner,
                 notifier: cfg.notifier,
-                node_id,
+                node_id: RwLock::new(node_id),
                 mu: Mutex::new(EngineState::default()),
                 auto_approve_sessions: Arc::new(RwLock::new(HashSet::new())),
             }),
@@ -526,6 +526,33 @@ impl WorkflowEngine {
             engine.rebuild_auto_approve_sessions_locked(store);
         }
         engine
+    }
+
+    /// Updates the default `node_id` stamped onto newly created workflow runs.
+    ///
+    /// Falls back to [`DEFAULT_WORKFLOW_NODE_ID`] when `node_id` is blank.
+    pub fn set_node_id(&self, node_id: String) {
+        let trimmed = node_id.trim();
+        let next = if trimmed.is_empty() {
+            DEFAULT_WORKFLOW_NODE_ID.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        let mut guard = self
+            .inner
+            .node_id
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = next;
+    }
+
+    /// Returns the current default `node_id`.
+    pub fn current_node_id(&self) -> String {
+        self.inner
+            .node_id
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Returns a lock-free snapshot of session IDs currently covered by active `autoApprove` runs.
@@ -834,7 +861,7 @@ impl WorkflowEngine {
         let node_id = {
             let n = input.node_id.trim();
             if n.is_empty() {
-                self.inner.node_id.clone()
+                self.current_node_id()
             } else {
                 n.to_string()
             }
@@ -7349,6 +7376,54 @@ mod tests {
         assert!(engine.list_runs(None, None, None).unwrap().is_empty());
         assert!(runner.send_calls().is_empty());
         assert!(runner.start_calls().is_empty());
+
+        engine.shutdown();
+    }
+
+    #[test]
+    fn set_node_id_updates_newly_started_runs_and_falls_back_on_blank() {
+        let env = TestEnv::new("wf-set-node-id");
+        let runner = Arc::new(FakeRunner::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let engine = make_engine(&env, runner, notifier);
+
+        let ws = env.dir.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.to_string_lossy().into_owned();
+
+        engine.set_node_id("  studio-mac  ".to_string());
+        let run1 = engine
+            .start_run(
+                StartRunInput {
+                    name: "Run 1".into(),
+                    workspace_path: ws_str.clone(),
+                    steps: vec![WorkflowStepSpec {
+                        kind: WorkflowStepKind::Checkpoint,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 1_000,
+            )
+            .unwrap();
+        assert_eq!(run1.node_id, "studio-mac");
+
+        engine.set_node_id("   ".to_string());
+        let run2 = engine
+            .start_run(
+                StartRunInput {
+                    name: "Run 2".into(),
+                    workspace_path: ws_str,
+                    steps: vec![WorkflowStepSpec {
+                        kind: WorkflowStepKind::Checkpoint,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                BASE_TS + 2_000,
+            )
+            .unwrap();
+        assert_eq!(run2.node_id, DEFAULT_WORKFLOW_NODE_ID);
 
         engine.shutdown();
     }

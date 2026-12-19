@@ -250,7 +250,7 @@ struct EngineShared {
     runner: Option<Arc<dyn AutomationSessionRunner>>,
     workflow: Option<Arc<dyn AutomationWorkflowStarter>>,
     notifier: Option<Arc<dyn AutomationNotifier>>,
-    node_id: String,
+    node_id: std::sync::RwLock<String>,
     tick_interval: Duration,
     missed_grace_window_ms: i64,
     now_fn: AutomationNowFn,
@@ -279,6 +279,27 @@ impl EngineShared {
 
     fn now_ms(&self) -> i64 {
         (self.now_fn)()
+    }
+
+    fn current_node_id(&self) -> String {
+        self.node_id
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn set_node_id(&self, node_id: String) {
+        let trimmed = node_id.trim();
+        let next = if trimmed.is_empty() {
+            DEFAULT_WORKFLOW_NODE_ID.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        let mut guard = self
+            .node_id
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = next;
     }
 
     fn require_store(&self) -> Result<&Arc<SettingsStore>, AutomationError> {
@@ -350,7 +371,7 @@ impl EngineShared {
             runner: cfg.runner,
             workflow: cfg.workflow,
             notifier: cfg.notifier,
-            node_id,
+            node_id: std::sync::RwLock::new(node_id),
             tick_interval,
             missed_grace_window_ms,
             now_fn,
@@ -894,6 +915,13 @@ impl EngineShared {
 }
 
 impl AutomationEngine {
+    /// Updates the default `node_id` stamped onto newly created automation jobs and runs.
+    ///
+    /// Falls back to [`DEFAULT_WORKFLOW_NODE_ID`] when `node_id` is blank.
+    pub fn set_node_id(&self, node_id: String) {
+        self.shared.set_node_id(node_id);
+    }
+
     /// Creates a new engine from `cfg`, filling defaults for node ID, intervals, clock, and calendar.
     pub fn new(cfg: AutomationEngineConfig) -> Self {
         let shared = Arc::new(EngineShared::from_config(cfg));
@@ -1036,7 +1064,7 @@ impl EngineShared {
                             action.project_name = derive_project_name(&action.workspace_path);
                         }
                         if action.node_id.is_empty() {
-                            action.node_id = self.node_id.clone();
+                            action.node_id = self.current_node_id();
                         }
                         if action.agent_type.is_none() {
                             action.agent_type = Some(AgentType::Antigravity);
@@ -1083,7 +1111,7 @@ impl EngineShared {
                             action.project_name = derive_project_name(&action.workspace_path);
                         }
                         if action.node_id.is_empty() {
-                            action.node_id = self.node_id.clone();
+                            action.node_id = self.current_node_id();
                         }
                     }
                 }
@@ -1117,7 +1145,7 @@ impl EngineShared {
                     action.project_name = derive_project_name(&action.workspace_path);
                 }
                 if action.node_id.is_empty() {
-                    action.node_id = self.node_id.clone();
+                    action.node_id = self.current_node_id();
                 }
             }
         }
@@ -1650,7 +1678,7 @@ impl EngineShared {
         }
         let auto_approve = job.auto_approve || template.auto_approve;
         let node_id = if action.node_id.trim().is_empty() {
-            self.node_id.clone()
+            self.current_node_id()
         } else {
             action.node_id.trim().to_string()
         };
@@ -1712,7 +1740,7 @@ impl EngineShared {
             String::new()
         };
         if node_id.is_empty() {
-            node_id = self.node_id.clone();
+            node_id = self.current_node_id();
         }
         let default_agent = if existing {
             self.runner
@@ -3576,6 +3604,52 @@ mod tests {
         let (active_blank, names_blank) = h.engine.has_active_automation_for_session("  ");
         assert!(!active_blank);
         assert!(names_blank.is_empty());
+    }
+
+    #[test]
+    fn set_node_id_updates_newly_created_jobs_and_falls_back_on_blank() {
+        let h = harness("aut-set-node-id");
+        let ws = h.env.dir.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.to_string_lossy().into_owned();
+
+        h.engine.set_node_id("  studio-mac  ".to_string());
+        let job1 = h
+            .engine
+            .create_job(AutomationJobInput {
+                name: "Job 1".to_string(),
+                enabled: false,
+                schedule: once_schedule(NOW + 3_600_000),
+                action: AutomationAction {
+                    kind: AutomationActionKind::Session,
+                    session_mode: Some(AutomationSessionMode::New),
+                    workspace_path: ws_str.clone(),
+                    prompt: "Hello".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(job1.action.node_id, "studio-mac");
+
+        h.engine.set_node_id("   ".to_string());
+        let job2 = h
+            .engine
+            .create_job(AutomationJobInput {
+                name: "Job 2".to_string(),
+                enabled: false,
+                schedule: once_schedule(NOW + 7_200_000),
+                action: AutomationAction {
+                    kind: AutomationActionKind::Session,
+                    session_mode: Some(AutomationSessionMode::New),
+                    workspace_path: ws_str,
+                    prompt: "Hello again".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(job2.action.node_id, DEFAULT_WORKFLOW_NODE_ID);
     }
 
     // __TESTS_CONTINUE__
