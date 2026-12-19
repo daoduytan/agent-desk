@@ -18,6 +18,7 @@ mod shortcuts;
 mod split_layout;
 mod state;
 mod theme;
+mod ui_kit;
 mod view;
 mod voice_state;
 mod voice_view;
