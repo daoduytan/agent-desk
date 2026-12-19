@@ -158,19 +158,14 @@ pub fn load_workspace_snapshot_with_meta(
         }
     }
 
-    let effective_hidden =
-        effective_hidden_projects(&hub_data.hidden_projects, &local_overrides);
+    let effective_hidden = effective_hidden_projects(&hub_data.hidden_projects, &local_overrides);
     let effective_projects =
         merge_effective_projects(std::mem::take(&mut hub_data.projects), &local_overrides);
 
     let visible: Vec<Session> = merged
         .into_values()
         .filter(|sess| {
-            !is_project_hidden(
-                &effective_hidden,
-                &sess.project_name,
-                &sess.workspace_path,
-            )
+            !is_project_hidden(&effective_hidden, &sess.project_name, &sess.workspace_path)
         })
         .collect();
 

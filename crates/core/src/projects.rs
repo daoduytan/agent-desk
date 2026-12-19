@@ -182,7 +182,8 @@ pub fn upsert_project(
             input.name = path_basename(&clean_path);
         }
 
-        input.name = disambiguate_project_name(&effective_projects, &input.id, &input.name, &clean_path);
+        input.name =
+            disambiguate_project_name(&effective_projects, &input.id, &input.name, &clean_path);
 
         let payload = to_json_string(&input, BUCKET_PROJECT)?;
         tx.set_kv(BUCKET_PROJECT, &input.id, &payload)?;
@@ -338,7 +339,8 @@ pub fn hide_project(
     }
     let hidden_keys: Vec<String> = hidden_keys_set.into_iter().collect();
 
-    let hide_payload = to_json_string(&HiddenProjectRecord { hidden: true }, BUCKET_HIDDEN_PROJECT)?;
+    let hide_payload =
+        to_json_string(&HiddenProjectRecord { hidden: true }, BUCKET_HIDDEN_PROJECT)?;
     let removed_attachment_ids = store.with_transaction(|tx| {
         for key in &hidden_keys {
             tx.set_kv(BUCKET_HIDDEN_PROJECT, key, &hide_payload)?;
@@ -346,7 +348,12 @@ pub fn hide_project(
         tombstone_sessions_tx(tx, &matching_session_ids, now_ms)
     })?;
 
-    cleanup_deleted_sessions_side_effects(store, &matching_session_ids, &removed_attachment_ids, now_ms);
+    cleanup_deleted_sessions_side_effects(
+        store,
+        &matching_session_ids,
+        &removed_attachment_ids,
+        now_ms,
+    );
 
     Ok(HideProjectResult {
         hidden_keys,
@@ -441,7 +448,8 @@ pub fn clean_idle_projects(
         return Ok(CleanIdleProjectsResult::default());
     }
 
-    let hide_payload = to_json_string(&HiddenProjectRecord { hidden: true }, BUCKET_HIDDEN_PROJECT)?;
+    let hide_payload =
+        to_json_string(&HiddenProjectRecord { hidden: true }, BUCKET_HIDDEN_PROJECT)?;
     let removed_attachment_ids = store.with_transaction(|tx| {
         for key in &hide_keys {
             tx.set_kv(BUCKET_HIDDEN_PROJECT, key, &hide_payload)?;
@@ -523,8 +531,7 @@ fn session_matches_target(sess: &Session, name_key: &str, ws_key: &str) -> bool 
 }
 
 fn is_any_key_in_set(keys: &[&str], set: &HashSet<String>) -> bool {
-    keys.iter()
-        .any(|k| !k.is_empty() && set.contains(*k))
+    keys.iter().any(|k| !k.is_empty() && set.contains(*k))
 }
 
 fn disambiguate_project_name(
@@ -796,7 +803,12 @@ mod tests {
 
         unhide_project(&store, "HubHidden", &hub_hidden_dir.to_string_lossy()).unwrap();
         let after_unhide = load_workspace_snapshot_with_store(&paths, Some(&store), 1001).unwrap();
-        assert!(after_unhide.sessions.iter().any(|s| s.id == "sess-hub-hidden"));
+        assert!(
+            after_unhide
+                .sessions
+                .iter()
+                .any(|s| s.id == "sess-hub-hidden")
+        );
 
         let err = hide_project(
             &store,
@@ -818,13 +830,30 @@ mod tests {
         let mut busy = HashSet::new();
         busy.insert("hubhidden".to_string());
         let cleaned = clean_idle_projects(&store, &paths, &HashSet::new(), &busy, 1003).unwrap();
-        assert!(cleaned.deleted_session_ids.contains(&"sess-idle".to_string()));
-        assert!(!cleaned.deleted_session_ids.contains(&"sess-active".to_string()));
-        assert!(!cleaned.deleted_session_ids.contains(&"sess-hub-hidden".to_string()));
+        assert!(
+            cleaned
+                .deleted_session_ids
+                .contains(&"sess-idle".to_string())
+        );
+        assert!(
+            !cleaned
+                .deleted_session_ids
+                .contains(&"sess-active".to_string())
+        );
+        assert!(
+            !cleaned
+                .deleted_session_ids
+                .contains(&"sess-hub-hidden".to_string())
+        );
 
         let after_clean = load_workspace_snapshot_with_store(&paths, Some(&store), 1004).unwrap();
         assert!(after_clean.sessions.iter().any(|s| s.id == "sess-active"));
-        assert!(after_clean.sessions.iter().any(|s| s.id == "sess-hub-hidden"));
+        assert!(
+            after_clean
+                .sessions
+                .iter()
+                .any(|s| s.id == "sess-hub-hidden")
+        );
         assert!(!after_clean.sessions.iter().any(|s| s.id == "sess-idle"));
 
         let _ = fs::remove_dir_all(&root);

@@ -168,11 +168,9 @@ impl AgentDeskView {
                 .background_executor()
                 .spawn(async move {
                     let mut all_reg = registered;
-                    if let Ok(snap) = load_workspace_snapshot_with_store(
-                        &paths,
-                        store.as_deref(),
-                        now_epoch_ms(),
-                    ) {
+                    if let Ok(snap) =
+                        load_workspace_snapshot_with_store(&paths, store.as_deref(), now_epoch_ms())
+                    {
                         for p in snap.projects {
                             let clean = p.path.trim();
                             if !clean.is_empty() {
@@ -325,11 +323,7 @@ impl AgentDeskView {
                         .map_err(|e| e.to_string())?;
                     ensure_within_roots(&resolved_parent, allowed_roots.as_deref())?;
                     let target = fs
-                        .create_local_project(
-                            &resolved_parent.to_string_lossy(),
-                            &name,
-                            init_git,
-                        )
+                        .create_local_project(&resolved_parent.to_string_lossy(), &name, init_git)
                         .map_err(|e| e.to_string())?;
                     let proj_name = target
                         .file_name()
@@ -389,7 +383,12 @@ impl AgentDeskView {
             return;
         };
 
-        let url = self.state.project_manager.clone_url_draft.trim().to_string();
+        let url = self
+            .state
+            .project_manager
+            .clone_url_draft
+            .trim()
+            .to_string();
         let parent_dir = self
             .state
             .project_manager
@@ -402,7 +401,12 @@ impl AgentDeskView {
         } else {
             None
         };
-        let token_raw = self.state.project_manager.clone_token_draft.trim().to_string();
+        let token_raw = self
+            .state
+            .project_manager
+            .clone_token_draft
+            .trim()
+            .to_string();
         let token = (!token_raw.is_empty()).then_some(token_raw.clone());
 
         // Immediately clear PAT from state and UI input before dispatching.
@@ -860,12 +864,9 @@ impl AgentDeskView {
         let Some(server) = self.server_handle.clone() else {
             return;
         };
-        let requested_id = editor_id
-            .filter(|id| !id.trim().is_empty())
-            .or_else(|| {
-                ProjectManagerState::resolve_default_editor(&self.state.editors)
-                    .map(|e| e.id.clone())
-            });
+        let requested_id = editor_id.filter(|id| !id.trim().is_empty()).or_else(|| {
+            ProjectManagerState::resolve_default_editor(&self.state.editors).map(|e| e.id.clone())
+        });
         let Some(editor_id) = requested_id else {
             self.state.editor_feedback =
                 Some((false, "Không tìm thấy editor nào cài trên máy.".to_string()));
@@ -913,12 +914,9 @@ impl AgentDeskView {
         let Some(server) = self.server_handle.clone() else {
             return;
         };
-        let requested_id = editor_id
-            .filter(|id| !id.trim().is_empty())
-            .or_else(|| {
-                ProjectManagerState::resolve_default_editor(&self.state.editors)
-                    .map(|e| e.id.clone())
-            });
+        let requested_id = editor_id.filter(|id| !id.trim().is_empty()).or_else(|| {
+            ProjectManagerState::resolve_default_editor(&self.state.editors).map(|e| e.id.clone())
+        });
         let Some(editor_id) = requested_id else {
             self.state.editor_feedback =
                 Some((false, "Không tìm thấy editor nào cài trên máy.".to_string()));
@@ -1020,11 +1018,7 @@ impl AgentDeskView {
                     .py(px(6.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(if active {
-                        rgb(0x3b82f6)
-                    } else {
-                        rgb(0x3f3f46)
-                    })
+                    .border_color(if active { rgb(0x3b82f6) } else { rgb(0x3f3f46) })
                     .bg(if active {
                         rgb_alpha(0x2563eb, 0x33)
                     } else {
@@ -1037,11 +1031,7 @@ impl AgentDeskView {
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(if active {
-                        rgb(0xdbeafe)
-                    } else {
-                        rgb(0xd4d4d8)
-                    })
+                    .text_color(if active { rgb(0xdbeafe) } else { rgb(0xd4d4d8) })
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.state.project_manager.active_tab = tab;
                         this.state.project_manager.error = None;
@@ -1307,11 +1297,11 @@ impl AgentDeskView {
                                 rgb(0x2563eb)
                             })
                             .when(!entry.imported && !pm.busy, |el| {
-                                el.hover(|s| s.bg(rgb(0x1d4ed8)))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                el.hover(|s| s.bg(rgb(0x1d4ed8))).cursor_pointer().on_click(
+                                    cx.listener(move |this, _event, _window, cx| {
                                         this.handle_import_local_project(import_path.clone(), cx);
-                                    }))
+                                    }),
+                                )
                             })
                             .text_xs()
                             .text_color(if entry.imported {
@@ -1319,7 +1309,11 @@ impl AgentDeskView {
                             } else {
                                 rgb(0xffffff)
                             })
-                            .child(if entry.imported { "Đã thêm" } else { "Import" }),
+                            .child(if entry.imported {
+                                "Đã thêm"
+                            } else {
+                                "Import"
+                            }),
                     );
                     wrap = wrap.child(row);
                 }
@@ -1392,11 +1386,11 @@ impl AgentDeskView {
                             rgb(0x27272a)
                         })
                         .when(can_submit, |el| {
-                            el.hover(|s| s.bg(rgb(0x1d4ed8)))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
+                            el.hover(|s| s.bg(rgb(0x1d4ed8))).cursor_pointer().on_click(
+                                cx.listener(|this, _event, _window, cx| {
                                     this.handle_create_local_project(cx);
-                                }))
+                                }),
+                            )
                         })
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1405,7 +1399,11 @@ impl AgentDeskView {
                         } else {
                             rgb(0x71717a)
                         })
-                        .child(if pm.busy { "Đang tạo..." } else { "Tạo dự án" }),
+                        .child(if pm.busy {
+                            "Đang tạo..."
+                        } else {
+                            "Tạo dự án"
+                        }),
                 ),
             )
     }
@@ -1469,11 +1467,11 @@ impl AgentDeskView {
                             rgb(0x27272a)
                         })
                         .when(can_submit, |el| {
-                            el.hover(|s| s.bg(rgb(0x1d4ed8)))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
+                            el.hover(|s| s.bg(rgb(0x1d4ed8))).cursor_pointer().on_click(
+                                cx.listener(|this, _event, _window, cx| {
                                     this.handle_start_clone_project(cx);
-                                }))
+                                }),
+                            )
                         })
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1491,18 +1489,13 @@ impl AgentDeskView {
             );
 
         if !self.state.project_clone_jobs.is_empty() {
-            let mut jobs_box = div()
-                .mt(px(6.0))
-                .flex()
-                .flex_col()
-                .gap(px(5.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xd4d4d8))
-                        .child("Trạng thái clone"),
-                );
+            let mut jobs_box = div().mt(px(6.0)).flex().flex_col().gap(px(5.0)).child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xd4d4d8))
+                    .child("Trạng thái clone"),
+            );
             for job in &self.state.project_clone_jobs {
                 let (st_text, st_color) = match job.status {
                     ProjectCloneStatus::Cloning => ("Đang clone...", 0x93c5fd),
@@ -1620,11 +1613,7 @@ impl AgentDeskView {
                     .py(px(4.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(if is_def {
-                        rgb(0x3b82f6)
-                    } else {
-                        rgb(0x3f3f46)
-                    })
+                    .border_color(if is_def { rgb(0x3b82f6) } else { rgb(0x3f3f46) })
                     .bg(if is_def {
                         rgb_alpha(0x2563eb, 0x33)
                     } else {
@@ -1632,11 +1621,7 @@ impl AgentDeskView {
                     })
                     .cursor_pointer()
                     .text_xs()
-                    .text_color(if is_def {
-                        rgb(0xdbeafe)
-                    } else {
-                        rgb(0xd4d4d8)
-                    })
+                    .text_color(if is_def { rgb(0xdbeafe) } else { rgb(0xd4d4d8) })
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.handle_set_default_editor(ed_id.clone(), cx);
                     }))
@@ -1691,16 +1676,12 @@ impl AgentDeskView {
         );
 
         // Registered / inferred projects + Clean idle
-        let mut header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0xa1a1aa))
-                    .child(format!("Dự án ({})", self.state.snapshot.projects.len())),
-            );
+        let mut header = div().flex().items_center().justify_between().child(
+            div()
+                .text_xs()
+                .text_color(rgb(0xa1a1aa))
+                .child(format!("Dự án ({})", self.state.snapshot.projects.len())),
+        );
         if pm.confirm_clean_idle {
             header = header.child(
                 div()
@@ -1926,20 +1907,23 @@ impl AgentDeskView {
                     .child(actions),
             );
         }
-        wrap = wrap.child(div().flex().flex_col().gap(px(6.0)).child(header).child(list));
+        wrap = wrap.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(header)
+                .child(list),
+        );
 
         // Hidden projects restore
         if !self.state.hidden_projects.is_empty() {
-            let mut hidden_box = div()
-                .flex()
-                .flex_col()
-                .gap(px(5.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(0xa1a1aa))
-                        .child(format!("Dự án đã ẩn ({})", self.state.hidden_projects.len())),
-                );
+            let mut hidden_box = div().flex().flex_col().gap(px(5.0)).child(
+                div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
+                    "Dự án đã ẩn ({})",
+                    self.state.hidden_projects.len()
+                )),
+            );
             for (idx, key) in self.state.hidden_projects.iter().enumerate() {
                 let restore_key = key.clone();
                 hidden_box = hidden_box.child(

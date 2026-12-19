@@ -11,7 +11,9 @@ use agent_desk_core::attachments::{
 };
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use agent_desk_core::automation::{AutomationEngine, AutomationEngineConfig};
-use agent_desk_core::editors::{EditorEnv, EditorFileKind, EditorManager, HostEditorEnv, LaunchCommand};
+use agent_desk_core::editors::{
+    EditorEnv, EditorFileKind, EditorManager, HostEditorEnv, LaunchCommand,
+};
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::metadata::ensure_default_labels_seeded;
 use agent_desk_core::model_catalog::{
@@ -311,7 +313,10 @@ impl EmbeddedServerHandle {
     pub fn refresh_editors(&self) -> EditorsSnapshot {
         self.editors.refresh();
         let snap = self.editors_snapshot();
-        emit_ui_event_to(&self.ui_event_tx, ServerUiEvent::EditorsUpdated(snap.clone()));
+        emit_ui_event_to(
+            &self.ui_event_tx,
+            ServerUiEvent::EditorsUpdated(snap.clone()),
+        );
         let _ = self.ws_tx.send(WsServerMessage::Resync);
         snap
     }
@@ -328,7 +333,10 @@ impl EmbeddedServerHandle {
                 .map_err(|err| format!("Không thể lưu editor mặc định: {err}"))?;
         }
         let snap = self.editors_snapshot();
-        emit_ui_event_to(&self.ui_event_tx, ServerUiEvent::EditorsUpdated(snap.clone()));
+        emit_ui_event_to(
+            &self.ui_event_tx,
+            ServerUiEvent::EditorsUpdated(snap.clone()),
+        );
         let _ = self.ws_tx.send(WsServerMessage::Resync);
         Ok(snap)
     }
@@ -1051,7 +1059,9 @@ fn start_inner(
             let store = clone_complete_store
                 .as_deref()
                 .ok_or_else(|| "metadata store unavailable".to_string())?;
-            let node_id = read_unpoisoned(&clone_complete_live_settings).node_id.clone();
+            let node_id = read_unpoisoned(&clone_complete_live_settings)
+                .node_id
+                .clone();
             let folder_name = std::path::Path::new(&job.target_path)
                 .file_name()
                 .and_then(|n| n.to_str())

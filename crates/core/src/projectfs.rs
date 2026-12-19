@@ -76,9 +76,9 @@ impl fmt::Display for ProjectFsError {
             Self::NotDirectory => f.write_str("path is not a directory"),
             Self::AlreadyExists => f.write_str("target path already exists"),
             Self::NotFound(msg) => write!(f, "path not found: {msg}"),
-            Self::InvalidProjectName(msg)
-            | Self::InvalidRemoteUrl(msg)
-            | Self::GitFailed(msg) => f.write_str(msg),
+            Self::InvalidProjectName(msg) | Self::InvalidRemoteUrl(msg) | Self::GitFailed(msg) => {
+                f.write_str(msg)
+            }
             Self::CloneInProgress => f.write_str("clone already in progress for target path"),
             Self::ClonerClosed => f.write_str("clone manager is closed"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
@@ -446,7 +446,8 @@ impl ProjectFsService {
             return Err(ProjectFsError::SensitivePath);
         }
 
-        let mut normalized_registered = HashSet::with_capacity(registered_paths.len().saturating_mul(2));
+        let mut normalized_registered =
+            HashSet::with_capacity(registered_paths.len().saturating_mul(2));
         for raw in registered_paths {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -645,7 +646,8 @@ fn is_sensitive_subdir_with_home(home_resolved: &Path, target_resolved: &Path) -
 }
 
 fn is_sensitive_path_with_home(home_resolved: &Path, target_resolved: &Path) -> bool {
-    target_resolved == home_resolved || is_sensitive_subdir_with_home(home_resolved, target_resolved)
+    target_resolved == home_resolved
+        || is_sensitive_subdir_with_home(home_resolved, target_resolved)
 }
 
 fn resolve_safe_dir_with_home(
@@ -770,7 +772,11 @@ fn resolve_git_binary() -> PathBuf {
             }
         }
     }
-    for fallback in ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"] {
+    for fallback in [
+        "/usr/bin/git",
+        "/opt/homebrew/bin/git",
+        "/usr/local/bin/git",
+    ] {
         let candidate = PathBuf::from(fallback);
         if candidate.is_file() {
             return candidate;
@@ -1053,12 +1059,11 @@ impl ProjectCloneManager {
             return Err(ProjectFsError::SensitivePath);
         }
 
-        if let Some(roots) = req.allowed_roots.as_deref() {
-            if !is_path_within_allowed_roots(&resolved_parent, roots)
-                || !is_path_within_allowed_roots(&target_path, roots)
-            {
-                return Err(ProjectFsError::OutsideHome);
-            }
+        if let Some(roots) = req.allowed_roots.as_deref()
+            && (!is_path_within_allowed_roots(&resolved_parent, roots)
+                || !is_path_within_allowed_roots(&target_path, roots))
+        {
+            return Err(ProjectFsError::OutsideHome);
         }
 
         match fs::symlink_metadata(&target_path) {
@@ -1359,17 +1364,7 @@ mod tests {
         );
         assert_eq!(validate_project_name("du-an").unwrap(), "du-an");
         for bad in [
-            "",
-            "   ",
-            ".",
-            "..",
-            ".hidden",
-            "-flag",
-            "a/b",
-            "a\\b",
-            "a:b",
-            "a\0b",
-            "a\nb",
+            "", "   ", ".", "..", ".hidden", "-flag", "a/b", "a\\b", "a:b", "a\0b", "a\nb",
         ] {
             assert!(
                 validate_project_name(bad).is_err(),
@@ -1461,9 +1456,7 @@ mod tests {
         let mut registered = HashSet::new();
         registered.insert(alpha.to_string_lossy().into_owned());
 
-        let listing = svc
-            .list_dirs(&ws.to_string_lossy(), &registered)
-            .unwrap();
+        let listing = svc.list_dirs(&ws.to_string_lossy(), &registered).unwrap();
         assert_eq!(listing.entries.len(), 2);
         assert_eq!(listing.entries[0].name, "alpha");
         assert!(listing.entries[0].is_git_repo);
