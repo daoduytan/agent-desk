@@ -63,7 +63,9 @@ interface SessionInboxProps {
     groupId?: string;
   }) => void;
   activeCloneCount: number;
+  openPrCount: number;
   onOpenProjects: () => void;
+  onOpenPullRequests: () => void;
   onOpenWorkflows: () => void;
   onOpenSettings: () => void;
 }
@@ -177,7 +179,9 @@ export function SessionInbox({
   onSelectSession,
   onOpenNewSession,
   activeCloneCount,
+  openPrCount,
   onOpenProjects,
+  onOpenPullRequests,
   onOpenWorkflows,
   onOpenSettings,
 }: SessionInboxProps) {
@@ -795,6 +799,20 @@ export function SessionInbox({
         </div>
 
         <div className="header-actions">
+          <button
+            type="button"
+            className={`wf-header-btn ${
+              openPrCount > 0 ? "wf-header-btn--active" : ""
+            }`}
+            aria-label="GitHub & GitLab PR/MR"
+            title="PR / MR"
+            onClick={onOpenPullRequests}
+          >
+            <span className="wf-header-label">PR / MR</span>
+            {openPrCount > 0 && (
+              <span className="wf-header-badge">{openPrCount}</span>
+            )}
+          </button>
           <button
             type="button"
             className={`wf-header-btn ${

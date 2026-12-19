@@ -36,6 +36,7 @@ pub struct ProjectManagerState {
     pub clone_url_draft: String,
     pub clone_parent_draft: String,
     pub clone_folder_draft: String,
+    pub clone_account_id: Option<String>,
     pub clone_token_draft: String,
     pub clone_folder_custom: bool,
     pub show_clone_token: bool,
@@ -62,6 +63,7 @@ impl Default for ProjectManagerState {
             clone_url_draft: String::new(),
             clone_parent_draft: String::new(),
             clone_folder_draft: String::new(),
+            clone_account_id: None,
             clone_token_draft: String::new(),
             clone_folder_custom: false,
             show_clone_token: false,
@@ -89,6 +91,7 @@ impl ProjectManagerState {
         self.clone_url_draft.clear();
         self.clone_parent_draft = base_dir.clone();
         self.clone_folder_draft.clear();
+        self.clone_account_id = None;
         self.clear_sensitive_drafts();
         self.clone_folder_custom = false;
         self.default_workspace_dir_draft = base_dir;

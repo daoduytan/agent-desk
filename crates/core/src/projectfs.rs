@@ -786,12 +786,13 @@ fn resolve_git_binary() -> PathBuf {
 }
 
 /// Request payload to start an asynchronous Git clone job.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CloneStartRequest {
     pub url: String,
     pub parent_dir: String,
     pub folder_name: Option<String>,
     pub token: Option<String>,
+    pub git_account_id: Option<String>,
     pub allowed_roots: Option<Vec<PathBuf>>,
 }
 
@@ -1077,6 +1078,12 @@ impl ProjectCloneManager {
         let job = ProjectCloneJob {
             id: next_clone_job_id(),
             provider: parsed.provider.clone(),
+            git_account_id: req
+                .git_account_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string(),
             remote_url: parsed.normalized_url.clone(),
             remote_full_name: parsed.remote_full_name.clone(),
             target_path: target_str.clone(),
@@ -1628,6 +1635,7 @@ mod tests {
                 parent_dir: parent.to_string_lossy().into_owned(),
                 folder_name: Some("demo".to_string()),
                 token: Some(secret.to_string()),
+                git_account_id: None,
                 allowed_roots: None,
             })
             .unwrap();
@@ -1638,6 +1646,7 @@ mod tests {
             parent_dir: parent.to_string_lossy().into_owned(),
             folder_name: Some("demo".to_string()),
             token: None,
+            git_account_id: None,
             allowed_roots: None,
         });
         assert!(matches!(dup, Err(ProjectFsError::CloneInProgress)));
@@ -1690,6 +1699,7 @@ mod tests {
                 parent_dir: parent.to_string_lossy().into_owned(),
                 folder_name: None,
                 token: Some(secret.to_string()),
+                git_account_id: None,
                 allowed_roots: None,
             })
             .unwrap();
