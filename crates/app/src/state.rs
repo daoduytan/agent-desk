@@ -7,6 +7,7 @@ use crate::extensions_state::{ExtensionsTab, ExtensionsUiState, SkillModelHintSt
 use crate::gitforge_state::GitForgeUiState;
 use crate::project_manager_state::ProjectManagerState;
 use crate::remote_access_state::RemoteAccessModalState;
+use crate::voice_state::DesktopVoiceState;
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
 use agent_desk_core::agent_store::agent_type_from_session_id;
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveScope};
@@ -281,6 +282,7 @@ pub enum ActiveModal {
     GitForgeAccounts,
     GitForgeMergeConfirm,
     GitForgeCherryPick,
+    VoiceSettings,
 }
 
 /// Fullscreen image lightbox state, rendered as an overlay independent of
@@ -323,6 +325,10 @@ pub enum SpotlightActionKind {
     OpenExtensionsSkills,
     OpenExtensionsMcp,
     RescanExtensions,
+    ToggleVoiceMode,
+    OpenVoiceSettings,
+    StopVoiceSpeaking,
+    ReplayVoiceAnnouncement,
 }
 
 /// Typed payload for each selectable row inside Spotlight.
@@ -631,6 +637,7 @@ pub struct WorkspaceState {
     pub project_manager: ProjectManagerState,
     pub gitforge: GitForgeUiState,
     pub extensions: ExtensionsUiState,
+    pub voice: DesktopVoiceState,
     pub skill_model_hint: Option<SkillModelHintState>,
     pub dismissed_subagent_mention_prompt: Option<String>,
     pub editors: EditorsSnapshot,
@@ -732,6 +739,7 @@ impl WorkspaceState {
             project_manager: ProjectManagerState::default(),
             gitforge: GitForgeUiState::default(),
             extensions: ExtensionsUiState::default(),
+            voice: DesktopVoiceState::default(),
             skill_model_hint: None,
             dismissed_subagent_mention_prompt: None,
             editors: EditorsSnapshot::default(),
@@ -4853,7 +4861,7 @@ fn spotlight_quick_actions(
     sidebar_collapsed: bool,
     keep_awake: bool,
     global_auto_approve: bool,
-) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 18] {
+) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 22] {
     [
         (
             SpotlightActionKind::NewSession,
@@ -4998,6 +5006,30 @@ fn spotlight_quick_actions(
             "Quét lại Extensions & Skills".to_string(),
             "Quét lại toàn bộ skills, subagents và MCP server bên ngoài".to_string(),
             &["rescan", "quet lai", "extension", "skill", "mcp"],
+        ),
+        (
+            SpotlightActionKind::ToggleVoiceMode,
+            "Bật/tắt chế độ Voice".to_string(),
+            "Bật hoặc tắt tự động đọc thông báo và nút đọc tin nhắn".to_string(),
+            &["voice", "giong noi", "doc", "tts", "bat tat voice"],
+        ),
+        (
+            SpotlightActionKind::OpenVoiceSettings,
+            "Cài đặt Voice".to_string(),
+            "Chọn giọng macOS say, tốc độ đọc, ngôn ngữ và phạm vi thông báo".to_string(),
+            &["voice settings", "cai dat voice", "giong doc", "tts", "say"],
+        ),
+        (
+            SpotlightActionKind::StopVoiceSpeaking,
+            "Dừng đọc Voice".to_string(),
+            "Ngắt ngay câu đang đọc và xóa hàng đợi đọc hiện tại".to_string(),
+            &["stop voice", "dung doc", "tat tieng", "im lang"],
+        ),
+        (
+            SpotlightActionKind::ReplayVoiceAnnouncement,
+            "Đọc lại thông báo Voice gần nhất".to_string(),
+            "Phát lại thông báo hoặc tin nhắn vừa đọc gần nhất".to_string(),
+            &["replay voice", "doc lai", "nhac lai"],
         ),
     ]
 }
@@ -9873,9 +9905,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(counts_by_section, vec![6, 6, 6, 18]);
+        assert_eq!(counts_by_section, vec![6, 6, 6, 22]);
 
-        // Ensure quick actions contain all 18 expected SpotlightActionKind variants.
+        // Ensure quick actions contain all 22 expected SpotlightActionKind variants.
         let action_kinds: Vec<SpotlightActionKind> = empty_rows
             .iter()
             .filter_map(|row| match row.as_item() {
@@ -9907,6 +9939,10 @@ mod tests {
                 SpotlightActionKind::OpenExtensionsSkills,
                 SpotlightActionKind::OpenExtensionsMcp,
                 SpotlightActionKind::RescanExtensions,
+                SpotlightActionKind::ToggleVoiceMode,
+                SpotlightActionKind::OpenVoiceSettings,
+                SpotlightActionKind::StopVoiceSpeaking,
+                SpotlightActionKind::ReplayVoiceAnnouncement,
             ]
         );
 

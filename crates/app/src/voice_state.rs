@@ -1,0 +1,939 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use agent_desk_core::acp::PendingPermissionInfo;
+use agent_desk_core::models::{ChatMessage, Session, SessionStatus};
+use agent_desk_core::voice::engine::{SpeechPriority, SystemVoiceInfo};
+use agent_desk_core::voice::sanitizer::{
+    build_completion_announcement, build_completion_count_announcement, build_error_announcement,
+    build_permission_announcement, sanitize_for_speech,
+};
+use agent_desk_core::voice::settings::{VoiceAnnounceScope, VoiceSettings, VoiceSettingsPatch};
+
+use crate::split_layout::SplitLeafTarget;
+use crate::state::{ChatViewMode, WorkspaceState};
+
+const MAX_SEEN_VOICE_KEYS: usize = 250;
+
+/// Active conversation or subagent pane that receives foreground Voice announcements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceTarget {
+    Session {
+        session_id: String,
+    },
+    Subagent {
+        parent_session_id: String,
+        subagent_id: String,
+    },
+}
+
+impl VoiceTarget {
+    pub fn matches_event(&self, session_id: &str, subagent_id: Option<&str>) -> bool {
+        match (self, subagent_id) {
+            (Self::Session { session_id: active }, None) => active == session_id,
+            (
+                Self::Subagent {
+                    parent_session_id,
+                    subagent_id: active_sub,
+                },
+                Some(sub),
+            ) => parent_session_id == session_id && active_sub == sub,
+            _ => false,
+        }
+    }
+}
+
+/// Planned TTS utterance produced by pure [`DesktopVoiceState`] transitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedSpeech {
+    pub text: String,
+    pub priority: SpeechPriority,
+    pub message_key: Option<String>,
+    pub record_as_last: bool,
+}
+
+/// Resolves the focused Voice target, honoring split-pane `Subagent` leaves directly.
+pub fn resolve_active_voice_target(state: &WorkspaceState) -> Option<VoiceTarget> {
+    if matches!(
+        state.chat_view_mode,
+        ChatViewMode::Diff
+            | ChatViewMode::Workflows
+            | ChatViewMode::PullRequests
+            | ChatViewMode::Extensions
+    ) {
+        return None;
+    }
+
+    if state.new_session_draft.is_some() {
+        return None;
+    }
+
+    let scope = state.active_split_scope();
+    if let Some(layout) = state.split_workspace.layout_for_scope(&scope)
+        && layout.is_split()
+        && let Some(focused) = layout.focused_leaf()
+    {
+        return match &focused.target {
+            SplitLeafTarget::Session { session_id } => Some(VoiceTarget::Session {
+                session_id: session_id.clone(),
+            }),
+            SplitLeafTarget::Subagent {
+                parent_session_id,
+                subagent_id,
+            } => Some(VoiceTarget::Subagent {
+                parent_session_id: parent_session_id.clone(),
+                subagent_id: subagent_id.clone(),
+            }),
+        };
+    }
+
+    match &state.chat_view_mode {
+        ChatViewMode::Chat => state
+            .selected_session_id
+            .as_ref()
+            .map(|sid| VoiceTarget::Session {
+                session_id: sid.clone(),
+            }),
+        ChatViewMode::Subagent {
+            parent_session_id,
+            subagent_id,
+        } => Some(VoiceTarget::Subagent {
+            parent_session_id: parent_session_id.clone(),
+            subagent_id: subagent_id.clone(),
+        }),
+        ChatViewMode::Diff
+        | ChatViewMode::Workflows
+        | ChatViewMode::PullRequests
+        | ChatViewMode::Extensions => None,
+    }
+}
+
+/// GPU-free desktop Voice state, deduplication ledger, and speech planner.
+#[derive(Debug, Clone)]
+pub struct DesktopVoiceState {
+    pub settings: VoiceSettings,
+    pub available_voices: Vec<SystemVoiceInfo>,
+    pub voices_loading: bool,
+    pub speaking: bool,
+    pub speaking_message_key: Option<String>,
+    pub status_hint: Option<String>,
+    pub last_announcement: Option<String>,
+    seen_order: VecDeque<String>,
+    seen_set: HashSet<String>,
+    prev_session_statuses: HashMap<String, SessionStatus>,
+    prev_subagent_statuses: HashMap<String, SessionStatus>,
+    prev_permission_ids: HashSet<String>,
+    realtime_handled_targets: HashSet<String>,
+    realtime_turn_seq: u64,
+    initialized: bool,
+}
+
+impl Default for DesktopVoiceState {
+    fn default() -> Self {
+        Self::new(VoiceSettings::default())
+    }
+}
+
+fn is_active_status(status: SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Running | SessionStatus::WaitingPermission
+    )
+}
+
+impl DesktopVoiceState {
+    pub fn new(settings: VoiceSettings) -> Self {
+        Self {
+            settings: settings.normalize(),
+            available_voices: Vec::new(),
+            voices_loading: false,
+            speaking: false,
+            speaking_message_key: None,
+            status_hint: None,
+            last_announcement: None,
+            seen_order: VecDeque::new(),
+            seen_set: HashSet::new(),
+            prev_session_statuses: HashMap::new(),
+            prev_subagent_statuses: HashMap::new(),
+            prev_permission_ids: HashSet::new(),
+            realtime_handled_targets: HashSet::new(),
+            realtime_turn_seq: 0,
+            initialized: false,
+        }
+    }
+
+    pub fn apply_settings_patch(&mut self, patch: &VoiceSettingsPatch) {
+        self.settings = self.settings.apply_patch(patch);
+    }
+
+    pub fn set_available_voices(&mut self, voices: Vec<SystemVoiceInfo>) {
+        self.available_voices = voices;
+        self.voices_loading = false;
+    }
+
+    pub fn set_voices_loading(&mut self, loading: bool) {
+        self.voices_loading = loading;
+    }
+
+    pub fn set_speaking(&mut self, speaking: bool, message_key: Option<String>) {
+        self.speaking = speaking;
+        self.speaking_message_key = if speaking { message_key } else { None };
+    }
+
+    pub fn set_status_hint(&mut self, hint: Option<String>) {
+        self.status_hint = hint.filter(|h| !h.trim().is_empty());
+    }
+
+    pub fn remember_announcement(&mut self, text: String) {
+        if !text.trim().is_empty() {
+            self.last_announcement = Some(text);
+        }
+    }
+
+    pub fn mark_seen_key(&mut self, key: String) -> bool {
+        if self.seen_set.contains(&key) {
+            return false;
+        }
+        self.seen_set.insert(key.clone());
+        self.seen_order.push_back(key);
+        while self.seen_order.len() > MAX_SEEN_VOICE_KEYS {
+            if let Some(oldest) = self.seen_order.pop_front() {
+                self.seen_set.remove(&oldest);
+            }
+        }
+        true
+    }
+
+    pub fn seed_from_snapshot(
+        &mut self,
+        sessions: &[Session],
+        permissions: &[PendingPermissionInfo],
+    ) {
+        self.prev_session_statuses.clear();
+        self.prev_subagent_statuses.clear();
+        for sess in sessions {
+            self.prev_session_statuses
+                .insert(sess.id.clone(), sess.status);
+            for sub in &sess.subagents {
+                self.prev_subagent_statuses
+                    .insert(format!("{}:{}", sess.id, sub.id), sub.status);
+            }
+        }
+        self.prev_permission_ids.clear();
+        for perm in permissions {
+            self.prev_permission_ids.insert(perm.id.clone());
+        }
+        self.realtime_handled_targets.clear();
+        self.initialized = true;
+    }
+
+    pub fn record_turn_started(&mut self, session_id: &str) {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        self.realtime_handled_targets.remove(sid);
+        self.prev_session_statuses
+            .insert(sid.to_string(), SessionStatus::Running);
+    }
+
+    pub fn plan_turn_completed_speech(
+        &mut self,
+        session_id: &str,
+        cancelled: bool,
+        error: Option<&str>,
+        captured_assistant_text: Option<&str>,
+        session: Option<&Session>,
+        active_target: Option<&VoiceTarget>,
+    ) -> Vec<PlannedSpeech> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Vec::new();
+        }
+        self.realtime_turn_seq = self.realtime_turn_seq.saturating_add(1);
+        self.realtime_handled_targets.insert(sid.to_string());
+
+        if cancelled {
+            self.prev_session_statuses
+                .insert(sid.to_string(), SessionStatus::Idle);
+            return Vec::new();
+        }
+
+        let project_name = session.map(|s| s.project_name.as_str()).unwrap_or("");
+        let is_active = active_target.is_some_and(|t| t.matches_event(sid, None));
+
+        if let Some(err) = error.map(str::trim).filter(|e| !e.is_empty()) {
+            self.prev_session_statuses
+                .insert(sid.to_string(), SessionStatus::Error);
+            if !self.settings.enabled || !self.settings.auto_speak {
+                return Vec::new();
+            }
+            if !is_active && self.settings.announce_scope != VoiceAnnounceScope::AllSessions {
+                return Vec::new();
+            }
+            let key = format!("error:{sid}:rt:{}", self.realtime_turn_seq);
+            if !self.mark_seen_key(key) {
+                return Vec::new();
+            }
+            let text = build_error_announcement(err, project_name, self.settings.lang);
+            self.remember_announcement(text.clone());
+            return vec![PlannedSpeech {
+                text,
+                priority: SpeechPriority::Normal,
+                message_key: None,
+                record_as_last: true,
+            }];
+        }
+
+        self.prev_session_statuses
+            .insert(sid.to_string(), SessionStatus::Idle);
+        if !self.settings.enabled || !self.settings.auto_speak {
+            return Vec::new();
+        }
+
+        if is_active {
+            let key = format!("rt-completed:{sid}:{}", self.realtime_turn_seq);
+            if !self.mark_seen_key(key) {
+                return Vec::new();
+            }
+            let summary = session.map(|s| s.summary.as_str()).unwrap_or("");
+            let text = build_completion_announcement(
+                project_name,
+                summary,
+                captured_assistant_text,
+                self.settings.lang,
+                self.settings.completion_verbosity,
+            );
+            self.remember_announcement(text.clone());
+            return vec![PlannedSpeech {
+                text,
+                priority: SpeechPriority::Normal,
+                message_key: None,
+                record_as_last: true,
+            }];
+        }
+
+        if self.settings.announce_scope == VoiceAnnounceScope::AllSessions {
+            let key = format!("bg-rt-completed:{sid}:{}", self.realtime_turn_seq);
+            if !self.mark_seen_key(key) {
+                return Vec::new();
+            }
+            let projects = if project_name.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![project_name.to_string()]
+            };
+            let text = build_completion_count_announcement(1, self.settings.lang, &projects);
+            self.remember_announcement(text.clone());
+            return vec![PlannedSpeech {
+                text,
+                priority: SpeechPriority::Normal,
+                message_key: None,
+                record_as_last: true,
+            }];
+        }
+
+        Vec::new()
+    }
+
+    pub fn plan_permission_speech(
+        &mut self,
+        perm: &PendingPermissionInfo,
+        project_name: &str,
+        is_active: bool,
+    ) -> Vec<PlannedSpeech> {
+        self.prev_permission_ids.insert(perm.id.clone());
+        if !self.settings.enabled || !self.settings.auto_speak {
+            return Vec::new();
+        }
+        if !is_active && self.settings.announce_scope != VoiceAnnounceScope::AllSessions {
+            return Vec::new();
+        }
+        let key = format!("permission:{}:0", perm.id);
+        if !self.mark_seen_key(key) {
+            return Vec::new();
+        }
+        let text = build_permission_announcement(perm, 0, project_name, self.settings.lang);
+        self.remember_announcement(text.clone());
+        vec![PlannedSpeech {
+            text,
+            priority: SpeechPriority::High,
+            message_key: None,
+            record_as_last: true,
+        }]
+    }
+
+    pub fn plan_question_step_speech(
+        &mut self,
+        perm: &PendingPermissionInfo,
+        step_index: usize,
+        project_name: &str,
+    ) -> Option<PlannedSpeech> {
+        if !self.settings.enabled || !self.settings.auto_speak {
+            return None;
+        }
+        let key = format!("permission:{}:{step_index}", perm.id);
+        if !self.mark_seen_key(key) {
+            return None;
+        }
+        let text =
+            build_permission_announcement(perm, step_index, project_name, self.settings.lang);
+        self.remember_announcement(text.clone());
+        Some(PlannedSpeech {
+            text,
+            priority: SpeechPriority::High,
+            message_key: None,
+            record_as_last: true,
+        })
+    }
+
+    pub fn plan_snapshot_diff_speech(
+        &mut self,
+        sessions: &[Session],
+        permissions: &[PendingPermissionInfo],
+        session_errors: &HashMap<String, String>,
+        active_target: Option<&VoiceTarget>,
+    ) -> Vec<PlannedSpeech> {
+        if !self.initialized {
+            self.seed_from_snapshot(sessions, permissions);
+            return Vec::new();
+        }
+
+        let mut planned = Vec::new();
+        let mut bg_done_count = 0usize;
+        let mut bg_done_projects = Vec::new();
+        let mut current_sids = HashSet::new();
+        let mut current_sub_keys = HashSet::new();
+
+        for sess in sessions {
+            current_sids.insert(sess.id.clone());
+            let prev = self.prev_session_statuses.get(&sess.id).copied();
+            let next = sess.status;
+
+            if self.realtime_handled_targets.contains(&sess.id) {
+                if !is_active_status(next) {
+                    self.realtime_handled_targets.remove(&sess.id);
+                }
+                self.prev_session_statuses.insert(sess.id.clone(), next);
+            } else {
+                if let Some(prev_status) = prev
+                    && is_active_status(prev_status)
+                    && !is_active_status(next)
+                    && self.settings.enabled
+                    && self.settings.auto_speak
+                {
+                    let is_active = active_target.is_some_and(|t| t.matches_event(&sess.id, None));
+                    match next {
+                        SessionStatus::Error
+                            if is_active
+                                || self.settings.announce_scope
+                                    == VoiceAnnounceScope::AllSessions =>
+                        {
+                            let err_text = session_errors
+                                .get(&sess.id)
+                                .map(String::as_str)
+                                .unwrap_or(&sess.summary);
+                            let key = format!("error:{}:{}", sess.id, sess.updated_at_ms);
+                            if self.mark_seen_key(key) {
+                                let text = build_error_announcement(
+                                    err_text,
+                                    &sess.project_name,
+                                    self.settings.lang,
+                                );
+                                self.remember_announcement(text.clone());
+                                planned.push(PlannedSpeech {
+                                    text,
+                                    priority: SpeechPriority::Normal,
+                                    message_key: None,
+                                    record_as_last: true,
+                                });
+                            }
+                        }
+                        SessionStatus::Idle => {
+                            if is_active {
+                                let key =
+                                    format!("snap-completed:{}:{}", sess.id, sess.updated_at_ms);
+                                if self.mark_seen_key(key) {
+                                    let text = build_completion_announcement(
+                                        &sess.project_name,
+                                        &sess.summary,
+                                        None,
+                                        self.settings.lang,
+                                        self.settings.completion_verbosity,
+                                    );
+                                    self.remember_announcement(text.clone());
+                                    planned.push(PlannedSpeech {
+                                        text,
+                                        priority: SpeechPriority::Normal,
+                                        message_key: None,
+                                        record_as_last: true,
+                                    });
+                                }
+                            } else if self.settings.announce_scope
+                                == VoiceAnnounceScope::AllSessions
+                            {
+                                let key =
+                                    format!("bg-completed:{}:{}", sess.id, sess.updated_at_ms);
+                                if self.mark_seen_key(key) {
+                                    bg_done_count = bg_done_count.saturating_add(1);
+                                    if !sess.project_name.trim().is_empty() {
+                                        bg_done_projects.push(sess.project_name.clone());
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.prev_session_statuses.insert(sess.id.clone(), next);
+            }
+
+            for sub in &sess.subagents {
+                let sub_key = format!("{}:{}", sess.id, sub.id);
+                current_sub_keys.insert(sub_key.clone());
+                let prev_sub = self.prev_subagent_statuses.get(&sub_key).copied();
+                if let Some(prev_status) = prev_sub
+                    && is_active_status(prev_status)
+                    && !is_active_status(sub.status)
+                    && self.settings.enabled
+                    && self.settings.auto_speak
+                {
+                    let is_active = active_target
+                        .is_some_and(|t| t.matches_event(&sess.id, Some(sub.id.as_str())));
+                    if sub.status == SessionStatus::Error {
+                        if is_active
+                            || self.settings.announce_scope == VoiceAnnounceScope::AllSessions
+                        {
+                            let key = format!("error:{sub_key}:{}", sub.updated_at_ms);
+                            if self.mark_seen_key(key) {
+                                let text = build_error_announcement(
+                                    &sub.name,
+                                    &sess.project_name,
+                                    self.settings.lang,
+                                );
+                                self.remember_announcement(text.clone());
+                                planned.push(PlannedSpeech {
+                                    text,
+                                    priority: SpeechPriority::Normal,
+                                    message_key: None,
+                                    record_as_last: true,
+                                });
+                            }
+                        }
+                    } else if sub.status == SessionStatus::Idle {
+                        if is_active {
+                            let key = format!("snap-completed:{sub_key}:{}", sub.updated_at_ms);
+                            if self.mark_seen_key(key) {
+                                let text = build_completion_announcement(
+                                    &sess.project_name,
+                                    &sub.name,
+                                    None,
+                                    self.settings.lang,
+                                    self.settings.completion_verbosity,
+                                );
+                                self.remember_announcement(text.clone());
+                                planned.push(PlannedSpeech {
+                                    text,
+                                    priority: SpeechPriority::Normal,
+                                    message_key: None,
+                                    record_as_last: true,
+                                });
+                            }
+                        } else if self.settings.announce_scope == VoiceAnnounceScope::AllSessions {
+                            let key = format!("bg-completed:{sub_key}:{}", sub.updated_at_ms);
+                            if self.mark_seen_key(key) {
+                                bg_done_count = bg_done_count.saturating_add(1);
+                                if !sess.project_name.trim().is_empty() {
+                                    bg_done_projects.push(sess.project_name.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                self.prev_subagent_statuses.insert(sub_key, sub.status);
+            }
+        }
+
+        self.prev_session_statuses
+            .retain(|sid, _| current_sids.contains(sid));
+        self.realtime_handled_targets
+            .retain(|sid| current_sids.contains(sid));
+        self.prev_subagent_statuses
+            .retain(|key, _| current_sub_keys.contains(key));
+
+        if bg_done_count > 0 {
+            let text = build_completion_count_announcement(
+                bg_done_count,
+                self.settings.lang,
+                &bg_done_projects,
+            );
+            self.remember_announcement(text.clone());
+            planned.push(PlannedSpeech {
+                text,
+                priority: SpeechPriority::Normal,
+                message_key: None,
+                record_as_last: true,
+            });
+        }
+
+        let mut current_perm_ids = HashSet::new();
+        for perm in permissions {
+            current_perm_ids.insert(perm.id.clone());
+            if !self.prev_permission_ids.contains(&perm.id) {
+                let root_id = perm.effective_session_id();
+                let sub_id = perm
+                    .parent_session_id
+                    .as_deref()
+                    .filter(|p| !p.trim().is_empty() && perm.session_id != *p)
+                    .map(|_| perm.session_id.as_str());
+                let project_name = sessions
+                    .iter()
+                    .find(|s| s.id == root_id)
+                    .map(|s| s.project_name.as_str())
+                    .unwrap_or("");
+                let is_active = active_target.is_some_and(|t| t.matches_event(root_id, sub_id));
+                planned.extend(self.plan_permission_speech(perm, project_name, is_active));
+            }
+        }
+        self.prev_permission_ids = current_perm_ids;
+
+        planned
+    }
+
+    pub fn should_cancel_on_target_change(
+        &self,
+        prev: &Option<VoiceTarget>,
+        next: &Option<VoiceTarget>,
+    ) -> bool {
+        self.settings.announce_scope == VoiceAnnounceScope::ActiveChat && prev != next
+    }
+
+    pub fn can_speak_message(&self, msg: &ChatMessage) -> bool {
+        if !self.settings.enabled {
+            return false;
+        }
+        if !msg.role.trim().eq_ignore_ascii_case("assistant") {
+            return false;
+        }
+        if msg.content.trim().is_empty() {
+            return false;
+        }
+        !sanitize_for_speech(&msg.content, None, self.settings.lang, false).is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::split_layout::{SplitDirection, SplitLeafTarget};
+    use crate::state::{ChatViewMode, WorkspaceState};
+    use agent_desk_core::acp::PendingPermissionInfo;
+    use agent_desk_core::models::{
+        AgentType, ChatMessage, Session, SessionStatus, SubagentInfo, WorkspaceSnapshot,
+    };
+    use agent_desk_core::questions::AskQuestionItem;
+    use agent_desk_core::voice::settings::{
+        VoiceAnnounceScope, VoiceCompletionVerbosity, VoiceLang,
+    };
+
+    fn make_session(id: &str, status: SessionStatus, updated_at_ms: i64) -> Session {
+        Session {
+            id: id.to_string(),
+            agent_type: AgentType::Antigravity,
+            project_name: "agent-desk".to_string(),
+            workspace_path: "/tmp/ws".to_string(),
+            node_id: "local".to_string(),
+            title: "Test".to_string(),
+            summary: "Tóm tắt cũ".to_string(),
+            status,
+            updated_at_ms,
+            ..Session::default()
+        }
+    }
+
+    fn make_perm(id: &str, session_id: &str) -> PendingPermissionInfo {
+        PendingPermissionInfo {
+            id: id.to_string(),
+            session_id: session_id.to_string(),
+            tool_name: "run_command".to_string(),
+            summary: "cargo test".to_string(),
+            args_json: "{}".to_string(),
+            created_at_ms: 0,
+            questions: vec![],
+            parent_session_id: None,
+            subagent_name: None,
+        }
+    }
+
+    #[test]
+    fn resolve_active_voice_target_single_and_split_subagent() {
+        let mut ws = WorkspaceState::new(WorkspaceSnapshot {
+            sessions: vec![make_session("s1", SessionStatus::Idle, 10)],
+            ..WorkspaceSnapshot::default()
+        });
+        assert_eq!(
+            resolve_active_voice_target(&ws),
+            Some(VoiceTarget::Session {
+                session_id: "s1".to_string()
+            })
+        );
+
+        ws.chat_view_mode = ChatViewMode::Subagent {
+            parent_session_id: "s1".to_string(),
+            subagent_id: "sub1".to_string(),
+        };
+        assert_eq!(
+            resolve_active_voice_target(&ws),
+            Some(VoiceTarget::Subagent {
+                parent_session_id: "s1".to_string(),
+                subagent_id: "sub1".to_string(),
+            })
+        );
+
+        ws.chat_view_mode = ChatViewMode::Diff;
+        assert_eq!(resolve_active_voice_target(&ws), None);
+
+        // Split workspace focused on a Subagent leaf while chat_view_mode is Chat
+        // MUST resolve to VoiceTarget::Subagent, NOT collapse to parent session.
+        ws.chat_view_mode = ChatViewMode::Chat;
+        let scope = ws.active_split_scope();
+        let layout = ws
+            .split_workspace
+            .ensure_scope_layout(&scope, Some("s1"), 100)
+            .unwrap();
+        let first_id = layout.focused_leaf().unwrap().id.clone();
+        let new_pane = layout
+            .split_pane(
+                &first_id,
+                SplitDirection::Row,
+                SplitLeafTarget::Subagent {
+                    parent_session_id: "s1".to_string(),
+                    subagent_id: "sub-split".to_string(),
+                },
+            )
+            .unwrap();
+        assert!(layout.focus_pane(&new_pane));
+        assert_eq!(
+            resolve_active_voice_target(&ws),
+            Some(VoiceTarget::Subagent {
+                parent_session_id: "s1".to_string(),
+                subagent_id: "sub-split".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn cancelled_turn_and_completed_turn_suppress_snapshot_duplicate() {
+        let settings = VoiceSettings {
+            enabled: true,
+            completion_verbosity: VoiceCompletionVerbosity::Brief,
+            lang: VoiceLang::ViVn,
+            ..VoiceSettings::default()
+        };
+        let mut voice = DesktopVoiceState::new(settings);
+
+        let running = vec![make_session("s1", SessionStatus::Running, 100)];
+        voice.seed_from_snapshot(&running, &[]);
+
+        assert!(
+            voice
+                .plan_turn_completed_speech(
+                    "s1",
+                    true,
+                    None,
+                    Some("partial"),
+                    Some(&running[0]),
+                    Some(&VoiceTarget::Session {
+                        session_id: "s1".to_string()
+                    }),
+                )
+                .is_empty()
+        );
+        let after_cancel = vec![make_session("s1", SessionStatus::Idle, 999)];
+        assert!(
+            voice
+                .plan_snapshot_diff_speech(&after_cancel, &[], &HashMap::new(), None)
+                .is_empty()
+        );
+
+        voice.record_turn_started("s1");
+        let completed = voice.plan_turn_completed_speech(
+            "s1",
+            false,
+            None,
+            Some("Đã sửa xong."),
+            Some(&running[0]),
+            Some(&VoiceTarget::Session {
+                session_id: "s1".to_string(),
+            }),
+        );
+        assert_eq!(completed.len(), 1);
+        assert!(completed[0].text.contains("Đã sửa xong."));
+
+        let dup_snap = vec![make_session("s1", SessionStatus::Idle, 1500)];
+        assert!(
+            voice
+                .plan_snapshot_diff_speech(
+                    &dup_snap,
+                    &[],
+                    &HashMap::new(),
+                    Some(&VoiceTarget::Session {
+                        session_id: "s1".to_string()
+                    }),
+                )
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn snapshot_diff_external_completion_and_background_batch() {
+        let settings = VoiceSettings {
+            enabled: true,
+            announce_scope: VoiceAnnounceScope::AllSessions,
+            ..VoiceSettings::default()
+        };
+        let mut voice = DesktopVoiceState::new(settings);
+
+        let mut s1 = make_session("s1", SessionStatus::Running, 100);
+        s1.subagents.push(SubagentInfo {
+            id: "sub1".to_string(),
+            status: SessionStatus::Running,
+            ..SubagentInfo::default()
+        });
+        let s2 = make_session("s2", SessionStatus::Running, 100);
+        voice.seed_from_snapshot(&[s1.clone(), s2.clone()], &[]);
+
+        s1.status = SessionStatus::Idle;
+        s1.updated_at_ms = 200;
+        s1.subagents[0].status = SessionStatus::Idle;
+        let mut s2_done = s2;
+        s2_done.status = SessionStatus::Idle;
+        s2_done.project_name = "other-repo".to_string();
+        s2_done.updated_at_ms = 200;
+
+        let active = VoiceTarget::Session {
+            session_id: "s1".to_string(),
+        };
+        let planned = voice.plan_snapshot_diff_speech(
+            &[s1.clone(), s2_done.clone()],
+            &[],
+            &HashMap::new(),
+            Some(&active),
+        );
+        assert_eq!(planned.len(), 2);
+        assert!(
+            planned
+                .iter()
+                .any(|p| p.text == "Dự án agent desk đã xong.")
+        );
+        assert!(
+            planned
+                .iter()
+                .any(|p| p.text == "Dự án agent desk và other repo đã xong.")
+        );
+
+        voice.apply_settings_patch(&VoiceSettingsPatch {
+            announce_scope: Some(VoiceAnnounceScope::ActiveChat),
+            ..VoiceSettingsPatch::default()
+        });
+        let running = vec![make_session("s2", SessionStatus::Running, 300)];
+        voice.seed_from_snapshot(&running, &[]);
+        let done = vec![make_session("s2", SessionStatus::Idle, 400)];
+        assert!(
+            voice
+                .plan_snapshot_diff_speech(&done, &[], &HashMap::new(), Some(&active))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn permission_and_question_step_dedup_and_advance() {
+        let settings = VoiceSettings {
+            enabled: true,
+            ..VoiceSettings::default()
+        };
+        let mut voice = DesktopVoiceState::new(settings);
+        let mut perm = make_perm("q1", "s1");
+        perm.tool_name = "ask_question".to_string();
+        perm.questions = vec![
+            AskQuestionItem {
+                question: "Câu 1?".to_string(),
+                options: vec!["A".to_string()],
+                is_multi_select: false,
+            },
+            AskQuestionItem {
+                question: "Câu 2?".to_string(),
+                options: vec!["B".to_string()],
+                is_multi_select: false,
+            },
+        ];
+
+        let first = voice.plan_permission_speech(&perm, "agent-desk", true);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].priority, SpeechPriority::High);
+        assert!(first[0].text.contains("Câu 1?"));
+
+        assert!(
+            voice
+                .plan_permission_speech(&perm, "agent-desk", true)
+                .is_empty()
+        );
+
+        let step2 = voice.plan_question_step_speech(&perm, 1, "agent-desk");
+        assert!(step2.is_some_and(|p| p.text.contains("Câu 2?")));
+    }
+
+    #[test]
+    fn should_cancel_on_target_change_only_in_active_chat() {
+        let settings = VoiceSettings {
+            announce_scope: VoiceAnnounceScope::ActiveChat,
+            ..VoiceSettings::default()
+        };
+        let mut voice = DesktopVoiceState::new(settings);
+        let t1 = Some(VoiceTarget::Session {
+            session_id: "s1".to_string(),
+        });
+        let t2 = Some(VoiceTarget::Subagent {
+            parent_session_id: "s1".to_string(),
+            subagent_id: "sub1".to_string(),
+        });
+        assert!(voice.should_cancel_on_target_change(&t1, &t2));
+        assert!(!voice.should_cancel_on_target_change(&t1, &t1));
+
+        voice.apply_settings_patch(&VoiceSettingsPatch {
+            announce_scope: Some(VoiceAnnounceScope::AllSessions),
+            ..VoiceSettingsPatch::default()
+        });
+        assert!(!voice.should_cancel_on_target_change(&t1, &t2));
+    }
+
+    #[test]
+    fn can_speak_message_filters_non_assistant_and_tool_only() {
+        let settings = VoiceSettings {
+            enabled: true,
+            ..VoiceSettings::default()
+        };
+        let voice = DesktopVoiceState::new(settings);
+
+        let user_msg = ChatMessage {
+            role: "user".to_string(),
+            content: "hi".to_string(),
+            ..ChatMessage::default()
+        };
+        assert!(!voice.can_speak_message(&user_msg));
+
+        let tool_only = ChatMessage {
+            role: "assistant".to_string(),
+            content: "".to_string(),
+            tool_name: "run_command".to_string(),
+            ..ChatMessage::default()
+        };
+        assert!(!voice.can_speak_message(&tool_only));
+
+        let code_only = ChatMessage {
+            role: "assistant".to_string(),
+            content: "```rs\nfn x(){}\n```".to_string(),
+            ..ChatMessage::default()
+        };
+        assert!(voice.can_speak_message(&code_only));
+    }
+}

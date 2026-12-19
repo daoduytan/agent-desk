@@ -761,11 +761,13 @@ malformed line without locale
         );
     }
 
+    type FakeTtsGate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
     struct FakeTts {
         voices: Vec<SystemVoiceInfo>,
         spoken_tx: mpsc::Sender<String>,
         stop_tx: mpsc::Sender<()>,
-        gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        gate: FakeTtsGate,
         block_first: Arc<std::sync::atomic::AtomicBool>,
         cancelled: Arc<std::sync::atomic::AtomicBool>,
     }
@@ -774,11 +776,7 @@ malformed line without locale
         fn new(
             spoken_tx: mpsc::Sender<String>,
             stop_tx: mpsc::Sender<()>,
-        ) -> (
-            Self,
-            Arc<(Mutex<bool>, std::sync::Condvar)>,
-            Arc<std::sync::atomic::AtomicBool>,
-        ) {
+        ) -> (Self, FakeTtsGate, Arc<std::sync::atomic::AtomicBool>) {
             let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
             let block_first = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -827,7 +825,9 @@ malformed line without locale
                     if rem.is_zero() {
                         break;
                     }
-                    let (next, _) = cv.wait_timeout(open, rem).unwrap_or_else(|e| e.into_inner());
+                    let (next, _) = cv
+                        .wait_timeout(open, rem)
+                        .unwrap_or_else(|e| e.into_inner());
                     open = next;
                 }
             }
@@ -960,7 +960,7 @@ malformed line without locale
         rt.enqueue(req("n1", "blocked", SpeechPriority::Normal));
         let _ = spoken_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         rt.stop_speaking();
-        let _ = stop_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        stop_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         let noop = NoopSttBackend;
         assert!(!noop.is_supported());
