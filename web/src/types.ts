@@ -453,7 +453,7 @@ export interface SkillInfo {
   workspacePath: string;
 }
 
-export type AccessUrlKind = "tailscale" | "lan" | "bonjour" | "local";
+export type AccessUrlKind = "tunnel" | "tailscale" | "lan" | "bonjour" | "local";
 
 export interface AccessEndpoint {
   kind: AccessUrlKind;
@@ -639,17 +639,23 @@ export type WsServerMessage =
       autoApprove: AutoApproveConfig;
     }
   | {
+      type: "accessUrlsUpdated";
+      accessUrls: AccessEndpoint[];
+    }
+  | {
       type: "resync";
     };
 
 export interface HealthResponse {
   ok: boolean;
   app: AppInfo;
+  nodeName?: string;
   authRequired: boolean;
 }
 
 export interface StateResponse {
   app: AppInfo;
+  nodeName?: string;
   sessions: Session[];
   projects: Project[];
   labels: SessionLabel[];

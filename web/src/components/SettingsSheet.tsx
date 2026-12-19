@@ -46,6 +46,7 @@ interface SettingsSheetProps {
   pushBusy: boolean;
   pushMessage: string | null;
   accessUrls: AccessEndpoint[];
+  nodeName?: string;
   authRequired: boolean;
   onKeepAwakeUpdated: (enabled: boolean) => void;
   onAutoApproveUpdated: (config: AutoApproveConfig) => void;
@@ -141,6 +142,7 @@ export function SettingsSheet({
   pushBusy,
   pushMessage,
   accessUrls,
+  nodeName,
   authRequired,
   onKeepAwakeUpdated,
   onAutoApproveUpdated,
@@ -1240,6 +1242,7 @@ export function SettingsSheet({
           <div className="setting-card">
             <div className="option-main">
               <span className="option-name">
+                {nodeName ? `${nodeName} · ` : ""}
                 {appInfo.name} v{appInfo.version}
               </span>
               <span className="option-desc">
