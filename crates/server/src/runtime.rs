@@ -11,15 +11,24 @@ use agent_desk_core::attachments::{
 };
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveManager};
 use agent_desk_core::automation::{AutomationEngine, AutomationEngineConfig};
+use agent_desk_core::editors::{
+    EditorEnv, EditorFileKind, EditorManager, HostEditorEnv, LaunchCommand,
+};
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::metadata::ensure_default_labels_seeded;
 use agent_desk_core::model_catalog::{
     AgentModelCatalog, load_cached_model_catalog, save_cached_model_catalog,
 };
+use agent_desk_core::models::{EditorsSnapshot, Project, ProjectCloneJob};
 use agent_desk_core::network::{
     AccessEndpoint, AccessUrlKind, detect_default_machine_name, discover_access_endpoints,
     merge_tunnel_endpoint,
 };
+use agent_desk_core::projectfs::{
+    CloneManagerConfig, CloneStartRequest, GitCloneRunner, ProjectCloneManager, ProjectFsError,
+    ProjectFsService,
+};
+use agent_desk_core::projects::{resolve_default_workspace_dir, upsert_project};
 use agent_desk_core::questions::AskQuestionAnswer;
 use agent_desk_core::settings_store::{RemoteServerSettings, SettingsStore};
 use agent_desk_core::tunnel::{NgrokTunnelManager, TunnelBackend, TunnelState};
@@ -66,6 +75,30 @@ impl TunnelBackend for NoopTunnelBackend {
     fn stop(&self) {}
 }
 
+struct NoopEditorEnv;
+
+impl EditorEnv for NoopEditorEnv {
+    fn os_name(&self) -> &str {
+        std::env::consts::OS
+    }
+
+    fn home_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    fn look_path(&self, _name: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    fn stat_kind(&self, _path: &std::path::Path) -> EditorFileKind {
+        EditorFileKind::Missing
+    }
+
+    fn launch(&self, _cmd: &LaunchCommand) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// Handle to a running embedded HTTP/WebSocket server background thread.
 pub struct EmbeddedServerHandle {
     status: Mutex<ServerRuntimeStatus>,
@@ -91,6 +124,9 @@ pub struct EmbeddedServerHandle {
     bridge_sync: Arc<AcpBridgeSync>,
     protected_attachment_ids: Arc<RwLock<HashSet<String>>>,
     composer_protected_attachment_ids: Arc<RwLock<HashSet<String>>>,
+    project_fs: Arc<ProjectFsService>,
+    project_cloner: Arc<ProjectCloneManager>,
+    editors: Arc<EditorManager>,
     http_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -219,6 +255,90 @@ impl EmbeddedServerHandle {
     /// Returns the currently discovered phone/local access URLs for this server.
     pub fn access_urls(&self) -> Vec<AccessEndpoint> {
         read_unpoisoned(&self.access_urls).clone()
+    }
+
+    /// Returns the `$HOME`-jailed project filesystem service.
+    pub fn project_fs(&self) -> Arc<ProjectFsService> {
+        Arc::clone(&self.project_fs)
+    }
+
+    /// Returns the asynchronous project Git clone manager.
+    pub fn project_cloner(&self) -> Arc<ProjectCloneManager> {
+        Arc::clone(&self.project_cloner)
+    }
+
+    /// Returns the cached local editor manager.
+    pub fn editors_manager(&self) -> Arc<EditorManager> {
+        Arc::clone(&self.editors)
+    }
+
+    /// Returns active and recently finished Git clone jobs.
+    pub fn project_clone_jobs(&self) -> Vec<ProjectCloneJob> {
+        self.project_cloner.list_jobs()
+    }
+
+    /// Returns the host-local [`EditorsSnapshot`] with persisted default editor resolved.
+    pub fn editors_snapshot(&self) -> EditorsSnapshot {
+        let saved = self
+            .settings_store
+            .as_deref()
+            .and_then(|s| s.get_default_editor().ok().flatten());
+        self.editors.snapshot(saved.as_deref())
+    }
+
+    /// Resolves the effective default workspace directory for creating/cloning projects.
+    pub fn default_workspace_dir(&self) -> String {
+        let allowed_roots = read_unpoisoned(&self.live_settings).allowed_roots.clone();
+        resolve_default_workspace_dir(
+            self.settings_store.as_deref(),
+            allowed_roots.as_deref(),
+            self.project_fs.home_dir(),
+        )
+        .to_string_lossy()
+        .into_owned()
+    }
+
+    /// Starts an asynchronous Git clone job honoring the server's live `allowed_roots`.
+    pub fn start_project_clone(
+        &self,
+        mut req: CloneStartRequest,
+    ) -> Result<ProjectCloneJob, ProjectFsError> {
+        if req.allowed_roots.is_none() {
+            req.allowed_roots = read_unpoisoned(&self.live_settings).allowed_roots.clone();
+        }
+        self.project_cloner.start_clone(req)
+    }
+
+    /// Re-probes installed editors, notifies desktop subscribers, and broadcasts WS resync.
+    pub fn refresh_editors(&self) -> EditorsSnapshot {
+        self.editors.refresh();
+        let snap = self.editors_snapshot();
+        emit_ui_event_to(
+            &self.ui_event_tx,
+            ServerUiEvent::EditorsUpdated(snap.clone()),
+        );
+        let _ = self.ws_tx.send(WsServerMessage::Resync);
+        snap
+    }
+
+    /// Persists the default local editor ID (empty clears), notifies UI, and broadcasts resync.
+    pub fn set_default_editor(&self, editor_id: &str) -> Result<EditorsSnapshot, String> {
+        let clean = editor_id.trim();
+        if !clean.is_empty() && self.editors.find(clean).is_none() {
+            return Err(format!("Editor '{clean}' is not installed or supported"));
+        }
+        if let Some(store) = self.settings_store.as_deref() {
+            store
+                .set_default_editor(clean)
+                .map_err(|err| format!("Không thể lưu editor mặc định: {err}"))?;
+        }
+        let snap = self.editors_snapshot();
+        emit_ui_event_to(
+            &self.ui_event_tx,
+            ServerUiEvent::EditorsUpdated(snap.clone()),
+        );
+        let _ = self.ws_tx.send(WsServerMessage::Resync);
+        Ok(snap)
     }
 
     /// Subscribes to out-of-band server UI events over a standard `mpsc::Receiver`.
@@ -557,6 +677,7 @@ impl EmbeddedServerHandle {
             };
             guard.clear();
         }
+        self.project_cloner.close();
         self.tunnel.stop();
         self.bridge_sync.mark_closed();
         self.automation_engine.close();
@@ -598,6 +719,8 @@ pub fn start_embedded_server(
         false,
         true,
         None,
+        None,
+        None,
     )
 }
 
@@ -624,6 +747,8 @@ pub fn start_embedded_server_on_ephemeral_port(
         true,
         false,
         Some(Arc::new(NoopTunnelBackend)),
+        Some(Arc::new(NoopEditorEnv)),
+        None,
     )
 }
 
@@ -650,6 +775,37 @@ pub fn start_embedded_server_on_ephemeral_port_with_tunnel(
         true,
         false,
         Some(tunnel_backend),
+        Some(Arc::new(NoopEditorEnv)),
+        None,
+    )
+}
+
+/// Starts the embedded server on an ephemeral port with injected mock editor env and git clone runner.
+#[allow(clippy::too_many_arguments)]
+pub fn start_embedded_server_on_ephemeral_port_for_stage5_test(
+    config: ServerConfig,
+    paths: WorkspacePaths,
+    acp: Arc<AgentRuntime>,
+    app_info: AppInfo,
+    keep_awake: Arc<KeepAwakeManager>,
+    settings_store: Option<Arc<SettingsStore>>,
+    auto_approve: Arc<AutoApproveManager>,
+    editor_env: Arc<dyn EditorEnv>,
+    clone_runner: Arc<dyn GitCloneRunner>,
+) -> Result<EmbeddedServerHandle, String> {
+    start_inner(
+        config,
+        paths,
+        acp,
+        app_info,
+        keep_awake,
+        settings_store,
+        auto_approve,
+        true,
+        false,
+        Some(Arc::new(NoopTunnelBackend)),
+        Some(editor_env),
+        Some(clone_runner),
     )
 }
 
@@ -665,6 +821,8 @@ fn start_inner(
     allow_ephemeral_port: bool,
     discover_network: bool,
     tunnel_backend: Option<Arc<dyn TunnelBackend>>,
+    editor_env: Option<Arc<dyn EditorEnv>>,
+    clone_runner: Option<Arc<dyn GitCloneRunner>>,
 ) -> Result<EmbeddedServerHandle, String> {
     config.validate_for_bind(allow_ephemeral_port)?;
 
@@ -875,6 +1033,73 @@ fn start_inner(
     let enable_ls_poll = config.enable_ls_permission_poller;
     let ls_poll_interval =
         std::time::Duration::from_millis(config.ls_poll_interval_ms.max(MIN_LS_POLL_INTERVAL_MS));
+
+    let effective_home = config
+        .home_dir
+        .clone()
+        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let project_fs = Arc::new(ProjectFsService::new(effective_home));
+    let editors = Arc::new(EditorManager::new(
+        editor_env.unwrap_or_else(|| Arc::new(HostEditorEnv)),
+    ));
+    let clone_complete_store = settings_store.clone();
+    let clone_complete_paths = paths.clone();
+    let clone_complete_live_settings = Arc::clone(&live_settings);
+    let clone_complete_ws_tx = ws_tx.clone();
+    let clone_complete_ui_tx = Arc::clone(&ui_event_tx);
+    let clone_change_ws_tx = ws_tx.clone();
+    let clone_change_ui_tx = Arc::clone(&ui_event_tx);
+    let clone_change_shutdown = shutdown_rx.clone();
+    let project_cloner = Arc::new(ProjectCloneManager::new(CloneManagerConfig {
+        fs: Arc::clone(&project_fs),
+        runner: clone_runner,
+        timeout: None,
+        on_complete: Some(Arc::new(move |job| {
+            let store = clone_complete_store
+                .as_deref()
+                .ok_or_else(|| "metadata store unavailable".to_string())?;
+            let node_id = read_unpoisoned(&clone_complete_live_settings)
+                .node_id
+                .clone();
+            let folder_name = std::path::Path::new(&job.target_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("project")
+                .to_string();
+            let proj = upsert_project(
+                store,
+                &clone_complete_paths,
+                Project {
+                    name: folder_name,
+                    path: job.target_path.clone(),
+                    node_id,
+                    source: job.provider.clone(),
+                    remote_full_name: job.remote_full_name.clone(),
+                    ..Project::default()
+                },
+                now_epoch_ms(),
+            )
+            .map_err(|err| err.to_string())?;
+            emit_metadata_resync_parts(&clone_complete_ws_tx, &clone_complete_ui_tx);
+            Ok(proj)
+        })),
+        on_change: Some(Arc::new(move |jobs| {
+            if *clone_change_shutdown.borrow() {
+                return;
+            }
+            let _ = clone_change_ws_tx.send(WsServerMessage::ProjectCloneJobsUpdated {
+                project_clone_jobs: jobs.clone(),
+            });
+            emit_ui_event_to(
+                &clone_change_ui_tx,
+                ServerUiEvent::ProjectCloneJobsUpdated(jobs),
+            );
+        })),
+    }));
+
     let state = Arc::new(AppServerState {
         config,
         live_settings: Arc::clone(&live_settings),
@@ -898,6 +1123,9 @@ fn start_inner(
         workspace_file_cache,
         protected_attachment_ids: Arc::clone(&protected_attachment_ids),
         ls_permissions: Arc::clone(&ls_permissions),
+        project_fs: Arc::clone(&project_fs),
+        project_cloner: Arc::clone(&project_cloner),
+        editors: Arc::clone(&editors),
     });
 
     let bridge_live = Arc::clone(&live);
@@ -1094,6 +1322,7 @@ fn start_inner(
         Ok(handle) => handle,
         Err(err) => {
             let _ = shutdown_tx.send(true);
+            project_cloner.close();
             bridge_sync.mark_closed();
             automation_engine.close();
             workflow_engine.shutdown();
@@ -1173,11 +1402,15 @@ fn start_inner(
                 bridge_sync,
                 protected_attachment_ids,
                 composer_protected_attachment_ids,
+                project_fs,
+                project_cloner,
+                editors,
                 http_thread: Mutex::new(Some(http_thread)),
             })
         }
         Ok(Err(err)) => {
             let _ = shutdown_tx.send(true);
+            project_cloner.close();
             bridge_sync.mark_closed();
             automation_engine.close();
             workflow_engine.shutdown();
@@ -1186,6 +1419,7 @@ fn start_inner(
         }
         Err(_) => {
             let _ = shutdown_tx.send(true);
+            project_cloner.close();
             bridge_sync.mark_closed();
             automation_engine.close();
             workflow_engine.shutdown();

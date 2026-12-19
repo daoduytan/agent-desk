@@ -30,6 +30,7 @@ use agent_desk_core::automation::{
     AutomationRun, MAX_AUTOMATION_RUNS_IN_STATE,
 };
 use agent_desk_core::branch::{build_branch_handoff_prompt, filter_messages_up_to_step};
+use agent_desk_core::editors::{EditorError, EditorManager};
 use agent_desk_core::gitdiff::{
     collect_session_diff_scope, compute_workspace_diff_summary, compute_workspace_file_diff,
 };
@@ -40,6 +41,7 @@ use agent_desk_core::handoff::{
 use agent_desk_core::hooks::{
     HookEventPayload, fallback_hook_response, should_intercept_pre_tool_use,
 };
+use agent_desk_core::hub_reader::read_hub_data;
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::metadata::{
     MetadataError, create_group, create_label, delete_group, delete_label, delete_session,
@@ -51,10 +53,19 @@ use agent_desk_core::metadata::{
 };
 use agent_desk_core::model_catalog::{AgentModelCatalog, save_cached_model_catalog};
 use agent_desk_core::models::{
-    AgentType, ChatMessage, CoreError, Project, PromptAttachment, Session, SessionBranchOrigin,
-    SessionGroup, SessionLabel, SessionStatus, SubagentInfo, WorkspaceSnapshot,
+    AgentType, ChatMessage, CoreError, DirListing, EditorsSnapshot, PROJECT_SOURCE_LOCAL_IMPORT,
+    PROJECT_SOURCE_LOCAL_NEW, Project, ProjectCloneJob, PromptAttachment, Session,
+    SessionBranchOrigin, SessionGroup, SessionLabel, SessionStatus, SubagentInfo,
+    WorkspaceSnapshot,
 };
 use agent_desk_core::network::AccessEndpoint;
+use agent_desk_core::projectfs::{
+    CloneStartRequest, ProjectCloneManager, ProjectFsError, ProjectFsService, redact_secret,
+};
+use agent_desk_core::projects::{
+    clean_idle_projects, hide_project, merge_effective_projects, resolve_default_workspace_dir,
+    unhide_project, unregister_project, upsert_project,
+};
 use agent_desk_core::questions::{
     AskQuestionAnswer, AskQuestionItem, format_ask_question_hook_reason, is_ask_tool,
     parse_ask_question_items,
@@ -64,15 +75,16 @@ use agent_desk_core::skills::{SkillInfo, discover_installed_skills, skills_for_w
 use agent_desk_core::tunnel::TunnelState;
 use agent_desk_core::workflow::{
     CancelRunInput, CheckpointDecisionInput, MAX_FINISHED_WORKFLOW_RUNS_IN_STATE, ResumeRunInput,
-    StartRunInput, TemplateInput, WorkflowEngine, WorkflowError, WorkflowRun, WorkflowStepSpec,
-    WorkflowTemplate,
+    StartRunInput, TemplateInput, WorkflowEngine, WorkflowError, WorkflowRun, WorkflowRunStatus,
+    WorkflowStepSpec, WorkflowTemplate,
 };
 use agent_desk_core::workspace::{
     StateOverrides, WorkspacePaths, WorkspaceSnapshotWithMeta, apply_live_subagent_overlay,
-    apply_state_overrides_to_session, is_deleted_in_state_overrides,
-    load_session_messages_with_store, load_subagent_messages_for_parent,
-    load_workspace_snapshot_with_meta, load_workspace_snapshot_with_store, read_state_overrides,
-    resolve_subagent_parent_with_name, subagent_transcript_path,
+    apply_state_overrides_to_session, effective_hidden_projects_list,
+    is_deleted_in_state_overrides, load_session_messages_with_store,
+    load_subagent_messages_for_parent, load_workspace_snapshot_with_meta,
+    load_workspace_snapshot_with_store, read_state_overrides, resolve_subagent_parent_with_name,
+    subagent_transcript_path,
 };
 use agent_desk_core::workspace_files::{
     DEFAULT_WORKSPACE_FILES_LIMIT, WorkspaceFileCache, WorkspaceFilesResponse,
@@ -121,6 +133,8 @@ pub enum ServerUiEvent {
     HookPermissionRequested(PendingPermissionInfo),
     HookPermissionResolved { perm_id: String, session_id: String },
     ModelsCatalogUpdated(AgentModelCatalog),
+    ProjectCloneJobsUpdated(Vec<ProjectCloneJob>),
+    EditorsUpdated(EditorsSnapshot),
     WorkspaceMetadataChanged,
 }
 
@@ -151,6 +165,9 @@ pub struct AppServerState {
     /// the orphan sweeper does not delete them mid-dispatch.
     pub protected_attachment_ids: Arc<RwLock<HashSet<String>>>,
     pub ls_permissions: Arc<LsPermissionManager>,
+    pub project_fs: Arc<ProjectFsService>,
+    pub project_cloner: Arc<ProjectCloneManager>,
+    pub editors: Arc<EditorManager>,
 }
 
 impl AppServerState {
@@ -278,6 +295,31 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         .route("/api/settings/keep-awake", post(set_keep_awake))
         .route("/api/settings/remote-intercept", post(set_remote_intercept))
         .route("/api/settings/auto-approve", post(set_auto_approve))
+        .route(
+            "/api/settings/workspace-dir",
+            patch(set_default_workspace_dir_handler),
+        )
+        .route(
+            "/api/settings/default-editor",
+            put(set_default_editor_handler),
+        )
+        .route("/api/fs/dirs", get(list_fs_dirs_handler))
+        .route(
+            "/api/projects/import-local",
+            post(import_local_project_handler),
+        )
+        .route(
+            "/api/projects/create-local",
+            post(create_local_project_handler),
+        )
+        .route("/api/projects/clone", post(clone_project_handler))
+        .route("/api/projects/delete", post(hide_project_handler))
+        .route("/api/projects/unhide", post(unhide_project_handler))
+        .route("/api/projects/clean", post(clean_idle_projects_handler))
+        .route("/api/projects/{id}", delete(unregister_project_handler))
+        .route("/api/editors/refresh", post(refresh_editors_handler))
+        .route("/api/editors/open", post(open_in_editor_handler))
+        .route("/api/editors/open-folder", post(open_folder_handler))
         .route("/api/push/vapid-public-key", get(get_push_vapid_public_key))
         .route("/api/push/subscribe", post(subscribe_push))
         .route("/api/push/unsubscribe", post(unsubscribe_push))
@@ -926,10 +968,15 @@ struct StateResponse {
     workflow_runs: Vec<WorkflowRun>,
     automation_jobs: Vec<AutomationJob>,
     automation_runs: Vec<AutomationRun>,
+    default_workspace_dir: String,
+    project_clone_jobs: Vec<ProjectCloneJob>,
+    editors: EditorsSnapshot,
+    hidden_projects: Vec<String>,
 }
 
 async fn get_state(
     State(state): State<Arc<AppServerState>>,
+    connect_info: Result<ConnectInfo<SocketAddr>, ExtensionRejection>,
     headers: HeaderMap,
 ) -> Result<Json<StateResponse>, ApiError> {
     if let Some(push) = &state.push
@@ -1044,6 +1091,44 @@ async fn get_state(
             (Vec::new(), Vec::new())
         };
 
+    let allowed_roots = state.live_allowed_roots();
+    let home_dir = state.project_fs.home_dir().to_path_buf();
+    let settings_store_for_proj = state.settings_store.clone();
+    let paths_for_hidden = state.paths.clone();
+    let (default_workspace_dir, hidden_projects, saved_default_editor) =
+        tokio::task::spawn_blocking(move || {
+            let def_dir = resolve_default_workspace_dir(
+                settings_store_for_proj.as_deref(),
+                allowed_roots.as_deref(),
+                &home_dir,
+            )
+            .to_string_lossy()
+            .into_owned();
+            let hidden = effective_hidden_projects_list(
+                &paths_for_hidden,
+                settings_store_for_proj.as_deref(),
+            )
+            .unwrap_or_default();
+            let def_editor = settings_store_for_proj
+                .as_deref()
+                .and_then(|s| s.get_default_editor().ok().flatten());
+            (def_dir, hidden, def_editor)
+        })
+        .await
+        .map_err(|err| ApiError::internal(format!("project state task failed: {err}")))?;
+
+    let project_clone_jobs = state.project_cloner.list_jobs();
+    let is_local = is_local_client_request(connect_info.as_ref().ok(), &headers);
+    let editors = if is_local {
+        state.editors.snapshot(saved_default_editor.as_deref())
+    } else {
+        EditorsSnapshot {
+            local_supported: false,
+            default_editor: String::new(),
+            editors: Vec::new(),
+        }
+    };
+
     Ok(Json(StateResponse {
         app: state.app_info.clone(),
         node_name: state.live_node_name(),
@@ -1067,6 +1152,10 @@ async fn get_state(
         workflow_runs,
         automation_jobs,
         automation_runs,
+        default_workspace_dir,
+        project_clone_jobs,
+        editors,
+        hidden_projects,
     }))
 }
 
@@ -5460,6 +5549,958 @@ pub(crate) fn write_unpoisoned<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     }
+}
+
+const TAILSCALE_PROXY_HEADERS: &[&str] = &[
+    "tailscale-user-login",
+    "tailscale-user-name",
+    "tailscale-user-profile-pic",
+];
+
+const ERR_LOCAL_EDITOR_ONLY: &str =
+    "Opening in a local editor is only supported on the host machine";
+
+/// Enforces strict host-local client detection (rejects non-loopback peers, Tailscale Serve
+/// identity headers, and reverse proxies forwarding non-loopback client addresses).
+pub(crate) fn is_local_client_request(
+    connect_info: Option<&ConnectInfo<SocketAddr>>,
+    headers: &HeaderMap,
+) -> bool {
+    let Some(ConnectInfo(addr)) = connect_info else {
+        return false;
+    };
+    if !is_loopback_ip(addr.ip()) {
+        return false;
+    }
+
+    for &name in TAILSCALE_PROXY_HEADERS {
+        for val in headers.get_all(name) {
+            if val.to_str().is_ok_and(|s| !s.trim().is_empty()) {
+                return false;
+            }
+        }
+    }
+
+    for val in headers.get_all("x-forwarded-for") {
+        let Ok(raw) = val.to_str() else {
+            return false;
+        };
+        if raw.trim().is_empty() {
+            continue;
+        }
+        for part in raw.split(',') {
+            if !is_loopback_ip_str(part) {
+                return false;
+            }
+        }
+    }
+
+    for val in headers.get_all("x-real-ip") {
+        let Ok(raw) = val.to_str() else {
+            return false;
+        };
+        if raw.trim().is_empty() {
+            continue;
+        }
+        if !is_loopback_ip_str(raw) {
+            return false;
+        }
+    }
+
+    for val in headers.get_all("forwarded") {
+        let Ok(raw) = val.to_str() else {
+            return false;
+        };
+        if raw.trim().is_empty() {
+            continue;
+        }
+        if !is_loopback_forwarded_header(raw) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn is_loopback_ip_str(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.parse::<IpAddr>().is_ok_and(is_loopback_ip)
+}
+
+fn is_loopback_forwarded_header(header_val: &str) -> bool {
+    let Some(elements) = split_header_tokens(header_val, ',') else {
+        return false;
+    };
+    if elements.is_empty() {
+        return false;
+    }
+    for elem in elements {
+        let Some(pairs) = split_header_tokens(&elem, ';') else {
+            return false;
+        };
+        let mut found_for = false;
+        for pair in pairs {
+            let trimmed = pair.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((key, val)) = trimmed.split_once('=') else {
+                return false;
+            };
+            if !key.trim().eq_ignore_ascii_case("for") {
+                continue;
+            }
+            if found_for {
+                return false;
+            }
+            found_for = true;
+            if !is_loopback_forwarded_for_value(val) {
+                return false;
+            }
+        }
+        if !found_for {
+            return false;
+        }
+    }
+    true
+}
+
+fn split_header_tokens(input: &str, sep: char) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for ch in input.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            cur.push(ch);
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = true;
+            cur.push(ch);
+            continue;
+        }
+        if ch == sep {
+            out.push(std::mem::take(&mut cur));
+            continue;
+        }
+        cur.push(ch);
+    }
+    if in_quotes || escaped {
+        return None;
+    }
+    out.push(cur);
+    Some(out)
+}
+
+fn is_loopback_forwarded_for_value(raw: &str) -> bool {
+    let mut val = raw.trim();
+    if let Some(unquoted) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        val = unquoted;
+    }
+    if val.is_empty() || val.contains(['"', '\\']) {
+        return false;
+    }
+    if is_loopback_ip_str(val) {
+        return true;
+    }
+    if let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return is_loopback_ip_str(inner);
+    }
+    val.parse::<SocketAddr>()
+        .is_ok_and(|sa| sa.port() >= 1 && is_loopback_ip(sa.ip()))
+}
+
+fn map_project_fs_error(err: ProjectFsError, secret: Option<&str>) -> ApiError {
+    let raw_msg = err.to_string();
+    let message = match secret {
+        Some(s) if !s.is_empty() => redact_secret(&raw_msg, s),
+        _ => raw_msg,
+    };
+    let code = err.code();
+    let status = match err {
+        ProjectFsError::AlreadyExists | ProjectFsError::CloneInProgress => StatusCode::CONFLICT,
+        ProjectFsError::NotFound(_) => StatusCode::NOT_FOUND,
+        ProjectFsError::OutsideHome
+        | ProjectFsError::SensitivePath
+        | ProjectFsError::NotDirectory
+        | ProjectFsError::InvalidProjectName(_)
+        | ProjectFsError::InvalidRemoteUrl(_) => StatusCode::BAD_REQUEST,
+        ProjectFsError::ClonerClosed => StatusCode::SERVICE_UNAVAILABLE,
+        ProjectFsError::GitFailed(_) | ProjectFsError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    ApiError::with_code(status, code, message)
+}
+
+fn ensure_within_live_allowed_roots(
+    resolved_path: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+) -> Result<(), ApiError> {
+    if let Some(roots) = allowed_roots
+        && !is_within_any_allowed_root(resolved_path, roots)
+    {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "outside_home",
+            "path is outside configured allowed roots",
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_proj_key_server(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "/" {
+        "/".to_string()
+    } else {
+        trimmed.trim_end_matches('/').to_lowercase()
+    }
+}
+
+fn collect_active_sessions_and_busy_projects(
+    state: &AppServerState,
+) -> (HashSet<String>, HashSet<String>) {
+    let mut active_sessions = HashSet::new();
+    let mut busy_projects = HashSet::new();
+
+    {
+        let live = read_unpoisoned(&state.live);
+        for sid in live.streaming_turns.keys() {
+            active_sessions.insert(sid.clone());
+        }
+        for perm in live.pending_permissions.values() {
+            let eff = perm.effective_session_id().trim();
+            if !eff.is_empty() {
+                active_sessions.insert(eff.to_string());
+            }
+        }
+    }
+    {
+        let queued = read_unpoisoned(&state.queued_sessions);
+        for sid in queued.iter() {
+            let trimmed = sid.trim();
+            if !trimmed.is_empty() {
+                active_sessions.insert(trimmed.to_string());
+            }
+        }
+    }
+
+    if let Some(engine) = &state.workflow_engine
+        && let Ok(runs) = engine.list_runs(None, None, None)
+    {
+        for run in runs {
+            if matches!(
+                run.status,
+                WorkflowRunStatus::Running
+                    | WorkflowRunStatus::WaitingCheckpoint
+                    | WorkflowRunStatus::Paused
+            ) {
+                let pname = run.project_name.trim().to_lowercase();
+                if !pname.is_empty() {
+                    busy_projects.insert(pname);
+                }
+                let ws_key = normalize_proj_key_server(&run.workspace_path);
+                if !ws_key.is_empty() {
+                    busy_projects.insert(ws_key);
+                }
+                if let Some(base) = extract_project_name_from_path(&run.workspace_path) {
+                    busy_projects.insert(base.to_lowercase());
+                }
+            }
+        }
+    }
+
+    (active_sessions, busy_projects)
+}
+
+fn prune_deleted_sessions_from_live(state: &AppServerState, deleted_ids: &[String]) {
+    if deleted_ids.is_empty() {
+        return;
+    }
+    let mut live = write_unpoisoned(&state.live);
+    for sid in deleted_ids {
+        live.synthetic_sessions.remove(sid);
+        live.streaming_turns.remove(sid);
+        live.session_errors.remove(sid);
+        live.last_completed_outputs.remove(sid);
+        live.pending_permissions
+            .retain(|_, perm| !perm.belongs_to_session(sid));
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListFsDirsQuery {
+    path: Option<String>,
+}
+
+async fn list_fs_dirs_handler(
+    State(state): State<Arc<AppServerState>>,
+    query: Result<Query<ListFsDirsQuery>, QueryRejection>,
+) -> Result<Json<DirListing>, ApiError> {
+    let Query(params) = query.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let project_fs = Arc::clone(&state.project_fs);
+    let paths = state.paths.clone();
+    let store = state.settings_store.clone();
+    let allowed_roots = state.live_allowed_roots();
+    let now_ms = now_epoch_ms();
+
+    let listing = tokio::task::spawn_blocking(move || -> Result<DirListing, ApiError> {
+        let registered_paths: HashSet<String> =
+            load_workspace_snapshot_with_store(&paths, store.as_deref(), now_ms)
+                .map(|snap| {
+                    snap.projects
+                        .into_iter()
+                        .map(|p| p.path.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+        let requested = params
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let target = if let Some(p) = requested {
+            p.to_string()
+        } else {
+            let def_dir = resolve_default_workspace_dir(
+                store.as_deref(),
+                allowed_roots.as_deref(),
+                project_fs.home_dir(),
+            );
+            let def_str = def_dir.to_string_lossy().into_owned();
+            if project_fs.validate_workspace_dir(&def_str).is_ok() && def_dir.is_dir() {
+                def_str
+            } else {
+                project_fs.home_dir().to_string_lossy().into_owned()
+            }
+        };
+
+        project_fs
+            .list_dirs(&target, &registered_paths)
+            .map_err(|err| map_project_fs_error(err, None))
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("list dirs task failed: {err}")))??;
+
+    Ok(Json(listing))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportLocalProjectRequest {
+    path: String,
+}
+
+async fn import_local_project_handler(
+    State(state): State<Arc<AppServerState>>,
+    payload: Result<Json<ImportLocalProjectRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let raw_path = body.path.trim().to_string();
+    if raw_path.is_empty() {
+        return Err(ApiError::bad_request("path is required"));
+    }
+
+    let project_fs = Arc::clone(&state.project_fs);
+    let paths = state.paths.clone();
+    let allowed_roots = state.live_allowed_roots();
+    let node_id = read_unpoisoned(&state.live_settings).node_id.clone();
+    let now_ms = now_epoch_ms();
+
+    let project = tokio::task::spawn_blocking(move || -> Result<Project, ApiError> {
+        let resolved = project_fs
+            .validate_import_dir(&raw_path)
+            .map_err(|err| map_project_fs_error(err, None))?;
+        ensure_within_live_allowed_roots(&resolved, allowed_roots.as_deref())?;
+        let name = extract_project_name_from_path(&resolved.to_string_lossy())
+            .unwrap_or_else(|| "project".to_string());
+        upsert_project(
+            &store,
+            &paths,
+            Project {
+                name,
+                path: resolved.to_string_lossy().into_owned(),
+                node_id,
+                source: PROJECT_SOURCE_LOCAL_IMPORT.to_string(),
+                ..Project::default()
+            },
+            now_ms,
+        )
+        .map_err(map_metadata_error)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("import project task failed: {err}")))??;
+
+    emit_metadata_resync(&state);
+    Ok((StatusCode::CREATED, Json(json!({ "project": project }))))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateLocalProjectRequest {
+    name: String,
+    #[serde(default)]
+    parent_dir: String,
+    #[serde(default)]
+    init_git: Option<bool>,
+}
+
+async fn create_local_project_handler(
+    State(state): State<Arc<AppServerState>>,
+    payload: Result<Json<CreateLocalProjectRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let init_git = body.init_git.unwrap_or(true);
+    let project_fs = Arc::clone(&state.project_fs);
+    let paths = state.paths.clone();
+    let allowed_roots = state.live_allowed_roots();
+    let node_id = read_unpoisoned(&state.live_settings).node_id.clone();
+    let now_ms = now_epoch_ms();
+
+    let project = tokio::task::spawn_blocking(move || -> Result<Project, ApiError> {
+        let parent_dir = {
+            let trimmed = body.parent_dir.trim();
+            if trimmed.is_empty() {
+                resolve_default_workspace_dir(
+                    Some(&store),
+                    allowed_roots.as_deref(),
+                    project_fs.home_dir(),
+                )
+                .to_string_lossy()
+                .into_owned()
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        let resolved_parent = project_fs
+            .resolve_safe_dir(&parent_dir, true)
+            .map_err(|err| map_project_fs_error(err, None))?;
+        ensure_within_live_allowed_roots(&resolved_parent, allowed_roots.as_deref())?;
+
+        let created_path = project_fs
+            .create_local_project(&resolved_parent.to_string_lossy(), &body.name, init_git)
+            .map_err(|err| map_project_fs_error(err, None))?;
+        let name = extract_project_name_from_path(&created_path.to_string_lossy())
+            .unwrap_or_else(|| body.name.trim().to_string());
+        upsert_project(
+            &store,
+            &paths,
+            Project {
+                name,
+                path: created_path.to_string_lossy().into_owned(),
+                node_id,
+                source: PROJECT_SOURCE_LOCAL_NEW.to_string(),
+                ..Project::default()
+            },
+            now_ms,
+        )
+        .map_err(map_metadata_error)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("create project task failed: {err}")))??;
+
+    emit_metadata_resync(&state);
+    Ok((StatusCode::CREATED, Json(json!({ "project": project }))))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CloneProjectRequest {
+    url: String,
+    #[serde(default)]
+    parent_dir: String,
+    #[serde(default)]
+    folder_name: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+async fn clone_project_handler(
+    State(state): State<Arc<AppServerState>>,
+    payload: Result<Json<CloneProjectRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    let allowed_roots = state.live_allowed_roots();
+    let parent_dir = {
+        let trimmed = body.parent_dir.trim();
+        if trimmed.is_empty() {
+            resolve_default_workspace_dir(
+                state.settings_store.as_deref(),
+                allowed_roots.as_deref(),
+                state.project_fs.home_dir(),
+            )
+            .to_string_lossy()
+            .into_owned()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let secret = body.token.clone();
+    let job = state
+        .project_cloner
+        .start_clone(CloneStartRequest {
+            url: body.url,
+            parent_dir,
+            folder_name: body.folder_name,
+            token: body.token,
+            allowed_roots,
+        })
+        .map_err(|err| map_project_fs_error(err, secret.as_deref()))?;
+
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
+}
+
+async fn unregister_project_handler(
+    State(state): State<Arc<AppServerState>>,
+    AxumPath(project_id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let store = require_settings_store(&state)?;
+    let paths = state.paths.clone();
+    let now_ms = now_epoch_ms();
+    let deleted = tokio::task::spawn_blocking(move || {
+        unregister_project(&store, &paths, &project_id, now_ms)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("unregister project task failed: {err}")))?
+    .map_err(map_metadata_error)?;
+
+    if !deleted {
+        return Err(ApiError::not_found("project not found"));
+    }
+    emit_metadata_resync(&state);
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HideProjectRequest {
+    #[serde(default)]
+    project_name: String,
+    #[serde(default)]
+    workspace_path: String,
+}
+
+async fn hide_project_handler(
+    State(state): State<Arc<AppServerState>>,
+    payload: Result<Json<HideProjectRequest>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let (active_sessions, busy_projects) = collect_active_sessions_and_busy_projects(&state);
+    let paths = state.paths.clone();
+    let now_ms = now_epoch_ms();
+
+    let result = tokio::task::spawn_blocking(move || {
+        hide_project(
+            &store,
+            &paths,
+            &body.project_name,
+            &body.workspace_path,
+            &active_sessions,
+            &busy_projects,
+            now_ms,
+        )
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("hide project task failed: {err}")))?
+    .map_err(map_metadata_error)?;
+
+    prune_deleted_sessions_from_live(&state, &result.deleted_session_ids);
+    emit_metadata_resync(&state);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn unhide_project_handler(
+    State(state): State<Arc<AppServerState>>,
+    payload: Result<Json<HideProjectRequest>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let paths = state.paths.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let mut name = body.project_name.trim().to_string();
+        let mut ws = body.workspace_path.trim().to_string();
+        if name.is_empty() && ws.is_empty() {
+            return Err(ApiError::bad_request(
+                "projectName or workspacePath is required",
+            ));
+        }
+
+        // If only one of name/path was passed (e.g. restoring a single hidden key),
+        // resolve the matching registered project so both keys are cleanly unhidden.
+        if (name.is_empty() || ws.is_empty())
+            && let (Ok(hub_data), Ok((overrides, _))) =
+                (read_hub_data(&paths.hub_db), read_state_overrides(&store))
+        {
+            let effective = merge_effective_projects(hub_data.projects, &overrides);
+            let needle_name = name.to_lowercase();
+            let needle_ws = normalize_proj_key_server(&ws);
+            for proj in effective.values() {
+                let p_name = proj.name.trim().to_lowercase();
+                let p_ws = normalize_proj_key_server(&proj.path);
+                let matched = (!needle_name.is_empty()
+                    && (p_name == needle_name || p_ws == needle_name))
+                    || (!needle_ws.is_empty() && (p_ws == needle_ws || p_name == needle_ws));
+                if matched {
+                    if name.is_empty() {
+                        name = proj.name.clone();
+                    }
+                    if ws.is_empty() {
+                        ws = proj.path.clone();
+                    }
+                    break;
+                }
+            }
+        }
+
+        unhide_project(&store, &name, &ws).map_err(map_metadata_error)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("unhide project task failed: {err}")))??;
+
+    emit_metadata_resync(&state);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn clean_idle_projects_handler(
+    State(state): State<Arc<AppServerState>>,
+) -> Result<Json<Value>, ApiError> {
+    let store = require_settings_store(&state)?;
+    let (active_sessions, busy_projects) = collect_active_sessions_and_busy_projects(&state);
+    let paths = state.paths.clone();
+    let now_ms = now_epoch_ms();
+
+    let result = tokio::task::spawn_blocking(move || {
+        clean_idle_projects(&store, &paths, &active_sessions, &busy_projects, now_ms)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("clean idle projects task failed: {err}")))?
+    .map_err(map_metadata_error)?;
+
+    prune_deleted_sessions_from_live(&state, &result.deleted_session_ids);
+    emit_metadata_resync(&state);
+    Ok(Json(json!({
+        "ok": true,
+        "cleaned": result.cleaned_count,
+        "hiddenProjects": result.hidden_projects,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetWorkspaceDirRequest {
+    path: String,
+}
+
+async fn set_default_workspace_dir_handler(
+    State(state): State<Arc<AppServerState>>,
+    payload: Result<Json<SetWorkspaceDirRequest>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let raw_path = body.path.trim().to_string();
+    if raw_path.is_empty() {
+        return Err(ApiError::bad_request("path is required"));
+    }
+
+    let project_fs = Arc::clone(&state.project_fs);
+    let allowed_roots = state.live_allowed_roots();
+    let resolved = tokio::task::spawn_blocking(move || -> Result<String, ApiError> {
+        let dir = project_fs
+            .validate_workspace_dir(&raw_path)
+            .map_err(|err| map_project_fs_error(err, None))?;
+        ensure_within_live_allowed_roots(&dir, allowed_roots.as_deref())?;
+        let dir_str = dir.to_string_lossy().into_owned();
+        store
+            .set_default_workspace_dir(&dir_str)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        Ok(dir_str)
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("set workspace dir task failed: {err}")))??;
+
+    emit_metadata_resync(&state);
+    Ok(Json(json!({ "defaultWorkspaceDir": resolved })))
+}
+
+fn require_local_client(
+    connect_info: &Result<ConnectInfo<SocketAddr>, ExtensionRejection>,
+    headers: &HeaderMap,
+) -> Result<(), ApiError> {
+    if !is_local_client_request(connect_info.as_ref().ok(), headers) {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, ERR_LOCAL_EDITOR_ONLY));
+    }
+    Ok(())
+}
+
+fn build_local_editors_snapshot(state: &AppServerState) -> EditorsSnapshot {
+    let saved_default = state
+        .settings_store
+        .as_deref()
+        .and_then(|s| s.get_default_editor().ok().flatten());
+    state.editors.snapshot(saved_default.as_deref())
+}
+
+async fn refresh_editors_handler(
+    State(state): State<Arc<AppServerState>>,
+    connect_info: Result<ConnectInfo<SocketAddr>, ExtensionRejection>,
+    headers: HeaderMap,
+) -> Result<Json<EditorsSnapshot>, ApiError> {
+    require_local_client(&connect_info, &headers)?;
+    let editors_mgr = Arc::clone(&state.editors);
+    tokio::task::spawn_blocking(move || {
+        editors_mgr.refresh();
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("refresh editors task failed: {err}")))?;
+
+    let snap = build_local_editors_snapshot(&state);
+    state.emit_ui_event(ServerUiEvent::EditorsUpdated(snap.clone()));
+    let _ = state.ws_tx.send(WsServerMessage::Resync);
+    Ok(Json(snap))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetDefaultEditorRequest {
+    #[serde(default)]
+    editor_id: String,
+}
+
+async fn set_default_editor_handler(
+    State(state): State<Arc<AppServerState>>,
+    connect_info: Result<ConnectInfo<SocketAddr>, ExtensionRejection>,
+    headers: HeaderMap,
+    payload: Result<Json<SetDefaultEditorRequest>, JsonRejection>,
+) -> Result<Json<EditorsSnapshot>, ApiError> {
+    require_local_client(&connect_info, &headers)?;
+    let (store, body) = parse_json_with_store(&state, payload)?;
+    let editor_id = body.editor_id.trim().to_string();
+    if !editor_id.is_empty() && state.editors.find(&editor_id).is_none() {
+        return Err(ApiError::bad_request(format!(
+            "editor '{editor_id}' is not installed or supported"
+        )));
+    }
+    tokio::task::spawn_blocking(move || store.set_default_editor(&editor_id))
+        .await
+        .map_err(|err| ApiError::internal(format!("set default editor task failed: {err}")))?
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+
+    let snap = build_local_editors_snapshot(&state);
+    state.emit_ui_event(ServerUiEvent::EditorsUpdated(snap.clone()));
+    let _ = state.ws_tx.send(WsServerMessage::Resync);
+    Ok(Json(snap))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenEditorRequest {
+    #[serde(default)]
+    target_type: String,
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    workspace_path: String,
+    #[serde(default)]
+    line: Option<usize>,
+    #[serde(default)]
+    editor_id: String,
+}
+
+fn resolve_editor_target_workspace(
+    state: &AppServerState,
+    session_id: &str,
+    workspace_path: &str,
+) -> Result<PathBuf, ApiError> {
+    let raw_ws = if !session_id.trim().is_empty() {
+        let sid = session_id.trim();
+        let snap = load_workspace_snapshot_with_store(
+            &state.paths,
+            state.settings_store.as_deref(),
+            now_epoch_ms(),
+        )
+        .map_err(|err| ApiError::internal(err.to_string()))?;
+        let sess = snap
+            .sessions
+            .into_iter()
+            .find(|s| s.id == sid)
+            .ok_or_else(|| ApiError::not_found(format!("session '{sid}' not found")))?;
+        sess.workspace_path
+    } else {
+        workspace_path.trim().to_string()
+    };
+
+    if raw_ws.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "sessionId or workspacePath is required",
+        ));
+    }
+
+    let resolved = state
+        .project_fs
+        .validate_import_dir(&raw_ws)
+        .map_err(|err| map_project_fs_error(err, None))?;
+    ensure_within_live_allowed_roots(&resolved, state.live_allowed_roots().as_deref())?;
+    Ok(resolved)
+}
+
+async fn open_in_editor_handler(
+    State(state): State<Arc<AppServerState>>,
+    connect_info: Result<ConnectInfo<SocketAddr>, ExtensionRejection>,
+    headers: HeaderMap,
+    payload: Result<Json<OpenEditorRequest>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    require_local_client(&connect_info, &headers)?;
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+
+    let target_type = body.target_type.trim().to_string();
+    if target_type != "file" && target_type != "project" {
+        return Err(ApiError::bad_request(
+            "targetType must be \"file\" or \"project\"",
+        ));
+    }
+    if target_type == "file" && (body.session_id.trim().is_empty() || body.path.trim().is_empty()) {
+        return Err(ApiError::bad_request(
+            "sessionId and path are required for file target",
+        ));
+    }
+    if target_type == "project"
+        && body.session_id.trim().is_empty()
+        && body.workspace_path.trim().is_empty()
+    {
+        return Err(ApiError::bad_request(
+            "sessionId or workspacePath is required for project target",
+        ));
+    }
+
+    let requested_editor = body.editor_id.trim().to_string();
+    let editor_id = if !requested_editor.is_empty() {
+        if state.editors.find(&requested_editor).is_none() {
+            return Err(ApiError::bad_request(format!(
+                "editor '{requested_editor}' is not installed or supported"
+            )));
+        }
+        requested_editor
+    } else {
+        let saved_default = state
+            .settings_store
+            .as_deref()
+            .and_then(|s| s.get_default_editor().ok().flatten());
+        let resolved = state
+            .editors
+            .resolve_default_editor(saved_default.as_deref());
+        if resolved.is_empty() {
+            return Err(ApiError::bad_request("no supported local editor installed"));
+        }
+        resolved
+    };
+
+    let state_bg = Arc::clone(&state);
+    let (info, opened_path) = tokio::task::spawn_blocking(move || {
+        let (target_path, is_dir, line) = if target_type == "file" {
+            let rel = validate_fast_rel_path(&body.path)?;
+            let ws_dir = resolve_editor_target_workspace(&state_bg, &body.session_id, "")?;
+            let candidate = ws_dir.join(&rel);
+            let canonical = std::fs::canonicalize(&candidate).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    ApiError::not_found("file not found")
+                } else {
+                    ApiError::bad_request(err.to_string())
+                }
+            })?;
+            if !canonical.starts_with(&ws_dir) {
+                return Err(ApiError::with_code(
+                    StatusCode::BAD_REQUEST,
+                    "outside_home",
+                    "target file is outside session workspace",
+                ));
+            }
+            if state_bg.project_fs.is_sensitive_path(&canonical) {
+                return Err(ApiError::with_code(
+                    StatusCode::BAD_REQUEST,
+                    "sensitive_path",
+                    "path is a protected sensitive file",
+                ));
+            }
+            if !canonical.is_file() {
+                return Err(ApiError::bad_request("target path is not a regular file"));
+            }
+            (canonical, false, body.line)
+        } else {
+            let ws_dir =
+                resolve_editor_target_workspace(&state_bg, &body.session_id, &body.workspace_path)?;
+            (ws_dir, true, None)
+        };
+
+        let opened = state_bg
+            .editors
+            .open(&editor_id, &target_path, is_dir, line)
+            .map_err(|err| match err {
+                EditorError::NotFound(_) => ApiError::bad_request(err.to_string()),
+                EditorError::LaunchFailed(_) => ApiError::internal(err.to_string()),
+            })?;
+        Ok::<_, ApiError>((opened, target_path.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("open editor task failed: {err}")))??;
+
+    Ok(Json(json!({
+        "ok": true,
+        "editorId": info.id,
+        "editorName": info.name,
+        "openedPath": opened_path,
+    })))
+}
+
+async fn open_folder_handler(
+    State(state): State<Arc<AppServerState>>,
+    connect_info: Result<ConnectInfo<SocketAddr>, ExtensionRejection>,
+    headers: HeaderMap,
+    payload: Result<Json<OpenEditorRequest>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    require_local_client(&connect_info, &headers)?;
+    let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
+    if body.session_id.trim().is_empty() && body.workspace_path.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "sessionId or workspacePath is required",
+        ));
+    }
+
+    let state_bg = Arc::clone(&state);
+    let opened_path = tokio::task::spawn_blocking(move || {
+        let dir =
+            resolve_editor_target_workspace(&state_bg, &body.session_id, &body.workspace_path)?;
+        state_bg
+            .editors
+            .open_folder(&dir)
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        Ok::<_, ApiError>(dir.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|err| ApiError::internal(format!("open folder task failed: {err}")))??;
+
+    Ok(Json(json!({
+        "ok": true,
+        "openedPath": opened_path,
+    })))
 }
 
 #[cfg(test)]

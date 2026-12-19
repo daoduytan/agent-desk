@@ -17,6 +17,8 @@ import {
   getSessionMessages,
   getSkills,
   moveSessionProject,
+  openInEditor,
+  openProjectFolder,
   pauseWorkflowRun,
   pinSession,
   renameSession,
@@ -101,6 +103,7 @@ import {
   type AutoApproveConfig,
   type AutoApproveScope,
   type ChatMessage,
+  type EditorsSnapshot,
   type LabelColor,
   type PendingPermissionInfo,
   type Project,
@@ -160,6 +163,7 @@ interface SessionDetailProps {
   autoApprove: AutoApproveConfig;
   workflowRuns: WorkflowRun[];
   workflowTemplates: WorkflowTemplate[];
+  editors?: EditorsSnapshot | null;
   pendingCreateError: string | null;
   onClearPendingCreateError: () => void;
   onMarkBranchSubmitting: (active: boolean) => void;
@@ -454,6 +458,7 @@ export function SessionDetail({
   autoApprove,
   workflowRuns,
   workflowTemplates,
+  editors,
   pendingCreateError,
   onClearPendingCreateError,
   onMarkBranchSubmitting,
@@ -1882,6 +1887,42 @@ export function SessionDetail({
               Đang kế thừa · chạm để bật riêng cho phiên
             </span>
           )}
+          {editors?.localSupported &&
+            editors.editors.length > 0 &&
+            session.workspacePath.trim().length > 0 && (
+              <div className="detail-editor-actions">
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  onClick={() => {
+                    void openInEditor({
+                      targetType: "project",
+                      sessionId: session.id,
+                    }).catch((err) =>
+                      setLocalError(
+                        formatApiError(err, "Không thể mở dự án trong editor.")
+                      )
+                    );
+                  }}
+                >
+                  Editor
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--sm"
+                  onClick={() => {
+                    void openProjectFolder({ sessionId: session.id }).catch(
+                      (err) =>
+                        setLocalError(
+                          formatApiError(err, "Không thể mở thư mục dự án.")
+                        )
+                    );
+                  }}
+                >
+                  Finder
+                </button>
+              </div>
+            )}
         </div>
 
         <div className="detail-meta-strip">
@@ -1992,7 +2033,11 @@ export function SessionDetail({
       )}
 
       {tab === "diff" ? (
-        <DiffPanel sessionId={session.id} refreshSignal={refreshSignal} />
+        <DiffPanel
+          sessionId={session.id}
+          refreshSignal={refreshSignal}
+          editors={editors}
+        />
       ) : (
         <>
           {activeWorkflow && (
