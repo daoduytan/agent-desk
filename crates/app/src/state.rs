@@ -31,6 +31,9 @@ use agent_desk_server::is_external_permission_id;
 
 use crate::attachment_state::AttachmentUiState;
 use crate::automation_state::{AutomationUiState, automation_action_summary};
+use crate::quote_reply::{QuoteReplyState, QuotedSelection, quote_target_key_for_session};
+use crate::shortcuts::{ShortcutOverrides, ShortcutsModalState};
+use crate::split_layout::{SplitScopeKey, SplitWorkspaceManager};
 use crate::workflow_state::{WorkflowTab, WorkflowUiState, workflow_run_status_label};
 
 /// Default number of most recent messages displayed per session before pagination.
@@ -267,6 +270,7 @@ pub enum ActiveModal {
     AutomationJobEditor,
     AutomationDeleteConfirm,
     RemoteAccess,
+    Shortcuts,
 }
 
 /// Fullscreen image lightbox state, rendered as an overlay independent of
@@ -296,6 +300,7 @@ pub enum SpotlightActionKind {
     ToggleKeepAwake,
     ToggleGlobalAutoApprove,
     OpenRemoteAccess,
+    OpenShortcuts,
 }
 
 /// Typed payload for each selectable row inside Spotlight.
@@ -601,6 +606,10 @@ pub struct WorkspaceState {
     pub workflows: WorkflowUiState,
     pub automations: AutomationUiState,
     pub remote_access: RemoteAccessModalState,
+    pub quote_reply: QuoteReplyState,
+    pub shortcut_overrides: ShortcutOverrides,
+    pub shortcuts_modal: ShortcutsModalState,
+    pub split_workspace: SplitWorkspaceManager,
     pub metadata_error: Option<String>,
     pub metadata_pending: bool,
     synthetic_base_titles: HashMap<String, String>,
@@ -688,6 +697,10 @@ impl WorkspaceState {
             workflows: WorkflowUiState::default(),
             automations: AutomationUiState::default(),
             remote_access: RemoteAccessModalState::default(),
+            quote_reply: QuoteReplyState::default(),
+            shortcut_overrides: ShortcutOverrides::new(),
+            shortcuts_modal: ShortcutsModalState::default(),
+            split_workspace: SplitWorkspaceManager::default(),
             metadata_error: None,
             metadata_pending: false,
             synthetic_base_titles: HashMap::new(),
@@ -3853,6 +3866,9 @@ impl WorkspaceState {
         if !matches!(self.active_modal, ActiveModal::AutomationDeleteConfirm) {
             self.automations.confirm_delete_job = None;
         }
+        if !matches!(self.active_modal, ActiveModal::Shortcuts) {
+            self.shortcuts_modal.cancel_recording();
+        }
     }
 
     /// Opens the independent image lightbox overlay without touching
@@ -3938,6 +3954,7 @@ impl WorkspaceState {
         self.workflows.clear_step_attachment_ui_transient();
         self.automations.editor = None;
         self.automations.confirm_delete_job = None;
+        self.shortcuts_modal.cancel_recording();
     }
 
     /// Toggles a header popover (`Lifecycle` or `Labels`), closing overlapping composer pickers and inline rename.
@@ -3957,6 +3974,59 @@ impl WorkspaceState {
     pub fn close_header_popover(&mut self) {
         self.active_header_popover = ActiveHeaderPopover::None;
         self.metadata_error = None;
+    }
+
+    /// Key identifying the active quote reply target (`"draft"` or `"session:<id>"`).
+    pub fn current_quote_target_key(&self) -> Option<String> {
+        if self.new_session_draft.is_some() {
+            Some("draft".to_string())
+        } else {
+            self.selected_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(quote_target_key_for_session)
+        }
+    }
+
+    /// Returns the pending quote reply attached to the active composer target, if any.
+    pub fn active_pending_quote(&self) -> Option<&QuotedSelection> {
+        let key = self.current_quote_target_key()?;
+        self.quote_reply.get(&key)
+    }
+
+    /// Removes and returns the pending quote reply attached to the active composer target.
+    pub fn take_active_pending_quote(&mut self) -> Option<QuotedSelection> {
+        let key = self.current_quote_target_key()?;
+        self.quote_reply.take(&key)
+    }
+
+    /// Returns the active split-pane persistence scope (`inbox` or `project:<name>`).
+    pub fn active_split_scope(&self) -> SplitScopeKey {
+        SplitScopeKey::from_selected_project(self.selected_project.as_deref())
+    }
+
+    /// Prunes deleted sessions from persisted split layouts and ensures the active
+    /// scope tracks `selected_session_id`.
+    pub fn sync_split_layout_with_selection(&mut self, now_ms: i64) {
+        let valid_ids: HashSet<String> = self
+            .snapshot
+            .sessions
+            .iter()
+            .map(|sess| sess.id.clone())
+            .collect();
+        self.split_workspace.prune_all(&valid_ids);
+        let scope = self.active_split_scope();
+        let fallback_sid = self.selected_session_id.clone();
+        if let Some(layout) =
+            self.split_workspace
+                .ensure_scope_layout(&scope, fallback_sid.as_deref(), now_ms)
+            && let Some(sid) = fallback_sid
+            && valid_ids.contains(&sid)
+            && layout.focused_session_id().as_deref() != Some(sid.as_str())
+        {
+            layout.open_or_focus_session(sid);
+        }
     }
 
     /// Recomputes `spotlight.rows` for `query`, keeping selection on a valid `SpotlightRow::Item`.
@@ -4715,7 +4785,7 @@ fn spotlight_quick_actions(
     sidebar_collapsed: bool,
     keep_awake: bool,
     global_auto_approve: bool,
-) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 6] {
+) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 7] {
     [
         (
             SpotlightActionKind::NewSession,
@@ -4774,6 +4844,12 @@ fn spotlight_quick_actions(
             &[
                 "qr", "ngrok", "tunnel", "pin", "port", "hooks", "server", "remote",
             ],
+        ),
+        (
+            SpotlightActionKind::OpenShortcuts,
+            "Phím tắt & Tùy chỉnh".to_string(),
+            "Xem bảng phím tắt và tùy chỉnh tổ hợp phím Desktop".to_string(),
+            &["shortcuts", "phim tat", "hotkeys", "keybindings", "split"],
         ),
     ]
 }
@@ -9646,9 +9722,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(counts_by_section, vec![6, 6, 6, 6]);
+        assert_eq!(counts_by_section, vec![6, 6, 6, 7]);
 
-        // Ensure quick actions contain all 6 expected SpotlightActionKind variants.
+        // Ensure quick actions contain all 7 expected SpotlightActionKind variants.
         let action_kinds: Vec<SpotlightActionKind> = empty_rows
             .iter()
             .filter_map(|row| match row.as_item() {
@@ -9668,6 +9744,7 @@ mod tests {
                 SpotlightActionKind::ToggleKeepAwake,
                 SpotlightActionKind::ToggleGlobalAutoApprove,
                 SpotlightActionKind::OpenRemoteAccess,
+                SpotlightActionKind::OpenShortcuts,
             ]
         );
 
