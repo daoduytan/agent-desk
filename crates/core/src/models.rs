@@ -186,7 +186,15 @@ impl<'de> Deserialize<'de> for SessionLifecycleState {
     }
 }
 
-/// Workspace project entry stored in `hub.db` or derived from active sessions.
+/// Canonical `Project::source` constants shared across `core`, `server`, `web`, and `app`.
+pub const PROJECT_SOURCE_LOCAL_IMPORT: &str = "local_import";
+pub const PROJECT_SOURCE_LOCAL_NEW: &str = "local_new";
+pub const PROJECT_SOURCE_GITHUB: &str = "github";
+pub const PROJECT_SOURCE_GITLAB: &str = "gitlab";
+pub const PROJECT_SOURCE_GIT_CLONE: &str = "git_clone";
+pub const PROJECT_SOURCE_INFERRED: &str = "inferred";
+
+/// Workspace project entry stored in `hub.db`/`state.db` or derived from active sessions.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Project {
@@ -200,6 +208,10 @@ pub struct Project {
     pub node_id: String,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub source: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub git_account_id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub remote_full_name: String,
     #[serde(
         rename = "createdAt",
         alias = "createdAtMs",
@@ -207,6 +219,82 @@ pub struct Project {
         deserialize_with = "deserialize_timestamp_ms"
     )]
     pub created_at_ms: i64,
+}
+
+/// Directory entry returned by the `$HOME`-jailed folder browser.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DirEntry {
+    pub name: String,
+    pub path: String,
+    pub is_git_repo: bool,
+    pub imported: bool,
+}
+
+/// Directory listing returned by `ProjectFsService::list_dirs`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DirListing {
+    pub path: String,
+    pub parent: String,
+    pub entries: Vec<DirEntry>,
+}
+
+/// Lifecycle state of an asynchronous `git clone` job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectCloneStatus {
+    #[default]
+    Cloning,
+    Done,
+    Failed,
+}
+
+/// Live status record for an asynchronous Git repository clone job.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProjectCloneJob {
+    pub id: String,
+    pub provider: String,
+    pub remote_url: String,
+    pub remote_full_name: String,
+    pub target_path: String,
+    pub status: ProjectCloneStatus,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Project>,
+    #[serde(
+        rename = "startedAt",
+        alias = "startedAtMs",
+        deserialize_with = "deserialize_timestamp_ms"
+    )]
+    pub started_at_ms: i64,
+    #[serde(
+        rename = "finishedAt",
+        alias = "finishedAtMs",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub finished_at_ms: Option<i64>,
+}
+
+/// Metadata describing one detected local GUI editor.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EditorInfo {
+    pub id: String,
+    pub name: String,
+    pub supports_line_jump: bool,
+}
+
+/// Snapshot of locally detected editors and the configured default editor ID.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EditorsSnapshot {
+    pub local_supported: bool,
+    pub default_editor: String,
+    pub editors: Vec<EditorInfo>,
 }
 
 /// Color-coded session label definition.
