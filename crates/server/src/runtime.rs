@@ -14,6 +14,9 @@ use agent_desk_core::automation::{AutomationEngine, AutomationEngineConfig};
 use agent_desk_core::editors::{
     EditorEnv, EditorFileKind, EditorManager, HostEditorEnv, LaunchCommand,
 };
+use agent_desk_core::extensions::{
+    ExtensionsManager, ExtensionsStore, McpHttpTransport, UnavailableMcpHttpTransport,
+};
 use agent_desk_core::gitforge::{
     DEFAULT_POLL_INTERVAL as GITFORGE_POLL_INTERVAL, GitForgeHttpTransport, GitForgeManager,
     GitForgeStore, UnavailableGitForgeTransport, detect_local_git_remotes,
@@ -45,6 +48,7 @@ use agent_desk_core::workspace::{
 use agent_desk_core::workspace_files::WorkspaceFileCache;
 use tokio::sync::{broadcast, mpsc as tokio_mpsc, watch};
 
+use crate::extensions_bridge::{ReqwestMcpHttpTransport, ServerExtensionsNotifier};
 use crate::gitforge_bridge::{ReqwestGitForgeTransport, ServerGitForgeNotifier};
 use crate::hook_bridge::{HookBridge, HookDecision};
 use crate::live::{ServerLiveState, WsServerMessage};
@@ -133,6 +137,7 @@ pub struct EmbeddedServerHandle {
     project_cloner: Arc<ProjectCloneManager>,
     editors: Arc<EditorManager>,
     git_forge: Option<Arc<GitForgeManager>>,
+    extensions: Option<Arc<ExtensionsManager>>,
     http_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -307,6 +312,11 @@ impl EmbeddedServerHandle {
     /// Returns the shared [`GitForgeManager`] when `state.db` is available.
     pub fn git_forge(&self) -> Option<Arc<GitForgeManager>> {
         self.git_forge.clone()
+    }
+
+    /// Returns the shared [`ExtensionsManager`] when `state.db` is available.
+    pub fn extensions(&self) -> Option<Arc<ExtensionsManager>> {
+        self.extensions.clone()
     }
 
     /// Starts an asynchronous Git clone job honoring the server's live `allowed_roots`
@@ -768,6 +778,7 @@ pub fn start_embedded_server(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -797,6 +808,7 @@ pub fn start_embedded_server_on_ephemeral_port(
         Some(Arc::new(NoopEditorEnv)),
         None,
         Some(Arc::new(UnavailableGitForgeTransport)),
+        Some(Arc::new(UnavailableMcpHttpTransport)),
     )
 }
 
@@ -826,6 +838,7 @@ pub fn start_embedded_server_on_ephemeral_port_with_tunnel(
         Some(Arc::new(NoopEditorEnv)),
         None,
         Some(Arc::new(UnavailableGitForgeTransport)),
+        Some(Arc::new(UnavailableMcpHttpTransport)),
     )
 }
 
@@ -856,6 +869,7 @@ pub fn start_embedded_server_on_ephemeral_port_for_stage5_test(
         Some(editor_env),
         Some(clone_runner),
         Some(Arc::new(UnavailableGitForgeTransport)),
+        Some(Arc::new(UnavailableMcpHttpTransport)),
     )
 }
 
@@ -887,6 +901,38 @@ pub fn start_embedded_server_on_ephemeral_port_for_gitforge_test(
         Some(Arc::new(NoopEditorEnv)),
         clone_runner,
         Some(gitforge_transport),
+        Some(Arc::new(UnavailableMcpHttpTransport)),
+    )
+}
+
+/// Starts the embedded server on an ephemeral port with an injected mock [`McpHttpTransport`]
+/// (intended for Stage 5C integration tests).
+#[allow(clippy::too_many_arguments)]
+pub fn start_embedded_server_on_ephemeral_port_for_extensions_test(
+    config: ServerConfig,
+    paths: WorkspacePaths,
+    acp: Arc<AgentRuntime>,
+    app_info: AppInfo,
+    keep_awake: Arc<KeepAwakeManager>,
+    settings_store: Option<Arc<SettingsStore>>,
+    auto_approve: Arc<AutoApproveManager>,
+    mcp_http_transport: Arc<dyn McpHttpTransport>,
+) -> Result<EmbeddedServerHandle, String> {
+    start_inner(
+        config,
+        paths,
+        acp,
+        app_info,
+        keep_awake,
+        settings_store,
+        auto_approve,
+        true,
+        false,
+        Some(Arc::new(NoopTunnelBackend)),
+        Some(Arc::new(NoopEditorEnv)),
+        None,
+        Some(Arc::new(UnavailableGitForgeTransport)),
+        Some(mcp_http_transport),
     )
 }
 
@@ -905,6 +951,7 @@ fn start_inner(
     editor_env: Option<Arc<dyn EditorEnv>>,
     clone_runner: Option<Arc<dyn GitCloneRunner>>,
     gitforge_transport: Option<Arc<dyn GitForgeHttpTransport>>,
+    mcp_http_transport: Option<Arc<dyn McpHttpTransport>>,
 ) -> Result<EmbeddedServerHandle, String> {
     config.validate_for_bind(allow_ephemeral_port)?;
 
@@ -1230,6 +1277,52 @@ fn start_inner(
     let handle_git_forge = git_forge.clone();
     let poll_git_forge = git_forge.clone();
 
+    let extensions: Option<Arc<ExtensionsManager>> = settings_store.as_ref().map(|store| {
+        let ext_store = ExtensionsStore::new(paths.hub_db.clone(), Arc::clone(store));
+        let ext_home = config
+            .home_dir
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let http_transport: Arc<dyn McpHttpTransport> = match mcp_http_transport {
+            Some(custom) => custom,
+            None => match ReqwestMcpHttpTransport::new() {
+                Ok(rt) => Arc::new(rt),
+                Err(err) => {
+                    eprintln!("[agent-desk-server] warning: {err}");
+                    Arc::new(UnavailableMcpHttpTransport)
+                }
+            },
+        };
+        let notifier = Arc::new(ServerExtensionsNotifier {
+            ws_tx: ws_tx.clone(),
+            ui_event_tx: Arc::clone(&ui_event_tx),
+        });
+        let p_paths = paths.clone();
+        let p_store = Some(Arc::clone(store));
+        let p_live = Arc::clone(&live);
+        let projects_provider = Arc::new(move || {
+            load_merged_snapshot_blocking(&p_paths, p_store.as_deref(), &p_live, now_epoch_ms())
+                .map(|(meta, _)| meta.snapshot.projects)
+                .unwrap_or_default()
+        });
+        let roots_live = Arc::clone(&live_settings);
+        let roots_provider = Arc::new(move || {
+            read_unpoisoned(&roots_live)
+                .allowed_roots
+                .clone()
+                .unwrap_or_default()
+        });
+        Arc::new(ExtensionsManager::new(
+            ext_store,
+            ext_home,
+            projects_provider,
+            roots_provider,
+            Some(http_transport),
+            Some(notifier),
+        ))
+    });
+    let handle_extensions = extensions.clone();
+
     let state = Arc::new(AppServerState {
         config,
         live_settings: Arc::clone(&live_settings),
@@ -1257,6 +1350,7 @@ fn start_inner(
         project_cloner: Arc::clone(&project_cloner),
         editors: Arc::clone(&editors),
         git_forge,
+        extensions,
     });
 
     let bridge_live = Arc::clone(&live);
@@ -1562,6 +1656,7 @@ fn start_inner(
                 project_cloner,
                 editors,
                 git_forge: handle_git_forge,
+                extensions: handle_extensions,
                 http_thread: Mutex::new(Some(http_thread)),
             })
         }
