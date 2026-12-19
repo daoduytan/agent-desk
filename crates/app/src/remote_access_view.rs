@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use agent_desk_core::auto_approve::AutoApproveScope;
 use agent_desk_core::hooks::{
     default_antigravity_hooks_path, inspect_antigravity_hooks, install_antigravity_hooks,
     uninstall_antigravity_hooks,
@@ -15,10 +16,10 @@ use gpui::{
     relative, rgb, size,
 };
 
-use crate::icons::IconName;
+use crate::icons::{IconName, icon};
 use crate::remote_access_state::SettingsTab;
 use crate::state::ActiveModal;
-use crate::theme::{self, ThemeTokens};
+use crate::theme::{self, COLOR_SCHEME_META, ColorSchemeId, ThemeMode, ThemeTokens};
 use crate::ui_kit;
 use crate::view::AgentDeskView;
 
@@ -462,6 +463,42 @@ impl AgentDeskView {
         .detach();
     }
 
+    /// Persists `state.theme`; save errors are logged to stderr, never fatal.
+    fn persist_theme_selection(&self) {
+        if let Err(err) = theme::save_theme(self.settings_store.as_deref(), &self.state.theme) {
+            eprintln!("agent-desk: {err}");
+        }
+    }
+
+    /// Sets the Dark/Light polarity of the theme and persists it.
+    pub(crate) fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        if self.state.theme.mode == mode {
+            return;
+        }
+        self.state.theme.mode = mode;
+        self.persist_theme_selection();
+        cx.notify();
+    }
+
+    /// Flips Dark ↔ Light and persists the result.
+    /// Consumed by the sidebar footer theme button (Task 9).
+    #[allow(dead_code)]
+    pub(crate) fn toggle_theme_mode(&mut self, cx: &mut Context<Self>) {
+        self.state.theme.toggle_mode();
+        self.persist_theme_selection();
+        cx.notify();
+    }
+
+    /// Selects a color scheme (one of the 8 curated palettes) and persists it.
+    pub(crate) fn set_color_scheme(&mut self, scheme: ColorSchemeId, cx: &mut Context<Self>) {
+        if self.state.theme.scheme == scheme {
+            return;
+        }
+        self.state.theme.set_scheme(scheme);
+        self.persist_theme_selection();
+        cx.notify();
+    }
+
     /// Unified Settings modal: title **Settings**, `x` close button, three
     /// pill tabs (`Appearance & General`, `Remote Access & QR`,
     /// `Server & Hooks`) over a ~70vh scrolling body. All colors come from
@@ -587,6 +624,7 @@ impl AgentDeskView {
             .track_scroll(&self.remote_access_scroll)
             .flex_1()
             .min_h_0()
+            .max_h(relative(0.7))
             .overflow_y_scroll()
             .p(px(16.0))
             .flex()
@@ -623,7 +661,7 @@ impl AgentDeskView {
         }
 
         body = match ra.active_tab {
-            SettingsTab::Appearance => self.append_appearance_tab(body, p),
+            SettingsTab::Appearance => self.append_appearance_tab(body, p, cx),
             SettingsTab::RemoteAccess => {
                 self.append_remote_access_tab(body, active_token.as_deref(), p, cx)
             }
@@ -649,20 +687,254 @@ impl AgentDeskView {
             .child(body)
     }
 
-    /// Placeholder for the Appearance & General tab — fully wired in Task 8.
-    fn append_appearance_tab(&self, mut body: Stateful<Div>, p: &ThemeTokens) -> Stateful<Div> {
+    /// Appearance & General tab (spec §4.7): a **Theme** section with a
+    /// Dark/Light segmented control and a 4×2 grid of scheme cards built
+    /// from [`COLOR_SCHEME_META`], plus a **General** section with the Keep
+    /// Awake and Global Auto-Approve switches.
+    fn append_appearance_tab(
+        &self,
+        mut body: Stateful<Div>,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let mode = self.state.theme.mode;
+        let transparent = token_alpha(p.text_primary, 0.0);
+        let seg_active_bg = token_alpha(p.accent_primary, 0.15);
+        let seg_hover = p.bg_hover;
+
         body = body.child(
             div()
-                .p(px(12.0))
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(p.border_hairline)
-                .bg(p.bg_raised)
                 .text_xs()
-                .text_color(p.text_muted)
-                .child("Appearance settings will appear here."),
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_secondary)
+                .child("Theme"),
         );
+
+        // Dark / Light segmented control bound to `state.theme.mode`.
+        let mode_dark = mode == ThemeMode::Dark;
+        let mode_light = mode == ThemeMode::Light;
+        let segmented = div()
+            .flex()
+            .flex_row()
+            .gap(px(4.0))
+            .p(px(3.0))
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_raised)
+            .child(
+                div()
+                    .id("theme-mode-dark")
+                    .cursor_pointer()
+                    .px(px(18.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if mode_dark {
+                        p.accent_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .bg(if mode_dark {
+                        seg_active_bg
+                    } else {
+                        transparent
+                    })
+                    .hover(move |s| s.bg(if mode_dark { seg_active_bg } else { seg_hover }))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.set_theme_mode(ThemeMode::Dark, cx);
+                    }))
+                    .child("Dark"),
+            )
+            .child(
+                div()
+                    .id("theme-mode-light")
+                    .cursor_pointer()
+                    .px(px(18.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if mode_light {
+                        p.accent_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .bg(if mode_light {
+                        seg_active_bg
+                    } else {
+                        transparent
+                    })
+                    .hover(move |s| s.bg(if mode_light { seg_active_bg } else { seg_hover }))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.set_theme_mode(ThemeMode::Light, cx);
+                    }))
+                    .child("Light"),
+            );
+        body = body.child(segmented);
+
+        // 4×2 grid of color-scheme cards (4 swatches for the active mode,
+        // label + flavor label; selected card gets an accent border + check).
+        let mut grid = div().flex().flex_row().flex_wrap().gap(px(8.0));
+        for (idx, meta) in COLOR_SCHEME_META.iter().enumerate() {
+            let selected = self.state.theme.scheme == meta.id;
+            let variant = match mode {
+                ThemeMode::Dark => meta.dark,
+                ThemeMode::Light => meta.light,
+            };
+            let mut swatches = div().h(px(36.0)).flex().flex_row().flex_shrink_0();
+            for swatch in variant.swatches {
+                swatches = swatches.child(div().flex_1().h_full().bg(rgb(swatch)));
+            }
+            let scheme = meta.id;
+            grid = grid.child(
+                div()
+                    .id(("theme-scheme-card", idx))
+                    .w(px(160.0))
+                    .cursor_pointer()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(if selected {
+                        p.accent_primary
+                    } else {
+                        p.border_hairline
+                    })
+                    .bg(if selected {
+                        token_alpha(p.accent_primary, 0.08)
+                    } else {
+                        p.bg_raised
+                    })
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(swatches)
+                    .child(
+                        div()
+                            .p(px(8.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .child(meta.label),
+                                    )
+                                    .when(selected, |el| {
+                                        el.child(icon(IconName::Check, p.accent_primary, px(12.0)))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child(variant.flavor_label),
+                            ),
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.set_color_scheme(scheme, cx);
+                    })),
+            );
+        }
+        body = body.child(grid);
+
+        // --- General section ---
+        body = body.child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_secondary)
+                .child("General"),
+        );
+
+        let keep_awake_row = self
+            .appearance_toggle_row(
+                "appearance-keep-awake-row",
+                "appearance-keep-awake-switch",
+                "Keep Awake",
+                "Keep this Mac awake while Agent Desk is running",
+                self.keep_awake_enabled,
+                p,
+            )
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.toggle_keep_awake(cx);
+            }));
+        body = body.child(keep_awake_row);
+
+        let auto_approve_enabled = self.state.auto_approve.global;
+        let auto_approve_row = self
+            .appearance_toggle_row(
+                "appearance-global-auto-approve-row",
+                "appearance-global-auto-approve-switch",
+                "Global Auto-Approve",
+                "Auto-approve permission prompts for all projects",
+                auto_approve_enabled,
+                p,
+            )
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                let next = !this.state.auto_approve.global;
+                this.toggle_auto_approve(AutoApproveScope::Global, None, next, cx);
+            }));
+        body = body.child(auto_approve_row);
+
         body
+    }
+
+    /// Labeled settings row for the Appearance tab: title + subtitle on the
+    /// left, a [`ui_kit::toggle_switch`] on the right. The caller attaches
+    /// `.on_click(...)` to flip the underlying state.
+    fn appearance_toggle_row(
+        &self,
+        row_id: &'static str,
+        switch_id: &'static str,
+        title: &'static str,
+        subtitle: &'static str,
+        checked: bool,
+        p: &ThemeTokens,
+    ) -> Stateful<Div> {
+        let row_hover = p.bg_hover;
+        div()
+            .id(row_id)
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .px(px(10.0))
+            .py(px(9.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_raised)
+            .hover(move |s| s.bg(row_hover))
+            .cursor_pointer()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child(title),
+                    )
+                    .child(div().text_xs().text_color(p.text_muted).child(subtitle)),
+            )
+            .child(ui_kit::toggle_switch(switch_id, checked, p))
     }
 
     fn append_remote_access_tab(
