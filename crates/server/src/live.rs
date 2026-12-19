@@ -73,6 +73,7 @@ pub enum WsServerMessage {
     ProjectCloneJobsUpdated {
         project_clone_jobs: Vec<ProjectCloneJob>,
     },
+    GitForgeUpdated,
     Resync,
 }
 
