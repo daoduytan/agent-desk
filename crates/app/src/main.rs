@@ -16,6 +16,7 @@ mod remote_access_view;
 mod shortcuts;
 mod split_layout;
 mod state;
+mod theme;
 mod view;
 mod voice_state;
 mod voice_view;
