@@ -1,0 +1,1609 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::gitdiff::{DiffFileStatus, DiffFileSummary, SessionFileDiff};
+use crate::gitforge::lineage::{extract_cherry_pick_parent_number, parse_pr_unified_patch};
+use crate::gitforge::models::{
+    GitAccountRecord, GitProvider, OpenPRsResult, PRCherryPickInput, PRCherryPickResult,
+    PRDetailBundle, PRMergeInput, PRMergeResult, PRReviewInput, PullRequestCheck,
+    PullRequestComment, PullRequestCommit, PullRequestDetail, PullRequestStage,
+    PullRequestSummary, RemoteRepoCandidate, RepoBranch, WatchedRepo, now_epoch_ms, redact_token,
+    resolve_same_origin_url, url_encode_path_segment, url_encode_query_value,
+};
+use crate::gitforge::transport::{
+    ACTION_TIMEOUT, GitForgeError, GitForgeHttpRequest, GitForgeHttpResponse,
+    GitForgeHttpTransport, LIST_TIMEOUT, MAX_ERROR_BODY_BYTES,
+};
+use crate::time_parse::parse_flexible_timestamp_ms;
+
+const DEFAULT_GITLAB_BASE_URL: &str = "https://gitlab.com";
+const GITFORGE_USER_AGENT: &str = "agent-desk";
+const GITLAB_REQUEST_CHANGES_PREFIX: &str = "**[Changes requested]**\n\n";
+const LEGACY_GITLAB_REQUEST_CHANGES_PREFIX: &str = "**[Yêu cầu chỉnh sửa]**\n\n";
+const MAX_PAGINATION_PAGES: usize = 5;
+const MAX_PR_FILES: usize = 500;
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// GitLab REST API v4 provider backed by a pluggable [`GitForgeHttpTransport`].
+pub struct GitLabProvider {
+    transport: Arc<dyn GitForgeHttpTransport>,
+}
+
+impl GitLabProvider {
+    pub fn new(transport: Arc<dyn GitForgeHttpTransport>) -> Self {
+        Self { transport }
+    }
+
+    pub fn verify_account(
+        &self,
+        acc: &GitAccountRecord,
+    ) -> Result<(String, String), GitForgeError> {
+        let (user, _headers, _status): (GlUser, _, _) =
+            self.do_json(acc, "GET", "/user", "", None, LIST_TIMEOUT)?;
+        Ok((user.username, user.avatar_url))
+    }
+
+    pub fn list_remote_repos(
+        &self,
+        acc: &GitAccountRecord,
+        query: &str,
+    ) -> Result<Vec<RemoteRepoCandidate>, GitForgeError> {
+        let trimmed_query = query.trim();
+        let mut next_path =
+            "/projects?membership=true&simple=true&order_by=last_activity_at&per_page=50"
+                .to_string();
+        if !trimmed_query.is_empty() {
+            next_path.push_str("&search=");
+            next_path.push_str(&url_encode_query_value(trimmed_query));
+        }
+
+        let mut candidates = Vec::new();
+        for _ in 0..MAX_PAGINATION_PAGES {
+            if next_path.is_empty() {
+                break;
+            }
+            let (projects, headers, _status): (Vec<GlProject>, _, _) =
+                self.do_json(acc, "GET", &next_path, "", None, LIST_TIMEOUT)?;
+            for proj in projects {
+                candidates.push(RemoteRepoCandidate {
+                    full_name: proj.path_with_namespace,
+                    default_branch: proj.default_branch,
+                    web_url: proj.web_url,
+                    private: proj.visibility == "private" || proj.visibility == "internal",
+                    already_watched: false,
+                    local_project_name: String::new(),
+                });
+            }
+            next_path = next_gitlab_page(self.api_base_url(acc), &next_path, &headers)
+                .map_err(|e| GitForgeError::Upstream(redact_token(&e, &acc.token)))?;
+        }
+        Ok(candidates)
+    }
+
+    pub fn list_open_prs(
+        &self,
+        acc: &GitAccountRecord,
+        repo: &WatchedRepo,
+        etag: &str,
+    ) -> Result<OpenPRsResult, GitForgeError> {
+        let project_path = escape_gitlab_project_path(&repo.full_name)?;
+        let path = format!(
+            "/projects/{project_path}/merge_requests?state=opened&order_by=updated_at&sort=desc&per_page=50"
+        );
+        let resp = self.send_raw(acc, "GET", &path, etag, None, LIST_TIMEOUT)?;
+        let resp_etag = resp
+            .header("etag")
+            .map(ToString::to_string)
+            .unwrap_or_else(|| etag.to_string());
+        if resp.status == 304 {
+            return Ok(OpenPRsResult {
+                not_modified: true,
+                etag: resp_etag,
+                prs: Vec::new(),
+            });
+        }
+
+        let mrs: Vec<GlMergeRequest> = decode_json(&resp.body, &acc.token)?;
+        let pipelines_by_sha = if mrs
+            .iter()
+            .any(|mr| mr.head_pipeline.is_none() && mr.pipeline.is_none())
+        {
+            self.fetch_repo_pipelines_by_sha(acc, &project_path)
+        } else {
+            HashMap::new()
+        };
+
+        let mut summaries = Vec::with_capacity(mrs.len());
+        let mut pipeline_ids = Vec::with_capacity(mrs.len());
+        for mr in &mrs {
+            let mut summary = to_gitlab_pr_summary(acc, repo, mr);
+            let pl_id = apply_gitlab_pipeline_to_summary(&mut summary, mr, &pipelines_by_sha);
+            summaries.push(summary);
+            pipeline_ids.push(pl_id);
+        }
+        self.enrich_gitlab_summaries_with_stages(acc, &project_path, &mut summaries, &pipeline_ids);
+        Ok(OpenPRsResult {
+            not_modified: false,
+            etag: resp_etag,
+            prs: summaries,
+        })
+    }
+
+    pub fn list_merged_prs(
+        &self,
+        acc: &GitAccountRecord,
+        repo: &WatchedRepo,
+    ) -> Result<Vec<PullRequestSummary>, GitForgeError> {
+        let project_path = escape_gitlab_project_path(&repo.full_name)?;
+        let path = format!(
+            "/projects/{project_path}/merge_requests?state=merged&order_by=updated_at&sort=desc&per_page=20"
+        );
+        let (mrs, _headers, _status): (Vec<GlMergeRequest>, _, _) =
+            self.do_json(acc, "GET", &path, "", None, LIST_TIMEOUT)?;
+        let pipelines_by_sha = if mrs.is_empty() {
+            HashMap::new()
+        } else {
+            self.fetch_repo_pipelines_by_sha(acc, &project_path)
+        };
+
+        let mut summaries = Vec::with_capacity(mrs.len());
+        let mut pipeline_ids = Vec::with_capacity(mrs.len());
+        for mr in &mrs {
+            let mut summary = to_gitlab_pr_summary(acc, repo, mr);
+            let pl_id = apply_gitlab_pipeline_to_summary(&mut summary, mr, &pipelines_by_sha);
+            summaries.push(summary);
+            pipeline_ids.push(pl_id);
+        }
+        self.enrich_gitlab_summaries_with_stages(acc, &project_path, &mut summaries, &pipeline_ids);
+        Ok(summaries)
+    }
+
+    pub fn get_pr_summary(
+        &self,
+        acc: &GitAccountRecord,
+        repo: &WatchedRepo,
+        number: i64,
+    ) -> Result<PullRequestSummary, GitForgeError> {
+        let project_path = escape_gitlab_project_path(&repo.full_name)?;
+        let path = format!("/projects/{project_path}/merge_requests/{number}");
+        let (mr, _headers, _status): (GlMergeRequest, _, _) =
+            self.do_json(acc, "GET", &path, "", None, LIST_TIMEOUT)?;
+        let mut summary = to_gitlab_pr_summary(acc, repo, &mr);
+        let empty = HashMap::new();
+        let _ = apply_gitlab_pipeline_to_summary(&mut summary, &mr, &empty);
+        Ok(summary)
+    }
+
+    pub fn get_pr_detail(
+        &self,
+        acc: &GitAccountRecord,
+        repo: &WatchedRepo,
+        number: i64,
+    ) -> Result<PRDetailBundle, GitForgeError> {
+        let project_path = escape_gitlab_project_path(&repo.full_name)?;
+        let mr_path = format!("/projects/{project_path}/merge_requests/{number}");
+        let (mr, _headers, _status): (GlMergeRequest, _, _) =
+            self.do_json(acc, "GET", &mr_path, "", None, ACTION_TIMEOUT)?;
+
+        let commits_path =
+            format!("/projects/{project_path}/merge_requests/{number}/commits?per_page=100");
+        let gl_commits: Vec<GlCommit> = self
+            .do_json(acc, "GET", &commits_path, "", None, ACTION_TIMEOUT)
+            .map(|(v, _, _)| v)
+            .unwrap_or_default();
+
+        let diffs_path = format!("/projects/{project_path}/merge_requests/{number}/diffs");
+        let gl_diffs: Vec<GlDiffFile> = self
+            .do_json(acc, "GET", &diffs_path, "", None, ACTION_TIMEOUT)
+            .map(|(v, _, _)| v)
+            .unwrap_or_default();
+
+        let notes_path =
+            format!("/projects/{project_path}/merge_requests/{number}/notes?sort=asc&per_page=100");
+        let gl_notes: Vec<GlNote> = self
+            .do_json(acc, "GET", &notes_path, "", None, ACTION_TIMEOUT)
+            .map(|(v, _, _)| v)
+            .unwrap_or_default();
+
+        let approvals_path =
+            format!("/projects/{project_path}/merge_requests/{number}/approvals");
+        let gl_approvals: Option<GlApprovalsResponse> = self
+            .do_json(acc, "GET", &approvals_path, "", None, ACTION_TIMEOUT)
+            .map(|(v, _, _)| v)
+            .ok();
+
+        let mut summary = to_gitlab_pr_summary(acc, repo, &mr);
+        let pipelines_by_sha = if mr.head_pipeline.is_none() && mr.pipeline.is_none() {
+            self.fetch_repo_pipelines_by_sha(acc, &project_path)
+        } else {
+            HashMap::new()
+        };
+        let pipeline_id = apply_gitlab_pipeline_to_summary(&mut summary, &mr, &pipelines_by_sha);
+
+        let mut checks = Vec::new();
+        if pipeline_id > 0 {
+            let jobs_path =
+                format!("/projects/{project_path}/pipelines/{pipeline_id}/jobs?per_page=100");
+            if let Ok((jobs, _, _)) =
+                self.do_json::<Vec<GlPipelineJob>>(acc, "GET", &jobs_path, "", None, ACTION_TIMEOUT)
+            {
+                summary.pipeline_stages = aggregate_gitlab_stages(&jobs);
+                for job in jobs {
+                    checks.push(PullRequestCheck {
+                        name: job.name,
+                        stage: job.stage,
+                        status: map_gitlab_pipeline_status(&job.status),
+                        raw_status: job.status,
+                        web_url: job.web_url,
+                    });
+                }
+            }
+        }
+        if checks.is_empty()
+            && let Some(pl) = mr.head_pipeline.as_ref().or(mr.pipeline.as_ref())
+        {
+            checks.push(PullRequestCheck {
+                name: format!("Pipeline #{}", pl.id),
+                stage: String::new(),
+                status: map_gitlab_pipeline_status(&pl.status),
+                raw_status: pl.status.clone(),
+                web_url: pl.web_url.clone(),
+            });
+        }
+
+        let commits: Vec<PullRequestCommit> = gl_commits
+            .into_iter()
+            .map(|c| {
+                let short_sha = if !c.short_id.trim().is_empty() {
+                    c.short_id
+                } else {
+                    c.id.chars().take(7).collect()
+                };
+                let message = if !c.message.trim().is_empty() {
+                    c.message
+                } else {
+                    c.title
+                };
+                let author_name = if !c.author_name.trim().is_empty() {
+                    c.author_name
+                } else {
+                    c.committer_name
+                };
+                let created_at = parse_ts(&c.authored_date)
+                    .or_else(|| parse_ts(&c.committed_date))
+                    .or_else(|| parse_ts(&c.created_at))
+                    .unwrap_or(0);
+                PullRequestCommit {
+                    sha: c.id,
+                    short_sha,
+                    message,
+                    author_name,
+                    author_username: String::new(),
+                    created_at,
+                }
+            })
+            .collect();
+
+        let comments: Vec<PullRequestComment> = gl_notes
+            .into_iter()
+            .filter(|n| !n.system)
+            .map(|n| {
+                let (kind, body) = if let Some(rest) = n.body.strip_prefix(GITLAB_REQUEST_CHANGES_PREFIX) {
+                    ("changes_requested".to_string(), rest.to_string())
+                } else if let Some(rest) = n.body.strip_prefix(LEGACY_GITLAB_REQUEST_CHANGES_PREFIX) {
+                    ("changes_requested".to_string(), rest.to_string())
+                } else {
+                    ("comment".to_string(), n.body)
+                };
+                PullRequestComment {
+                    id: format!("n-{}", n.id),
+                    author: n.author.username,
+                    author_avatar: n.author.avatar_url,
+                    body,
+                    kind,
+                    created_at: parse_ts(&n.created_at).unwrap_or(0),
+                }
+            })
+            .collect();
+
+        let (approved_count, approved_by_me) = match gl_approvals {
+            Some(ap) => {
+                let my_user = acc.username.trim().to_ascii_lowercase();
+                let count = ap.approved_by.len();
+                let by_me = !my_user.is_empty()
+                    && ap
+                        .approved_by
+                        .iter()
+                        .any(|entry| entry.user.username.trim().eq_ignore_ascii_case(&my_user));
+                (count, by_me)
+            }
+            None => (0, false),
+        };
+
+        let diff_truncated = gl_diffs.len() > MAX_PR_FILES;
+        let mut files = Vec::new();
+        let mut file_patches: HashMap<String, SessionFileDiff> = HashMap::new();
+        let mut total_additions = 0_usize;
+        let mut total_deletions = 0_usize;
+
+        for df in gl_diffs.into_iter().take(MAX_PR_FILES) {
+            let status = if df.new_file {
+                DiffFileStatus::Added
+            } else if df.deleted_file {
+                DiffFileStatus::Deleted
+            } else if df.renamed_file {
+                DiffFileStatus::Renamed
+            } else {
+                DiffFileStatus::Modified
+            };
+            let path = if !df.new_path.trim().is_empty() {
+                df.new_path.clone()
+            } else {
+                df.old_path.clone()
+            };
+            let is_binary = df.diff.contains("Binary files ") || df.diff.contains("GIT binary patch");
+            let mut parsed = parse_pr_unified_patch(&path, &df.old_path, status, &df.diff, is_binary);
+            if df.too_large || df.collapsed {
+                parsed.truncated = true;
+            }
+            total_additions = total_additions.saturating_add(parsed.additions);
+            total_deletions = total_deletions.saturating_add(parsed.deletions);
+            files.push(DiffFileSummary {
+                path: path.clone(),
+                old_path: df.old_path,
+                status,
+                additions: parsed.additions,
+                deletions: parsed.deletions,
+                is_binary: parsed.is_binary,
+                touched_by_task: false,
+            });
+            file_patches.insert(path, parsed);
+        }
+
+        let can_delete_source_branch = mr.source_project_id == 0
+            || mr.target_project_id == 0
+            || mr.source_project_id == mr.target_project_id;
+        let total_files = files.len();
+        let comments_count = comments.len();
+
+        let detail = PullRequestDetail {
+            summary,
+            body: mr.description,
+            approved_count,
+            approved_by_me,
+            comments_count,
+            commits,
+            comments,
+            checks,
+            files,
+            diff_truncated,
+            total_files,
+            total_additions,
+            total_deletions,
+            allowed_merge_methods: vec!["merge".to_string(), "squash".to_string()],
+            can_delete_source_branch,
+            parent_pr: None,
+            sibling_cherry_picks: Vec::new(),
+        };
+        Ok(PRDetailBundle {
+            detail,
+            file_patches,
+        })
+    }
+
+    pub fn post_comment(
+        &self,
+        acc: &GitAccountRecord,
+        repo: &WatchedRepo,
+        number: i64,
+        body: &str,
+    ) -> Result<(), GitForgeError> {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return Err(GitForgeError::InvalidInput(
+                "comment body is required".to_string(),
+            ));
+        }
+        let project_path = escape_gitlab_project_path(&repo.full_name)?;
+        let path = format!("/projects/{project_path}/merge_requests/{number}/notes");
+        let payload = serde_json::to_vec(&json!({ "body": trimmed }))
+            .map_err(|e| GitForgeError::InvalidInput(e.to_string()))?;
+        let _ = self.send_raw(acc, "POST", &path, "", Some(payload), ACTION_TIMEOUT)?;
+        Ok(())
+    }
+
+    pub fn submit_review(
+        &self,
+        acc: &GitAccountRecord,
+        repo: &WatchedRepo,
+        number: i64,
+        input: &PRReviewInput,
+    ) -> Result<(), GitForgeError> {
+        let project_path = escape_gitlab_project_path(&repo.full_name)?;
+        let action = input.action.trim().to_ascii_lowercase();
+        let body = input.body.trim();
+        match action.as_str() {
+            "approve" => {
+                let path = format!("/projects/{project_path}/merge_requests/{number}/approve");
+                let _ = self.send_raw(acc, "POST", &path, "", None, ACTION_TIMEOUT)?;
+                if !body.is_empty() {
+                    let _ = self.post_comment(acc, repo, number, body);
+                }
+                Ok(())
+            }
+            "request_changes" => {
+                if body.is_empty() {
+                    return Err(GitForgeError::InvalidInput(
+                        "review body is required for request_changes".to_string(),
+                    ));
+                }
+                let formatted = format!("{GITLAB_REQUEST_CHANGES_PREFIX}{body}");
+                self.post_comment(acc, repo, number, &formatted)
+            }
+            "comment" => self.post_comment(acc, repo, number, body),
+            _ => Err(GitForgeError::InvalidInput(format!(
+                "unsupported review action '{}'",
+                input.action
+            ))),
+        }
+    }
+
+    pub fn merge_pr(
+        &self,
+        acc: &GitAccountRecord,
+        repo: &WatchedRepo,
+        number: i64,
+        input: &PRMergeInput,
+    ) -> Result<PRMergeResult, GitForgeError> {
+        let project_path = escape_gitlab_project_path(&repo.full_name)?;
+        let method = input.method.trim().to_ascii_lowercase();
+        if !matches!(method.as_str(), "" | "merge" | "squash") {
+            return Err(GitForgeError::InvalidInput(format!(
+                "GitLab does not support merge method '{method}'"
+            )));
+        }
+        let squash = method == "squash";
+        let mut payload_map = serde_json::Map::new();
+        payload_map.insert("squash".to_string(), Value::Bool(squash));
+        payload_map.insert(
+            "should_remove_source_branch".to_string(),
+            Value::Bool(input.delete_branch),
+        );
+        if !input.head_sha.trim().is_empty() {
+            payload_map.insert(
+                "sha".to_string(),
+                Value::String(input.head_sha.trim().to_string()),
+            );
+        }
+        if !input.commit_message.trim().is_empty() {
+            let key = if squash {
+                "squash_commit_message"
+            } else {
+                "merge_commit_message"
+            };
+            payload_map.insert(
+                key.to_string(),
+                Value::String(input.commit_message.trim().to_string()),
+            );
+        }
+        let payload = serde_json::to_vec(&Value::Object(payload_map))
+            .map_err(|e| GitForgeError::InvalidInput(e.to_string()))?;
+
+        let path = format!("/projects/{project_path}/merge_requests/{number}/merge");
+        let (mr, _, _): (GlMergeRequest, _, _) =
+            self.do_json(acc, "PUT", &path, "", Some(payload), ACTION_TIMEOUT)?;
+        let sha = if !mr.merge_commit_sha.trim().is_empty() {
+            mr.merge_commit_sha
+        } else if !mr.squash_commit_sha.trim().is_empty() {
+            mr.squash_commit_sha
+        } else {
+            mr.sha
+        };
+        Ok(PRMergeResult {
+            merged: mr.state.eq_ignore_ascii_case("merged"),
+            sha,
+            message: "Merged on GitLab".to_string(),
+            deleted_branch: input.delete_branch,
+            warning: String::new(),
+        })
+    }
+
+    pub fn list_branches(
+        &self,
+        acc: &GitAccountRecord,
+        repo: &WatchedRepo,
+        query: &str,
+    ) -> Result<Vec<RepoBranch>, GitForgeError> {
+        let project_path = escape_gitlab_project_path(&repo.full_name)?;
+        let trimmed_q = query.trim();
+        let mut path = format!("/projects/{project_path}/repository/branches?per_page=100");
+        if !trimmed_q.is_empty() {
+            path.push_str("&search=");
+            path.push_str(&url_encode_query_value(trimmed_q));
+        }
+        let (raw_branches, _, _): (Vec<GlBranch>, _, _) =
+            self.do_json(acc, "GET", &path, "", None, LIST_TIMEOUT)?;
+
+        let mut branches: Vec<RepoBranch> = raw_branches
+            .into_iter()
+            .filter(|b| !b.name.trim().is_empty())
+            .map(|b| RepoBranch {
+                name: b.name,
+                default: b.default,
+                protected: b.protected,
+            })
+            .collect();
+        if trimmed_q.is_empty() {
+            branches.sort_by(|a, b| {
+                b.default
+                    .cmp(&a.default)
+                    .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            });
+        }
+        Ok(branches)
+    }
+
+    /// Cherry-picks a merged GitLab MR onto `input.target_branch`, optionally creating a new MR
+    /// and rolling back the temporary branch on any failure.
+    pub fn cherry_pick_pr(
+        &self,
+        acc: &GitAccountRecord,
+        repo: &WatchedRepo,
+        number: i64,
+        input: &PRCherryPickInput,
+    ) -> Result<PRCherryPickResult, GitForgeError> {
+        let target_branch = input.target_branch.trim();
+        if target_branch.is_empty() {
+            return Err(GitForgeError::InvalidInput(
+                "targetBranch is required".to_string(),
+            ));
+        }
+        let project_path = escape_gitlab_project_path(&repo.full_name)?;
+
+        let mr_path = format!("/projects/{project_path}/merge_requests/{number}");
+        let (mr, _, _): (GlMergeRequest, _, _) =
+            self.do_json(acc, "GET", &mr_path, "", None, ACTION_TIMEOUT)?;
+        if !mr.state.eq_ignore_ascii_case("merged") {
+            return Err(GitForgeError::Conflict(format!(
+                "merge request !{number} must be merged before cherry-picking (current state: {})",
+                mr.state
+            )));
+        }
+        if target_branch == mr.target_branch.trim() {
+            return Err(GitForgeError::InvalidInput(format!(
+                "merge request !{number} was already merged into '{target_branch}'"
+            )));
+        }
+
+        let commit_sha = self.resolve_cherry_pick_commit_sha(acc, &project_path, number, &mr)?;
+        let short_sha8: String = commit_sha.chars().take(8).collect();
+
+        if !input.create_merge_request {
+            let picked =
+                self.execute_gitlab_cherry_pick(acc, &project_path, &commit_sha, target_branch, &input.message)?;
+            return Ok(PRCherryPickResult {
+                cherry_picked: true,
+                target_branch: target_branch.to_string(),
+                branch_name: String::new(),
+                commit_sha: picked.id,
+                commit_web_url: picked.web_url,
+                merge_request_number: 0,
+                merge_request_web_url: String::new(),
+                message: format!("Cherry-picked !{number} onto {target_branch}"),
+            });
+        }
+
+        let temp_branch =
+            self.create_cherry_pick_temp_branch(acc, &project_path, &short_sha8, target_branch)?;
+
+        let picked = match self.execute_gitlab_cherry_pick(
+            acc,
+            &project_path,
+            &commit_sha,
+            &temp_branch,
+            &input.message,
+        ) {
+            Ok(resp) => resp,
+            Err(err) => {
+                self.cleanup_temp_branch_best_effort(acc, &project_path, &temp_branch);
+                return Err(err);
+            }
+        };
+
+        let mr_title = if mr
+            .title
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("cherry-pick:")
+        {
+            mr.title.trim().to_string()
+        } else {
+            format!("Cherry-pick: {}", mr.title.trim())
+        };
+        let mr_desc = format!("Cherry-picked from !{number} ({short_sha8})");
+        let create_mr_payload = serde_json::to_vec(&json!({
+            "source_branch": temp_branch,
+            "target_branch": target_branch,
+            "title": mr_title,
+            "description": mr_desc,
+            "remove_source_branch": true,
+        }))
+        .map_err(|e| GitForgeError::InvalidInput(e.to_string()))?;
+
+        let create_mr_path = format!("/projects/{project_path}/merge_requests");
+        let created_mr: GlMergeRequest = match self.do_json(
+            acc,
+            "POST",
+            &create_mr_path,
+            "",
+            Some(create_mr_payload),
+            ACTION_TIMEOUT,
+        ) {
+            Ok((created, _, _)) => created,
+            Err(err) => {
+                self.cleanup_temp_branch_best_effort(acc, &project_path, &temp_branch);
+                return Err(err);
+            }
+        };
+
+        Ok(PRCherryPickResult {
+            cherry_picked: true,
+            target_branch: target_branch.to_string(),
+            branch_name: temp_branch,
+            commit_sha: picked.id,
+            commit_web_url: picked.web_url,
+            merge_request_number: created_mr.iid,
+            merge_request_web_url: created_mr.web_url,
+            message: format!(
+                "Created cherry-pick MR !{} targeting {target_branch}",
+                created_mr.iid
+            ),
+        })
+    }
+
+    fn resolve_cherry_pick_commit_sha(
+        &self,
+        acc: &GitAccountRecord,
+        project_path: &str,
+        number: i64,
+        mr: &GlMergeRequest,
+    ) -> Result<String, GitForgeError> {
+        if !mr.merge_commit_sha.trim().is_empty() {
+            return Ok(mr.merge_commit_sha.trim().to_string());
+        }
+        if !mr.squash_commit_sha.trim().is_empty() {
+            return Ok(mr.squash_commit_sha.trim().to_string());
+        }
+        let commits_path =
+            format!("/projects/{project_path}/merge_requests/{number}/commits?per_page=2");
+        let (commits, _, _): (Vec<GlCommit>, _, _) =
+            self.do_json(acc, "GET", &commits_path, "", None, ACTION_TIMEOUT)?;
+        if commits.len() == 1 && !commits[0].id.trim().is_empty() {
+            return Ok(commits[0].id.trim().to_string());
+        }
+        Err(GitForgeError::Conflict(
+            "this fast-forward merge request has multiple commits and no single merge commit to cherry-pick"
+                .to_string(),
+        ))
+    }
+
+    fn create_cherry_pick_temp_branch(
+        &self,
+        acc: &GitAccountRecord,
+        project_path: &str,
+        short_sha8: &str,
+        target_branch: &str,
+    ) -> Result<String, GitForgeError> {
+        let primary = format!("cherry-pick-{short_sha8}");
+        match self.create_branch(acc, project_path, &primary, target_branch) {
+            Ok(()) => Ok(primary),
+            Err(err) => {
+                let lower = err.to_string().to_ascii_lowercase();
+                if lower.contains("already exists") {
+                    let fallback = format!("cherry-pick-{short_sha8}-{}", now_epoch_ms() / 1000);
+                    self.create_branch(acc, project_path, &fallback, target_branch)?;
+                    Ok(fallback)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    fn create_branch(
+        &self,
+        acc: &GitAccountRecord,
+        project_path: &str,
+        branch_name: &str,
+        ref_name: &str,
+    ) -> Result<(), GitForgeError> {
+        let path = format!("/projects/{project_path}/repository/branches");
+        let payload = serde_json::to_vec(&json!({
+            "branch": branch_name,
+            "ref": ref_name,
+        }))
+        .map_err(|e| GitForgeError::InvalidInput(e.to_string()))?;
+        let _ = self.send_raw(acc, "POST", &path, "", Some(payload), ACTION_TIMEOUT)?;
+        Ok(())
+    }
+
+    fn execute_gitlab_cherry_pick(
+        &self,
+        acc: &GitAccountRecord,
+        project_path: &str,
+        commit_sha: &str,
+        branch_name: &str,
+        message: &str,
+    ) -> Result<GlCherryPickCommitResponse, GitForgeError> {
+        let path = format!(
+            "/projects/{project_path}/repository/commits/{}/cherry_pick",
+            url_encode_path_segment(commit_sha)
+        );
+        let mut map = serde_json::Map::new();
+        map.insert("branch".to_string(), Value::String(branch_name.to_string()));
+        if !message.trim().is_empty() {
+            map.insert(
+                "message".to_string(),
+                Value::String(message.trim().to_string()),
+            );
+        }
+        let payload = serde_json::to_vec(&Value::Object(map))
+            .map_err(|e| GitForgeError::InvalidInput(e.to_string()))?;
+        let (resp, _, _): (GlCherryPickCommitResponse, _, _) =
+            self.do_json(acc, "POST", &path, "", Some(payload), ACTION_TIMEOUT)?;
+        Ok(resp)
+    }
+
+    fn cleanup_temp_branch_best_effort(
+        &self,
+        acc: &GitAccountRecord,
+        project_path: &str,
+        branch_name: &str,
+    ) {
+        let path = format!(
+            "/projects/{project_path}/repository/branches/{}",
+            url_encode_path_segment(branch_name)
+        );
+        let _ = self.send_raw(acc, "DELETE", &path, "", None, CLEANUP_TIMEOUT);
+    }
+
+    fn fetch_repo_pipelines_by_sha(
+        &self,
+        acc: &GitAccountRecord,
+        project_path: &str,
+    ) -> HashMap<String, GlPipeline> {
+        let path = format!("/projects/{project_path}/pipelines?per_page=50");
+        let Ok((pipelines, _, _)) =
+            self.do_json::<Vec<GlPipeline>>(acc, "GET", &path, "", None, LIST_TIMEOUT)
+        else {
+            return HashMap::new();
+        };
+        let mut by_sha = HashMap::with_capacity(pipelines.len());
+        for pl in pipelines {
+            let sha = pl.sha.trim().to_string();
+            if !sha.is_empty() && !by_sha.contains_key(&sha) {
+                by_sha.insert(sha, pl);
+            }
+        }
+        by_sha
+    }
+
+    fn enrich_gitlab_summaries_with_stages(
+        &self,
+        acc: &GitAccountRecord,
+        project_path: &str,
+        summaries: &mut [PullRequestSummary],
+        pipeline_ids: &[i64],
+    ) {
+        let mut cache: HashMap<i64, Vec<PullRequestStage>> = HashMap::new();
+        // Limit upstream job lookups per list call to keep self-hosted GitLab snappy.
+        for (idx, &pl_id) in pipeline_ids.iter().enumerate().take(12) {
+            if pl_id <= 0 {
+                continue;
+            }
+            let stages = if let Some(cached) = cache.get(&pl_id) {
+                cached.clone()
+            } else {
+                let jobs_path =
+                    format!("/projects/{project_path}/pipelines/{pl_id}/jobs?per_page=100");
+                let fetched = self
+                    .do_json::<Vec<GlPipelineJob>>(acc, "GET", &jobs_path, "", None, LIST_TIMEOUT)
+                    .map(|(jobs, _, _)| aggregate_gitlab_stages(&jobs))
+                    .unwrap_or_default();
+                cache.insert(pl_id, fetched.clone());
+                fetched
+            };
+            if let Some(summary) = summaries.get_mut(idx) {
+                summary.pipeline_stages = stages;
+            }
+        }
+    }
+
+    fn api_base_url(&self, acc: &GitAccountRecord) -> String {
+        let base = if acc.base_url.trim().is_empty() {
+            DEFAULT_GITLAB_BASE_URL
+        } else {
+            acc.base_url.trim()
+        };
+        let trimmed = base.trim_end_matches('/');
+        if trimmed.ends_with("/api/v4") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}/api/v4")
+        }
+    }
+
+    fn do_json<T: DeserializeOwned>(
+        &self,
+        acc: &GitAccountRecord,
+        method: &str,
+        path_or_url: &str,
+        etag: &str,
+        body: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<(T, HashMap<String, String>, u16), GitForgeError> {
+        let resp = self.send_raw(acc, method, path_or_url, etag, body, timeout)?;
+        let parsed = decode_json(&resp.body, &acc.token)?;
+        Ok((parsed, resp.headers, resp.status))
+    }
+
+    fn send_raw(
+        &self,
+        acc: &GitAccountRecord,
+        method: &str,
+        path_or_url: &str,
+        etag: &str,
+        body: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> Result<GitForgeHttpResponse, GitForgeError> {
+        let api_base = self.api_base_url(acc);
+        let target_url = resolve_same_origin_url(&api_base, path_or_url)
+            .map_err(|e| GitForgeError::InvalidInput(redact_token(&e, &acc.token)))?;
+
+        let mut headers = vec![("User-Agent".to_string(), GITFORGE_USER_AGENT.to_string())];
+        if !acc.token.trim().is_empty() {
+            headers.push(("PRIVATE-TOKEN".to_string(), acc.token.trim().to_string()));
+        }
+        if !etag.trim().is_empty() {
+            headers.push(("If-None-Match".to_string(), etag.trim().to_string()));
+        }
+        if body.is_some() {
+            headers.push(("Content-Type".to_string(), "application/json".to_string()));
+        }
+
+        let resp = self
+            .transport
+            .send(GitForgeHttpRequest {
+                method: method.to_string(),
+                url: target_url,
+                headers,
+                body,
+                timeout,
+            })
+            .map_err(|err| err.scrub_secret(&acc.token))?;
+
+        if (200..300).contains(&resp.status) || resp.status == 304 {
+            return Ok(resp);
+        }
+        Err(classify_gitlab_error(&resp, &acc.token))
+    }
+}
+
+fn decode_json<T: DeserializeOwned>(body: &[u8], secret: &str) -> Result<T, GitForgeError> {
+    serde_json::from_slice(body).map_err(|err| {
+        GitForgeError::Upstream(redact_token(
+            &format!("gitforge: decode response: {err}"),
+            secret,
+        ))
+    })
+}
+
+fn escape_gitlab_project_path(full_name: &str) -> Result<String, GitForgeError> {
+    let clean = full_name.trim().trim_matches('/');
+    if clean.is_empty() || !clean.contains('/') {
+        return Err(GitForgeError::InvalidInput(format!(
+            "invalid GitLab project path '{full_name}'"
+        )));
+    }
+    Ok(url_encode_path_segment(clean))
+}
+
+fn classify_gitlab_error(resp: &GitForgeHttpResponse, secret: &str) -> GitForgeError {
+    let slice = &resp.body[..resp.body.len().min(MAX_ERROR_BODY_BYTES)];
+    let msg = extract_gitlab_error_message(slice, resp.status);
+    let clean = redact_token(&msg, secret);
+    let lower = clean.to_ascii_lowercase();
+
+    match resp.status {
+        401 => GitForgeError::Unauthorized(clean),
+        403 => GitForgeError::Forbidden(clean),
+        404 => GitForgeError::NotFound(clean),
+        405 | 406 | 409 | 422 => GitForgeError::Conflict(clean),
+        400 if lower.contains("conflict")
+            || lower.contains("cannot cherry-pick")
+            || lower.contains("could not cherry-pick")
+            || lower.contains("failed to create") =>
+        {
+            GitForgeError::Conflict(clean)
+        }
+        429 => {
+            let retry_after_secs = resp
+                .header("retry-after")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(60)
+                .max(1);
+            GitForgeError::RateLimited {
+                retry_after_secs,
+                message: clean,
+            }
+        }
+        _ => GitForgeError::Upstream(format!("gitforge: gitlab http {}: {clean}", resp.status)),
+    }
+}
+
+fn extract_gitlab_error_message(body: &[u8], status: u16) -> String {
+    if let Ok(val) = serde_json::from_slice::<Value>(body) {
+        if let Some(msg) = val.get("message") {
+            if let Some(s) = msg.as_str()
+                && !s.trim().is_empty()
+            {
+                return s.trim().to_string();
+            }
+            if let Some(arr) = msg.as_array() {
+                let joined: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                if !joined.is_empty() {
+                    return joined.join("; ");
+                }
+            }
+            if msg.is_object() {
+                return msg.to_string();
+            }
+        }
+        if let Some(desc) = val.get("error_description").and_then(Value::as_str)
+            && !desc.trim().is_empty()
+        {
+            return desc.trim().to_string();
+        }
+        if let Some(err) = val.get("error").and_then(Value::as_str)
+            && !err.trim().is_empty()
+        {
+            return err.trim().to_string();
+        }
+    }
+    let raw = String::from_utf8_lossy(body).trim().to_string();
+    if !raw.is_empty() {
+        return raw;
+    }
+    format!("GitLab API error (HTTP {status})")
+}
+
+fn next_gitlab_page(
+    api_base: String,
+    current_path: &str,
+    headers: &HashMap<String, String>,
+) -> Result<String, String> {
+    if let Some(next_page) = headers.get("x-next-page").map(|s| s.trim())
+        && !next_page.is_empty()
+        && next_page != "0"
+    {
+        let resolved = resolve_same_origin_url(&api_base, current_path)?;
+        let mut parsed = Url::parse(&resolved).map_err(|e| e.to_string())?;
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| k != "page")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        {
+            let mut serializer = parsed.query_pairs_mut();
+            serializer.clear();
+            for (k, v) in pairs {
+                serializer.append_pair(&k, &v);
+            }
+            serializer.append_pair("page", next_page);
+        }
+        return Ok(parsed.to_string());
+    }
+
+    if let Some(link) = headers.get("link") {
+        let next = parse_next_link(link);
+        if !next.is_empty() {
+            return pin_same_host_link_to_origin(&api_base, &next);
+        }
+    }
+    Ok(String::new())
+}
+
+fn pin_same_host_link_to_origin(api_base: &str, link: &str) -> Result<String, String> {
+    let base = Url::parse(api_base).map_err(|e| format!("invalid base URL: {e}"))?;
+    let mut target = Url::parse(link).map_err(|e| format!("invalid Link URL: {e}"))?;
+    if !target.username().is_empty() || target.password().is_some() {
+        return Err("userinfo in Link header URL is not allowed".to_string());
+    }
+    let base_host = base.host_str().unwrap_or("");
+    let target_host = target.host_str().unwrap_or("");
+    if !base_host.eq_ignore_ascii_case(target_host) {
+        return Err(format!("cross-origin pagination link '{link}' is blocked"));
+    }
+    // Pin scheme/port to configured base origin so reverse-proxied self-hosted GitLab
+    // advertising http:// in Link headers never downgrades an https:// origin.
+    let _ = target.set_scheme(base.scheme());
+    let _ = target.set_port(base.port());
+    Ok(target.to_string())
+}
+
+fn parse_next_link(header: &str) -> String {
+    for part in header.split(',') {
+        let trimmed = part.trim();
+        let Some((url_part, params)) = trimmed.split_once(';') else {
+            continue;
+        };
+        if params.to_ascii_lowercase().contains("rel=\"next\"") {
+            let cleaned = url_part
+                .trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>');
+            if !cleaned.is_empty() {
+                return cleaned.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn to_gitlab_pr_summary(
+    acc: &GitAccountRecord,
+    repo: &WatchedRepo,
+    mr: &GlMergeRequest,
+) -> PullRequestSummary {
+    let state = match mr.state.trim().to_ascii_lowercase().as_str() {
+        "opened" => "open".to_string(),
+        "merged" => "merged".to_string(),
+        _ => "closed".to_string(),
+    };
+    let head_sha = if let Some(refs) = &mr.diff_refs
+        && !refs.head_sha.trim().is_empty()
+    {
+        refs.head_sha.clone()
+    } else {
+        mr.sha.clone()
+    };
+    let merge_commit_sha = if !mr.merge_commit_sha.trim().is_empty() {
+        mr.merge_commit_sha.clone()
+    } else {
+        mr.squash_commit_sha.clone()
+    };
+    let draft = mr.draft
+        || mr.work_in_progress
+        || mr.title.trim_start().starts_with("Draft:")
+        || mr.title.trim_start().starts_with("WIP:");
+    let cherry_pick_of_number = extract_cherry_pick_parent_number(
+        GitProvider::Gitlab,
+        &mr.title,
+        &mr.description,
+        &mr.source_branch,
+        mr.iid,
+    );
+
+    PullRequestSummary {
+        id: format!("{}#{}", repo.id, mr.iid),
+        watched_repo_id: repo.id.clone(),
+        account_id: acc.id.clone(),
+        provider: GitProvider::Gitlab,
+        repo_full_name: repo.full_name.clone(),
+        number: mr.iid,
+        title: mr.title.clone(),
+        state,
+        draft,
+        author: mr.author.username.clone(),
+        author_avatar: mr.author.avatar_url.clone(),
+        source_branch: mr.source_branch.clone(),
+        target_branch: mr.target_branch.clone(),
+        head_sha,
+        merge_commit_sha,
+        ci_status: String::new(),
+        pipeline_status: String::new(),
+        pipeline_stages: Vec::new(),
+        mergeable: map_gitlab_mergeable(mr),
+        web_url: mr.web_url.clone(),
+        created_at: parse_ts(&mr.created_at).unwrap_or(0),
+        updated_at: parse_ts(&mr.updated_at).unwrap_or(0),
+        merged_at: mr.merged_at.as_deref().and_then(parse_ts),
+        cherry_pick_of_number,
+        cherry_picks: Vec::new(),
+        is_context_parent: false,
+    }
+}
+
+fn apply_gitlab_pipeline_to_summary(
+    summary: &mut PullRequestSummary,
+    mr: &GlMergeRequest,
+    pipelines_by_sha: &HashMap<String, GlPipeline>,
+) -> i64 {
+    let preferred_sha = if summary.state == "merged" && !summary.merge_commit_sha.trim().is_empty() {
+        summary.merge_commit_sha.trim()
+    } else {
+        summary.head_sha.trim()
+    };
+    let chosen = pipelines_by_sha
+        .get(preferred_sha)
+        .or(mr.head_pipeline.as_ref())
+        .or(mr.pipeline.as_ref());
+
+    if let Some(pl) = chosen {
+        summary.ci_status = map_gitlab_pipeline_status(&pl.status);
+        summary.pipeline_status = pl.status.clone();
+        pl.id
+    } else {
+        0
+    }
+}
+
+fn aggregate_gitlab_stages(jobs: &[GlPipelineJob]) -> Vec<PullRequestStage> {
+    let mut order: Vec<String> = Vec::new();
+    let mut by_stage: HashMap<String, Vec<&GlPipelineJob>> = HashMap::new();
+    for job in jobs {
+        let stage_name = job.stage.trim();
+        if stage_name.is_empty() {
+            continue;
+        }
+        let key = stage_name.to_string();
+        if !by_stage.contains_key(&key) {
+            order.push(key.clone());
+        }
+        by_stage.entry(key).or_default().push(job);
+    }
+
+    order
+        .into_iter()
+        .map(|stage| {
+            let items = &by_stage[&stage];
+            let mut has_failed = false;
+            let mut has_pending = false;
+            let mut has_success = false;
+            let mut raw = String::new();
+            for j in items {
+                let st = map_gitlab_pipeline_status(&j.status);
+                match st.as_str() {
+                    "failed" => {
+                        has_failed = true;
+                        raw = j.status.clone();
+                    }
+                    "pending" => {
+                        has_pending = true;
+                        if !has_failed {
+                            raw = j.status.clone();
+                        }
+                    }
+                    "success" => {
+                        has_success = true;
+                        if raw.is_empty() {
+                            raw = j.status.clone();
+                        }
+                    }
+                    _ => {
+                        if raw.is_empty() {
+                            raw = j.status.clone();
+                        }
+                    }
+                }
+            }
+            let status = if has_failed {
+                "failed"
+            } else if has_pending {
+                "pending"
+            } else if has_success {
+                "success"
+            } else {
+                "neutral"
+            }
+            .to_string();
+            PullRequestStage {
+                stage,
+                status,
+                raw_status: raw,
+            }
+        })
+        .collect()
+}
+
+fn map_gitlab_mergeable(mr: &GlMergeRequest) -> String {
+    if mr.has_conflicts {
+        return "conflicting".to_string();
+    }
+    match mr.detailed_merge_status.trim().to_ascii_lowercase().as_str() {
+        "mergeable" => return "mergeable".to_string(),
+        "conflict" => return "conflicting".to_string(),
+        "draft_status"
+        | "not_approved"
+        | "discussions_not_resolved"
+        | "ci_must_pass"
+        | "ci_still_running"
+        | "blocked_status"
+        | "need_rebase"
+        | "not_open" => return "blocked".to_string(),
+        _ => {}
+    }
+    match mr.merge_status.trim().to_ascii_lowercase().as_str() {
+        "can_be_merged" => "mergeable".to_string(),
+        "cannot_be_merged" => "conflicting".to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+fn map_gitlab_pipeline_status(status: &str) -> String {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "success" => "success".to_string(),
+        "failed" => "failed".to_string(),
+        "running" | "pending" | "created" | "preparing" | "waiting_for_resource" | "scheduled" => {
+            "pending".to_string()
+        }
+        "canceled" | "cancelled" | "skipped" | "manual" => "neutral".to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+fn parse_ts(raw: &str) -> Option<i64> {
+    parse_flexible_timestamp_ms(raw)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GlUser {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    avatar_url: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GlProject {
+    #[serde(default)]
+    path_with_namespace: String,
+    #[serde(default)]
+    default_branch: String,
+    #[serde(default)]
+    web_url: String,
+    #[serde(default)]
+    visibility: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GlDiffRefs {
+    #[serde(default)]
+    head_sha: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GlPipeline {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    sha: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    web_url: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GlPipelineJob {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    stage: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    web_url: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GlMergeRequest {
+    #[serde(default)]
+    iid: i64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    work_in_progress: bool,
+    #[serde(default)]
+    source_branch: String,
+    #[serde(default)]
+    target_branch: String,
+    #[serde(default)]
+    source_project_id: i64,
+    #[serde(default)]
+    target_project_id: i64,
+    #[serde(default)]
+    sha: String,
+    #[serde(default)]
+    merge_commit_sha: String,
+    #[serde(default)]
+    squash_commit_sha: String,
+    #[serde(default)]
+    diff_refs: Option<GlDiffRefs>,
+    #[serde(default)]
+    web_url: String,
+    #[serde(default)]
+    has_conflicts: bool,
+    #[serde(default)]
+    merge_status: String,
+    #[serde(default)]
+    detailed_merge_status: String,
+    #[serde(default)]
+    head_pipeline: Option<GlPipeline>,
+    #[serde(default)]
+    pipeline: Option<GlPipeline>,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    merged_at: Option<String>,
+    #[serde(default)]
+    author: GlUser,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GlCommit {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    short_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    author_name: String,
+    #[serde(default)]
+    committer_name: String,
+    #[serde(default)]
+    authored_date: String,
+    #[serde(default)]
+    committed_date: String,
+    #[serde(default)]
+    created_at: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GlDiffFile {
+    #[serde(default)]
+    old_path: String,
+    #[serde(default)]
+    new_path: String,
+    #[serde(default)]
+    new_file: bool,
+    #[serde(default)]
+    renamed_file: bool,
+    #[serde(default)]
+    deleted_file: bool,
+    #[serde(default)]
+    collapsed: bool,
+    #[serde(default)]
+    too_large: bool,
+    #[serde(default)]
+    diff: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GlNote {
+    #[serde(default)]
+    id: i64,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    system: bool,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    author: GlUser,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GlApprovalsResponse {
+    #[serde(default)]
+    approved_by: Vec<GlApprovalUserWrap>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GlApprovalUserWrap {
+    #[serde(default)]
+    user: GlUser,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GlBranch {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    default: bool,
+    #[serde(default)]
+    protected: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GlCherryPickCommitResponse {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    web_url: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    type HandlerFn = Box<
+        dyn Fn(&GitForgeHttpRequest) -> Result<GitForgeHttpResponse, GitForgeError> + Send + Sync,
+    >;
+
+    struct MockTransport {
+        handler: HandlerFn,
+        requests: Mutex<Vec<GitForgeHttpRequest>>,
+    }
+
+    impl MockTransport {
+        fn new<F>(f: F) -> Arc<Self>
+        where
+            F: Fn(&GitForgeHttpRequest) -> Result<GitForgeHttpResponse, GitForgeError>
+                + Send
+                + Sync
+                + 'static,
+        {
+            Arc::new(Self {
+                handler: Box::new(f),
+                requests: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl GitForgeHttpTransport for MockTransport {
+        fn send(&self, request: GitForgeHttpRequest) -> Result<GitForgeHttpResponse, GitForgeError> {
+            self.requests.lock().unwrap().push(request.clone());
+            (self.handler)(&request)
+        }
+    }
+
+    fn json_response(status: u16, body: &str) -> GitForgeHttpResponse {
+        GitForgeHttpResponse {
+            status,
+            headers: HashMap::new(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn sample_gitlab_account() -> GitAccountRecord {
+        GitAccountRecord {
+            id: "acc-gl".to_string(),
+            provider: GitProvider::Gitlab,
+            label: "Work GL".to_string(),
+            base_url: "https://gitlab.corp.local".to_string(),
+            web_url: "https://gitlab.corp.local".to_string(),
+            username: "dev".to_string(),
+            token: "glpat_secret_xyz".to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn sample_gitlab_repo() -> WatchedRepo {
+        WatchedRepo {
+            id: "repo-gl".to_string(),
+            account_id: "acc-gl".to_string(),
+            provider: GitProvider::Gitlab,
+            full_name: "org/sub/service".to_string(),
+            notify_new_pr: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gitlab_cherry_pick_creates_temp_branch_mr_and_rolls_back_on_conflict() {
+        let transport = MockTransport::new(|req| {
+            if req.method == "GET" && req.url.ends_with("/merge_requests/12") {
+                return Ok(json_response(
+                    200,
+                    r#"{"iid":12,"title":"Fix cache","state":"merged","source_branch":"fix/cache","target_branch":"develop","merge_commit_sha":"deadbeef12345678","web_url":"https://gitlab.corp.local/org/sub/service/-/merge_requests/12"}"#,
+                ));
+            }
+            if req.method == "POST" && req.url.ends_with("/repository/branches") {
+                return Ok(json_response(201, r#"{"name":"cherry-pick-deadbeef"}"#));
+            }
+            if req.method == "POST" && req.url.contains("/cherry_pick") {
+                return Ok(json_response(
+                    400,
+                    r#"{"message":"Sorry, we cannot cherry-pick this commit automatically due to conflict"}"#,
+                ));
+            }
+            if req.method == "DELETE" && req.url.contains("/repository/branches/cherry-pick-deadbeef") {
+                return Ok(json_response(204, ""));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#))
+        });
+
+        let provider = GitLabProvider::new(transport.clone());
+        let err = provider
+            .cherry_pick_pr(
+                &sample_gitlab_account(),
+                &sample_gitlab_repo(),
+                12,
+                &PRCherryPickInput {
+                    target_branch: "staging".to_string(),
+                    create_merge_request: true,
+                    message: String::new(),
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, GitForgeError::Conflict(_)));
+
+        let requests = transport.requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.method == "DELETE" && r.url.contains("cherry-pick-deadbeef")),
+            "expected rollback DELETE of temp branch"
+        );
+    }
+
+    #[test]
+    fn gitlab_cherry_pick_happy_path_creates_new_mr() {
+        let transport = MockTransport::new(|req| {
+            if req.method == "GET" && req.url.ends_with("/merge_requests/12") {
+                return Ok(json_response(
+                    200,
+                    r#"{"iid":12,"title":"Fix cache","state":"merged","source_branch":"fix/cache","target_branch":"develop","merge_commit_sha":"deadbeef12345678"}"#,
+                ));
+            }
+            if req.method == "POST" && req.url.ends_with("/repository/branches") {
+                return Ok(json_response(201, r#"{"name":"cherry-pick-deadbeef"}"#));
+            }
+            if req.method == "POST" && req.url.contains("/cherry_pick") {
+                return Ok(json_response(
+                    201,
+                    r#"{"id":"9999aaaa","web_url":"https://gitlab.corp.local/org/sub/service/-/commit/9999aaaa"}"#,
+                ));
+            }
+            if req.method == "POST" && req.url.ends_with("/merge_requests") {
+                return Ok(json_response(
+                    201,
+                    r#"{"iid":25,"web_url":"https://gitlab.corp.local/org/sub/service/-/merge_requests/25"}"#,
+                ));
+            }
+            Ok(json_response(404, r#"{"message":"not found"}"#))
+        });
+
+        let provider = GitLabProvider::new(transport);
+        let res = provider
+            .cherry_pick_pr(
+                &sample_gitlab_account(),
+                &sample_gitlab_repo(),
+                12,
+                &PRCherryPickInput {
+                    target_branch: "staging".to_string(),
+                    create_merge_request: true,
+                    message: String::new(),
+                },
+            )
+            .unwrap();
+        assert!(res.cherry_picked);
+        assert_eq!(res.merge_request_number, 25);
+        assert_eq!(res.branch_name, "cherry-pick-deadbeef");
+    }
+}
