@@ -133,12 +133,12 @@ Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** 
 - [x] `core` + `app`: Phát hiện địa chỉ truy cập (**Local / LAN / Bonjour / Tailscale**) và **Keep-Awake** chống ngủ máy trên macOS
 - [ ] `core` + `app`: Hỗ trợ **ngrok / tunnel** (`--tunnel`), QR code, và CLI `up` với bộ flags đầy đủ (`--port`, `--token`, `--roots`, `--name`, `--tunnel`)
 
-### Chặng 4 — Không gian làm việc nâng cao (Tasks, Workflows, Automations) *(Đang triển khai — đã xong 4A, 4C & 4D)*
+### Chặng 4 — Không gian làm việc nâng cao (Tasks, Workflows, Automations) *(Đang triển khai — đã xong 4A, 4C, 4D & 4E)*
 - [x] `core` + `app` + `server` + `web`: Quản lý metadata Session 2 chiều (sửa tiêu đề, đổi project, ẩn/xóa phiên qua tombstone, CRUD **Labels** + gán nhãn, ghim/bỏ ghim **Pin**, vòng đời `active`/`on_hold`/`complete`/`dropped`)
 - [x] `core` + `app` + `server` + `web`: **Session Groups** theo project, **Sub-conversations** 1 cấp, tách nhánh **Branching** kèm handoff context & snapshot
 - [x] `core` + `app` + `server` + `web`: Xem & dừng **Runtime Subagents** *(Chặng 4A-2b)*
 - [x] `core` + `app`: **Spotlight Search (`Cmd+K`)** trên desktop GPUI (tìm nhanh Phiên/Dự án/Nhãn/Nhóm/Workflow/Lịch tự động/Lệnh, hỗ trợ bỏ dấu tiếng Việt NFC/NFD & ghim trực tiếp)
-- [ ] `app`: Nâng cao trải nghiệm desktop — **Split Panes**, phím tắt tùy chỉnh và **Quote Reply**
+- [x] `app`: Nâng cao trải nghiệm desktop — **Split Panes**, phím tắt tùy chỉnh và **Quote Reply** *(Nhịp 4E — module thuần `quote_reply.rs`, `shortcuts.rs`, `split_layout.rs`, modal phím tắt 2 tab, Quote Reply bar & sửa đoạn, lưới Split Panes đệ quy kéo thả & lưu `state.db`)*
 - [ ] `core` + `app` + `server`: **Kanban Tasks** (trạng thái `todo`/`reopen`/`doing`/`review`/`done`, lọc theo project, liên kết nhiều session, chạy trực tiếp task với agent) *(tạm hoãn theo ưu tiên hiện tại)*
 - [x] `core` + `app` + `server` + `web`: **Workflows nhiều bước — Nhịp 4C-1** (lõi `WorkflowEngine`, SQLite overlay `state.db` + read-only `hub.db`, CRUD templates, chạy/điều khiển runs, checkpoint card inline, dynamic auto-approve & Web Push trên Desktop GPUI + Mobile PWA)
 - [x] `app` + `web`: **Workflows nhiều bước — Nhịp 4C-2** (`+ Chain steps` ngay trong Composer, UI sửa tail steps đang chạy, đổi project của run đang chạy & tích hợp Workflows vào Spotlight `Cmd+K`)
