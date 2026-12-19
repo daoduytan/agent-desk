@@ -318,7 +318,49 @@ export interface Project {
   path: string;
   nodeId: string;
   source: string;
+  gitAccountId?: string;
+  remoteFullName?: string;
   createdAt: number;
+}
+
+export interface DirEntry {
+  name: string;
+  path: string;
+  isGitRepo: boolean;
+  imported: boolean;
+}
+
+export interface DirListing {
+  path: string;
+  parent: string;
+  entries: DirEntry[];
+}
+
+export type ProjectCloneStatus = "cloning" | "done" | "failed";
+
+export interface ProjectCloneJob {
+  id: string;
+  provider: string;
+  remoteUrl: string;
+  remoteFullName: string;
+  targetPath: string;
+  status: ProjectCloneStatus;
+  error?: string;
+  project?: Project | null;
+  startedAt: number;
+  finishedAt?: number | null;
+}
+
+export interface EditorInfo {
+  id: string;
+  name: string;
+  supportsLineJump: boolean;
+}
+
+export interface EditorsSnapshot {
+  localSupported: boolean;
+  defaultEditor: string;
+  editors: EditorInfo[];
 }
 
 export interface PromptAttachment {
@@ -643,6 +685,10 @@ export type WsServerMessage =
       accessUrls: AccessEndpoint[];
     }
   | {
+      type: "projectCloneJobsUpdated";
+      projectCloneJobs: ProjectCloneJob[];
+    }
+  | {
       type: "resync";
     };
 
@@ -676,6 +722,10 @@ export interface StateResponse {
   workflowRuns: WorkflowRun[];
   automationJobs?: AutomationJob[];
   automationRuns?: AutomationRun[];
+  defaultWorkspaceDir?: string;
+  projectCloneJobs?: ProjectCloneJob[];
+  editors?: EditorsSnapshot;
+  hiddenProjects?: string[];
 }
 
 export type WorkflowStepKind =

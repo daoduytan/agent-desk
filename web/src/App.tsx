@@ -18,6 +18,7 @@ import {
 import { AutomationJobSheet } from "./components/AutomationJobSheet";
 import { NewSessionSheet } from "./components/NewSessionSheet";
 import { PinGate } from "./components/PinGate";
+import { ProjectsSheet } from "./components/ProjectsSheet";
 import { SessionDetail } from "./components/SessionDetail";
 import { SessionInbox } from "./components/SessionInbox";
 import { SettingsSheet } from "./components/SettingsSheet";
@@ -57,8 +58,10 @@ import {
   type AutoApproveConfig,
   type AutomationJob,
   type AutomationRun,
+  type EditorsSnapshot,
   type PendingPermissionInfo,
   type Project,
+  type ProjectCloneJob,
   type ServerStreamingTurn,
   type Session,
   type SessionGroup,
@@ -181,6 +184,13 @@ export function App() {
   const [pushMessage, setPushMessage] = useState<string | null>(null);
   const [accessUrls, setAccessUrls] = useState<AccessEndpoint[]>([]);
   const [nodeName, setNodeName] = useState<string>("");
+  const [defaultWorkspaceDir, setDefaultWorkspaceDir] = useState<string>("");
+  const [projectCloneJobs, setProjectCloneJobs] = useState<ProjectCloneJob[]>(
+    []
+  );
+  const [editors, setEditors] = useState<EditorsSnapshot | null>(null);
+  const [hiddenProjects, setHiddenProjects] = useState<string[]>([]);
+  const [projectsSheetOpen, setProjectsSheetOpen] = useState(false);
 
   const [loadingState, setLoadingState] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
@@ -275,6 +285,10 @@ export function App() {
       setPushSupported(Boolean(state.pushSupported));
       setAccessUrls(state.accessUrls ?? []);
       setNodeName(state.nodeName ?? "");
+      setDefaultWorkspaceDir(state.defaultWorkspaceDir ?? "");
+      setProjectCloneJobs(state.projectCloneJobs ?? []);
+      setEditors(state.editors ?? null);
+      setHiddenProjects(state.hiddenProjects ?? []);
       setAuthenticated(true);
       setAuthError(null);
       setGlobalError(null);
@@ -782,6 +796,9 @@ export function App() {
             break;
           case "accessUrlsUpdated":
             setAccessUrls(msg.accessUrls);
+            break;
+          case "projectCloneJobsUpdated":
+            setProjectCloneJobs(msg.projectCloneJobs ?? []);
             break;
           case "remoteInterceptChanged":
             setRemoteIntercept(msg.remoteIntercept);
@@ -1346,6 +1363,7 @@ export function App() {
           autoApprove={autoApprove}
           workflowRuns={workflowRuns}
           workflowTemplates={workflowTemplates}
+          editors={editors}
           pendingCreateError={pendingCreateError}
           onClearPendingCreateError={() => setPendingCreateError(null)}
           onMarkBranchSubmitting={handleMarkBranchSubmitting}
@@ -1441,6 +1459,10 @@ export function App() {
           onRefresh={() => void loadState()}
           onSelectSession={handleSelectSession}
           onOpenNewSession={handleOpenNewSession}
+          activeCloneCount={
+            projectCloneJobs.filter((j) => j.status === "cloning").length
+          }
+          onOpenProjects={() => setProjectsSheetOpen(true)}
           onOpenWorkflows={() => handleNavigateWorkflows({ tab: "runs" })}
           onOpenSettings={() => setSettingsOpen(true)}
         />
@@ -1557,6 +1579,19 @@ export function App() {
             attachSessionId: null,
           })
         }
+      />
+
+      <ProjectsSheet
+        open={projectsSheetOpen}
+        projects={projects}
+        hiddenProjects={hiddenProjects}
+        defaultWorkspaceDir={defaultWorkspaceDir}
+        cloneJobs={projectCloneJobs}
+        editors={editors}
+        onEditorsUpdated={setEditors}
+        onCloneJobsUpdated={setProjectCloneJobs}
+        onMetadataUpdated={handleMetadataUpdated}
+        onClose={() => setProjectsSheetOpen(false)}
       />
     </div>
   );

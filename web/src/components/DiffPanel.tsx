@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { getSessionDiff, getSessionFileDiff } from "../api";
+import {
+  formatApiError,
+  getSessionDiff,
+  getSessionFileDiff,
+  openInEditor,
+} from "../api";
 import type {
   DiffFileStatus,
+  EditorsSnapshot,
   SessionDiffSummary,
   SessionFileDiff,
 } from "../types";
@@ -9,6 +15,7 @@ import type {
 interface DiffPanelProps {
   sessionId: string;
   refreshSignal: number;
+  editors?: EditorsSnapshot | null;
 }
 
 type ScopeMode = "task" | "all";
@@ -34,13 +41,40 @@ function statusLetter(status: DiffFileStatus): string {
   }
 }
 
-export function DiffPanel({ sessionId, refreshSignal }: DiffPanelProps) {
+export function DiffPanel({
+  sessionId,
+  refreshSignal,
+  editors,
+}: DiffPanelProps) {
   const [summary, setSummary] = useState<SessionDiffSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [editorError, setEditorError] = useState<string | null>(null);
   const [scope, setScope] = useState<ScopeMode>("task");
   const [expandedPaths, setExpandedPaths] = useState<Record<string, boolean>>({});
   const [fileDiffs, setFileDiffs] = useState<Record<string, FileDiffState>>({});
+
+  const canOpenInEditor =
+    Boolean(editors?.localSupported) && (editors?.editors.length ?? 0) > 0;
+  const defaultEditorSupportsLineJump = Boolean(
+    canOpenInEditor &&
+      editors?.editors.find((e) => e.id === editors.defaultEditor)
+        ?.supportsLineJump
+  );
+
+  const handleOpenFileInEditor = async (relPath: string, line?: number) => {
+    setEditorError(null);
+    try {
+      await openInEditor({
+        targetType: "file",
+        sessionId,
+        path: relPath,
+        line,
+      });
+    } catch (err) {
+      setEditorError(formatApiError(err, "Không thể mở file trong editor."));
+    }
+  };
 
   const loadSummary = useCallback(async () => {
     setLoading(true);
@@ -186,6 +220,20 @@ export function DiffPanel({ sessionId, refreshSignal }: DiffPanelProps) {
         </div>
       )}
 
+      {editorError && (
+        <div className="banner banner--error">
+          <span>{editorError}</span>
+          <button
+            type="button"
+            className="banner-dismiss"
+            aria-label="Đóng thông báo lỗi"
+            onClick={() => setEditorError(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
       <div className="scroll-area">
         {visibleFiles.length === 0 ? (
           <div className="empty-state">
@@ -229,6 +277,19 @@ export function DiffPanel({ sessionId, refreshSignal }: DiffPanelProps) {
                           <span className="stat-del">-{file.deletions}</span>
                         )}
                       </>
+                    )}
+                    {canOpenInEditor && file.status !== "deleted" && (
+                      <button
+                        type="button"
+                        className="diff-open-btn"
+                        title="Mở file trong editor"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleOpenFileInEditor(file.path);
+                        }}
+                      >
+                        Mở
+                      </button>
                     )}
                     <span>{isOpen ? "▴" : "▾"}</span>
                   </span>
@@ -281,7 +342,33 @@ export function DiffPanel({ sessionId, refreshSignal }: DiffPanelProps) {
                                         <td className="diff-gutter">
                                           {line.oldLine > 0 ? line.oldLine : ""}
                                         </td>
-                                        <td className="diff-gutter">
+                                        <td
+                                          className={`diff-gutter ${
+                                            defaultEditorSupportsLineJump &&
+                                            file.status !== "deleted" &&
+                                            line.newLine > 0
+                                              ? "diff-gutter--jump"
+                                              : ""
+                                          }`}
+                                          title={
+                                            defaultEditorSupportsLineJump &&
+                                            file.status !== "deleted" &&
+                                            line.newLine > 0
+                                              ? `Mở dòng ${line.newLine} trong editor`
+                                              : undefined
+                                          }
+                                          onClick={
+                                            defaultEditorSupportsLineJump &&
+                                            file.status !== "deleted" &&
+                                            line.newLine > 0
+                                              ? () =>
+                                                  void handleOpenFileInEditor(
+                                                    file.path,
+                                                    line.newLine
+                                                  )
+                                              : undefined
+                                          }
+                                        >
                                           {line.newLine > 0 ? line.newLine : ""}
                                         </td>
                                         <td className="diff-code">
