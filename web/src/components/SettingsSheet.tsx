@@ -32,6 +32,7 @@ import {
 } from "../types";
 import { GitSettingsSection } from "./GitSettingsSection";
 import { LabelColorPicker } from "./LabelColorPicker";
+import { VoiceSettingsPanel } from "./VoiceSettingsPanel";
 
 interface SettingsSheetProps {
   open: boolean;
@@ -1219,6 +1220,11 @@ export function SettingsSheet({
                 {pushMessage}
               </p>
             )}
+          </div>
+
+          <div className="field-group">
+            <span className="field-label">Điều khiển giọng nói (Voice)</span>
+            <VoiceSettingsPanel standalone />
           </div>
 
           <GitSettingsSection

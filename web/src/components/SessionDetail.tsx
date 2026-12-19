@@ -142,6 +142,14 @@ import {
   WorkflowAttachTrigger,
 } from "./WorkflowAttachBar";
 import { WorkflowCheckpointCard } from "./WorkflowCheckpointCard";
+import { VoiceStatusStrip } from "./VoiceStatusStrip";
+import { useVoiceRuntime } from "../lib/useVoiceRuntime";
+import {
+  appendTranscriptToPrompt,
+  dispatchVoiceTranscript,
+} from "../lib/voiceDispatch";
+import { sanitizeForSpeech } from "../lib/voiceSanitizer";
+import { buildQuestionAnswers, formatAnswerSummary } from "../lib/questions";
 
 export { PermissionCard } from "./PermissionCard";
 
@@ -524,6 +532,19 @@ export function SessionDetail({
   const [questionDrafts, setQuestionDrafts] = useState<
     Record<string, QuestionWizardDraft>
   >({});
+  const voice = useVoiceRuntime();
+  const messagesRef = useRef<ChatMessage[]>([]);
+  const draftRef = useRef("");
+  const pendingPermissionsRef = useRef<PendingPermissionInfo[]>([]);
+  const questionDraftsRef = useRef<Record<string, QuestionWizardDraft>>({});
+  const handleSendRef = useRef<(overridePrompt?: string) => Promise<void>>(async () => {});
+  const handleDecidePermRef = useRef<
+    (permId: string, allow: boolean, opts?: { reason?: string; answers?: AskQuestionAnswer[] }) => Promise<void>
+  >(async () => {});
+  messagesRef.current = messages;
+  draftRef.current = draft;
+  pendingPermissionsRef.current = pendingPermissions;
+  questionDraftsRef.current = questionDrafts;
   const [togglingAutoApprove, setTogglingAutoApprove] = useState(false);
   const [workflowActionBusy, setWorkflowActionBusy] = useState(false);
 
@@ -1511,10 +1532,11 @@ export function SessionDetail({
     []
   );
 
-  const handleSend = async () => {
+  const handleSend = async (overridePrompt?: string) => {
+    const effectiveDraft = overridePrompt !== undefined ? overridePrompt : draft;
     if (
       !canSubmitComposer({
-        prompt: draft,
+        prompt: effectiveDraft,
         attachDraft,
         sending,
         attachments: composerAttItems,
@@ -1539,7 +1561,7 @@ export function SessionDetail({
     if (submitMode === "attach" && attachDraft) {
       const built = buildAttachedWorkflowRunInput({
         draft: attachDraft,
-        prompt: draft,
+        prompt: effectiveDraft,
         workspacePath: session.workspacePath,
         projectName: session.projectName,
         nodeId: session.nodeId,
@@ -1572,7 +1594,7 @@ export function SessionDetail({
       return;
     }
 
-    const prompt = draft.trim();
+    const prompt = effectiveDraft.trim();
     const readyAttachments = composerAtt.readyAttachments;
     if (!prompt && readyAttachments.length === 0) return;
     if (targetAgent === "cline" && hasImageAttachment(readyAttachments)) {
@@ -1718,6 +1740,119 @@ export function SessionDetail({
       });
     }
   };
+
+  handleSendRef.current = handleSend;
+  handleDecidePermRef.current = handleDecidePermission;
+
+  const dispatchVoiceTranscriptForSession = useCallback(
+    (transcript: string) => {
+      const activePerms = pendingPermissionsRef.current;
+      dispatchVoiceTranscript({
+        transcript,
+        voiceSettings: voice.voiceSettings,
+        inlinePermissions: activePerms,
+        questionDrafts: questionDraftsRef.current,
+        isSubagentView: false,
+        runtime: voice,
+        decidePermission: (permId, allow) => {
+          void handleDecidePermRef.current(permId, allow);
+        },
+        toggleQuestionOption: (permId, opt) => {
+          const perm = pendingPermissionsRef.current.find((p) => p.id === permId);
+          if (!perm) return;
+          const qs = extractQuestionsFromPermission(perm);
+          if (qs.length === 0) return;
+          setQuestionDrafts((prev) => {
+            const cur = prev[permId] ?? { stepIndex: 0, answers: {} };
+            const stepIdx = Math.min(Math.max(0, cur.stepIndex ?? 0), qs.length - 1);
+            const curStep = cur.answers[stepIdx] ?? { selectedOptions: [], customText: "" };
+            const isMulti = qs[stepIdx].isMultiSelect;
+            const prevSel = curStep.selectedOptions ?? [];
+            const nextSel = isMulti
+              ? prevSel.includes(opt)
+                ? prevSel.filter((x) => x !== opt)
+                : [...prevSel, opt]
+              : prevSel.includes(opt)
+                ? []
+                : [opt];
+            const nextDraft: QuestionWizardDraft = {
+              ...cur,
+              answers: { ...cur.answers, [stepIdx]: { ...curStep, selectedOptions: nextSel } },
+            };
+            questionDraftsRef.current = { ...questionDraftsRef.current, [permId]: nextDraft };
+            return { ...prev, [permId]: nextDraft };
+          });
+        },
+        setQuestionCustomText: (permId, text) => {
+          const perm = pendingPermissionsRef.current.find((p) => p.id === permId);
+          if (!perm) return;
+          const qs = extractQuestionsFromPermission(perm);
+          if (qs.length === 0) return;
+          setQuestionDrafts((prev) => {
+            const cur = prev[permId] ?? { stepIndex: 0, answers: {} };
+            const stepIdx = Math.min(Math.max(0, cur.stepIndex ?? 0), qs.length - 1);
+            const curStep = cur.answers[stepIdx] ?? { selectedOptions: [], customText: "" };
+            const nextDraft: QuestionWizardDraft = {
+              ...cur,
+              answers: { ...cur.answers, [stepIdx]: { ...curStep, customText: text } },
+            };
+            questionDraftsRef.current = { ...questionDraftsRef.current, [permId]: nextDraft };
+            return { ...prev, [permId]: nextDraft };
+          });
+        },
+        stepQuestion: (permId, delta) => {
+          const perm = pendingPermissionsRef.current.find((p) => p.id === permId);
+          if (!perm) return;
+          const qs = extractQuestionsFromPermission(perm);
+          if (qs.length === 0) return;
+          setQuestionDrafts((prev) => {
+            const cur = prev[permId] ?? { stepIndex: 0, answers: {} };
+            const nextStep = Math.min(
+              Math.max(0, (cur.stepIndex ?? 0) + delta),
+              qs.length - 1
+            );
+            if (nextStep !== (cur.stepIndex ?? 0)) {
+              voice.speakPermissionStep(perm, nextStep, session.projectName, true);
+            }
+            const nextDraft: QuestionWizardDraft = { ...cur, stepIndex: nextStep };
+            questionDraftsRef.current = { ...questionDraftsRef.current, [permId]: nextDraft };
+            return { ...prev, [permId]: nextDraft };
+          });
+        },
+        submitQuestionAnswers: (permId) => {
+          const perm = pendingPermissionsRef.current.find((p) => p.id === permId);
+          if (!perm) return;
+          const qs = extractQuestionsFromPermission(perm);
+          if (qs.length === 0) return;
+          const curDraft = questionDraftsRef.current[permId];
+          const answers = buildQuestionAnswers(qs, curDraft);
+          const reason = formatAnswerSummary(answers);
+          void handleDecidePermRef.current(permId, true, {
+            reason: reason.trim().length > 0 ? reason : undefined,
+            answers,
+          });
+        },
+        onDictatePrompt: (text, autoSend) => {
+          const next = appendTranscriptToPrompt(draftRef.current, text);
+          setDraft(next);
+          draftRef.current = next;
+          if (autoSend && next.trim()) {
+            void handleSendRef.current(next);
+          }
+        },
+      });
+    },
+    [session.projectName, voice]
+  );
+
+  useEffect(() => {
+    const unregisterMsgs = voice.registerActiveMessagesProvider(() => messagesRef.current);
+    const unregisterAuto = voice.registerAutoListenHandler(dispatchVoiceTranscriptForSession);
+    return () => {
+      unregisterMsgs();
+      unregisterAuto();
+    };
+  }, [dispatchVoiceTranscriptForSession, voice]);
 
   const directSession = Boolean(autoApprove.sessions[session.id]);
   const projectKey = session.projectName.trim().toLowerCase();
@@ -1948,6 +2083,26 @@ export function SessionDetail({
               Đang kế thừa · chạm để bật riêng cho phiên
             </span>
           )}
+          <button
+            type="button"
+            className={`voice-header-btn ${voice.voiceSettings.enabled ? "is-active" : ""}`}
+            aria-pressed={voice.voiceSettings.enabled}
+            onClick={() => {
+              const next = !voice.voiceSettings.enabled;
+              if (next) voice.unlockAudio();
+              voice.updateVoiceSettings({ enabled: next });
+            }}
+          >
+            <span>{voice.voiceSettings.enabled ? "🔊 Voice: Bật" : "🔈 Voice"}</span>
+          </button>
+          <button
+            type="button"
+            className="voice-header-btn"
+            aria-label="Cài đặt Voice"
+            onClick={() => voice.setVoiceSettingsModalOpen(true)}
+          >
+            <span>⚙ Voice</span>
+          </button>
           {editors?.localSupported &&
             editors.editors.length > 0 &&
             session.workspacePath.trim().length > 0 && (
@@ -2290,6 +2445,32 @@ export function SessionDetail({
                           <span className="msg-branch-pill">⑂ Rẽ nhánh</span>
                         </button>
                       )}
+                      {!isUser &&
+                        voice.voiceSettings.enabled &&
+                        voice.capabilities.ttsSupported &&
+                        sanitizeForSpeech(msg.content, { lang: voice.voiceSettings.lang }).length >
+                          0 && (
+                          <button
+                            type="button"
+                            className={`voice-msg-speak-btn ${
+                              voice.speaking && voice.speakingMessageId === key ? "is-speaking" : ""
+                            }`}
+                            aria-label={
+                              voice.speaking && voice.speakingMessageId === key
+                                ? "Dừng đọc tin nhắn"
+                                : "Đọc tin nhắn"
+                            }
+                            onClick={() => {
+                              if (voice.speaking && voice.speakingMessageId === key) {
+                                voice.stopSpeaking();
+                              } else {
+                                voice.speakMessage({ id: key, content: msg.content });
+                              }
+                            }}
+                          >
+                            {voice.speaking && voice.speakingMessageId === key ? "⏹ Dừng" : "🔊 Đọc"}
+                          </button>
+                        )}
                     </div>
                   </div>
                 );
@@ -2356,9 +2537,18 @@ export function SessionDetail({
                           stepIndex: 0,
                           answers: {},
                         };
+                        const updated = updater(current);
+                        if (updated.stepIndex !== current.stepIndex) {
+                          voice.speakPermissionStep(
+                            perm,
+                            updated.stepIndex,
+                            session.projectName,
+                            true
+                          );
+                        }
                         return {
                           ...prev,
-                          [perm.id]: updater(current),
+                          [perm.id]: updated,
                         };
                       });
                     }}
@@ -2405,6 +2595,7 @@ export function SessionDetail({
             <div ref={chatEndRef} />
           </div>
 
+          <VoiceStatusStrip embedded />
           <div
             className="composer"
             onDragOver={handleComposerDragOver}
@@ -2655,6 +2846,25 @@ export function SessionDetail({
                     onPaste={handleComposerPaste}
                     disabled={sending}
                   />
+
+                  {voice.voiceSettings.enabled && voice.capabilities.sttSupported && (
+                    <button
+                      type="button"
+                      className={`voice-mic-btn ${voice.listening ? "is-listening" : ""}`}
+                      aria-label={voice.listening ? "Dừng nghe" : "Nói prompt"}
+                      aria-pressed={voice.listening}
+                      disabled={sending}
+                      onClick={() => {
+                        if (voice.listening) {
+                          voice.stopListening();
+                        } else {
+                          voice.startListening(dispatchVoiceTranscriptForSession);
+                        }
+                      }}
+                    >
+                      {voice.listening ? "⏹" : "🎤"}
+                    </button>
+                  )}
 
                   {shouldShowComposerSendButton({
                     isRunning,
