@@ -815,7 +815,10 @@ impl GitCloneRunner for DefaultGitCloneRunner {
         timeout: Duration,
     ) -> Result<(), String> {
         let mut cmd = Command::new(resolve_git_binary());
-        cmd.args(["-c", "credential.helper=", "clone", "--", clone_url])
+        if extra_env.iter().any(|(k, _)| k == "GIT_ASKPASS") {
+            cmd.args(["-c", "credential.helper="]);
+        }
+        cmd.args(["clone", "--", clone_url])
             .arg(target_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
