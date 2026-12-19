@@ -125,7 +125,8 @@ impl EditorEnv for HostEditorEnv {
                         Ok(n) => {
                             let mut guard = buf.lock().unwrap_or_else(|p| p.into_inner());
                             if guard.len() < MAX_STDERR_CAPTURE_BYTES {
-                                let remaining = MAX_STDERR_CAPTURE_BYTES.saturating_sub(guard.len());
+                                let remaining =
+                                    MAX_STDERR_CAPTURE_BYTES.saturating_sub(guard.len());
                                 guard.extend_from_slice(&chunk[..n.min(remaining)]);
                             }
                         }
@@ -610,7 +611,11 @@ fn build_launch_command(
         },
         LineArgStyle::Flag => LaunchCommand {
             program: rec.binary_path.clone(),
-            args: vec!["--line".to_string(), line.to_string(), target_path.to_string()],
+            args: vec![
+                "--line".to_string(),
+                line.to_string(),
+                target_path.to_string(),
+            ],
         },
     }
 }
@@ -687,8 +692,7 @@ mod tests {
             .insert(PathBuf::from("/Applications/Zed.app/Contents/MacOS/cli"));
         env.dirs
             .insert(PathBuf::from("/Users/dev/Applications/Cursor.app"));
-        env.dirs
-            .insert(PathBuf::from("/Applications/WebStorm.app"));
+        env.dirs.insert(PathBuf::from("/Applications/WebStorm.app"));
         env.files.insert(PathBuf::from(
             "/Applications/WebStorm.app/Contents/MacOS/webstorm",
         ));

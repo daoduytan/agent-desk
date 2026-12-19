@@ -153,7 +153,7 @@ impl ProjectManagerState {
     }
 
     /// Resolves the active default editor from an [`EditorsSnapshot`].
-    pub fn resolve_default_editor<'a>(editors: &'a EditorsSnapshot) -> Option<&'a EditorInfo> {
+    pub fn resolve_default_editor(editors: &EditorsSnapshot) -> Option<&EditorInfo> {
         if editors.editors.is_empty() {
             return None;
         }

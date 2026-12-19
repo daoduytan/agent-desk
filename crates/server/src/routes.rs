@@ -295,11 +295,23 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         .route("/api/settings/keep-awake", post(set_keep_awake))
         .route("/api/settings/remote-intercept", post(set_remote_intercept))
         .route("/api/settings/auto-approve", post(set_auto_approve))
-        .route("/api/settings/workspace-dir", patch(set_default_workspace_dir_handler))
-        .route("/api/settings/default-editor", put(set_default_editor_handler))
+        .route(
+            "/api/settings/workspace-dir",
+            patch(set_default_workspace_dir_handler),
+        )
+        .route(
+            "/api/settings/default-editor",
+            put(set_default_editor_handler),
+        )
         .route("/api/fs/dirs", get(list_fs_dirs_handler))
-        .route("/api/projects/import-local", post(import_local_project_handler))
-        .route("/api/projects/create-local", post(create_local_project_handler))
+        .route(
+            "/api/projects/import-local",
+            post(import_local_project_handler),
+        )
+        .route(
+            "/api/projects/create-local",
+            post(create_local_project_handler),
+        )
         .route("/api/projects/clone", post(clone_project_handler))
         .route("/api/projects/delete", post(hide_project_handler))
         .route("/api/projects/unhide", post(unhide_project_handler))
@@ -1092,9 +1104,11 @@ async fn get_state(
             )
             .to_string_lossy()
             .into_owned();
-            let hidden =
-                effective_hidden_projects_list(&paths_for_hidden, settings_store_for_proj.as_deref())
-                    .unwrap_or_default();
+            let hidden = effective_hidden_projects_list(
+                &paths_for_hidden,
+                settings_store_for_proj.as_deref(),
+            )
+            .unwrap_or_default();
             let def_editor = settings_store_for_proj
                 .as_deref()
                 .and_then(|s| s.get_default_editor().ok().flatten());
@@ -5757,7 +5771,9 @@ fn normalize_proj_key_server(raw: &str) -> String {
     }
 }
 
-fn collect_active_sessions_and_busy_projects(state: &AppServerState) -> (HashSet<String>, HashSet<String>) {
+fn collect_active_sessions_and_busy_projects(
+    state: &AppServerState,
+) -> (HashSet<String>, HashSet<String>) {
     let mut active_sessions = HashSet::new();
     let mut busy_projects = HashSet::new();
 
@@ -6139,7 +6155,8 @@ async fn unhide_project_handler(
             for proj in effective.values() {
                 let p_name = proj.name.trim().to_lowercase();
                 let p_ws = normalize_proj_key_server(&proj.path);
-                let matched = (!needle_name.is_empty() && (p_name == needle_name || p_ws == needle_name))
+                let matched = (!needle_name.is_empty()
+                    && (p_name == needle_name || p_ws == needle_name))
                     || (!needle_ws.is_empty() && (p_ws == needle_ws || p_name == needle_ws));
                 if matched {
                     if name.is_empty() {
@@ -6387,7 +6404,9 @@ async fn open_in_editor_handler(
             .settings_store
             .as_deref()
             .and_then(|s| s.get_default_editor().ok().flatten());
-        let resolved = state.editors.resolve_default_editor(saved_default.as_deref());
+        let resolved = state
+            .editors
+            .resolve_default_editor(saved_default.as_deref());
         if resolved.is_empty() {
             return Err(ApiError::bad_request("no supported local editor installed"));
         }

@@ -145,9 +145,9 @@ Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** 
 - [x] `core` + `app` + `server` + `web`: **Scheduled Automations — Nhịp 4D-1** (lõi `AutomationEngine`, lịch 5 loại `once`/`daily`/`weekly`/`monthly`/`interval` + múi giờ cục bộ, overlay an toàn `hub.db` read-only + `state.db`, REST `/api/automations*` + WS/Push & guard xóa session, tab `Schedules` + form cốt lõi trên Desktop GPUI & Mobile PWA)
 - [x] `app` + `web`: **Scheduled Automations — Nhịp 4D-2** (UI nhiều khung giờ/ngày `timesOfDay`, nhiều mốc `once` `runAts`, ngày loại trừ `skipWeekdays`/`skipDates`, trình soạn chuỗi Follow-up Workflows/Steps, nút tắt Schedule trên Template & tích hợp Spotlight `Cmd+K`)
 
-### Chặng 5 — Tích hợp GitHub/GitLab, Quản lý Project, Extensions & Vận hành *(Chưa triển khai)*
+### Chặng 5 — Tích hợp GitHub/GitLab, Quản lý Project, Extensions & Vận hành *(Đang triển khai — đã xong 5A)*
 - [ ] `core` + `app` + `server`: **GitHub & GitLab PR/MR** (quản lý nhiều tài khoản PAT, watched repos, poller nền, xem danh sách & chi tiết PR/MR, diff, bình luận, approve, merge)
-- [ ] `core` + `app` + `server`: **Quản lý Project & Editors** (duyệt thư mục local, import project có sẵn, tạo project mới, clone từ GitHub/GitLab có trạng thái live, mở thư mục/Editor, ẩn/xóa/dọn project)
+- [x] `core` + `app` + `server` + `web`: **Quản lý Project & Editors — Nhịp 5A** (duyệt thư mục `$HOME`-jailed, import project có sẵn, tạo project mới kèm `git init`, clone từ Git URL + PAT tạm thời qua `GIT_ASKPASS` `0o700` có trạng thái live, mở Finder/Editor + nhảy dòng từ Diff chỉ cho máy host, gỡ đăng ký/ẩn/khôi phục/dọn project nhàn rỗi qua overlay `state.db` giữ `hub.db` read-only)
 - [ ] `core` + `app` + `server`: **Extensions & MCP/Skills** (quản lý MCP servers, skills, model bindings)
 - [ ] `core` + `app` + `server`: **Error Logs** (`errors.jsonl` có gom nhóm fingerprint, lọc `backend`/`frontend`/`agent`, resolve/resolve-all, nút tạo phiên "Debug with Agent")
 - [ ] **Mục cân nhắc quyết định ở các chặng sau:** đồng bộ nhiều máy (`hub`/`node`), điều khiển giọng nói (**Voice**), tự rebuild & restart từ UI, và click cửa sổ Antigravity qua macOS Accessibility (**AX**).

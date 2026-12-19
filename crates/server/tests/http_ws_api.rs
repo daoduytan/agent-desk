@@ -2195,9 +2195,7 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
     let (ws_tx, _) = broadcast::channel::<WsServerMessage>(16);
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     let bare_fs = Arc::new(agent_desk_core::projectfs::ProjectFsService::new(
-        cfg.home_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(".")),
+        cfg.home_dir.clone().unwrap_or_else(|| PathBuf::from(".")),
     ));
     let bare_cloner = Arc::new(agent_desk_core::projectfs::ProjectCloneManager::new(
         agent_desk_core::projectfs::CloneManagerConfig {
@@ -13754,7 +13752,9 @@ impl agent_desk_core::editors::EditorEnv for MockStage5EditorEnv {
     fn look_path(&self, name: &str) -> Option<PathBuf> {
         match name {
             "code" => Some(PathBuf::from("/usr/local/bin/code")),
-            "zed" if self.has_zed.load(Ordering::SeqCst) => Some(PathBuf::from("/usr/local/bin/zed")),
+            "zed" if self.has_zed.load(Ordering::SeqCst) => {
+                Some(PathBuf::from("/usr/local/bin/zed"))
+            }
             "open" => Some(PathBuf::from("/usr/bin/open")),
             _ => None,
         }
@@ -14101,7 +14101,10 @@ async fn stage5_clone_async_ws_broadcast_duplicate_guard_and_token_redaction() {
     )
     .await;
     assert_eq!(fail_started.status, 202, "body={}", fail_started.body);
-    let failed_job_id = fail_started.json()["job"]["id"].as_str().unwrap().to_string();
+    let failed_job_id = fail_started.json()["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let failed_ws = read_ws_until(&mut ws_stream, |v| {
         v["type"] == "projectCloneJobsUpdated"
@@ -14214,7 +14217,10 @@ async fn stage5_unregister_hide_unhide_clean_and_local_editor_guard() {
     )
     .await;
     assert_eq!(imported.status, 201, "body={}", imported.body);
-    let idle_proj_id = imported.json()["project"]["id"].as_str().unwrap().to_string();
+    let idle_proj_id = imported.json()["project"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let grp = send_http(
         addr,
         "POST",

@@ -693,7 +693,10 @@ pub(crate) fn unhide_project_tx(
     project_name: &str,
     workspace_path: &str,
 ) -> Result<(), CoreError> {
-    let payload = to_json_string(&HiddenProjectRecord { hidden: false }, BUCKET_HIDDEN_PROJECT)?;
+    let payload = to_json_string(
+        &HiddenProjectRecord { hidden: false },
+        BUCKET_HIDDEN_PROJECT,
+    )?;
     let mut keys = BTreeSet::new();
     let name_key = project_name.trim().to_lowercase();
     if !name_key.is_empty() {
@@ -2031,9 +2034,12 @@ fn read_hidden_projects_bucket(
             overrides.insert(key, flag);
             continue;
         }
-        if let Some(rec) =
-            parse_state_row::<HiddenProjectRecord>(warnings, BUCKET_HIDDEN_PROJECT, &raw_id, trimmed)
-        {
+        if let Some(rec) = parse_state_row::<HiddenProjectRecord>(
+            warnings,
+            BUCKET_HIDDEN_PROJECT,
+            &raw_id,
+            trimmed,
+        ) {
             overrides.insert(key, rec.hidden);
         }
     }

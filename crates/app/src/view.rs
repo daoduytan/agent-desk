@@ -87,11 +87,11 @@ use crate::automation_state::{
     automation_session_delete_guard_message,
 };
 use crate::composer::ComposerView;
-use crate::project_manager_state::{ProjectDeleteTarget, ProjectManagerState, ProjectManagerTab};
 use crate::desktop_ux_view::{
     ActiveSplitDrag, composer_allows_empty_submit, render_quote_action_chip,
     resolve_shortcut_dispatch,
 };
+use crate::project_manager_state::{ProjectDeleteTarget, ProjectManagerState, ProjectManagerTab};
 use crate::quote_reply::{
     compose_prompt_with_quote, detect_leading_skill_token, quote_from_chat_message,
     quote_from_tool_output,
@@ -2304,15 +2304,18 @@ impl AgentDeskView {
             cx,
         );
         let pm_create_name_input = make_wf_modal_input("VD: my-awesome-app...", true, cx);
-        let pm_create_parent_input = make_wf_modal_input("/Users/dev/Documents/my-project...", true, cx);
+        let pm_create_parent_input =
+            make_wf_modal_input("/Users/dev/Documents/my-project...", true, cx);
         let pm_clone_url_input =
             make_wf_modal_input("https://github.com/owner/repo.git hoặc git@...", true, cx);
-        let pm_clone_parent_input = make_wf_modal_input("/Users/dev/Documents/my-project...", true, cx);
+        let pm_clone_parent_input =
+            make_wf_modal_input("/Users/dev/Documents/my-project...", true, cx);
         let pm_clone_folder_input =
             make_wf_modal_input("Để trống để tự suy từ tên repository...", true, cx);
         let pm_clone_token_input =
             make_wf_modal_input("PAT dùng 1 lần (không lưu đĩa)...", true, cx);
-        let pm_default_ws_input = make_wf_modal_input("/Users/dev/Documents/my-project...", true, cx);
+        let pm_default_ws_input =
+            make_wf_modal_input("/Users/dev/Documents/my-project...", true, cx);
 
         let wf_observe_subscriptions = vec![
             cx.observe(&pm_create_name_input, |this, input, cx| {
@@ -11659,13 +11662,15 @@ impl AgentDeskView {
                                         format!("↗ {default_ed_name}"),
                                         false,
                                     )
-                                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                                        this.handle_open_project_in_editor(
-                                            ws_for_ed.clone(),
-                                            None,
-                                            cx,
-                                        );
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _event, _window, cx| {
+                                            this.handle_open_project_in_editor(
+                                                ws_for_ed.clone(),
+                                                None,
+                                                cx,
+                                            );
+                                        },
+                                    )),
                                 )
                                 .when(self.state.editors.editors.len() > 1, |el| {
                                     let picker_open = self.state.active_header_popover
@@ -11676,12 +11681,14 @@ impl AgentDeskView {
                                             "▾",
                                             picker_open,
                                         )
-                                        .on_click(cx.listener(|this, _event, _window, cx| {
-                                            this.state.toggle_header_popover(
-                                                ActiveHeaderPopover::EditorPicker,
-                                            );
-                                            cx.notify();
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _event, _window, cx| {
+                                                this.state.toggle_header_popover(
+                                                    ActiveHeaderPopover::EditorPicker,
+                                                );
+                                                cx.notify();
+                                            }),
+                                        ),
                                     )
                                 }),
                         );
@@ -12218,13 +12225,18 @@ impl AgentDeskView {
                             }),
                     );
                 }
-                div().flex().flex_col().gap(px(6.0)).child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xe4e4e7))
-                        .child("Mở bằng editor"),
-                ).child(col)
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xe4e4e7))
+                            .child("Mở bằng editor"),
+                    )
+                    .child(col)
             }
             ActiveHeaderPopover::Group => {
                 let project_groups = self.state.groups_for_session(sess);
@@ -13279,7 +13291,8 @@ impl AgentDeskView {
                         .child(format!("-{}", file.deletions)),
                 );
         }
-        if file.status != DiffFileStatus::Deleted && !self.state.editors.editors.is_empty()
+        if file.status != DiffFileStatus::Deleted
+            && !self.state.editors.editors.is_empty()
             && let Some(ws) = self
                 .state
                 .active_session()

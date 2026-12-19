@@ -23,43 +23,43 @@
 ---
 
 ### Task 0: Branch, Spec & Plan Docs
-- [ ] Create branch `feat/stage5a-projects-and-editors` from `main`.
-- [ ] Write spec `docs/superpowers/specs/2026-12-19-stage5a-projects-and-editors-design.md`.
-- [ ] Write plan `docs/superpowers/plans/2026-12-19-stage5a-projects-and-editors.md`.
-- [ ] Commit docs.
+- [x] Create branch `feat/stage5a-projects-and-editors` from `main`.
+- [x] Write spec `docs/superpowers/specs/2026-12-19-stage5a-projects-and-editors-design.md`.
+- [x] Write plan `docs/superpowers/plans/2026-12-19-stage5a-projects-and-editors.md`.
+- [x] Commit docs.
 
 ### Task 1: `crates/core` — Domain Models, SettingsStore Helpers, `projectfs.rs`, `editors.rs`
-- [ ] Add `url.workspace = true` to `crates/core/Cargo.toml` and expose `editors`, `projectfs`, `projects` in `crates/core/src/lib.rs`.
-- [ ] Extend `Project` and add `DirEntry`, `DirListing`, `ProjectCloneStatus`, `ProjectCloneJob`, `EditorInfo`, `EditorsSnapshot`, and `PROJECT_SOURCE_*` constants in `models.rs`.
-- [ ] Add `get/set_default_workspace_dir` and `get/set_default_editor` in `settings_store.rs`.
-- [ ] Write failing unit tests for `projectfs.rs` and `editors.rs`, verify RED, implement minimal code, verify GREEN.
+- [x] Add `url.workspace = true` to `crates/core/Cargo.toml` and expose `editors`, `projectfs`, `projects` in `crates/core/src/lib.rs`.
+- [x] Extend `Project` and add `DirEntry`, `DirListing`, `ProjectCloneStatus`, `ProjectCloneJob`, `EditorInfo`, `EditorsSnapshot`, and `PROJECT_SOURCE_*` constants in `models.rs`.
+- [x] Add `get/set_default_workspace_dir` and `get/set_default_editor` in `settings_store.rs`.
+- [x] Write failing unit tests for `projectfs.rs` and `editors.rs`, verify RED, implement minimal code, verify GREEN.
 
 ### Task 2: `crates/core` — Writable Project Overlay (`projects.rs`), `metadata.rs`, `workspace.rs`
-- [ ] Add `BUCKET_PROJECT`, `BUCKET_DELETED_PROJECT`, `BUCKET_HIDDEN_PROJECT`, `StateOverrides` extensions, `unhide_project_tx` in `set_session_project`, and shared `tombstone_sessions_tx` helper in `metadata.rs`.
-- [ ] Write failing unit tests for `projects.rs` and `workspace.rs` overlay behavior, verify RED, implement `projects.rs` and wire `workspace.rs`, verify GREEN.
-- [ ] Commit `crates/core`.
+- [x] Add `BUCKET_PROJECT`, `BUCKET_DELETED_PROJECT`, `BUCKET_HIDDEN_PROJECT`, `StateOverrides` extensions, `unhide_project_tx` in `set_session_project`, and shared `tombstone_sessions_tx` helper in `metadata.rs`.
+- [x] Write failing unit tests for `projects.rs` and `workspace.rs` overlay behavior, verify RED, implement `projects.rs` and wire `workspace.rs`, verify GREEN.
+- [x] Commit `crates/core`.
 
 ### Task 3: `crates/server` — REST Endpoints, Host-Local Editor Guard, Clone Lifecycle & Runtime Wiring
-- [ ] Add `WsServerMessage::ProjectCloneJobsUpdated` and `ServerUiEvent::{ProjectCloneJobsUpdated, EditorsUpdated}`.
-- [ ] Add `is_local_client_request`, `StateResponse` extensions, and 13 new protected routes in `routes.rs`.
-- [ ] Wire `ProjectFsService`, `ProjectCloneManager`, `EditorManager` and `EmbeddedServerHandle` helpers (+ test helper with mock runner/env) in `runtime.rs`.
-- [ ] Write failing integration tests in `crates/server/tests/http_ws_api.rs`, verify RED, implement, verify GREEN.
-- [ ] Commit `crates/server`.
+- [x] Add `WsServerMessage::ProjectCloneJobsUpdated` and `ServerUiEvent::{ProjectCloneJobsUpdated, EditorsUpdated}`.
+- [x] Add `is_local_client_request`, `StateResponse` extensions, and 13 new protected routes in `routes.rs`.
+- [x] Wire `ProjectFsService`, `ProjectCloneManager`, `EditorManager` and `EmbeddedServerHandle` helpers (+ test helper with mock runner/env) in `runtime.rs`.
+- [x] Write failing integration tests in `crates/server/tests/http_ws_api.rs`, verify RED, implement, verify GREEN.
+- [x] Commit `crates/server`.
 
 ### Task 4: `web/` (Mobile PWA) — Types, API Client, `ProjectsSheet`, Local-Only Editor Actions
-- [ ] Extend `web/src/types.ts`, `web/src/api.ts`, and `web/src/styles.css`.
-- [ ] Add `web/src/components/ProjectsSheet.tsx` (4 tabs: Import, Tạo mới, Clone Git, Quản lý).
-- [ ] Wire `App.tsx`, `SessionInbox.tsx`, `SessionDetail.tsx`, and `DiffPanel.tsx`.
-- [ ] Run `cd web && npx tsc --noEmit && npm run build` and `cargo test -p agent-desk-server --test http_ws_api`.
-- [ ] Commit `web/`.
+- [x] Extend `web/src/types.ts`, `web/src/api.ts`, and `web/src/styles.css`.
+- [x] Add `web/src/components/ProjectsSheet.tsx` (4 tabs: Import, Tạo mới, Clone Git, Quản lý).
+- [x] Wire `App.tsx`, `SessionInbox.tsx`, `SessionDetail.tsx`, and `DiffPanel.tsx`.
+- [x] Run `cd web && npx tsc --noEmit && npm run build` and `cargo test -p agent-desk-server --test http_ws_api`.
+- [x] Commit `web/`.
 
 ### Task 5: `crates/app` (Desktop GPUI) — `project_manager_state.rs`, `project_manager_view.rs`, Sidebar, Header, Diff & Spotlight
-- [ ] Write failing unit tests for `project_manager_state.rs` and Spotlight actions, verify RED.
-- [ ] Implement `project_manager_state.rs`, `project_manager_view.rs`, and wire `state.rs`, `main.rs`, and `view.rs` (including all 7 input focus handles, token cleanup on close, sidebar/header/diff actions, `EditorPicker` popover, `ServerUiEvent` handlers, and 4 Spotlight actions).
-- [ ] Verify `cargo test -p agent-desk-app` GREEN and commit `crates/app`.
+- [x] Write failing unit tests for `project_manager_state.rs` and Spotlight actions, verify RED.
+- [x] Implement `project_manager_state.rs`, `project_manager_view.rs`, and wire `state.rs`, `main.rs`, and `view.rs` (including all 7 input focus handles, token cleanup on close, sidebar/header/diff actions, `EditorPicker` popover, `ServerUiEvent` handlers, and 4 Spotlight actions).
+- [x] Verify `cargo test -p agent-desk-app` GREEN and commit `crates/app`.
 
 ### Task 6: Roadmap Update, Full Verification Gates & Merge
-- [ ] Mark **Quản lý Project & Editors** complete in `docs/superpowers/specs/2026-12-04-workspace-init-and-roadmap-design.md` (and `README.md` if applicable), check off all items in this plan.
-- [ ] Run `cd web && npx tsc --noEmit && npm run build`.
-- [ ] Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build --bin agent-desk`.
-- [ ] Commit doc sync, merge `feat/stage5a-projects-and-editors` into `main`, verify clean `git status`.
+- [x] Mark **Quản lý Project & Editors** complete in `docs/superpowers/specs/2026-12-04-workspace-init-and-roadmap-design.md` (and `README.md` if applicable), check off all items in this plan.
+- [x] Run `cd web && npx tsc --noEmit && npm run build`.
+- [x] Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build --bin agent-desk`.
+- [x] Commit doc sync, merge `feat/stage5a-projects-and-editors` into `main`, verify clean `git status`.
