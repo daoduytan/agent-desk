@@ -871,6 +871,13 @@ pub fn patch_codex_toml_mcp(
     force_adopt_names: &HashSet<String>,
 ) -> Result<String, String> {
     let doc = parse_codex_toml_doc(orig);
+    for name in force_adopt_names {
+        if doc.unmanaged_servers.get(name) == Some(&UnmanagedCodexSource::SharedInline) {
+            return Err(format!(
+                "cannot force-adopt shared inline [mcp_servers] entry \"{name}\"; edit config.toml manually"
+            ));
+        }
+    }
     let mut before = strip_unmanaged_sections(&doc.outside_before, &doc.before_sections, force_adopt_names);
     let mut after = strip_unmanaged_sections(&doc.outside_after, &doc.after_sections, force_adopt_names);
 

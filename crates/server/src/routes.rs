@@ -34,6 +34,7 @@ use agent_desk_core::editors::{EditorError, EditorManager};
 use agent_desk_core::gitdiff::{
     collect_session_diff_scope, compute_workspace_diff_summary, compute_workspace_file_diff,
 };
+use agent_desk_core::extensions::{ExtensionsManager, ExtensionsSummary};
 use agent_desk_core::gitforge::{GitAccountPublic, GitForgeManager, WatchedRepo};
 use agent_desk_core::handoff::{
     HandoffDispatchRequest, delete_multi_agent_session_data, dispatch_session_prompt,
@@ -137,6 +138,7 @@ pub enum ServerUiEvent {
     ProjectCloneJobsUpdated(Vec<ProjectCloneJob>),
     EditorsUpdated(EditorsSnapshot),
     GitForgeUpdated,
+    ExtensionsUpdated { skills_changed: bool },
     WorkspaceMetadataChanged,
 }
 
@@ -171,6 +173,7 @@ pub struct AppServerState {
     pub project_cloner: Arc<ProjectCloneManager>,
     pub editors: Arc<EditorManager>,
     pub git_forge: Option<Arc<GitForgeManager>>,
+    pub extensions: Option<Arc<ExtensionsManager>>,
 }
 
 impl AppServerState {
@@ -373,6 +376,7 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
         )
         .merge(workflow_routes)
         .merge(crate::gitforge_routes::build_gitforge_router())
+        .merge(crate::extensions_routes::build_extensions_router())
         .route("/ws", get(ws_upgrade))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -979,6 +983,7 @@ struct StateResponse {
     open_pr_count: usize,
     git_accounts: Vec<GitAccountPublic>,
     watched_repos: Vec<WatchedRepo>,
+    extensions: ExtensionsSummary,
 }
 
 async fn get_state(
@@ -1145,6 +1150,14 @@ async fn get_state(
         (0, Vec::new(), Vec::new())
     };
 
+    let extensions = if let Some(mgr) = state.extensions.clone() {
+        tokio::task::spawn_blocking(move || mgr.summary())
+            .await
+            .map_err(|err| ApiError::internal(format!("extensions state task failed: {err}")))?
+    } else {
+        ExtensionsSummary::default()
+    };
+
     Ok(Json(StateResponse {
         app: state.app_info.clone(),
         node_name: state.live_node_name(),
@@ -1175,6 +1188,7 @@ async fn get_state(
         open_pr_count,
         git_accounts,
         watched_repos,
+        extensions,
     }))
 }
 
@@ -1825,6 +1839,7 @@ async fn get_skills(
     let allowed_roots = state.live_allowed_roots();
     let paths = state.paths.clone();
     let settings_store = state.settings_store.clone();
+    let ext_mgr = state.extensions.clone();
 
     let skills = tokio::task::spawn_blocking(move || -> Result<Vec<SkillInfo>, ApiError> {
         if let Some(ws) = requested_ws {
@@ -1833,10 +1848,13 @@ async fn get_skills(
             }
             let ws_paths = vec![PathBuf::from(&ws)];
             let all = discover_installed_skills(home_dir.as_deref(), &ws_paths);
-            let filtered: Vec<SkillInfo> = skills_for_workspace(&all, &ws)
+            let mut filtered: Vec<SkillInfo> = skills_for_workspace(&all, &ws)
                 .into_iter()
                 .cloned()
                 .collect();
+            if let Some(ref mgr) = ext_mgr {
+                mgr.attach_skill_model_bindings(&mut filtered);
+            }
             return Ok(filtered);
         }
 
@@ -1866,7 +1884,11 @@ async fn get_skills(
             }
         }
 
-        Ok(discover_installed_skills(home_dir.as_deref(), &ws_paths))
+        let mut discovered = discover_installed_skills(home_dir.as_deref(), &ws_paths);
+        if let Some(ref mgr) = ext_mgr {
+            mgr.attach_skill_model_bindings(&mut discovered);
+        }
+        Ok(discovered)
     })
     .await
     .map_err(|err| ApiError::internal(format!("skills task failed: {err}")))??;
@@ -1895,6 +1917,32 @@ struct CreateSessionRequest {
     branch_from_step_index: Option<i64>,
     #[serde(default)]
     attachments: Vec<PromptAttachment>,
+    #[serde(default)]
+    hidden_context: Option<String>,
+}
+
+const MAX_HIDDEN_CONTEXT_BYTES: usize = 64 * 1024;
+
+fn validate_hidden_context(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(text) = raw else {
+        return Ok(None);
+    };
+    if text.contains('\0') {
+        return Err(ApiError::bad_request(
+            "invalid hiddenContext: contains NUL byte",
+        ));
+    }
+    if text.len() > MAX_HIDDEN_CONTEXT_BYTES {
+        return Err(ApiError::bad_request(
+            "invalid hiddenContext: exceeds 64 KiB limit",
+        ));
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_string()))
+    }
 }
 
 struct PreparedSessionLaunch {
@@ -1966,6 +2014,7 @@ async fn create_session(
         ));
     }
 
+    let normalized_hidden_context = validate_hidden_context(body.hidden_context.as_deref())?;
     let normalized_model = body
         .model
         .take()
@@ -1977,6 +2026,16 @@ async fn create_session(
     } else {
         prepare_standard_session_launch(&state, body, normalized_model).await?
     };
+
+    if let Some(hc) = normalized_hidden_context {
+        let base_prompt = launch
+            .options
+            .dispatched_prompt
+            .clone()
+            .unwrap_or_else(|| launch.display_prompt.clone());
+        launch.options.dispatched_prompt =
+            Some(agent_desk_core::branch::prepend_hidden_context(&hc, &base_prompt));
+    }
 
     if agent == AgentType::Cline
         && launch
@@ -2856,6 +2915,8 @@ struct SendPromptRequest {
     model: Option<String>,
     #[serde(default)]
     attachments: Vec<PromptAttachment>,
+    #[serde(default)]
+    hidden_context: Option<String>,
 }
 
 async fn send_session_prompt(
@@ -2867,6 +2928,7 @@ async fn send_session_prompt(
     if body.prompt.trim().is_empty() && body.attachments.is_empty() {
         return Err(ApiError::bad_request("prompt must not be empty"));
     }
+    let normalized_hidden_context = validate_hidden_context(body.hidden_context.as_deref())?;
 
     let session = resolve_session(&state, &session_id).await?;
     ensure_session_not_locked_by_workflow(&state, &session.id).await?;
@@ -3017,7 +3079,11 @@ async fn send_session_prompt(
     let store_bg = state.settings_store.clone();
     let session_bg = session.clone();
     let target_agent_bg = target_agent.clone();
-    let prompt_bg = body.prompt.clone();
+    let prompt_bg = if let Some(ref hc) = normalized_hidden_context {
+        agent_desk_core::branch::prepend_hidden_context(hc, &body.prompt)
+    } else {
+        body.prompt.clone()
+    };
     let attachments_bg = resolved_attachments.clone();
     let now_ms = now_epoch_ms();
     let send_result = tokio::task::spawn_blocking(move || {

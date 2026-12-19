@@ -14,9 +14,9 @@ use crate::extensions::models::{
     ExtensionSkillRecord, ExtensionSyncTargets, ExtensionsError, ExtensionsSnapshot,
     ExtensionsSummary, ImportExternalSubagentInput, MCPImportExternalInput, MCPImportJSONInput,
     MCPImportJSONResult, MCPServerInput, MCPServerPublic, MCPServerRecord, MCPTestDraftInput,
-    MCPTestResult, MCPTestSummary, MCPTransport, ManagedSkillOverlay, SecretKVInput,
+    MCPTestResult, MCPTestSummary, ManagedSkillOverlay, SecretKVInput,
     SkillContentResult, SkillCreateInput, SkillDuplicateInput, SkillOverlayInput, SkillUpdateInput,
-    SubagentInput, is_likely_secret_key, now_epoch_ms, sanitize_mcp_server_public,
+    SubagentInput, is_likely_secret_key, sanitize_mcp_server_public,
     validate_mcp_server_name, validate_model_binding, validate_subagent_handle,
 };
 use crate::extensions::skills::{
@@ -943,6 +943,7 @@ fn extract_skill_dir_slug(skill_path: &str) -> String {
 mod tests {
     use super::*;
     use crate::extensions::mcp_probe::{McpHttpRequest, McpHttpResponse};
+    use crate::extensions::models::{MCPTransport, now_epoch_ms};
     use crate::settings_store::SettingsStore;
     use std::fs;
 
