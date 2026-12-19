@@ -14,6 +14,10 @@ use agent_desk_core::automation::{AutomationEngine, AutomationEngineConfig};
 use agent_desk_core::editors::{
     EditorEnv, EditorFileKind, EditorManager, HostEditorEnv, LaunchCommand,
 };
+use agent_desk_core::gitforge::{
+    DEFAULT_POLL_INTERVAL as GITFORGE_POLL_INTERVAL, GitForgeHttpTransport, GitForgeManager,
+    GitForgeStore, UnavailableGitForgeTransport, detect_local_git_remotes,
+};
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::metadata::ensure_default_labels_seeded;
 use agent_desk_core::model_catalog::{
@@ -41,6 +45,7 @@ use agent_desk_core::workspace::{
 use agent_desk_core::workspace_files::WorkspaceFileCache;
 use tokio::sync::{broadcast, mpsc as tokio_mpsc, watch};
 
+use crate::gitforge_bridge::{ReqwestGitForgeTransport, ServerGitForgeNotifier};
 use crate::hook_bridge::{HookBridge, HookDecision};
 use crate::live::{ServerLiveState, WsServerMessage};
 use crate::ls_poller::{
@@ -127,6 +132,7 @@ pub struct EmbeddedServerHandle {
     project_fs: Arc<ProjectFsService>,
     project_cloner: Arc<ProjectCloneManager>,
     editors: Arc<EditorManager>,
+    git_forge: Option<Arc<GitForgeManager>>,
     http_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -298,13 +304,53 @@ impl EmbeddedServerHandle {
         .into_owned()
     }
 
-    /// Starts an asynchronous Git clone job honoring the server's live `allowed_roots`.
+    /// Returns the shared [`GitForgeManager`] when `state.db` is available.
+    pub fn git_forge(&self) -> Option<Arc<GitForgeManager>> {
+        self.git_forge.clone()
+    }
+
+    /// Starts an asynchronous Git clone job honoring the server's live `allowed_roots`
+    /// and resolving saved PAT credentials when `git_account_id` is supplied without an inline token.
     pub fn start_project_clone(
         &self,
         mut req: CloneStartRequest,
     ) -> Result<ProjectCloneJob, ProjectFsError> {
         if req.allowed_roots.is_none() {
             req.allowed_roots = read_unpoisoned(&self.live_settings).allowed_roots.clone();
+        }
+        let has_inline_token = req
+            .token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_inline_token
+            && let Some(acc_id) = req
+                .git_account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            if let Some(mgr) = self.git_forge.as_ref() {
+                match mgr.get_account_record(acc_id) {
+                    Ok(Some(rec)) => {
+                        if !rec.token.trim().is_empty() {
+                            req.token = Some(rec.token);
+                        }
+                    }
+                    Ok(None) => {
+                        return Err(ProjectFsError::NotFound(format!(
+                            "Không tìm thấy tài khoản Git '{acc_id}'"
+                        )));
+                    }
+                    Err(err) => {
+                        return Err(ProjectFsError::GitFailed(err.to_string()));
+                    }
+                }
+            } else {
+                return Err(ProjectFsError::GitFailed(
+                    "Git integration unavailable".to_string(),
+                ));
+            }
         }
         self.project_cloner.start_clone(req)
     }
@@ -721,6 +767,7 @@ pub fn start_embedded_server(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -749,6 +796,7 @@ pub fn start_embedded_server_on_ephemeral_port(
         Some(Arc::new(NoopTunnelBackend)),
         Some(Arc::new(NoopEditorEnv)),
         None,
+        Some(Arc::new(UnavailableGitForgeTransport)),
     )
 }
 
@@ -777,6 +825,7 @@ pub fn start_embedded_server_on_ephemeral_port_with_tunnel(
         Some(tunnel_backend),
         Some(Arc::new(NoopEditorEnv)),
         None,
+        Some(Arc::new(UnavailableGitForgeTransport)),
     )
 }
 
@@ -806,6 +855,38 @@ pub fn start_embedded_server_on_ephemeral_port_for_stage5_test(
         Some(Arc::new(NoopTunnelBackend)),
         Some(editor_env),
         Some(clone_runner),
+        Some(Arc::new(UnavailableGitForgeTransport)),
+    )
+}
+
+/// Starts the embedded server on an ephemeral port with an injected mock [`GitForgeHttpTransport`]
+/// and optional [`GitCloneRunner`] (intended for Stage 5B integration tests).
+#[allow(clippy::too_many_arguments)]
+pub fn start_embedded_server_on_ephemeral_port_for_gitforge_test(
+    config: ServerConfig,
+    paths: WorkspacePaths,
+    acp: Arc<AgentRuntime>,
+    app_info: AppInfo,
+    keep_awake: Arc<KeepAwakeManager>,
+    settings_store: Option<Arc<SettingsStore>>,
+    auto_approve: Arc<AutoApproveManager>,
+    gitforge_transport: Arc<dyn GitForgeHttpTransport>,
+    clone_runner: Option<Arc<dyn GitCloneRunner>>,
+) -> Result<EmbeddedServerHandle, String> {
+    start_inner(
+        config,
+        paths,
+        acp,
+        app_info,
+        keep_awake,
+        settings_store,
+        auto_approve,
+        true,
+        false,
+        Some(Arc::new(NoopTunnelBackend)),
+        Some(Arc::new(NoopEditorEnv)),
+        clone_runner,
+        Some(gitforge_transport),
     )
 }
 
@@ -823,6 +904,7 @@ fn start_inner(
     tunnel_backend: Option<Arc<dyn TunnelBackend>>,
     editor_env: Option<Arc<dyn EditorEnv>>,
     clone_runner: Option<Arc<dyn GitCloneRunner>>,
+    gitforge_transport: Option<Arc<dyn GitForgeHttpTransport>>,
 ) -> Result<EmbeddedServerHandle, String> {
     config.validate_for_bind(allow_ephemeral_port)?;
 
@@ -1077,6 +1159,7 @@ fn start_inner(
                     path: job.target_path.clone(),
                     node_id,
                     source: job.provider.clone(),
+                    git_account_id: job.git_account_id.clone(),
                     remote_full_name: job.remote_full_name.clone(),
                     ..Project::default()
                 },
@@ -1099,6 +1182,53 @@ fn start_inner(
             );
         })),
     }));
+
+    let git_forge: Option<Arc<GitForgeManager>> = settings_store.as_ref().map(|store| {
+        let gf_store = GitForgeStore::new(paths.hub_db.clone(), Arc::clone(store));
+        let transport: Arc<dyn GitForgeHttpTransport> = match gitforge_transport {
+            Some(custom) => custom,
+            None => match ReqwestGitForgeTransport::new() {
+                Ok(rt) => Arc::new(rt),
+                Err(err) => {
+                    eprintln!("[agent-desk-server] warning: {err}");
+                    Arc::new(UnavailableGitForgeTransport)
+                }
+            },
+        };
+        let notifier = Arc::new(ServerGitForgeNotifier {
+            ws_tx: ws_tx.clone(),
+            ui_event_tx: Arc::clone(&ui_event_tx),
+            push_tx: push_tx.clone(),
+        });
+        let local_paths = paths.clone();
+        let local_store = Some(Arc::clone(store));
+        let local_live = Arc::clone(&live);
+        let local_remotes = Arc::new(move || {
+            let Ok((meta, _)) = load_merged_snapshot_blocking(
+                &local_paths,
+                local_store.as_deref(),
+                &local_live,
+                now_epoch_ms(),
+            ) else {
+                return Vec::new();
+            };
+            let pairs: Vec<(String, String)> = meta
+                .snapshot
+                .projects
+                .into_iter()
+                .map(|p| (p.name, p.path))
+                .collect();
+            detect_local_git_remotes(&pairs)
+        });
+        Arc::new(GitForgeManager::new(
+            gf_store,
+            transport,
+            notifier,
+            Some(local_remotes),
+        ))
+    });
+    let handle_git_forge = git_forge.clone();
+    let poll_git_forge = git_forge.clone();
 
     let state = Arc::new(AppServerState {
         config,
@@ -1126,6 +1256,7 @@ fn start_inner(
         project_fs: Arc::clone(&project_fs),
         project_cloner: Arc::clone(&project_cloner),
         editors: Arc::clone(&editors),
+        git_forge,
     });
 
     let bridge_live = Arc::clone(&live);
@@ -1167,6 +1298,7 @@ fn start_inner(
     let mut push_shutdown_rx = shutdown_rx.clone();
     let mut sweep_shutdown_rx = shutdown_rx.clone();
     let mut ls_poll_shutdown_rx = shutdown_rx.clone();
+    let mut gitforge_poll_shutdown_rx = shutdown_rx.clone();
     let ls_poll_paths = paths.clone();
     let ls_poll_store = handle_settings_store.clone();
     let ls_poll_live = Arc::clone(&live);
@@ -1299,6 +1431,28 @@ fn start_inner(
                     None
                 };
 
+                let gitforge_poll_worker = if discover_network
+                    && let Some(gf_mgr) = poll_git_forge
+                {
+                    Some(tokio::spawn(async move {
+                        loop {
+                            let mgr = Arc::clone(&gf_mgr);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if !mgr.list_watched_repos().is_empty() {
+                                    mgr.poll_all(false);
+                                }
+                            })
+                            .await;
+                            tokio::select! {
+                                _ = tokio::time::sleep(GITFORGE_POLL_INTERVAL) => {}
+                                _ = wait_for_shutdown(&mut gitforge_poll_shutdown_rx) => break,
+                            }
+                        }
+                    }))
+                } else {
+                    None
+                };
+
                 let router = build_router(state);
                 let _ = ready_tx.send(Ok(()));
 
@@ -1311,6 +1465,9 @@ fn start_inner(
                 })
                 .await;
 
+                if let Some(worker) = gitforge_poll_worker {
+                    worker.abort();
+                }
                 if let Some(worker) = ls_poll_worker {
                     worker.abort();
                 }
@@ -1405,6 +1562,7 @@ fn start_inner(
                 project_fs,
                 project_cloner,
                 editors,
+                git_forge: handle_git_forge,
                 http_thread: Mutex::new(Some(http_thread)),
             })
         }

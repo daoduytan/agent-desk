@@ -34,6 +34,7 @@ use agent_desk_core::editors::{EditorError, EditorManager};
 use agent_desk_core::gitdiff::{
     collect_session_diff_scope, compute_workspace_diff_summary, compute_workspace_file_diff,
 };
+use agent_desk_core::gitforge::{GitAccountPublic, GitForgeManager, WatchedRepo};
 use agent_desk_core::handoff::{
     HandoffDispatchRequest, delete_multi_agent_session_data, dispatch_session_prompt,
     is_supported_handoff_agent,
@@ -135,6 +136,7 @@ pub enum ServerUiEvent {
     ModelsCatalogUpdated(AgentModelCatalog),
     ProjectCloneJobsUpdated(Vec<ProjectCloneJob>),
     EditorsUpdated(EditorsSnapshot),
+    GitForgeUpdated,
     WorkspaceMetadataChanged,
 }
 
@@ -168,6 +170,7 @@ pub struct AppServerState {
     pub project_fs: Arc<ProjectFsService>,
     pub project_cloner: Arc<ProjectCloneManager>,
     pub editors: Arc<EditorManager>,
+    pub git_forge: Option<Arc<GitForgeManager>>,
 }
 
 impl AppServerState {
@@ -369,6 +372,7 @@ pub fn build_router(state: Arc<AppServerState>) -> Router {
             get(get_workspace_file_content_handler),
         )
         .merge(workflow_routes)
+        .merge(crate::gitforge_routes::build_gitforge_router())
         .route("/ws", get(ws_upgrade))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -972,6 +976,9 @@ struct StateResponse {
     project_clone_jobs: Vec<ProjectCloneJob>,
     editors: EditorsSnapshot,
     hidden_projects: Vec<String>,
+    open_pr_count: usize,
+    git_accounts: Vec<GitAccountPublic>,
+    watched_repos: Vec<WatchedRepo>,
 }
 
 async fn get_state(
@@ -1129,6 +1136,15 @@ async fn get_state(
         }
     };
 
+    let (open_pr_count, git_accounts, watched_repos) = if let Some(mgr) = state.git_forge.clone() {
+        let snap = tokio::task::spawn_blocking(move || mgr.state_snapshot())
+            .await
+            .map_err(|err| ApiError::internal(format!("gitforge state task failed: {err}")))?;
+        (snap.open_pr_count, snap.git_accounts, snap.watched_repos)
+    } else {
+        (0, Vec::new(), Vec::new())
+    };
+
     Ok(Json(StateResponse {
         app: state.app_info.clone(),
         node_name: state.live_node_name(),
@@ -1156,6 +1172,9 @@ async fn get_state(
         project_clone_jobs,
         editors,
         hidden_projects,
+        open_pr_count,
+        git_accounts,
+        watched_repos,
     }))
 }
 
@@ -6031,6 +6050,8 @@ struct CloneProjectRequest {
     folder_name: Option<String>,
     #[serde(default)]
     token: Option<String>,
+    #[serde(default)]
+    git_account_id: Option<String>,
 }
 
 async fn clone_project_handler(
@@ -6053,14 +6074,49 @@ async fn clone_project_handler(
             trimmed.to_string()
         }
     };
-    let secret = body.token.clone();
+    let clean_account_id = body
+        .git_account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let mut effective_token = body
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if effective_token.is_none()
+        && let Some(ref account_id) = clean_account_id
+    {
+        let mgr = state
+            .git_forge
+            .clone()
+            .ok_or_else(|| ApiError::service_unavailable("git integration unavailable"))?;
+        let lookup_id = account_id.clone();
+        let rec = tokio::task::spawn_blocking(move || mgr.get_account_record(&lookup_id))
+            .await
+            .map_err(|err| ApiError::internal(format!("git account lookup failed: {err}")))?
+            .map_err(|err| ApiError::internal(err.to_string()))?;
+        let Some(account) = rec else {
+            return Err(ApiError::not_found(format!(
+                "git account '{account_id}' not found"
+            )));
+        };
+        if !account.token.trim().is_empty() {
+            effective_token = Some(account.token);
+        }
+    }
+
+    let secret = effective_token.clone();
     let job = state
         .project_cloner
         .start_clone(CloneStartRequest {
             url: body.url,
             parent_dir,
             folder_name: body.folder_name,
-            token: body.token,
+            token: effective_token,
+            git_account_id: clean_account_id,
             allowed_roots,
         })
         .map_err(|err| map_project_fs_error(err, secret.as_deref()))?;
