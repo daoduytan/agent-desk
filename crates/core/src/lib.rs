@@ -30,6 +30,7 @@ pub mod skills;
 pub mod spotlight;
 pub mod time_parse;
 pub mod tunnel;
+pub mod voice;
 pub mod workflow;
 pub mod workspace;
 pub mod workspace_files;

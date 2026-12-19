@@ -20,6 +20,7 @@ const SETTING_BUCKET: &str = "setting";
 const KEEP_AWAKE_KEY: &str = "keep_awake";
 const REMOTE_INTERCEPT_KEY: &str = "remote_intercept";
 const REMOTE_SERVER_SETTINGS_KEY: &str = "remote_server_settings";
+const VOICE_SETTINGS_KEY: &str = "voice_settings_v1";
 const DEFAULT_WORKSPACE_DIR_KEY: &str = "default_workspace_dir";
 const DEFAULT_EDITOR_KEY: &str = "default_editor";
 const AUTO_APPROVE_BUCKET: &str = "auto_approve_config";
@@ -323,6 +324,29 @@ impl SettingsStore {
             CoreError::Parse(format!("failed to serialize auto_approve_config: {err}"))
         })?;
         self.set_kv(AUTO_APPROVE_BUCKET, AUTO_APPROVE_ID, &payload)
+    }
+
+    /// Reads persisted Desktop voice settings, returning normalized defaults when missing or corrupt.
+    pub fn load_voice_settings(&self) -> Result<crate::voice::settings::VoiceSettings, CoreError> {
+        let Some(raw) = self.get_kv(SETTING_BUCKET, VOICE_SETTINGS_KEY)? else {
+            return Ok(crate::voice::settings::VoiceSettings::default());
+        };
+        Ok(
+            serde_json::from_str::<crate::voice::settings::VoiceSettings>(raw.trim())
+                .map(|s| s.normalize())
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Persists normalized Desktop voice settings under `setting/voice_settings_v1`.
+    pub fn save_voice_settings(
+        &self,
+        settings: &crate::voice::settings::VoiceSettings,
+    ) -> Result<(), CoreError> {
+        let normalized = settings.normalize();
+        let payload = serde_json::to_string(&normalized)
+            .map_err(|err| CoreError::Parse(format!("failed to serialize voice_settings: {err}")))?;
+        self.set_kv(SETTING_BUCKET, VOICE_SETTINGS_KEY, &payload)
     }
 
     /// Reads persisted remote server settings (`None` when not yet saved).
@@ -874,5 +898,35 @@ mod tests {
             seen.insert(pin);
         }
         assert!(seen.len() >= 18);
+    }
+
+    #[test]
+    fn voice_settings_default_save_load_and_corrupt_json_fallback() {
+        let dir = TempDir::new("voice-settings");
+        let store = SettingsStore::open(dir.path().join("state.db")).unwrap();
+
+        let initial = store.load_voice_settings().unwrap();
+        assert_eq!(initial, crate::voice::settings::VoiceSettings::default());
+
+        let dirty = crate::voice::settings::VoiceSettings {
+            enabled: true,
+            lang: crate::voice::settings::VoiceLang::EnUs,
+            rate: 9.0,
+            voice_uri: "Samantha".to_string(),
+            ..crate::voice::settings::VoiceSettings::default()
+        };
+        store.save_voice_settings(&dirty).unwrap();
+
+        let loaded = store.load_voice_settings().unwrap();
+        assert!(loaded.enabled);
+        assert_eq!(loaded.lang, crate::voice::settings::VoiceLang::EnUs);
+        assert!((loaded.rate - 1.5).abs() < f32::EPSILON);
+        assert_eq!(loaded.voice_uri, "Samantha");
+
+        store
+            .set_kv(SETTING_BUCKET, VOICE_SETTINGS_KEY, "{not valid json")
+            .unwrap();
+        let fallback = store.load_voice_settings().unwrap();
+        assert_eq!(fallback, crate::voice::settings::VoiceSettings::default());
     }
 }
