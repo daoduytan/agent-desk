@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use crate::extensions_state::{ExtensionsTab, ExtensionsUiState, SkillModelHintState};
 use crate::gitforge_state::GitForgeUiState;
 use crate::project_manager_state::ProjectManagerState;
 use crate::remote_access_state::RemoteAccessModalState;
@@ -95,6 +96,7 @@ pub enum ChatViewMode {
     },
     Workflows,
     PullRequests,
+    Extensions,
 }
 
 /// File scope filter for the session Git diff viewer.
@@ -317,6 +319,10 @@ pub enum SpotlightActionKind {
     OpenPullRequests,
     OpenGitAccounts,
     RefreshPullRequests,
+    OpenExtensionsSubagents,
+    OpenExtensionsSkills,
+    OpenExtensionsMcp,
+    RescanExtensions,
 }
 
 /// Typed payload for each selectable row inside Spotlight.
@@ -624,6 +630,9 @@ pub struct WorkspaceState {
     pub remote_access: RemoteAccessModalState,
     pub project_manager: ProjectManagerState,
     pub gitforge: GitForgeUiState,
+    pub extensions: ExtensionsUiState,
+    pub skill_model_hint: Option<SkillModelHintState>,
+    pub dismissed_subagent_mention_prompt: Option<String>,
     pub editors: EditorsSnapshot,
     pub project_clone_jobs: Vec<ProjectCloneJob>,
     pub hidden_projects: Vec<String>,
@@ -722,6 +731,9 @@ impl WorkspaceState {
             remote_access: RemoteAccessModalState::default(),
             project_manager: ProjectManagerState::default(),
             gitforge: GitForgeUiState::default(),
+            extensions: ExtensionsUiState::default(),
+            skill_model_hint: None,
+            dismissed_subagent_mention_prompt: None,
             editors: EditorsSnapshot::default(),
             project_clone_jobs: Vec::new(),
             hidden_projects: Vec::new(),
@@ -1643,7 +1655,7 @@ impl WorkspaceState {
         self.close_composer_pickers();
         if matches!(
             self.chat_view_mode,
-            ChatViewMode::Workflows | ChatViewMode::PullRequests
+            ChatViewMode::Workflows | ChatViewMode::PullRequests | ChatViewMode::Extensions
         ) {
             self.chat_view_mode = ChatViewMode::Chat;
         }
@@ -1819,7 +1831,8 @@ impl WorkspaceState {
             ChatViewMode::Chat
             | ChatViewMode::Diff
             | ChatViewMode::Workflows
-            | ChatViewMode::PullRequests => self
+            | ChatViewMode::PullRequests
+            | ChatViewMode::Extensions => self
                 .selected_session_id
                 .as_deref()
                 .and_then(|session_id| self.messages_by_session.get(session_id)),
@@ -2443,6 +2456,21 @@ impl WorkspaceState {
         self.workflows.open(tab, run_id);
     }
 
+    /// Switches Column 3 to the Extensions workspace focused on `tab`.
+    pub fn open_extensions(&mut self, tab: ExtensionsTab) {
+        self.new_session_draft = None;
+        self.chat_view_mode = ChatViewMode::Extensions;
+        self.subagent_loading = None;
+        self.subagent_error = None;
+        self.active_header_popover = ActiveHeaderPopover::None;
+        self.inline_rename = None;
+        self.metadata_error = None;
+        self.close_composer_pickers();
+        self.extensions.active_tab = tab;
+        self.extensions.error = None;
+        self.extensions.notice = None;
+    }
+
     /// Returns pending permission requests for the active session (or active subagent when in
     /// `ChatViewMode::Subagent`), sorted by `created_at_ms` ASC then `id` ASC.
     pub fn pending_permissions_for_active(&self) -> Vec<&PendingPermissionInfo> {
@@ -2461,7 +2489,8 @@ impl WorkspaceState {
             ChatViewMode::Chat
             | ChatViewMode::Diff
             | ChatViewMode::Workflows
-            | ChatViewMode::PullRequests => self
+            | ChatViewMode::PullRequests
+            | ChatViewMode::Extensions => self
                 .pending_permissions
                 .values()
                 .filter(|perm| perm.belongs_to_session(session_id))
@@ -4824,7 +4853,7 @@ fn spotlight_quick_actions(
     sidebar_collapsed: bool,
     keep_awake: bool,
     global_auto_approve: bool,
-) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 14] {
+) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 18] {
     [
         (
             SpotlightActionKind::NewSession,
@@ -4945,6 +4974,30 @@ fn spotlight_quick_actions(
             "Làm mới danh sách PR / MR".to_string(),
             "Tải lại danh sách PR / MR mới nhất từ GitHub & GitLab".to_string(),
             &["refresh pr", "reload pr", "lam moi pr", "git"],
+        ),
+        (
+            SpotlightActionKind::OpenExtensionsSubagents,
+            "Mở Extensions: Custom Subagents".to_string(),
+            "Quản lý @handle subagents và đồng bộ OpenCode / Codex / Antigravity".to_string(),
+            &["extension", "subagent", "custom agent", "mo subagent"],
+        ),
+        (
+            SpotlightActionKind::OpenExtensionsSkills,
+            "Mở Extensions: Skills & Model Bindings".to_string(),
+            "Tạo, sửa, nhân bản SKILL.md và gắn model binding mặc định".to_string(),
+            &["extension", "skill", "model binding", "symlink"],
+        ),
+        (
+            SpotlightActionKind::OpenExtensionsMcp,
+            "Mở Extensions: MCP Servers".to_string(),
+            "Cấu hình, nhập JSON, đồng bộ và kiểm tra kết nối MCP stdio/http".to_string(),
+            &["extension", "mcp", "server", "probe", "tool"],
+        ),
+        (
+            SpotlightActionKind::RescanExtensions,
+            "Quét lại Extensions & Skills".to_string(),
+            "Quét lại toàn bộ skills, subagents và MCP server bên ngoài".to_string(),
+            &["rescan", "quet lai", "extension", "skill", "mcp"],
         ),
     ]
 }
@@ -9321,6 +9374,7 @@ mod tests {
                 source: "slash".into(),
                 path: String::new(),
                 workspace_path: String::new(),
+                model_binding: None,
             },
             SkillInfo {
                 name: "plan".into(),
@@ -9328,6 +9382,7 @@ mod tests {
                 source: "ws-alpha".into(),
                 path: "/tmp/ws-alpha/.agents/skills/plan/SKILL.md".into(),
                 workspace_path: "/tmp/ws-alpha".into(),
+                model_binding: None,
             },
             SkillInfo {
                 name: "beta-only".into(),
@@ -9335,6 +9390,7 @@ mod tests {
                 source: "ws-beta".into(),
                 path: "/tmp/ws-beta/.agents/skills/beta-only/SKILL.md".into(),
                 workspace_path: "/tmp/ws-beta".into(),
+                model_binding: None,
             },
         ]);
 
@@ -9817,9 +9873,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(counts_by_section, vec![6, 6, 6, 14]);
+        assert_eq!(counts_by_section, vec![6, 6, 6, 18]);
 
-        // Ensure quick actions contain all 14 expected SpotlightActionKind variants.
+        // Ensure quick actions contain all 18 expected SpotlightActionKind variants.
         let action_kinds: Vec<SpotlightActionKind> = empty_rows
             .iter()
             .filter_map(|row| match row.as_item() {
@@ -9847,6 +9903,10 @@ mod tests {
                 SpotlightActionKind::OpenPullRequests,
                 SpotlightActionKind::OpenGitAccounts,
                 SpotlightActionKind::RefreshPullRequests,
+                SpotlightActionKind::OpenExtensionsSubagents,
+                SpotlightActionKind::OpenExtensionsSkills,
+                SpotlightActionKind::OpenExtensionsMcp,
+                SpotlightActionKind::RescanExtensions,
             ]
         );
 

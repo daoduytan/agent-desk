@@ -1,0 +1,2925 @@
+use agent_desk_core::extensions::{
+    CustomSubagent, ExtensionCLISyncEntry, ExtensionModelBinding, ExtensionModelMode,
+    ExtensionScope, ExtensionSkillRecord, ExtensionSyncState, ExtensionSyncTargets,
+    ImportExternalSubagentInput, MCPImportExternalInput, MCPImportJSONInput, MCPServerInput,
+    MCPTestDraftInput, MCPTestResult, MCPTransport, SkillCreateInput, SkillDuplicateInput,
+    SkillOverlayInput, SkillUpdateInput, SubagentInput,
+};
+use agent_desk_core::models::AgentType;
+use gpui::{Context, Div, FontWeight, SharedString, Stateful, div, prelude::*, px, rgb};
+
+use crate::extensions_state::{
+    ExtensionsModalKind, ExtensionsScopeFilter, ExtensionsTab, format_model_binding_label,
+};
+use crate::state::ChatViewMode;
+use crate::view::{AgentDeskView, rgb_alpha};
+
+fn all_agents() -> [AgentType; 6] {
+    [
+        AgentType::Antigravity,
+        AgentType::OpenCode,
+        AgentType::Codex,
+        AgentType::Cline,
+        AgentType::Cursor,
+        AgentType::Devin,
+    ]
+}
+
+fn sync_badge_color(state: ExtensionSyncState) -> (u32, &'static str) {
+    match state {
+        ExtensionSyncState::Synced => (0x22c55e, "Đã đồng bộ"),
+        ExtensionSyncState::Disabled => (0x71717a, "Tắt"),
+        ExtensionSyncState::Unsupported => (0x71717a, "Không hỗ trợ"),
+        ExtensionSyncState::Conflict => (0xf59e0b, "Xung đột"),
+        ExtensionSyncState::Error => (0xef4444, "Lỗi"),
+        ExtensionSyncState::AutoLoaded => (0x3b82f6, "Tự nạp"),
+    }
+}
+
+fn parse_args_text(raw: &str) -> Vec<String> {
+    raw.split_whitespace().map(ToString::to_string).collect()
+}
+
+fn parse_skills_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+impl AgentDeskView {
+    pub(crate) fn sync_extensions_summary(&mut self, cx: &mut Context<Self>) {
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.extensions()) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let summary = cx
+                .background_executor()
+                .spawn(async move { mgr.summary() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.extensions.apply_summary(summary);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_extensions_view(
+        &mut self,
+        tab: ExtensionsTab,
+        rescan: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.open_extensions(tab);
+        self.load_extensions_snapshot(rescan, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn load_extensions_snapshot(&mut self, rescan: bool, cx: &mut Context<Self>) {
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.extensions()) else {
+            return;
+        };
+        self.state.extensions.loading = true;
+        self.state.extensions.error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let snap = cx
+                .background_executor()
+                .spawn(async move { if rescan { mgr.rescan() } else { mgr.snapshot() } })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.extensions.apply_snapshot(snap);
+                if rescan {
+                    view.state.extensions.notice =
+                        Some("Đã quét lại Extensions & Skills.".to_string());
+                    view.request_skills_discovery(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn ext_fallback_workspace(&self) -> String {
+        self.state
+            .snapshot
+            .projects
+            .first()
+            .map(|p| p.path.clone())
+            .unwrap_or_default()
+    }
+
+    fn sync_ext_modal_inputs(&mut self, cx: &mut Context<Self>) {
+        let modal = self.state.extensions.active_modal.clone();
+        let (name, title, desc, body, skills) = match modal {
+            ExtensionsModalKind::SubagentEditor => {
+                let d = &self.state.extensions.subagent_draft;
+                (
+                    d.handle.clone(),
+                    d.name.clone(),
+                    d.description.clone(),
+                    d.instructions.clone(),
+                    d.skill_names_csv.clone(),
+                )
+            }
+            ExtensionsModalKind::SkillEditor => {
+                let d = &self.state.extensions.skill_draft;
+                (
+                    d.slug.clone(),
+                    String::new(),
+                    d.description.clone(),
+                    d.body.clone(),
+                    d.model_binding.pinned_model.clone(),
+                )
+            }
+            ExtensionsModalKind::SkillOverlayEditor => {
+                let d = &self.state.extensions.skill_overlay_draft;
+                (
+                    d.slug.clone(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    d.model_binding.pinned_model.clone(),
+                )
+            }
+            ExtensionsModalKind::SkillDuplicate => {
+                let d = &self.state.extensions.skill_duplicate_draft;
+                (
+                    d.target_slug.clone(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                )
+            }
+            ExtensionsModalKind::McpEditor => {
+                let d = &self.state.extensions.mcp_draft;
+                let primary_target = if d.transport == MCPTransport::Stdio {
+                    d.command.clone()
+                } else {
+                    d.url.clone()
+                };
+                (
+                    d.name.clone(),
+                    primary_target,
+                    d.args_text.clone(),
+                    d.description.clone(),
+                    String::new(),
+                )
+            }
+            ExtensionsModalKind::McpImportJson => {
+                let d = &self.state.extensions.mcp_import_draft;
+                (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    d.raw.clone(),
+                    String::new(),
+                )
+            }
+            ExtensionsModalKind::None => return,
+        };
+
+        self.ext_name_input
+            .update(cx, |i, cx| i.restore_text(name, cx));
+        self.ext_title_input
+            .update(cx, |i, cx| i.restore_text(title, cx));
+        self.ext_desc_input
+            .update(cx, |i, cx| i.restore_text(desc, cx));
+        self.ext_body_input
+            .update(cx, |i, cx| i.restore_text(body, cx));
+        self.ext_skills_input
+            .update(cx, |i, cx| i.restore_text(skills, cx));
+        self.ext_kv_key_input
+            .update(cx, |i, cx| i.restore_text(String::new(), cx));
+        self.ext_kv_val_input
+            .update(cx, |i, cx| i.restore_text(String::new(), cx));
+    }
+
+    fn save_ext_subagent(&mut self, cx: &mut Context<Self>) {
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.extensions()) else {
+            return;
+        };
+        let d = self.state.extensions.subagent_draft.clone();
+        let input = SubagentInput {
+            handle: d.handle,
+            name: d.name,
+            description: d.description,
+            instructions: d.instructions,
+            permission_mode: d.permission_mode,
+            skill_names: parse_skills_csv(&d.skill_names_csv),
+            model_binding: d.model_binding,
+            scope: d.scope,
+            project_id: String::new(),
+            workspace_path: if d.scope == ExtensionScope::Project {
+                d.workspace_path
+            } else {
+                String::new()
+            },
+            sync_targets: Some(d.sync_targets),
+            force_adopt: false,
+        };
+        let editing_id = d.editing_id;
+        self.state.extensions.busy = true;
+        self.state.extensions.error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(id) = editing_id {
+                        mgr.update_subagent(&id, input)
+                    } else {
+                        mgr.create_subagent(input)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.extensions.busy = false;
+                match res {
+                    Ok(_) => {
+                        view.state.extensions.close_modal();
+                        view.state.extensions.notice = Some("Đã lưu custom subagent.".to_string());
+                        view.load_extensions_snapshot(false, cx);
+                    }
+                    Err(err) => view.state.extensions.error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_ext_edit_skill(&mut self, sk: ExtensionSkillRecord, cx: &mut Context<Self>) {
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.extensions()) else {
+            return;
+        };
+        let path = sk.path.clone();
+        self.state.extensions.busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { mgr.read_skill_content(&path) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.extensions.busy = false;
+                match res {
+                    Ok(content) => {
+                        view.state.extensions.open_edit_skill(
+                            &sk,
+                            content.description,
+                            content.body,
+                        );
+                        view.sync_ext_modal_inputs(cx);
+                    }
+                    Err(err) => view.state.extensions.error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_ext_skill(&mut self, cx: &mut Context<Self>) {
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.extensions()) else {
+            return;
+        };
+        let d = self.state.extensions.skill_draft.clone();
+        self.state.extensions.busy = true;
+        self.state.extensions.error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(path) = d.editing_path {
+                        mgr.update_skill(SkillUpdateInput {
+                            path,
+                            description: d.description,
+                            body: d.body,
+                            model_binding: d.model_binding,
+                            sync_targets: Some(d.sync_targets),
+                        })
+                    } else {
+                        mgr.create_skill(SkillCreateInput {
+                            slug: d.slug,
+                            description: d.description,
+                            body: d.body,
+                            scope: d.scope,
+                            project_id: String::new(),
+                            workspace_path: if d.scope == ExtensionScope::Project {
+                                d.workspace_path
+                            } else {
+                                String::new()
+                            },
+                            model_binding: d.model_binding,
+                            sync_targets: Some(d.sync_targets),
+                        })
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.extensions.busy = false;
+                match res {
+                    Ok(_) => {
+                        view.state.extensions.close_modal();
+                        view.state.extensions.notice = Some("Đã lưu skill.".to_string());
+                        view.load_extensions_snapshot(false, cx);
+                        view.request_skills_discovery(cx);
+                    }
+                    Err(err) => view.state.extensions.error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_ext_skill_overlay(&mut self, cx: &mut Context<Self>) {
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.extensions()) else {
+            return;
+        };
+        let d = self.state.extensions.skill_overlay_draft.clone();
+        self.state.extensions.busy = true;
+        self.state.extensions.error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    mgr.update_skill_overlay(SkillOverlayInput {
+                        overlay_key: d.overlay_key,
+                        scope: d.scope,
+                        project_id: d.project_id,
+                        workspace_path: d.workspace_path,
+                        slug: d.slug,
+                        model_binding: d.model_binding,
+                        sync_targets: Some(d.sync_targets),
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.extensions.busy = false;
+                match res {
+                    Ok(_) => {
+                        view.state.extensions.close_modal();
+                        view.state.extensions.notice =
+                            Some("Đã cập nhật model binding cho skill.".to_string());
+                        view.load_extensions_snapshot(false, cx);
+                        view.request_skills_discovery(cx);
+                    }
+                    Err(err) => view.state.extensions.error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn submit_ext_duplicate_skill(&mut self, cx: &mut Context<Self>) {
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.extensions()) else {
+            return;
+        };
+        let d = self.state.extensions.skill_duplicate_draft.clone();
+        self.state.extensions.busy = true;
+        self.state.extensions.error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    mgr.duplicate_skill(SkillDuplicateInput {
+                        source_path: d.source_path,
+                        source_slug: d.source_slug,
+                        target_slug: d.target_slug,
+                        target_scope: d.target_scope,
+                        target_project_id: String::new(),
+                        target_workspace_path: if d.target_scope == ExtensionScope::Project {
+                            d.target_workspace_path
+                        } else {
+                            String::new()
+                        },
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.extensions.busy = false;
+                match res {
+                    Ok(_) => {
+                        view.state.extensions.close_modal();
+                        view.state.extensions.notice = Some("Đã nhân bản skill.".to_string());
+                        view.load_extensions_snapshot(false, cx);
+                        view.request_skills_discovery(cx);
+                    }
+                    Err(err) => view.state.extensions.error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_ext_skill_symlink(
+        &mut self,
+        sk: ExtensionSkillRecord,
+        cli: AgentType,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.extensions()) else {
+            return;
+        };
+        let mut next = sk.sync_targets;
+        match cli {
+            AgentType::Antigravity => next.antigravity = !next.antigravity,
+            AgentType::OpenCode => next.opencode = !next.opencode,
+            _ => return,
+        }
+        self.state.extensions.busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    mgr.update_skill_overlay(SkillOverlayInput {
+                        overlay_key: sk.overlay_key,
+                        scope: sk.scope,
+                        project_id: sk.project_id,
+                        workspace_path: sk.workspace_path,
+                        slug: sk.slug,
+                        model_binding: sk.model_binding,
+                        sync_targets: Some(next),
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.extensions.busy = false;
+                if let Err(err) = res {
+                    view.state.extensions.error = Some(err.to_string());
+                } else {
+                    view.load_extensions_snapshot(false, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_ext_mcp(&mut self, cx: &mut Context<Self>) {
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.extensions()) else {
+            return;
+        };
+        let d = self.state.extensions.mcp_draft.clone();
+        let input = MCPServerInput {
+            name: d.name,
+            description: d.description,
+            transport: d.transport,
+            command: if d.transport == MCPTransport::Stdio {
+                d.command
+            } else {
+                String::new()
+            },
+            args: if d.transport == MCPTransport::Stdio {
+                parse_args_text(&d.args_text)
+            } else {
+                Vec::new()
+            },
+            env_entries: if d.transport == MCPTransport::Stdio {
+                d.env_rows.iter().map(|r| r.to_input()).collect()
+            } else {
+                Vec::new()
+            },
+            url: if d.transport == MCPTransport::Http {
+                d.url
+            } else {
+                String::new()
+            },
+            header_entries: if d.transport == MCPTransport::Http {
+                d.header_rows.iter().map(|r| r.to_input()).collect()
+            } else {
+                Vec::new()
+            },
+            scope: d.scope,
+            project_id: String::new(),
+            workspace_path: if d.scope == ExtensionScope::Project {
+                d.workspace_path
+            } else {
+                String::new()
+            },
+            sync_targets: Some(d.sync_targets),
+            force_adopt: false,
+            force_adopt_cli: None,
+            ..Default::default()
+        };
+        let editing_id = d.editing_id;
+        self.state.extensions.busy = true;
+        self.state.extensions.error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(id) = editing_id {
+                        mgr.update_mcp_server(&id, input)
+                    } else {
+                        mgr.create_mcp_server(input)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.extensions.busy = false;
+                match res {
+                    Ok(_) => {
+                        view.state.extensions.close_modal();
+                        view.state.extensions.notice = Some("Đã lưu MCP server.".to_string());
+                        view.load_extensions_snapshot(false, cx);
+                    }
+                    Err(err) => view.state.extensions.error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn test_ext_mcp_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.extensions()) else {
+            return;
+        };
+        let d = self.state.extensions.mcp_draft.clone();
+        self.state.extensions.draft_testing = true;
+        self.state.extensions.draft_test_result = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    mgr.test_mcp_draft(MCPTestDraftInput {
+                        source_server_id: d.editing_id.unwrap_or_default(),
+                        name: d.name,
+                        transport: d.transport,
+                        command: d.command,
+                        args: parse_args_text(&d.args_text),
+                        env_entries: d.env_rows.iter().map(|r| r.to_input()).collect(),
+                        url: d.url,
+                        header_entries: d.header_rows.iter().map(|r| r.to_input()).collect(),
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.extensions.draft_testing = false;
+                match res {
+                    Ok(r) => view.state.extensions.draft_test_result = Some(r),
+                    Err(err) => view.state.extensions.error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn test_ext_mcp_server(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.extensions()) else {
+            return;
+        };
+        self.state.extensions.testing_mcp_ids.insert(id.clone());
+        cx.notify();
+
+        let id_bg = id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { mgr.test_mcp(&id_bg) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.extensions.testing_mcp_ids.remove(&id);
+                match res {
+                    Ok((probe, _)) => {
+                        view.state
+                            .extensions
+                            .mcp_test_results
+                            .insert(id.clone(), probe);
+                        view.state.extensions.expanded_mcp_test_id = Some(id);
+                        view.load_extensions_snapshot(false, cx);
+                    }
+                    Err(err) => view.state.extensions.error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn submit_ext_import_json(&mut self, dry_run: bool, cx: &mut Context<Self>) {
+        let Some(mgr) = self.server_handle.as_ref().and_then(|h| h.extensions()) else {
+            return;
+        };
+        let d = self.state.extensions.mcp_import_draft.clone();
+        self.state.extensions.busy = true;
+        self.state.extensions.error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    mgr.import_mcp_json(MCPImportJSONInput {
+                        raw: d.raw,
+                        json: String::new(),
+                        scope: d.scope,
+                        project_id: String::new(),
+                        workspace_path: if d.scope == ExtensionScope::Project {
+                            d.workspace_path
+                        } else {
+                            String::new()
+                        },
+                        sync_targets: None,
+                        dry_run,
+                        preview: dry_run,
+                        force_adopt: false,
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.extensions.busy = false;
+                match res {
+                    Ok(out) => {
+                        if dry_run {
+                            view.state.extensions.mcp_import_draft.preview = out.preview;
+                        } else {
+                            let count = out.created.len();
+                            view.state.extensions.close_modal();
+                            view.state.extensions.notice =
+                                Some(format!("Đã nhập {count} MCP server."));
+                            view.load_extensions_snapshot(false, cx);
+                        }
+                    }
+                    Err(err) => view.state.extensions.error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn render_extensions_view(&self, cx: &mut Context<Self>) -> Div {
+        let ext = &self.state.extensions;
+        let sub_count = ext
+            .snapshot
+            .as_ref()
+            .map(|s| s.subagents.len())
+            .unwrap_or(ext.summary.subagents.len());
+        let skill_count = ext.snapshot.as_ref().map(|s| s.skills.len()).unwrap_or(0);
+        let mcp_count = ext
+            .snapshot
+            .as_ref()
+            .map(|s| s.mcp_servers.len())
+            .unwrap_or(ext.summary.mcp_count);
+
+        let header =
+            div()
+                .w_full()
+                .px(px(16.0))
+                .py(px(12.0))
+                .border_b_1()
+                .border_color(rgb(0x27272a))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xf4f4f5))
+                                .child("Extensions"),
+                        )
+                        .child(div().text_xs().text_color(rgb(0xa1a1aa)).child(
+                            "Quản lý Custom Subagents, Skills, Model Bindings & MCP Servers",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("ext-rescan-btn")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(rgb(0x3f3f46))
+                                .bg(rgb(0x18181b))
+                                .hover(|s| s.bg(rgb(0x27272a)))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgb(0xe4e4e7))
+                                .on_click(cx.listener(|this, _e, _w, cx| {
+                                    this.load_extensions_snapshot(true, cx);
+                                }))
+                                .child(if ext.loading {
+                                    "Đang quét..."
+                                } else {
+                                    "Quét lại"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("ext-back-btn")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(rgb(0x3f3f46))
+                                .bg(rgb(0x18181b))
+                                .hover(|s| s.bg(rgb(0x27272a)))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgb(0xa1a1aa))
+                                .on_click(cx.listener(|this, _e, _w, cx| {
+                                    this.state.set_chat_view_mode(ChatViewMode::Chat);
+                                    cx.notify();
+                                }))
+                                .child("Đóng"),
+                        ),
+                );
+
+        let mut tabs_row = div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0));
+
+        let mut tab_btns = div().flex().items_center().gap(px(6.0));
+        for (idx, (t, label)) in [
+            (ExtensionsTab::Subagents, format!("Subagents ({sub_count})")),
+            (ExtensionsTab::Skills, format!("Skills ({skill_count})")),
+            (ExtensionsTab::Mcp, format!("MCP ({mcp_count})")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let active = ext.active_tab == t;
+            tab_btns = tab_btns.child(
+                div()
+                    .id(("ext-tab", idx))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if active { rgb(0x3b82f6) } else { rgb(0x27272a) })
+                    .bg(if active {
+                        rgb_alpha(0x2563eb, 0x33)
+                    } else {
+                        rgb(0x18181b)
+                    })
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active { rgb(0xbfdbfe) } else { rgb(0xa1a1aa) })
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.state.extensions.active_tab = t;
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+
+        let mut actions = div().flex().items_center().gap(px(6.0));
+        match ext.active_tab {
+            ExtensionsTab::Subagents => {
+                actions = actions.child(
+                    div()
+                        .id("ext-create-sub-btn")
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(0x2563eb))
+                        .hover(|s| s.bg(rgb(0x1d4ed8)))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .on_click(cx.listener(|this, _e, _w, cx| {
+                            let ws = this.ext_fallback_workspace();
+                            this.state.extensions.open_create_subagent(&ws);
+                            this.sync_ext_modal_inputs(cx);
+                            cx.notify();
+                        }))
+                        .child("+ Tạo Subagent"),
+                );
+            }
+            ExtensionsTab::Skills => {
+                actions = actions.child(
+                    div()
+                        .id("ext-create-skill-btn")
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(0x2563eb))
+                        .hover(|s| s.bg(rgb(0x1d4ed8)))
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .on_click(cx.listener(|this, _e, _w, cx| {
+                            let ws = this.ext_fallback_workspace();
+                            this.state.extensions.open_create_skill(&ws);
+                            this.sync_ext_modal_inputs(cx);
+                            cx.notify();
+                        }))
+                        .child("+ Tạo Skill"),
+                );
+            }
+            ExtensionsTab::Mcp => {
+                actions = actions
+                    .child(
+                        div()
+                            .id("ext-import-mcp-json-btn")
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(rgb(0x3f3f46))
+                            .bg(rgb(0x18181b))
+                            .hover(|s| s.bg(rgb(0x27272a)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(0xe4e4e7))
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                let ws = this.ext_fallback_workspace();
+                                this.state.extensions.open_mcp_import_json(&ws);
+                                this.sync_ext_modal_inputs(cx);
+                                cx.notify();
+                            }))
+                            .child("Nhập JSON"),
+                    )
+                    .child(
+                        div()
+                            .id("ext-create-mcp-btn")
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(0x2563eb))
+                            .hover(|s| s.bg(rgb(0x1d4ed8)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                let ws = this.ext_fallback_workspace();
+                                this.state.extensions.open_create_mcp(&ws);
+                                this.sync_ext_modal_inputs(cx);
+                                cx.notify();
+                            }))
+                            .child("+ Thêm MCP"),
+                    );
+            }
+        }
+        tabs_row = tabs_row.child(tab_btns).child(actions);
+
+        let mut toolbar = div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(rgb(0x27272a))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w(px(220.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x18181b))
+                    .child(self.ext_search_input.clone()),
+            );
+
+        let mut scope_filters = vec![
+            ("Tất cả".to_string(), ExtensionsScopeFilter::All),
+            ("Global".to_string(), ExtensionsScopeFilter::Global),
+        ];
+        for proj in &self.state.snapshot.projects {
+            let p_path = proj.path.trim();
+            if !p_path.is_empty() {
+                scope_filters.push((
+                    proj.name.clone(),
+                    ExtensionsScopeFilter::Project(p_path.to_string()),
+                ));
+            }
+        }
+        for (idx, (label, filter)) in scope_filters.into_iter().enumerate() {
+            let active = ext.scope_filter == filter;
+            toolbar = toolbar.child(
+                div()
+                    .id(("ext-scope", idx))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if active { rgb(0x3b82f6) } else { rgb(0x27272a) })
+                    .bg(if active {
+                        rgb_alpha(0x2563eb, 0x26)
+                    } else {
+                        rgb(0x18181b)
+                    })
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(if active { rgb(0xbfdbfe) } else { rgb(0xa1a1aa) })
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.state.extensions.scope_filter = filter.clone();
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+
+        let mut content = div()
+            .id("ext-body-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0));
+
+        if let Some(err) = &ext.error {
+            content = content.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0xef4444, 0x55))
+                    .bg(rgb_alpha(0xef4444, 0x16))
+                    .text_xs()
+                    .text_color(rgb(0xfca5a5))
+                    .child(err.clone()),
+            );
+        }
+        if let Some(notice) = &ext.notice {
+            content = content.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x22c55e, 0x44))
+                    .bg(rgb_alpha(0x22c55e, 0x14))
+                    .text_xs()
+                    .text_color(rgb(0x86efac))
+                    .child(notice.clone()),
+            );
+        }
+
+        match ext.active_tab {
+            ExtensionsTab::Subagents => content = self.render_ext_subagents(content, cx),
+            ExtensionsTab::Skills => content = self.render_ext_skills(content, cx),
+            ExtensionsTab::Mcp => content = self.render_ext_mcp(content, cx),
+        }
+
+        let mut root = div()
+            .relative()
+            .flex_1()
+            .h_full()
+            .min_w(px(0.0))
+            .bg(rgb(0x09090b))
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(tabs_row)
+            .child(toolbar)
+            .child(content);
+
+        if let Some(modal) = self.render_ext_modal(cx) {
+            root = root.child(modal);
+        }
+        root
+    }
+
+    fn render_sync_badge(
+        &self,
+        prefix: &'static str,
+        entry: &ExtensionCLISyncEntry,
+        on_force: Option<(String, Option<AgentType>, bool)>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (color, label) = sync_badge_color(entry.state);
+        let mut badge = div()
+            .px(px(7.0))
+            .py(px(2.0))
+            .rounded(px(999.0))
+            .border_1()
+            .border_color(rgb_alpha(color, 0x55))
+            .bg(rgb_alpha(color, 0x18))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(11.0))
+            .text_color(rgb(color))
+            .child(format!("{prefix}: {label}"));
+        if entry.state == ExtensionSyncState::Conflict
+            && let Some((id, cli, is_sub)) = on_force
+        {
+            badge = badge.child(
+                div()
+                    .id(SharedString::from(format!("ext-force-{prefix}-{id}")))
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(rgb_alpha(0xf59e0b, 0x33))
+                    .cursor_pointer()
+                    .text_color(rgb(0xfde68a))
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        let Some(mgr) = this.server_handle.as_ref().and_then(|h| h.extensions())
+                        else {
+                            return;
+                        };
+                        let id_bg = id.clone();
+                        let cli_bg = cli.clone();
+                        cx.spawn(async move |this, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    if is_sub {
+                                        mgr.sync_subagent_by_id(&id_bg, true).map(|_| ())
+                                    } else {
+                                        mgr.sync_mcp_by_id(&id_bg, true, cli_bg).map(|_| ())
+                                    }
+                                })
+                                .await;
+                            let _ = this.update(cx, |view, cx| {
+                                if let Err(err) = res {
+                                    view.state.extensions.error = Some(err.to_string());
+                                } else {
+                                    view.load_extensions_snapshot(false, cx);
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }))
+                    .child("Ghi đè"),
+            );
+        }
+        badge
+    }
+
+    fn render_ext_subagents(
+        &self,
+        mut container: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let items: Vec<CustomSubagent> = self
+            .state
+            .extensions
+            .filtered_subagents()
+            .into_iter()
+            .cloned()
+            .collect();
+        if items.is_empty() {
+            container = container.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x71717a))
+                    .child("Chưa có custom subagent nào."),
+            );
+        }
+        for sub in items {
+            let sub_edit = sub.clone();
+            let sub_del_id = sub.id.clone();
+            container = container.child(
+                div()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(rgb(0x27272a))
+                    .bg(rgb(0x18181b))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .font_family("Menlo")
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0x93c5fd))
+                                            .child(format!("@{}", sub.handle)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(0xe4e4e7))
+                                            .child(sub.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(0x27272a))
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(0xa1a1aa))
+                                            .child(sub.scope.as_str()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "ext-sub-edit-{}",
+                                                sub.id
+                                            )))
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(rgb(0x3f3f46))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(rgb(0xe4e4e7))
+                                            .on_click(cx.listener(move |this, _e, _w, cx| {
+                                                this.state.extensions.open_edit_subagent(&sub_edit);
+                                                this.sync_ext_modal_inputs(cx);
+                                                cx.notify();
+                                            }))
+                                            .child("Sửa"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "ext-sub-del-{}",
+                                                sub.id
+                                            )))
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(rgb_alpha(0xef4444, 0x44))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(rgb(0xfca5a5))
+                                            .on_click(cx.listener(move |this, _e, _w, cx| {
+                                                let Some(mgr) = this
+                                                    .server_handle
+                                                    .as_ref()
+                                                    .and_then(|h| h.extensions())
+                                                else {
+                                                    return;
+                                                };
+                                                let id_bg = sub_del_id.clone();
+                                                cx.spawn(async move |this, cx| {
+                                                    let res = cx
+                                                        .background_executor()
+                                                        .spawn(async move {
+                                                            mgr.delete_subagent(&id_bg)
+                                                        })
+                                                        .await;
+                                                    let _ = this.update(cx, |view, cx| {
+                                                        if let Err(err) = res {
+                                                            view.state.extensions.error =
+                                                                Some(err.to_string());
+                                                        } else {
+                                                            view.load_extensions_snapshot(
+                                                                false, cx,
+                                                            );
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                })
+                                                .detach();
+                                            }))
+                                            .child("Xóa"),
+                                    ),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
+                        "Model: {}{}",
+                        format_model_binding_label(&sub.model_binding),
+                        if sub.permission_mode == "read_only" {
+                            " · Read-only"
+                        } else {
+                            ""
+                        }
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(self.render_sync_badge(
+                                "AG",
+                                &sub.sync_status.antigravity,
+                                Some((sub.id.clone(), None, true)),
+                                cx,
+                            ))
+                            .child(self.render_sync_badge(
+                                "OC",
+                                &sub.sync_status.opencode,
+                                Some((sub.id.clone(), None, true)),
+                                cx,
+                            ))
+                            .child(self.render_sync_badge(
+                                "CX",
+                                &sub.sync_status.codex,
+                                Some((sub.id.clone(), None, true)),
+                                cx,
+                            )),
+                    ),
+            );
+        }
+
+        let externals: Vec<_> = self
+            .state
+            .extensions
+            .filtered_external_subagents()
+            .into_iter()
+            .cloned()
+            .collect();
+        if !externals.is_empty() {
+            container = container.child(
+                div()
+                    .pt(px(8.0))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xa1a1aa))
+                    .child(format!("Phát hiện bên ngoài ({})", externals.len())),
+            );
+            for ext in externals {
+                let ext_id = ext.id.clone();
+                let ext_path = ext.source_path.clone();
+                container = container.child(
+                    div()
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(rgb(0x3f3f46))
+                        .bg(rgb(0x141417))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xe4e4e7))
+                                        .child(format!(
+                                            "@{} · {}",
+                                            ext.handle,
+                                            ext.source_cli.display_name()
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(0x71717a))
+                                        .child(ext.source_path.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("ext-sub-imp-{}", ext.id)))
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(0x2563eb))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgb(0xffffff))
+                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                    let Some(mgr) =
+                                        this.server_handle.as_ref().and_then(|h| h.extensions())
+                                    else {
+                                        return;
+                                    };
+                                    let id_bg = ext_id.clone();
+                                    let path_bg = ext_path.clone();
+                                    cx.spawn(async move |this, cx| {
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                mgr.import_external_subagent(
+                                                    ImportExternalSubagentInput {
+                                                        id: id_bg,
+                                                        source_path: path_bg,
+                                                        ..Default::default()
+                                                    },
+                                                )
+                                            })
+                                            .await;
+                                        let _ = this.update(cx, |view, cx| {
+                                            if let Err(err) = res {
+                                                view.state.extensions.error = Some(err.to_string());
+                                            } else {
+                                                view.load_extensions_snapshot(false, cx);
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }))
+                                .child("Nhập"),
+                        ),
+                );
+            }
+        }
+        container
+    }
+
+    fn render_ext_skills(
+        &self,
+        mut container: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let items: Vec<ExtensionSkillRecord> = self
+            .state
+            .extensions
+            .filtered_skills()
+            .into_iter()
+            .cloned()
+            .collect();
+        if items.is_empty() {
+            return container.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x71717a))
+                    .child("Chưa có skill phù hợp."),
+            );
+        }
+        for (idx, sk) in items.into_iter().enumerate() {
+            let sk_edit = sk.clone();
+            let sk_ov = sk.clone();
+            let sk_dup = sk.clone();
+            let sk_del_path = sk.path.clone();
+            let sk_ag = sk.clone();
+            let sk_oc = sk.clone();
+
+            let mut actions = div().flex().items_center().gap(px(6.0));
+            if sk.editable && !sk.path.is_empty() {
+                actions = actions.child(
+                    div()
+                        .id(("ext-sk-edit", idx))
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(rgb(0x3f3f46))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgb(0xe4e4e7))
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.open_ext_edit_skill(sk_edit.clone(), cx);
+                        }))
+                        .child("Sửa"),
+                );
+            }
+            actions = actions.child(
+                div()
+                    .id(("ext-sk-model", idx))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(rgb(0x93c5fd))
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.state.extensions.open_skill_overlay(&sk_ov);
+                        this.sync_ext_modal_inputs(cx);
+                        cx.notify();
+                    }))
+                    .child("Model"),
+            );
+            if !sk.path.is_empty() {
+                actions = actions.child(
+                    div()
+                        .id(("ext-sk-dup", idx))
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(rgb(0x3f3f46))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgb(0xd4d4d8))
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            let ws = this.ext_fallback_workspace();
+                            this.state.extensions.open_duplicate_skill(&sk_dup, &ws);
+                            this.sync_ext_modal_inputs(cx);
+                            cx.notify();
+                        }))
+                        .child("Nhân bản"),
+                );
+            }
+            if sk.editable && !sk.path.is_empty() {
+                actions = actions.child(
+                    div()
+                        .id(("ext-sk-del", idx))
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(rgb_alpha(0xef4444, 0x44))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgb(0xfca5a5))
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            let Some(mgr) =
+                                this.server_handle.as_ref().and_then(|h| h.extensions())
+                            else {
+                                return;
+                            };
+                            let p = sk_del_path.clone();
+                            cx.spawn(async move |this, cx| {
+                                let res = cx
+                                    .background_executor()
+                                    .spawn(async move { mgr.delete_skill(&p) })
+                                    .await;
+                                let _ = this.update(cx, |view, cx| {
+                                    if let Err(err) = res {
+                                        view.state.extensions.error = Some(err.to_string());
+                                    } else {
+                                        view.load_extensions_snapshot(false, cx);
+                                        view.request_skills_discovery(cx);
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        }))
+                        .child("Xóa"),
+                );
+            }
+
+            let mut card = div()
+                .w_full()
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgb(0x27272a))
+                .bg(rgb(0x18181b))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0x93c5fd))
+                                        .child(format!("/{}", sk.slug)),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(0x27272a))
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(0xa1a1aa))
+                                        .child(format!("{:?}", sk.origin).to_lowercase()),
+                                ),
+                        )
+                        .child(actions),
+                )
+                .child(div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
+                    "{} · Model: {}",
+                    sk.description,
+                    format_model_binding_label(&sk.model_binding)
+                )));
+
+            if sk.scope == ExtensionScope::Global && sk.editable {
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id(("ext-sk-ag", idx))
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .border_1()
+                                .border_color(if sk.sync_targets.antigravity {
+                                    rgb_alpha(0x22c55e, 0x55)
+                                } else {
+                                    rgb(0x3f3f46)
+                                })
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(if sk.sync_targets.antigravity {
+                                    rgb(0x86efac)
+                                } else {
+                                    rgb(0xa1a1aa)
+                                })
+                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                    this.toggle_ext_skill_symlink(
+                                        sk_ag.clone(),
+                                        AgentType::Antigravity,
+                                        cx,
+                                    );
+                                }))
+                                .child(format!(
+                                    "AG symlink: {}",
+                                    if sk.sync_targets.antigravity {
+                                        "Bật"
+                                    } else {
+                                        "Tắt"
+                                    }
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id(("ext-sk-oc", idx))
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .border_1()
+                                .border_color(if sk.sync_targets.opencode {
+                                    rgb_alpha(0x22c55e, 0x55)
+                                } else {
+                                    rgb(0x3f3f46)
+                                })
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(if sk.sync_targets.opencode {
+                                    rgb(0x86efac)
+                                } else {
+                                    rgb(0xa1a1aa)
+                                })
+                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                    this.toggle_ext_skill_symlink(
+                                        sk_oc.clone(),
+                                        AgentType::OpenCode,
+                                        cx,
+                                    );
+                                }))
+                                .child(format!(
+                                    "OC symlink: {}",
+                                    if sk.sync_targets.opencode {
+                                        "Bật"
+                                    } else {
+                                        "Tắt"
+                                    }
+                                )),
+                        )
+                        .child(self.render_sync_badge("Codex", &sk.sync_status.codex, None, cx)),
+                );
+            }
+            container = container.child(card);
+        }
+        container
+    }
+
+    fn render_ext_mcp(
+        &self,
+        mut container: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let items: Vec<_> = self
+            .state
+            .extensions
+            .filtered_mcp_servers()
+            .into_iter()
+            .cloned()
+            .collect();
+        if items.is_empty() {
+            container = container.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x71717a))
+                    .child("Chưa có MCP server nào."),
+            );
+        }
+        for srv in items {
+            let srv_edit = srv.clone();
+            let srv_test_id = srv.id.clone();
+            let srv_del_id = srv.id.clone();
+            let testing = self.state.extensions.testing_mcp_ids.contains(&srv.id);
+            let live_probe = self.state.extensions.mcp_test_results.get(&srv.id).cloned();
+            let expanded =
+                self.state.extensions.expanded_mcp_test_id.as_deref() == Some(srv.id.as_str());
+
+            let endpoint_text = if srv.transport == MCPTransport::Stdio {
+                format!("{} {}", srv.command, srv.args.join(" "))
+                    .trim()
+                    .to_string()
+            } else {
+                srv.url.clone()
+            };
+
+            let mut card = div()
+                .w_full()
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(rgb(0x27272a))
+                .bg(rgb(0x18181b))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xf4f4f5))
+                                        .child(srv.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(0x27272a))
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(0xa1a1aa))
+                                        .child(format!("{:?}", srv.transport).to_lowercase()),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb(0x27272a))
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(0xa1a1aa))
+                                        .child(srv.scope.as_str()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("ext-mcp-test-{}", srv.id)))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(rgb(0x3b82f6))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgb(0x93c5fd))
+                                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                                            this.test_ext_mcp_server(srv_test_id.clone(), cx);
+                                        }))
+                                        .child(if testing {
+                                            "Đang thử..."
+                                        } else {
+                                            "Kiểm tra"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("ext-mcp-edit-{}", srv.id)))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(rgb(0x3f3f46))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgb(0xe4e4e7))
+                                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                                            this.state.extensions.open_edit_mcp(&srv_edit);
+                                            this.sync_ext_modal_inputs(cx);
+                                            cx.notify();
+                                        }))
+                                        .child("Sửa"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("ext-mcp-del-{}", srv.id)))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(rgb_alpha(0xef4444, 0x44))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgb(0xfca5a5))
+                                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                                            let Some(mgr) = this
+                                                .server_handle
+                                                .as_ref()
+                                                .and_then(|h| h.extensions())
+                                            else {
+                                                return;
+                                            };
+                                            let id_bg = srv_del_id.clone();
+                                            cx.spawn(async move |this, cx| {
+                                                let res =
+                                                    cx.background_executor()
+                                                        .spawn(async move {
+                                                            mgr.delete_mcp_server(&id_bg)
+                                                        })
+                                                        .await;
+                                                let _ = this.update(cx, |view, cx| {
+                                                    if let Err(err) = res {
+                                                        view.state.extensions.error =
+                                                            Some(err.to_string());
+                                                    } else {
+                                                        view.load_extensions_snapshot(false, cx);
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                        }))
+                                        .child("Xóa"),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family("Menlo")
+                        .text_size(px(11.0))
+                        .text_color(rgb(0xa1a1aa))
+                        .child(endpoint_text),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .child(self.render_sync_badge(
+                            "AG",
+                            &srv.sync_status.antigravity,
+                            Some((srv.id.clone(), Some(AgentType::Antigravity), false)),
+                            cx,
+                        ))
+                        .child(self.render_sync_badge(
+                            "OC",
+                            &srv.sync_status.opencode,
+                            Some((srv.id.clone(), Some(AgentType::OpenCode), false)),
+                            cx,
+                        ))
+                        .child(self.render_sync_badge(
+                            "CX",
+                            &srv.sync_status.codex,
+                            Some((srv.id.clone(), Some(AgentType::Codex), false)),
+                            cx,
+                        )),
+                );
+
+            if expanded && let Some(probe) = live_probe {
+                card = card.child(render_probe_result_panel(&probe));
+            }
+            container = container.child(card);
+        }
+
+        let externals: Vec<_> = self
+            .state
+            .extensions
+            .filtered_external_mcp()
+            .into_iter()
+            .cloned()
+            .collect();
+        if !externals.is_empty() {
+            container = container.child(
+                div()
+                    .pt(px(8.0))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xa1a1aa))
+                    .child(format!("MCP phát hiện bên ngoài ({})", externals.len())),
+            );
+            for ext in externals {
+                let id_bg = ext.id.clone();
+                let path_bg = ext.source_path.clone();
+                let name_bg = ext.name.clone();
+                container = container.child(
+                    div()
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(rgb(0x3f3f46))
+                        .bg(rgb(0x141417))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xe4e4e7))
+                                        .child(format!(
+                                            "{} · {}",
+                                            ext.name,
+                                            ext.source_cli.display_name()
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(0x71717a))
+                                        .child(ext.source_path.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("ext-mcp-imp-{}", ext.id)))
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(0x2563eb))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(rgb(0xffffff))
+                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                    let Some(mgr) =
+                                        this.server_handle.as_ref().and_then(|h| h.extensions())
+                                    else {
+                                        return;
+                                    };
+                                    let id_c = id_bg.clone();
+                                    let path_c = path_bg.clone();
+                                    let name_c = name_bg.clone();
+                                    cx.spawn(async move |this, cx| {
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                mgr.import_external_mcp(MCPImportExternalInput {
+                                                    id: id_c,
+                                                    source_path: path_c,
+                                                    name: name_c,
+                                                    ..Default::default()
+                                                })
+                                            })
+                                            .await;
+                                        let _ = this.update(cx, |view, cx| {
+                                            if let Err(err) = res {
+                                                view.state.extensions.error = Some(err.to_string());
+                                            } else {
+                                                view.load_extensions_snapshot(false, cx);
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }))
+                                .child("Nhập"),
+                        ),
+                );
+            }
+        }
+        container
+    }
+
+    fn render_ext_modal(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let ext = &self.state.extensions;
+        if ext.active_modal == ExtensionsModalKind::None {
+            return None;
+        }
+
+        let input_box = |entity: &gpui::Entity<crate::composer::ComposerView>| {
+            div()
+                .w_full()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(rgb(0x3f3f46))
+                .bg(rgb(0x09090b))
+                .child(entity.clone())
+        };
+        let label = |text: &'static str| {
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(0xa1a1aa))
+                .child(text)
+        };
+
+        let (title_text, body) = match ext.active_modal {
+            ExtensionsModalKind::SubagentEditor => {
+                let d = &ext.subagent_draft;
+                let mut b = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(label("Handle (@...)"))
+                    .child(input_box(&self.ext_name_input))
+                    .child(label("Tên hiển thị"))
+                    .child(input_box(&self.ext_title_input))
+                    .child(label("Mô tả"))
+                    .child(input_box(&self.ext_desc_input))
+                    .child(label("Hướng dẫn (Instructions)"))
+                    .child(input_box(&self.ext_body_input))
+                    .child(label("Skills ưu tiên (phân tách dấu phẩy)"))
+                    .child(input_box(&self.ext_skills_input))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("ext-sub-perm-toggle")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(if d.permission_mode == "read_only" {
+                                        rgb(0xf59e0b)
+                                    } else {
+                                        rgb(0x3f3f46)
+                                    })
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(0xe4e4e7))
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        let cur = &mut this
+                                            .state
+                                            .extensions
+                                            .subagent_draft
+                                            .permission_mode;
+                                        *cur = if cur == "read_only" {
+                                            "default".to_string()
+                                        } else {
+                                            "read_only".to_string()
+                                        };
+                                        cx.notify();
+                                    }))
+                                    .child(if d.permission_mode == "read_only" {
+                                        "Quyền: Chỉ đọc"
+                                    } else {
+                                        "Quyền: Mặc định"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("ext-sub-save-btn")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(0x2563eb))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.save_ext_subagent(cx);
+                                    }))
+                                    .child("Lưu Subagent"),
+                            ),
+                    );
+                b = b.child(render_sync_target_toggles(d.sync_targets, "sub", cx));
+                (
+                    if d.editing_id.is_some() {
+                        "Sửa Custom Subagent"
+                    } else {
+                        "Tạo Custom Subagent"
+                    },
+                    b,
+                )
+            }
+            ExtensionsModalKind::SkillEditor => {
+                let d = &ext.skill_draft;
+                let mut b = div().flex().flex_col().gap(px(8.0));
+                if d.editing_path.is_none() {
+                    b = b
+                        .child(label("Slug"))
+                        .child(input_box(&self.ext_name_input));
+                }
+                b = b
+                    .child(label("Mô tả"))
+                    .child(input_box(&self.ext_desc_input))
+                    .child(label("Nội dung SKILL.md"))
+                    .child(input_box(&self.ext_body_input))
+                    .child(render_model_binding_mode_row(&d.model_binding, "skill", cx))
+                    .child(label("Model ID (khi chọn Cố định)"))
+                    .child(input_box(&self.ext_skills_input))
+                    .child(
+                        div()
+                            .id("ext-skill-save-btn")
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(0x2563eb))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                this.save_ext_skill(cx);
+                            }))
+                            .child("Lưu Skill"),
+                    );
+                (
+                    if d.editing_path.is_some() {
+                        "Sửa SKILL.md"
+                    } else {
+                        "Tạo Skill mới"
+                    },
+                    b,
+                )
+            }
+            ExtensionsModalKind::SkillOverlayEditor => {
+                let d = &ext.skill_overlay_draft;
+                let b = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(render_model_binding_mode_row(
+                        &d.model_binding,
+                        "overlay",
+                        cx,
+                    ))
+                    .child(label("Model ID (khi chọn Cố định)"))
+                    .child(input_box(&self.ext_skills_input))
+                    .child(
+                        div()
+                            .id("ext-overlay-save-btn")
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(0x2563eb))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                this.save_ext_skill_overlay(cx);
+                            }))
+                            .child("Lưu Model Binding"),
+                    );
+                ("Model Binding cho Skill", b)
+            }
+            ExtensionsModalKind::SkillDuplicate => {
+                let b = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(label("Slug mới"))
+                    .child(input_box(&self.ext_name_input))
+                    .child(
+                        div()
+                            .id("ext-dup-save-btn")
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(0x2563eb))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xffffff))
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                this.submit_ext_duplicate_skill(cx);
+                            }))
+                            .child("Nhân bản Skill"),
+                    );
+                ("Nhân bản Skill", b)
+            }
+            ExtensionsModalKind::McpEditor => {
+                let d = &ext.mcp_draft;
+                let mut b = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(label("Tên server"))
+                    .child(input_box(&self.ext_name_input))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("ext-mcp-tr-stdio")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(if d.transport == MCPTransport::Stdio {
+                                        rgb(0x3b82f6)
+                                    } else {
+                                        rgb(0x3f3f46)
+                                    })
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(0xe4e4e7))
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.state.extensions.mcp_draft.transport =
+                                            MCPTransport::Stdio;
+                                        cx.notify();
+                                    }))
+                                    .child("stdio"),
+                            )
+                            .child(
+                                div()
+                                    .id("ext-mcp-tr-http")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(if d.transport == MCPTransport::Http {
+                                        rgb(0x3b82f6)
+                                    } else {
+                                        rgb(0x3f3f46)
+                                    })
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(0xe4e4e7))
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.state.extensions.mcp_draft.transport =
+                                            MCPTransport::Http;
+                                        cx.notify();
+                                    }))
+                                    .child("http"),
+                            ),
+                    )
+                    .child(label(if d.transport == MCPTransport::Stdio {
+                        "Command"
+                    } else {
+                        "URL"
+                    }))
+                    .child(input_box(&self.ext_title_input));
+                if d.transport == MCPTransport::Stdio {
+                    b = b
+                        .child(label("Args (phân tách khoảng trắng)"))
+                        .child(input_box(&self.ext_desc_input));
+                }
+                b = b
+                    .child(label("Mô tả"))
+                    .child(input_box(&self.ext_body_input))
+                    .child(label(if d.transport == MCPTransport::Stdio {
+                        "Thêm Env (KEY / VALUE)"
+                    } else {
+                        "Thêm Header (KEY / VALUE)"
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(div().flex_1().child(input_box(&self.ext_kv_key_input)))
+                            .child(div().flex_1().child(input_box(&self.ext_kv_val_input)))
+                            .child(
+                                div()
+                                    .id("ext-mcp-kv-add")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(0x27272a))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(0xe4e4e7))
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.state.extensions.add_mcp_kv_row();
+                                        this.ext_kv_key_input
+                                            .update(cx, |i, cx| i.restore_text(String::new(), cx));
+                                        this.ext_kv_val_input
+                                            .update(cx, |i, cx| i.restore_text(String::new(), cx));
+                                        cx.notify();
+                                    }))
+                                    .child("+"),
+                            ),
+                    );
+                let rows = if d.transport == MCPTransport::Stdio {
+                    &d.env_rows
+                } else {
+                    &d.header_rows
+                };
+                if !rows.is_empty() {
+                    let mut list = div().flex().flex_col().gap(px(3.0));
+                    for r in rows {
+                        list =
+                            list.child(div().text_size(px(11.0)).text_color(rgb(0xa1a1aa)).child(
+                                format!(
+                                    "{} = {}",
+                                    r.key,
+                                    if r.is_secret {
+                                        "•••• (secret)"
+                                    } else {
+                                        &r.value
+                                    }
+                                ),
+                            ));
+                    }
+                    b = b.child(list);
+                }
+                b = b
+                    .child(render_sync_target_toggles(d.sync_targets, "mcp", cx))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("ext-mcp-test-draft-btn")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(0x3b82f6))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(0x93c5fd))
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.test_ext_mcp_draft(cx);
+                                    }))
+                                    .child(if ext.draft_testing {
+                                        "Đang thử..."
+                                    } else {
+                                        "Thử kết nối nháp"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("ext-mcp-save-btn")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(0x2563eb))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.save_ext_mcp(cx);
+                                    }))
+                                    .child("Lưu MCP"),
+                            ),
+                    );
+                if let Some(res) = &ext.draft_test_result {
+                    b = b.child(render_probe_result_panel(res));
+                }
+                (
+                    if d.editing_id.is_some() {
+                        "Sửa MCP Server"
+                    } else {
+                        "Thêm MCP Server"
+                    },
+                    b,
+                )
+            }
+            ExtensionsModalKind::McpImportJson => {
+                let mut b = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(label(
+                        "Dán JSON / JSONC (mcpServers, mcp, hoặc map trực tiếp)",
+                    ))
+                    .child(input_box(&self.ext_desc_input))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("ext-import-preview-btn")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(rgb(0x3f3f46))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(0xe4e4e7))
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.submit_ext_import_json(true, cx);
+                                    }))
+                                    .child("Xem trước"),
+                            )
+                            .child(
+                                div()
+                                    .id("ext-import-apply-btn")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(0x2563eb))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.submit_ext_import_json(false, cx);
+                                    }))
+                                    .child("Nhập vào hệ thống"),
+                            ),
+                    );
+                for p in &ext.mcp_import_draft.preview {
+                    b = b.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0xa1a1aa))
+                            .child(format!("• {} ({:?})", p.name, p.transport)),
+                    );
+                }
+                ("Nhập MCP từ JSON / JSONC", b)
+            }
+            ExtensionsModalKind::None => return None,
+        };
+
+        let _ = title_text;
+        Some(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .w_full()
+                .h_full()
+                .bg(rgb_alpha(0x000000, 0xaa))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .child(
+                    div()
+                        .w(px(560.0))
+                        .max_h(px(620.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(rgb(0x3f3f46))
+                        .bg(rgb(0x18181b))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .px(px(14.0))
+                                .py(px(10.0))
+                                .border_b_1()
+                                .border_color(rgb(0x27272a))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xf4f4f5))
+                                        .child(title_text),
+                                )
+                                .child(
+                                    div()
+                                        .id("ext-modal-close-btn")
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(rgb(0xa1a1aa))
+                                        .on_click(cx.listener(|this, _e, _w, cx| {
+                                            this.state.extensions.close_modal();
+                                            cx.notify();
+                                        }))
+                                        .child("✕"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("ext-modal-scroll")
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .overflow_y_scroll()
+                                .p(px(14.0))
+                                .child(body),
+                        ),
+                ),
+        )
+    }
+
+    pub(crate) fn render_ext_composer_pills(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let mut col = div().flex().flex_col().gap(px(4.0));
+        let mut has_any = false;
+
+        if let Some(hint) = self.state.skill_model_hint.clone() {
+            has_any = true;
+            let model_text = hint
+                .applied_model
+                .as_deref()
+                .map(|m| format!(" ({m})"))
+                .unwrap_or_default();
+            col = col.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x3b82f6, 0x55))
+                    .bg(rgb_alpha(0x3b82f6, 0x16))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(rgb(0xbfdbfe))
+                    .child(format!(
+                        "Model từ /{}: {}{}",
+                        hint.skill_name,
+                        hint.applied_agent.display_name(),
+                        model_text
+                    ))
+                    .child(
+                        div()
+                            .id("ext-skill-hint-undo")
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(rgb_alpha(0x3b82f6, 0x33))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _e, _w, cx| {
+                                if let Some(prev) = this.state.skill_model_hint.take() {
+                                    if this.state.new_session_draft.is_some() {
+                                        this.state.set_draft_agent_type(prev.prev_agent);
+                                    }
+                                    this.state.set_model_for_active(prev.prev_model);
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Hoàn tác"),
+                    ),
+            );
+        }
+
+        let prompt_text = self.composer.read(cx).content().to_string();
+        if self.state.dismissed_subagent_mention_prompt.as_deref() != Some(prompt_text.as_str()) {
+            let ws = self
+                .state
+                .new_session_draft
+                .as_ref()
+                .map(|d| d.workspace_path.as_str())
+                .or_else(|| {
+                    self.state
+                        .active_session()
+                        .map(|s| s.workspace_path.as_str())
+                })
+                .unwrap_or("");
+            let agent = self
+                .state
+                .new_session_draft
+                .as_ref()
+                .map(|d| d.agent_type.clone())
+                .or_else(|| self.state.active_session().map(|s| s.agent_type.clone()))
+                .unwrap_or(AgentType::Antigravity);
+            if let Some(m) =
+                self.state
+                    .extensions
+                    .resolve_composer_subagent_mention(&prompt_text, ws, &agent)
+            {
+                has_any = true;
+                let ro_tag = if m.read_only { " · Read-only" } else { "" };
+                let dismiss_text = prompt_text.clone();
+                col = col.child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(rgb_alpha(0xa855f7, 0x55))
+                        .bg(rgb_alpha(0xa855f7, 0x16))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .text_color(rgb(0xe9d5ff))
+                        .child(format!("Chuyển tới @{} · {}{}", m.handle, m.name, ro_tag))
+                        .child(
+                            div()
+                                .id("ext-subagent-mention-dismiss")
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(rgb_alpha(0xa855f7, 0x33))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                    this.state.dismissed_subagent_mention_prompt =
+                                        Some(dismiss_text.clone());
+                                    cx.notify();
+                                }))
+                                .child("Gửi dạng text thường"),
+                        ),
+                );
+            }
+        }
+
+        has_any.then_some(col)
+    }
+
+    pub(crate) fn apply_skill_model_binding_on_select(
+        &mut self,
+        skill_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(skill) = self
+            .state
+            .active_skills()
+            .into_iter()
+            .find(|s| s.name == skill_name)
+            .cloned()
+        else {
+            return;
+        };
+        let current_agent = self
+            .state
+            .new_session_draft
+            .as_ref()
+            .map(|d| d.agent_type.clone())
+            .or_else(|| self.state.active_session().map(|s| s.agent_type.clone()))
+            .unwrap_or(AgentType::Antigravity);
+        let current_model = self.state.effective_model_for_active();
+        if let Some(hint) = self.state.extensions.resolve_skill_model_hint(
+            &skill,
+            &current_agent,
+            current_model.as_deref(),
+        ) {
+            if self.state.new_session_draft.is_some() {
+                self.state.set_draft_agent_type(hint.applied_agent.clone());
+            } else if let Some(sid) = self.state.selected_session_id.clone() {
+                self.state
+                    .selected_agent_by_session
+                    .insert(sid, hint.applied_agent.clone());
+            }
+            self.state.set_model_for_active(hint.applied_model.clone());
+            self.state.skill_model_hint = Some(hint);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn observe_ext_input_change(
+        &mut self,
+        which: &'static str,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let modal = self.state.extensions.active_modal.clone();
+        match which {
+            "search" => {
+                if self.state.chat_view_mode != ChatViewMode::Extensions {
+                    return;
+                }
+                self.state.extensions.search_query = text;
+            }
+            "name" => match modal {
+                ExtensionsModalKind::SubagentEditor => {
+                    self.state.extensions.subagent_draft.handle = text;
+                }
+                ExtensionsModalKind::SkillEditor => {
+                    self.state.extensions.skill_draft.slug = text;
+                }
+                ExtensionsModalKind::SkillDuplicate => {
+                    self.state.extensions.skill_duplicate_draft.target_slug = text;
+                }
+                ExtensionsModalKind::McpEditor => {
+                    self.state.extensions.mcp_draft.name = text;
+                }
+                _ => return,
+            },
+            "title" => match modal {
+                ExtensionsModalKind::SubagentEditor => {
+                    self.state.extensions.subagent_draft.name = text;
+                }
+                ExtensionsModalKind::McpEditor => {
+                    if self.state.extensions.mcp_draft.transport == MCPTransport::Stdio {
+                        self.state.extensions.mcp_draft.command = text;
+                    } else {
+                        self.state.extensions.mcp_draft.url = text;
+                    }
+                }
+                _ => return,
+            },
+            "desc" => match modal {
+                ExtensionsModalKind::SubagentEditor => {
+                    self.state.extensions.subagent_draft.description = text;
+                }
+                ExtensionsModalKind::SkillEditor => {
+                    self.state.extensions.skill_draft.description = text;
+                }
+                ExtensionsModalKind::McpEditor => {
+                    self.state.extensions.mcp_draft.args_text = text;
+                }
+                ExtensionsModalKind::McpImportJson => {
+                    self.state.extensions.mcp_import_draft.raw = text;
+                }
+                _ => return,
+            },
+            "body" => match modal {
+                ExtensionsModalKind::SubagentEditor => {
+                    self.state.extensions.subagent_draft.instructions = text;
+                }
+                ExtensionsModalKind::SkillEditor => {
+                    self.state.extensions.skill_draft.body = text;
+                }
+                ExtensionsModalKind::McpEditor => {
+                    self.state.extensions.mcp_draft.description = text;
+                }
+                _ => return,
+            },
+            "skills" => match modal {
+                ExtensionsModalKind::SubagentEditor => {
+                    self.state.extensions.subagent_draft.skill_names_csv = text;
+                }
+                ExtensionsModalKind::SkillEditor => {
+                    self.state.extensions.skill_draft.model_binding.pinned_model = text;
+                }
+                ExtensionsModalKind::SkillOverlayEditor => {
+                    self.state
+                        .extensions
+                        .skill_overlay_draft
+                        .model_binding
+                        .pinned_model = text;
+                }
+                _ => return,
+            },
+            "kv_key" => {
+                if modal != ExtensionsModalKind::McpEditor {
+                    return;
+                }
+                self.state.extensions.mcp_draft.new_kv_key = text;
+            }
+            "kv_val" => {
+                if modal != ExtensionsModalKind::McpEditor {
+                    return;
+                }
+                self.state.extensions.mcp_draft.new_kv_value = text;
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+}
+
+fn render_sync_target_toggles(
+    targets: ExtensionSyncTargets,
+    prefix: &'static str,
+    cx: &mut Context<AgentDeskView>,
+) -> Div {
+    let mut row = div().flex().flex_wrap().gap(px(6.0));
+    for (cli, label, enabled) in [
+        (AgentType::Antigravity, "Antigravity", targets.antigravity),
+        (AgentType::OpenCode, "OpenCode", targets.opencode),
+        (AgentType::Codex, "Codex", targets.codex),
+    ] {
+        let cli_c = cli.clone();
+        row = row.child(
+            div()
+                .id(SharedString::from(format!(
+                    "ext-tgt-{prefix}-{}",
+                    cli.as_str()
+                )))
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if enabled {
+                    rgb(0x3b82f6)
+                } else {
+                    rgb(0x3f3f46)
+                })
+                .bg(if enabled {
+                    rgb_alpha(0x2563eb, 0x26)
+                } else {
+                    rgb(0x09090b)
+                })
+                .cursor_pointer()
+                .text_xs()
+                .text_color(if enabled {
+                    rgb(0xbfdbfe)
+                } else {
+                    rgb(0xa1a1aa)
+                })
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    let t = match prefix {
+                        "sub" => &mut this.state.extensions.subagent_draft.sync_targets,
+                        "mcp" => &mut this.state.extensions.mcp_draft.sync_targets,
+                        _ => return,
+                    };
+                    match cli_c {
+                        AgentType::Antigravity => t.antigravity = !t.antigravity,
+                        AgentType::OpenCode => t.opencode = !t.opencode,
+                        AgentType::Codex => t.codex = !t.codex,
+                        _ => {}
+                    }
+                    cx.notify();
+                }))
+                .child(label),
+        );
+    }
+    row
+}
+
+fn render_model_binding_mode_row(
+    binding: &ExtensionModelBinding,
+    prefix: &'static str,
+    cx: &mut Context<AgentDeskView>,
+) -> Div {
+    let mut row = div().flex().flex_wrap().gap(px(6.0));
+    for (mode, label) in [
+        (ExtensionModelMode::Inherit, "Kế thừa"),
+        (ExtensionModelMode::PerAgent, "Theo CLI"),
+        (ExtensionModelMode::Pinned, "Cố định"),
+    ] {
+        let active = binding.mode == mode;
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("ext-mb-{prefix}-{label}")))
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if active { rgb(0x3b82f6) } else { rgb(0x3f3f46) })
+                .cursor_pointer()
+                .text_xs()
+                .text_color(if active { rgb(0xbfdbfe) } else { rgb(0xa1a1aa) })
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    let b = match prefix {
+                        "skill" => &mut this.state.extensions.skill_draft.model_binding,
+                        "overlay" => &mut this.state.extensions.skill_overlay_draft.model_binding,
+                        _ => return,
+                    };
+                    b.mode = mode;
+                    if mode == ExtensionModelMode::Pinned && b.pinned_agent.is_none() {
+                        b.pinned_agent = Some(AgentType::Antigravity);
+                    }
+                    cx.notify();
+                }))
+                .child(label),
+        );
+    }
+    if binding.mode == ExtensionModelMode::Pinned {
+        for agent in all_agents() {
+            let active = binding.pinned_agent.as_ref() == Some(&agent);
+            let ag_c = agent.clone();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "ext-mb-ag-{prefix}-{}",
+                        agent.as_str()
+                    )))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(if active { rgb(0x22c55e) } else { rgb(0x27272a) })
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(if active { rgb(0x86efac) } else { rgb(0xa1a1aa) })
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        let b = match prefix {
+                            "skill" => &mut this.state.extensions.skill_draft.model_binding,
+                            "overlay" => {
+                                &mut this.state.extensions.skill_overlay_draft.model_binding
+                            }
+                            _ => return,
+                        };
+                        b.pinned_agent = Some(ag_c.clone());
+                        cx.notify();
+                    }))
+                    .child(agent.display_name().to_string()),
+            );
+        }
+    }
+    row
+}
+
+fn render_probe_result_panel(res: &MCPTestResult) -> Div {
+    let color = if res.ok { 0x22c55e } else { 0xef4444 };
+    let mut panel = div()
+        .w_full()
+        .p(px(10.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(rgb_alpha(color, 0x55))
+        .bg(rgb_alpha(color, 0x10))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(color))
+                .child(if res.ok {
+                    "Kết nối thành công"
+                } else {
+                    "Kiểm tra thất bại"
+                })
+                .child(format!("{} ms", res.duration_ms)),
+        );
+    if !res.server_name.is_empty() {
+        panel = panel.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(0xa1a1aa))
+                .child(format!(
+                    "Server: {} {}",
+                    res.server_name, res.server_version
+                )),
+        );
+    }
+    if !res.error.is_empty() {
+        panel = panel.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(0xfca5a5))
+                .child(res.error.clone()),
+        );
+    }
+    for tool in &res.tools {
+        panel = panel.child(
+            div()
+                .font_family("Menlo")
+                .text_size(px(11.0))
+                .text_color(rgb(0xe4e4e7))
+                .child(if tool.summary.is_empty() {
+                    format!("• {}", tool.name)
+                } else {
+                    format!("• {}({})", tool.name, tool.summary)
+                }),
+        );
+    }
+    if !res.stderr.is_empty() {
+        panel = panel.child(
+            div()
+                .font_family("Menlo")
+                .text_size(px(10.0))
+                .text_color(rgb(0xa1a1aa))
+                .child(res.stderr.clone()),
+        );
+    }
+    panel
+}
