@@ -19,10 +19,91 @@ const TAILSCALE_CANDIDATES: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AccessUrlKind {
+    Tunnel,
     Tailscale,
     Lan,
     Bonjour,
     Local,
+}
+
+/// Returns the display/selection priority for an access endpoint kind (lower is preferred).
+pub fn access_url_priority(kind: AccessUrlKind) -> u8 {
+    match kind {
+        AccessUrlKind::Tunnel => 0,
+        AccessUrlKind::Tailscale => 1,
+        AccessUrlKind::Lan => 2,
+        AccessUrlKind::Bonjour => 3,
+        AccessUrlKind::Local => 4,
+    }
+}
+
+/// Returns a deduplicated access endpoint list with any existing `Tunnel` entries
+/// replaced by `tunnel_url` (prepended at highest priority when non-empty).
+pub fn merge_tunnel_endpoint(
+    base: &[AccessEndpoint],
+    tunnel_url: Option<&str>,
+) -> Vec<AccessEndpoint> {
+    let mut merged = Vec::with_capacity(base.len().saturating_add(1));
+    let mut seen_urls = HashSet::new();
+
+    if let Some(url) = tunnel_url.map(str::trim).filter(|u| !u.is_empty()) {
+        seen_urls.insert(url.to_string());
+        merged.push(AccessEndpoint {
+            kind: AccessUrlKind::Tunnel,
+            label: "Tunnel (ngrok)".to_string(),
+            url: url.to_string(),
+        });
+    }
+
+    for ep in base {
+        if ep.kind == AccessUrlKind::Tunnel {
+            continue;
+        }
+        if seen_urls.insert(ep.url.clone()) {
+            merged.push(ep.clone());
+        }
+    }
+
+    merged
+}
+
+/// Converts a human-friendly machine display name into a stable ASCII node ID slug.
+pub fn slugify_node_id(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "mac-mini-local".to_string()
+    } else {
+        out
+    }
+}
+
+/// Detects a friendly default machine name using short-timeout OS commands.
+pub fn detect_default_machine_name() -> String {
+    for (program, args) in [
+        ("scutil", &["--get", "ComputerName"][..]),
+        ("scutil", &["--get", "LocalHostName"][..]),
+        ("hostname", &[][..]),
+    ] {
+        if let Some(raw) = run_command_with_timeout(program, args, DISCOVERY_TIMEOUT)
+            && let Some(line) = raw.lines().map(str::trim).find(|l| !l.is_empty())
+        {
+            return line.to_string();
+        }
+    }
+    "Mac".to_string()
 }
 
 /// Discovered HTTP URL where the embedded server can be opened from another device.
@@ -451,5 +532,70 @@ utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
 
         let failed = run_command_with_timeout("/usr/bin/false", &[], Duration::from_secs(1));
         assert_eq!(failed, None);
+    }
+
+    #[test]
+    fn tunnel_kind_serializes_and_has_highest_priority() {
+        let ep = AccessEndpoint {
+            kind: AccessUrlKind::Tunnel,
+            label: "Tunnel (ngrok)".to_string(),
+            url: "https://abc.ngrok-free.app".to_string(),
+        };
+        let json = serde_json::to_value(&ep).unwrap();
+        assert_eq!(json["kind"], "tunnel");
+        assert!(access_url_priority(AccessUrlKind::Tunnel) < access_url_priority(AccessUrlKind::Tailscale));
+        assert!(access_url_priority(AccessUrlKind::Tailscale) < access_url_priority(AccessUrlKind::Lan));
+        assert!(access_url_priority(AccessUrlKind::Lan) < access_url_priority(AccessUrlKind::Bonjour));
+        assert!(access_url_priority(AccessUrlKind::Bonjour) < access_url_priority(AccessUrlKind::Local));
+    }
+
+    #[test]
+    fn merge_tunnel_endpoint_prepends_replaces_removes_and_deduplicates() {
+        let base = vec![
+            AccessEndpoint {
+                kind: AccessUrlKind::Tunnel,
+                label: "Old".to_string(),
+                url: "https://old.ngrok-free.app".to_string(),
+            },
+            AccessEndpoint {
+                kind: AccessUrlKind::Lan,
+                label: "LAN".to_string(),
+                url: "http://192.168.1.5:7420".to_string(),
+            },
+            AccessEndpoint {
+                kind: AccessUrlKind::Local,
+                label: "Local".to_string(),
+                url: "http://127.0.0.1:7420".to_string(),
+            },
+        ];
+
+        let with_tunnel = merge_tunnel_endpoint(&base, Some("  https://new.ngrok-free.app  "));
+        assert_eq!(with_tunnel.len(), 3);
+        assert_eq!(with_tunnel[0].kind, AccessUrlKind::Tunnel);
+        assert_eq!(with_tunnel[0].label, "Tunnel (ngrok)");
+        assert_eq!(with_tunnel[0].url, "https://new.ngrok-free.app");
+        assert_eq!(with_tunnel[1].kind, AccessUrlKind::Lan);
+        assert_eq!(with_tunnel[2].kind, AccessUrlKind::Local);
+
+        // Deduplicates if tunnel URL matches a base entry, keeping Tunnel priority.
+        let deduped = merge_tunnel_endpoint(&base, Some("http://192.168.1.5:7420"));
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].kind, AccessUrlKind::Tunnel);
+        assert_eq!(deduped[1].kind, AccessUrlKind::Local);
+
+        // Removing tunnel strips existing Tunnel entries cleanly.
+        let without_tunnel = merge_tunnel_endpoint(&with_tunnel, None);
+        assert_eq!(without_tunnel.len(), 2);
+        assert_eq!(without_tunnel[0].kind, AccessUrlKind::Lan);
+        assert_eq!(without_tunnel[1].kind, AccessUrlKind::Local);
+    }
+
+    #[test]
+    fn slugify_node_id_normalizes_unicode_symbols_and_empty_names() {
+        assert_eq!(slugify_node_id("Mac mini của Tấn"), "mac-mini-c-a-t-n");
+        assert_eq!(slugify_node_id("  Workstation_01!!  "), "workstation-01");
+        assert_eq!(slugify_node_id("My---Mac"), "my-mac");
+        assert_eq!(slugify_node_id("   "), "mac-mini-local");
+        assert_eq!(slugify_node_id("!!!"), "mac-mini-local");
     }
 }

@@ -1,8 +1,11 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rand::Rng as _;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 
 use crate::auto_approve::AutoApproveConfig;
 use crate::models::CoreError;
@@ -16,8 +19,132 @@ pub const DEFAULT_STATE_DB_NAME: &str = "state.db";
 const SETTING_BUCKET: &str = "setting";
 const KEEP_AWAKE_KEY: &str = "keep_awake";
 const REMOTE_INTERCEPT_KEY: &str = "remote_intercept";
+const REMOTE_SERVER_SETTINGS_KEY: &str = "remote_server_settings";
 const AUTO_APPROVE_BUCKET: &str = "auto_approve_config";
 const AUTO_APPROVE_ID: &str = "default";
+
+/// Default HTTP port bound by the embedded server when no override is configured.
+pub const DEFAULT_SERVER_PORT: u16 = 7420;
+
+/// Maximum Unicode character length accepted for the machine display name (`nodeName`).
+pub const MAX_NODE_NAME_CHARS: usize = 80;
+
+/// User-configured embedded server and remote-access settings persisted in `state.db`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteServerSettings {
+    #[serde(default = "default_server_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub node_name: String,
+    #[serde(default)]
+    pub allowed_roots: Vec<String>,
+    #[serde(default)]
+    pub auto_start_tunnel: bool,
+}
+
+fn default_server_port() -> u16 {
+    DEFAULT_SERVER_PORT
+}
+
+impl Default for RemoteServerSettings {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_SERVER_PORT,
+            access_token: None,
+            node_name: String::new(),
+            allowed_roots: Vec::new(),
+            auto_start_tunnel: false,
+        }
+    }
+}
+
+impl RemoteServerSettings {
+    /// Validates and normalizes port, access token, machine name, and allowed roots.
+    pub fn validate_and_normalize(&self, home_dir: &Path) -> Result<Self, String> {
+        if self.port == 0 {
+            return Err("Cổng server phải nằm trong khoảng 1..=65535.".to_string());
+        }
+
+        let access_token = match self.access_token.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(tok) => {
+                if tok.contains(['\r', '\n', ';', '\0']) {
+                    return Err(
+                        "Mã PIN / token không được chứa ký tự xuống dòng, ';', hoặc ký tự rỗng."
+                            .to_string(),
+                    );
+                }
+                Some(tok.to_string())
+            }
+        };
+
+        let node_name = self.node_name.trim().to_string();
+        if node_name.contains('\0') {
+            return Err("Tên máy không được chứa ký tự rỗng.".to_string());
+        }
+        if node_name.chars().count() > MAX_NODE_NAME_CHARS {
+            return Err(format!("Tên máy tối đa {MAX_NODE_NAME_CHARS} ký tự."));
+        }
+
+        let mut seen = HashSet::new();
+        let mut allowed_roots = Vec::new();
+        for raw in &self.allowed_roots {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains('\0') {
+                return Err("Đường dẫn workspace không được chứa ký tự rỗng.".to_string());
+            }
+            let expanded = expand_tilde_path(trimmed, home_dir);
+            if seen.insert(expanded.clone()) {
+                allowed_roots.push(expanded);
+            }
+        }
+
+        Ok(Self {
+            port: self.port,
+            access_token,
+            node_name,
+            allowed_roots,
+            auto_start_tunnel: self.auto_start_tunnel,
+        })
+    }
+}
+
+fn expand_tilde_path(raw: &str, home_dir: &Path) -> String {
+    if raw == "~" {
+        return home_dir.to_string_lossy().into_owned();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home_dir.join(rest).to_string_lossy().into_owned();
+    }
+    raw.to_string()
+}
+
+/// Splits a comma- or newline-delimited list of workspace roots into trimmed non-empty strings.
+pub fn parse_roots_list(raw: &str) -> Vec<String> {
+    raw.split([',', '\n'])
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Generates an unambiguous 8-character alphanumeric access PIN (~40 bits entropy).
+pub fn generate_access_pin() -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut rng = rand::thread_rng();
+    let mut out = String::with_capacity(8);
+    for _ in 0..8 {
+        let idx = rng.gen_range(0..ALPHABET.len());
+        out.push(ALPHABET[idx] as char);
+    }
+    out
+}
 
 const INIT_SCHEMA_SQL: &str = "
     PRAGMA journal_mode = WAL;
@@ -194,6 +321,28 @@ impl SettingsStore {
             CoreError::Parse(format!("failed to serialize auto_approve_config: {err}"))
         })?;
         self.set_kv(AUTO_APPROVE_BUCKET, AUTO_APPROVE_ID, &payload)
+    }
+
+    /// Reads persisted remote server settings (`None` when not yet saved).
+    pub fn get_remote_server_settings(&self) -> Result<Option<RemoteServerSettings>, CoreError> {
+        let Some(raw) = self.get_kv(SETTING_BUCKET, REMOTE_SERVER_SETTINGS_KEY)? else {
+            return Ok(None);
+        };
+        let parsed = serde_json::from_str::<RemoteServerSettings>(raw.trim()).map_err(|err| {
+            CoreError::Sqlite(format!("invalid remote_server_settings payload: {err}"))
+        })?;
+        Ok(Some(parsed))
+    }
+
+    /// Persists remote server settings into `setting/remote_server_settings`.
+    pub fn set_remote_server_settings(
+        &self,
+        settings: &RemoteServerSettings,
+    ) -> Result<(), CoreError> {
+        let payload = serde_json::to_string(settings).map_err(|err| {
+            CoreError::Parse(format!("failed to serialize remote_server_settings: {err}"))
+        })?;
+        self.set_kv(SETTING_BUCKET, REMOTE_SERVER_SETTINGS_KEY, &payload)
     }
 
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
@@ -577,5 +726,105 @@ mod tests {
                 ("keep".to_string(), r#"{"v":1}"#.to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn remote_server_settings_roundtrip_and_default_when_absent() {
+        let dir = TempDir::new("remote-settings-roundtrip");
+        let db_path = dir.path().join("state.db");
+        let store = SettingsStore::open(db_path).unwrap();
+
+        assert_eq!(store.get_remote_server_settings().unwrap(), None);
+
+        let settings = RemoteServerSettings {
+            port: 8420,
+            access_token: Some("AB23CD45".to_string()),
+            node_name: "Mac Studio".to_string(),
+            allowed_roots: vec!["/Users/dev/work".to_string()],
+            auto_start_tunnel: true,
+        };
+        store.set_remote_server_settings(&settings).unwrap();
+        assert_eq!(store.get_remote_server_settings().unwrap(), Some(settings));
+    }
+
+    #[test]
+    fn remote_server_settings_validate_and_normalize_rules() {
+        let home = PathBuf::from("/Users/dev");
+
+        let zero_port = RemoteServerSettings {
+            port: 0,
+            ..Default::default()
+        };
+        assert!(zero_port.validate_and_normalize(&home).is_err());
+
+        for bad_token in ["a\rb", "a\nb", "a;b", "a\0b"] {
+            let s = RemoteServerSettings {
+                access_token: Some(bad_token.to_string()),
+                ..Default::default()
+            };
+            assert!(
+                s.validate_and_normalize(&home).is_err(),
+                "expected error for {bad_token:?}"
+            );
+        }
+
+        let too_long_name = RemoteServerSettings {
+            node_name: "x".repeat(MAX_NODE_NAME_CHARS + 1),
+            ..Default::default()
+        };
+        assert!(too_long_name.validate_and_normalize(&home).is_err());
+
+        let nul_root = RemoteServerSettings {
+            allowed_roots: vec!["/tmp/a\0b".to_string()],
+            ..Default::default()
+        };
+        assert!(nul_root.validate_and_normalize(&home).is_err());
+
+        let messy = RemoteServerSettings {
+            port: 7420,
+            access_token: Some("   ".to_string()),
+            node_name: "  My Mac  ".to_string(),
+            allowed_roots: vec![
+                "  ~/projects  ".to_string(),
+                "".to_string(),
+                "~".to_string(),
+                "/Users/dev/projects".to_string(),
+                "/opt/repos".to_string(),
+            ],
+            auto_start_tunnel: true,
+        };
+        let norm = messy.validate_and_normalize(&home).unwrap();
+        assert_eq!(norm.access_token, None);
+        assert_eq!(norm.node_name, "My Mac");
+        assert_eq!(
+            norm.allowed_roots,
+            vec![
+                "/Users/dev/projects".to_string(),
+                "/Users/dev".to_string(),
+                "/opt/repos".to_string(),
+            ]
+        );
+        assert!(norm.auto_start_tunnel);
+    }
+
+    #[test]
+    fn parse_roots_list_splits_commas_and_newlines() {
+        assert_eq!(
+            parse_roots_list("  ~/a, /tmp/b \n , /var/c\n\n"),
+            vec!["~/a", "/tmp/b", "/var/c"]
+        );
+    }
+
+    #[test]
+    fn generate_access_pin_returns_unambiguous_8_char_codes() {
+        const ALPHABET: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..20 {
+            let pin = generate_access_pin();
+            assert_eq!(pin.len(), 8);
+            assert!(pin.chars().all(|c| ALPHABET.contains(c)), "bad pin: {pin}");
+            seen.insert(pin);
+        }
+        assert!(seen.len() >= 18);
     }
 }
