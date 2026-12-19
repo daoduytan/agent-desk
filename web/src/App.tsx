@@ -19,6 +19,7 @@ import { AutomationJobSheet } from "./components/AutomationJobSheet";
 import { NewSessionSheet } from "./components/NewSessionSheet";
 import { PinGate } from "./components/PinGate";
 import { ProjectsSheet } from "./components/ProjectsSheet";
+import { ExtensionsView } from "./components/ExtensionsView";
 import { PullRequestsView } from "./components/PullRequestsView";
 import { SessionDetail } from "./components/SessionDetail";
 import { SessionInbox } from "./components/SessionInbox";
@@ -41,6 +42,11 @@ import {
   isExternalPermissionId,
   mergeDiscoveredModelsIntoCatalog,
 } from "./lib/agents";
+import {
+  hashForExtensions,
+  parseExtensionsRouteFromHash,
+  type ParsedExtensionsRoute,
+} from "./lib/extensions";
 import {
   hashForPrDetail,
   hashForPrList,
@@ -66,6 +72,7 @@ import {
   type AutomationJob,
   type AutomationRun,
   type EditorsSnapshot,
+  type ExtensionsSummary,
   type GitAccountPublic,
   type PendingPermissionInfo,
   type Project,
@@ -203,6 +210,13 @@ export function App() {
   const [gitAccounts, setGitAccounts] = useState<GitAccountPublic[]>([]);
   const [watchedRepos, setWatchedRepos] = useState<WatchedRepo[]>([]);
   const [prRefreshSignal, setPrRefreshSignal] = useState(0);
+  const [extensionsSummary, setExtensionsSummary] = useState<ExtensionsSummary>({
+    subagents: [],
+    skillOverlays: [],
+    mcpCount: 0,
+    externalCount: 0,
+  });
+  const [extensionsRefreshSignal, setExtensionsRefreshSignal] = useState(0);
   const [projectsSheetOpen, setProjectsSheetOpen] = useState(false);
 
   const [loadingState, setLoadingState] = useState(false);
@@ -216,6 +230,9 @@ export function App() {
   );
   const [prRoute, setPrRoute] = useState<ParsedPrRoute>(() =>
     parsePrRouteFromHash(window.location.hash)
+  );
+  const [extRoute, setExtRoute] = useState<ParsedExtensionsRoute>(() =>
+    parseExtensionsRouteFromHash(window.location.hash)
   );
   const activeSessionId = route.sessionId;
   const activeSubagentId = route.subagentId;
@@ -308,6 +325,9 @@ export function App() {
       setOpenPrCount(state.openPrCount ?? 0);
       setGitAccounts(state.gitAccounts ?? []);
       setWatchedRepos(state.watchedRepos ?? []);
+      if (state.extensions) {
+        setExtensionsSummary(state.extensions);
+      }
       setAuthenticated(true);
       setAuthError(null);
       setGlobalError(null);
@@ -401,6 +421,7 @@ export function App() {
       setRoute(parseRouteFromHash(window.location.hash));
       setWorkflowRoute(parseWorkflowRouteFromHash(window.location.hash));
       setPrRoute(parsePrRouteFromHash(window.location.hash));
+      setExtRoute(parseExtensionsRouteFromHash(window.location.hash));
     };
     window.addEventListener("hashchange", onHashChange);
 
@@ -414,6 +435,7 @@ export function App() {
           setRoute(parseRouteFromHash(parsed.hash));
           setWorkflowRoute(parseWorkflowRouteFromHash(parsed.hash));
           setPrRoute(parsePrRouteFromHash(parsed.hash));
+          setExtRoute(parseExtensionsRouteFromHash(parsed.hash));
         }
       } catch {
         // Ignore invalid navigation payload.
@@ -823,6 +845,10 @@ export function App() {
             break;
           case "gitForgeUpdated":
             setPrRefreshSignal((prev) => prev + 1);
+            void loadState();
+            break;
+          case "extensionsUpdated":
+            setExtensionsRefreshSignal((prev) => prev + 1);
             void loadState();
             break;
           case "remoteInterceptChanged":
@@ -1390,6 +1416,7 @@ export function App() {
           workflowRuns={workflowRuns}
           workflowTemplates={workflowTemplates}
           editors={editors}
+          extensionsSummary={extensionsSummary}
           pendingCreateError={pendingCreateError}
           onClearPendingCreateError={() => setPendingCreateError(null)}
           onMarkBranchSubmitting={handleMarkBranchSubmitting}
@@ -1422,6 +1449,19 @@ export function App() {
               return next;
             });
           }}
+        />
+      ) : extRoute.open ? (
+        <ExtensionsView
+          tab={extRoute.tab}
+          projects={projects}
+          refreshSignal={extensionsRefreshSignal}
+          onChangeTab={(nextTab) => {
+            const hash = hashForExtensions(nextTab);
+            navigateToHash(hash);
+            setExtRoute({ open: true, tab: nextTab });
+          }}
+          onBackToInbox={handleBackToInbox}
+          onStateChanged={handleMetadataUpdated}
         />
       ) : prRoute.open ? (
         <PullRequestsView
@@ -1510,11 +1550,19 @@ export function App() {
             projectCloneJobs.filter((j) => j.status === "cloning").length
           }
           openPrCount={openPrCount}
+          extensionsCount={
+            extensionsSummary.subagents.length + extensionsSummary.mcpCount
+          }
           onOpenProjects={() => setProjectsSheetOpen(true)}
           onOpenPullRequests={() => {
             const hash = hashForPrList();
             navigateToHash(hash);
             setPrRoute({ open: true, repoId: null, number: null });
+          }}
+          onOpenExtensions={() => {
+            const hash = hashForExtensions("subagents");
+            navigateToHash(hash);
+            setExtRoute({ open: true, tab: "subagents" });
           }}
           onOpenWorkflows={() => handleNavigateWorkflows({ tab: "runs" })}
           onOpenSettings={() => setSettingsOpen(true)}
@@ -1530,6 +1578,7 @@ export function App() {
         modelsCatalog={modelsCatalog}
         refreshingModels={refreshingModels}
         onRefreshModels={handleRefreshModels}
+        extensionsSummary={extensionsSummary}
         presetParentSession={newSessionPreset?.parentSession ?? null}
         initialWorkspacePath={newSessionPreset?.workspacePath}
         initialGroupId={newSessionPreset?.groupId}

@@ -16,6 +16,8 @@ pub struct SkillInfo {
     pub source: String,
     pub path: String,
     pub workspace_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_binding: Option<crate::extensions::ExtensionModelBinding>,
 }
 
 /// Parses YAML frontmatter (`name` and `description`) from a `SKILL.md` file.
@@ -89,6 +91,7 @@ pub fn parse_skill_frontmatter(content: &str, fallback_name: &str) -> SkillInfo 
         source: String::new(),
         path: String::new(),
         workspace_path: String::new(),
+        model_binding: None,
     }
 }
 
@@ -227,6 +230,7 @@ pub fn discover_installed_skills(
                 source: source.to_string(),
                 path: String::new(),
                 workspace_path: String::new(),
+                model_binding: None,
             });
         }
     }
@@ -623,6 +627,7 @@ mod tests {
                 source: "global".to_string(),
                 path: "/home/.agents/skills/alpha/SKILL.md".to_string(),
                 workspace_path: String::new(),
+                model_binding: None,
             },
             SkillInfo {
                 name: "alpha".to_string(),
@@ -630,6 +635,7 @@ mod tests {
                 source: "repo-a".to_string(),
                 path: "/ws/repo-a/.agents/skills/alpha/SKILL.md".to_string(),
                 workspace_path: "/ws/repo-a".to_string(),
+                model_binding: None,
             },
             SkillInfo {
                 name: "beta".to_string(),
@@ -637,6 +643,7 @@ mod tests {
                 source: "repo-b".to_string(),
                 path: "/ws/repo-b/.agents/skills/beta/SKILL.md".to_string(),
                 workspace_path: "/ws/repo-b".to_string(),
+                model_binding: None,
             },
             SkillInfo {
                 name: "zeta".to_string(),
@@ -644,6 +651,7 @@ mod tests {
                 source: "slash".to_string(),
                 path: String::new(),
                 workspace_path: String::new(),
+                model_binding: None,
             },
         ];
 
@@ -667,6 +675,7 @@ mod tests {
             source: "global".to_string(),
             path: "/home/.agents/skills/tdd/SKILL.md".to_string(),
             workspace_path: "/ws/demo".to_string(),
+            model_binding: None,
         };
         let value = serde_json::to_value(&info).expect("SkillInfo should serialize");
         assert_eq!(

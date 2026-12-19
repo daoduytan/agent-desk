@@ -64,8 +64,10 @@ interface SessionInboxProps {
   }) => void;
   activeCloneCount: number;
   openPrCount: number;
+  extensionsCount: number;
   onOpenProjects: () => void;
   onOpenPullRequests: () => void;
+  onOpenExtensions: () => void;
   onOpenWorkflows: () => void;
   onOpenSettings: () => void;
 }
@@ -180,8 +182,10 @@ export function SessionInbox({
   onOpenNewSession,
   activeCloneCount,
   openPrCount,
+  extensionsCount,
   onOpenProjects,
   onOpenPullRequests,
+  onOpenExtensions,
   onOpenWorkflows,
   onOpenSettings,
 }: SessionInboxProps) {
@@ -825,6 +829,18 @@ export function SessionInbox({
             <span className="wf-header-label">Dự án</span>
             {activeCloneCount > 0 && (
               <span className="wf-header-badge">{activeCloneCount}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            className="wf-header-btn"
+            aria-label="Extensions"
+            title="Extensions"
+            onClick={onOpenExtensions}
+          >
+            <span className="wf-header-label">Ext</span>
+            {extensionsCount > 0 && (
+              <span className="wf-header-badge">{extensionsCount}</span>
             )}
           </button>
           <button

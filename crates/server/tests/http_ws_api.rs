@@ -2238,6 +2238,7 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
         project_cloner: bare_cloner,
         editors: bare_editors,
         git_forge: None,
+        extensions: None,
     });
     let bare_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bare_addr = bare_listener.local_addr().unwrap();
@@ -8881,6 +8882,7 @@ async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() 
         project_cloner: state_cloner,
         editors: state_editors,
         git_forge: None,
+        extensions: None,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
