@@ -2555,7 +2555,7 @@ impl AgentDeskView {
                 }
             }),
             cx.observe(&ra_pin_input, |this, input, cx| {
-                if this.state.active_modal != ActiveModal::RemoteAccess {
+                if this.state.active_modal != ActiveModal::Settings {
                     return;
                 }
                 let text = input.read(cx).content().to_string();
@@ -2567,7 +2567,7 @@ impl AgentDeskView {
                 }
             }),
             cx.observe(&ra_name_input, |this, input, cx| {
-                if this.state.active_modal != ActiveModal::RemoteAccess {
+                if this.state.active_modal != ActiveModal::Settings {
                     return;
                 }
                 let text = input.read(cx).content().to_string();
@@ -2579,7 +2579,7 @@ impl AgentDeskView {
                 }
             }),
             cx.observe(&ra_port_input, |this, input, cx| {
-                if this.state.active_modal != ActiveModal::RemoteAccess {
+                if this.state.active_modal != ActiveModal::Settings {
                     return;
                 }
                 let text = input.read(cx).content().to_string();
@@ -2591,7 +2591,7 @@ impl AgentDeskView {
                 }
             }),
             cx.observe(&ra_roots_input, |this, input, cx| {
-                if this.state.active_modal != ActiveModal::RemoteAccess {
+                if this.state.active_modal != ActiveModal::Settings {
                     return;
                 }
                 let text = input.read(cx).content().to_string();
@@ -18123,10 +18123,7 @@ impl AgentDeskView {
                 "automation-delete-confirm-backdrop",
                 self.render_automation_delete_confirm_modal(cx),
             ),
-            ActiveModal::RemoteAccess => (
-                "remote-access-backdrop",
-                self.render_remote_access_modal(cx),
-            ),
+            ActiveModal::Settings => ("settings-backdrop", self.render_settings_modal(cx)),
             ActiveModal::ProjectManager => (
                 "project-manager-backdrop",
                 self.render_project_manager_modal(cx),
