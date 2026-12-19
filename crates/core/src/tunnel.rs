@@ -432,8 +432,9 @@ impl TunnelBackend for NgrokProcessBackend {
                         if let Some(ev) = parse_ngrok_json_log_line(&line) {
                             match ev {
                                 NgrokLogEvent::TunnelStarted { url } => {
-                                    if !stop_flag.load(Ordering::SeqCst) {
-                                        found_running.store(true, Ordering::SeqCst);
+                                    if !stop_flag.load(Ordering::SeqCst)
+                                        && !found_running.swap(true, Ordering::SeqCst)
+                                    {
                                         on_state(TunnelState::Running { public_url: url });
                                     }
                                 }
@@ -444,7 +445,7 @@ impl TunnelBackend for NgrokProcessBackend {
                                     push_error_line(&recent_errors, message);
                                 }
                             }
-                        } else {
+                        } else if !line.trim_start().starts_with('{') {
                             push_error_line(&recent_errors, line);
                         }
                     }
