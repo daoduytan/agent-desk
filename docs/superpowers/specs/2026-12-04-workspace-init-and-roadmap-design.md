@@ -154,6 +154,10 @@ Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** 
 - [ ] `core` + `app` + `server`: **Error Logs** (`errors.jsonl` có gom nhóm fingerprint, lọc `backend`/`frontend`/`agent`, resolve/resolve-all, nút tạo phiên "Debug with Agent")
 - [ ] **Mục cân nhắc quyết định ở các chặng sau:** đồng bộ nhiều máy (`hub`/`node`), tự rebuild & restart từ UI, và click cửa sổ Antigravity qua macOS Accessibility (**AX**).
 
+### UI — Làm mới giao diện Desktop GPUI (5 phần, đồng bộ tiếng Anh) *(Đang triển khai — Phần 1 xong code, chờ smoke test tay)*
+- [x] `app`: **Phần 1 — Nền Design System + Khung 3 cột & Sidebar** *(spec `2026-12-19-ui-part1-design-system-and-sidebar-design.md`)* — theme 8 bảng màu × 2 chế độ + persistence, icon SVG nhúng qua `AssetSource`, UI kit thuần + widget, khung 3 cột kéo giãn có min–max/double-click reset, Sidebar mới bằng tiếng Anh (Recently finished, menu dự án `…`, footer `node:port`/`⌘`/sun-moon), modal Settings thống nhất với tab Appearance & General. *Cổng tự động (`fmt`/`clippy`/`test`/`build`) đã xanh 0 error/0 warning; còn chờ smoke test tay checklist spec §4.9 mục 1–8.*
+- [ ] `app`: **Phần 2–5** — Inbox, Chat, Composer/Diff và các modal còn lại theo spec Phần 1.
+
 ---
 
 ## 7. Những điểm để ngỏ cho các chặng sau
