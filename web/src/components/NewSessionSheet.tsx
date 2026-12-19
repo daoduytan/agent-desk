@@ -33,6 +33,12 @@ import {
   supportsImagesForAgent,
   type SelectableAgentType,
 } from "../lib/agents";
+import {
+  buildSubagentHiddenContext,
+  getScopedSubagents,
+  parseLeadingSubagentMention,
+  resolveExtensionModelBinding,
+} from "../lib/extensions";
 import { useComposerAttachments } from "../lib/useComposerAttachments";
 import { useFileMentionPicker } from "../lib/useFileMentionPicker";
 import {
@@ -41,6 +47,7 @@ import {
   sortSessionGroups,
   type AgentModelCatalog,
   type AgentModelInfo,
+  type ExtensionsSummary,
   type Project,
   type Session,
   type SessionGroup,
@@ -58,6 +65,7 @@ interface NewSessionSheetProps {
   modelsCatalog?: AgentModelCatalog;
   refreshingModels?: boolean;
   onRefreshModels?: () => Promise<void> | void;
+  extensionsSummary?: ExtensionsSummary;
   presetParentSession?: Session | null;
   initialWorkspacePath?: string;
   initialGroupId?: string;
@@ -76,6 +84,7 @@ export function NewSessionSheet({
   modelsCatalog,
   refreshingModels = false,
   onRefreshModels,
+  extensionsSummary,
   presetParentSession = null,
   initialWorkspacePath,
   initialGroupId,
@@ -91,6 +100,7 @@ export function NewSessionSheet({
   const [prompt, setPrompt] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [dismissedSubagentPrompt, setDismissedSubagentPrompt] = useState<string | null>(null);
   const [attItems, setAttItems] = useState<ComposerAttachmentItem[]>([]);
   const [lightboxImage, setLightboxImage] = useState<{
     src: string;
@@ -260,13 +270,27 @@ export function NewSessionSheet({
     onMarkSubmitting(true);
 
     try {
+      const scopedSubs = getScopedSubagents(
+        extensionsSummary?.subagents ?? [],
+        ws
+      );
+      const mentionMatch =
+        dismissedSubagentPrompt === prompt
+          ? null
+          : parseLeadingSubagentMention(trimmedPrompt, scopedSubs);
+      const subBinding = mentionMatch
+        ? resolveExtensionModelBinding(
+            mentionMatch.subagent.modelBinding,
+            effectiveAgentType
+          )
+        : null;
       const agentFields = buildCreateSessionAgentFields(
-        effectiveAgentType,
-        model
+        (subBinding?.agentType as SelectableAgentType) ?? effectiveAgentType,
+        subBinding?.model || model
       );
       await createSession({
         workspacePath: ws,
-        prompt: trimmedPrompt,
+        prompt: mentionMatch ? mentionMatch.body || trimmedPrompt : trimmedPrompt,
         ...agentFields,
         parentSessionId: presetParentSession
           ? presetParentSession.id
@@ -274,8 +298,12 @@ export function NewSessionSheet({
         groupId: !presetParentSession && groupId ? groupId : undefined,
         attachments:
           readyAttachments.length > 0 ? readyAttachments : undefined,
+        hiddenContext: mentionMatch
+          ? buildSubagentHiddenContext(mentionMatch.subagent)
+          : undefined,
       });
       setPrompt("");
+      setDismissedSubagentPrompt(null);
       // Bound server-side — clear chips without deleting drafts.
       att.clearAttachments();
       setAttItems([]);
@@ -667,6 +695,35 @@ export function NewSessionSheet({
                 }}
               />
             </div>
+            {(() => {
+              const scopedSubs = getScopedSubagents(
+                extensionsSummary?.subagents ?? [],
+                workspacePath
+              );
+              const match =
+                dismissedSubagentPrompt === prompt
+                  ? null
+                  : parseLeadingSubagentMention(prompt, scopedSubs);
+              if (!match) return null;
+              return (
+                <div className="ext-composer-pill ext-composer-pill--subagent">
+                  <span>
+                    Chuyển tới <strong>@{match.subagent.handle}</strong> ·{" "}
+                    {match.subagent.name}
+                    {match.subagent.permissionMode === "read_only" && (
+                      <span className="ext-badge ext-badge--ro">Read-only</span>
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    className="ext-chip-action"
+                    onClick={() => setDismissedSubagentPrompt(prompt)}
+                  >
+                    Gửi dạng text thường
+                  </button>
+                </div>
+              );
+            })()}
             <textarea
               id="new-prompt"
               ref={promptRef}

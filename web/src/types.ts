@@ -494,6 +494,7 @@ export interface SkillInfo {
   source: string;
   path: string;
   workspacePath: string;
+  modelBinding?: ExtensionModelBinding;
 }
 
 export type AccessUrlKind = "tunnel" | "tailscale" | "lan" | "bonjour" | "local";
@@ -693,6 +694,10 @@ export type WsServerMessage =
       type: "gitForgeUpdated";
     }
   | {
+      type: "extensionsUpdated";
+      skillsChanged: boolean;
+    }
+  | {
       type: "resync";
     };
 
@@ -733,6 +738,7 @@ export interface StateResponse {
   openPrCount?: number;
   gitAccounts?: GitAccountPublic[];
   watchedRepos?: WatchedRepo[];
+  extensions?: ExtensionsSummary;
 }
 
 export type GitProvider = "github" | "gitlab";
@@ -1275,3 +1281,254 @@ export type WsConnectionStatus =
   | "connected"
   | "reconnecting"
   | "disconnected";
+
+// --- Stage 5C: Extensions (Custom Subagents, Skills & Model Bindings, MCP Servers) ---
+
+export type ExtensionScope = "global" | "project";
+
+export type ExtensionsTab = "subagents" | "skills" | "mcp";
+
+export type ExtensionSyncState =
+  | "synced"
+  | "disabled"
+  | "unsupported"
+  | "conflict"
+  | "error"
+  | "auto_loaded";
+
+export type ExtensionModelMode = "inherit" | "per_agent" | "pinned";
+
+export type ExtensionSkillOrigin = "custom" | "external" | "plugin" | "builtin";
+
+export type MCPTransport = "stdio" | "http";
+
+export interface ExtensionSyncTargets {
+  antigravity: boolean;
+  opencode: boolean;
+  codex: boolean;
+}
+
+export interface ExtensionCLISyncEntry {
+  state: ExtensionSyncState;
+  path?: string;
+  message?: string;
+}
+
+export interface ExtensionSyncStatus {
+  antigravity: ExtensionCLISyncEntry;
+  opencode: ExtensionCLISyncEntry;
+  codex: ExtensionCLISyncEntry;
+  updatedAt?: number;
+}
+
+export interface ExtensionModelBinding {
+  mode: ExtensionModelMode;
+  pinnedAgent?: AgentType;
+  pinnedModel?: string;
+  modelsByAgent?: Record<string, string>;
+  antigravitySubagentTier?: string;
+}
+
+export interface CustomSubagent {
+  id: string;
+  handle: string;
+  name: string;
+  description?: string;
+  instructions: string;
+  permissionMode: string;
+  skillNames?: string[];
+  modelBinding: ExtensionModelBinding;
+  scope: ExtensionScope;
+  projectId?: string;
+  workspacePath?: string;
+  syncTargets: ExtensionSyncTargets;
+  syncStatus: ExtensionSyncStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ManagedSkillOverlay {
+  overlayKey: string;
+  scope: ExtensionScope;
+  projectId?: string;
+  workspacePath?: string;
+  slug: string;
+  modelBinding: ExtensionModelBinding;
+  syncTargets: ExtensionSyncTargets;
+  managed?: boolean;
+  updatedAt: number;
+}
+
+export interface ExtensionSkillRecord {
+  overlayKey: string;
+  slug: string;
+  name: string;
+  description: string;
+  scope: ExtensionScope;
+  projectId?: string;
+  workspacePath?: string;
+  path?: string;
+  source?: string;
+  origin: ExtensionSkillOrigin;
+  editable: boolean;
+  hasSupportingFiles?: boolean;
+  modelBinding: ExtensionModelBinding;
+  syncTargets: ExtensionSyncTargets;
+  syncStatus: ExtensionSyncStatus;
+  updatedAt?: number;
+}
+
+export interface SecretKVEntry {
+  key: string;
+  value: string;
+  isSecret: boolean;
+  hasValue: boolean;
+}
+
+export interface SecretKVInput {
+  key: string;
+  value: string;
+  isSecret: boolean;
+  preserveExisting?: boolean;
+}
+
+export interface MCPTestSummary {
+  ok: boolean;
+  durationMs: number;
+  toolCount: number;
+  serverName?: string;
+  serverVersion?: string;
+  error?: string;
+  testedAt: number;
+}
+
+export interface MCPToolInfo {
+  name: string;
+  description?: string;
+  parameters?: string[];
+  summary?: string;
+}
+
+export interface MCPTestResult {
+  ok: boolean;
+  durationMs: number;
+  protocolVersion?: string;
+  serverName?: string;
+  serverVersion?: string;
+  tools?: MCPToolInfo[];
+  error?: string;
+  stderr?: string;
+  testedAt: number;
+}
+
+export interface MCPServerPublic {
+  id: string;
+  name: string;
+  description?: string;
+  transport: MCPTransport;
+  command?: string;
+  args?: string[];
+  envEntries?: SecretKVEntry[];
+  url?: string;
+  headerEntries?: SecretKVEntry[];
+  scope: ExtensionScope;
+  projectId?: string;
+  workspacePath?: string;
+  syncTargets: ExtensionSyncTargets;
+  syncStatus: ExtensionSyncStatus;
+  lastTest?: MCPTestSummary;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ExternalSubagentItem {
+  id: string;
+  sourceCli: AgentType;
+  sourcePath: string;
+  scope: ExtensionScope;
+  projectId?: string;
+  workspacePath?: string;
+  handle: string;
+  name?: string;
+  description?: string;
+  instructions?: string;
+  permissionMode?: string;
+  model?: string;
+  skillNames?: string[];
+}
+
+export interface ExternalMCPItem {
+  id: string;
+  sourceCli: AgentType;
+  sourcePath: string;
+  scope: ExtensionScope;
+  projectId?: string;
+  workspacePath?: string;
+  name: string;
+  transport: MCPTransport;
+  command?: string;
+  args?: string[];
+  envEntries?: SecretKVEntry[];
+  url?: string;
+  headerEntries?: SecretKVEntry[];
+}
+
+export interface ExtensionsSnapshot {
+  subagents: CustomSubagent[];
+  skills: ExtensionSkillRecord[];
+  mcpServers: MCPServerPublic[];
+  externalSubagents: ExternalSubagentItem[];
+  externalMcpServers: ExternalMCPItem[];
+}
+
+export interface ExtensionsSummary {
+  subagents: CustomSubagent[];
+  skillOverlays: ManagedSkillOverlay[];
+  mcpCount: number;
+  externalCount: number;
+}
+
+export interface SkillContentResult {
+  path: string;
+  description: string;
+  body: string;
+  raw: string;
+}
+
+export interface MCPImportJSONResult {
+  preview: MCPServerPublic[];
+  created?: MCPServerPublic[];
+  mcpServers?: MCPServerPublic[];
+}
+
+export interface SubagentInput {
+  handle: string;
+  name: string;
+  description?: string;
+  instructions: string;
+  permissionMode?: string;
+  skillNames?: string[];
+  modelBinding: ExtensionModelBinding;
+  scope: ExtensionScope;
+  projectId?: string;
+  workspacePath?: string;
+  syncTargets?: ExtensionSyncTargets;
+  forceAdopt?: boolean;
+}
+
+export interface MCPServerInput {
+  name: string;
+  description?: string;
+  transport: MCPTransport;
+  command?: string;
+  args?: string[];
+  envEntries?: SecretKVInput[];
+  url?: string;
+  headerEntries?: SecretKVInput[];
+  scope: ExtensionScope;
+  projectId?: string;
+  workspacePath?: string;
+  syncTargets?: ExtensionSyncTargets;
+  forceAdopt?: boolean;
+  forceAdoptCli?: AgentType;
+}

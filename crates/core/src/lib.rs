@@ -9,6 +9,7 @@ pub mod automation;
 pub mod branch;
 pub mod codex;
 pub mod editors;
+pub mod extensions;
 pub mod gitdiff;
 pub mod gitforge;
 pub mod handoff;
