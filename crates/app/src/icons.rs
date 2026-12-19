@@ -1,9 +1,15 @@
 //! Embedded SVG icon set for the desktop UI.
 //!
 //! Icons are ported from `../agent-manager/web/src/components/Icon.tsx`
-//! (Lucide-style 24×24, stroke 1.5, round caps/joins). GPUI 0.2.2 rasterizes
-//! SVGs into an alpha mask tinted by `text_color`, so a single file serves
-//! every theme and color.
+//! (24×24, stroke 1.5, round caps/joins). GPUI 0.2.2 rasterizes SVGs into an
+//! alpha mask tinted by `text_color`, so a single file serves every theme and
+//! color.
+//!
+//! ## Attribution
+//!
+//! The icon geometry is derived from [Lucide](https://lucide.dev) and is used
+//! under the ISC License
+//! (<https://github.com/lucide-icons/lucide/blob/main/LICENSE>).
 
 use std::borrow::Cow;
 
