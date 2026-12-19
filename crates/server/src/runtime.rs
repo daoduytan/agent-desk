@@ -16,12 +16,15 @@ use agent_desk_core::metadata::ensure_default_labels_seeded;
 use agent_desk_core::model_catalog::{
     AgentModelCatalog, load_cached_model_catalog, save_cached_model_catalog,
 };
-use agent_desk_core::network::{AccessEndpoint, AccessUrlKind, discover_access_endpoints};
+use agent_desk_core::network::{
+    AccessEndpoint, AccessUrlKind, detect_default_machine_name, discover_access_endpoints,
+    merge_tunnel_endpoint,
+};
 use agent_desk_core::questions::AskQuestionAnswer;
-use agent_desk_core::settings_store::SettingsStore;
+use agent_desk_core::settings_store::{RemoteServerSettings, SettingsStore};
+use agent_desk_core::tunnel::{NgrokTunnelManager, TunnelBackend, TunnelState};
 use agent_desk_core::workflow::{
-    DEFAULT_WORKFLOW_NODE_ID, WorkflowEngine, WorkflowEngineConfig, WorkflowNotifier,
-    WorkflowSessionRunner,
+    WorkflowEngine, WorkflowEngineConfig, WorkflowNotifier, WorkflowSessionRunner,
 };
 use agent_desk_core::workspace::{
     WorkspacePaths, resolve_subagent_parent_with_name, subagent_transcript_path,
@@ -45,17 +48,35 @@ use crate::routes::{
     verify_subagent_ownership_blocking, wait_for_shutdown, write_unpoisoned,
 };
 use crate::workflow_bridge::{AcpBridgeSync, ServerWorkflowNotifier, ServerWorkflowRunner};
-use crate::{ServerConfig, ServerRuntimeStatus};
+use crate::{AppliedServerSettings, LiveServerSettings, ServerConfig, ServerRuntimeStatus};
 
 const WS_BROADCAST_CAPACITY: usize = 256;
 
+struct NoopTunnelBackend;
+
+impl TunnelBackend for NoopTunnelBackend {
+    fn start(
+        &self,
+        _port: u16,
+        _on_state: Arc<dyn Fn(TunnelState) + Send + Sync>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn stop(&self) {}
+}
+
 /// Handle to a running embedded HTTP/WebSocket server background thread.
 pub struct EmbeddedServerHandle {
-    status: ServerRuntimeStatus,
+    status: Mutex<ServerRuntimeStatus>,
+    local_url: String,
     local_addr: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
     ws_tx: broadcast::Sender<WsServerMessage>,
+    live_settings: Arc<RwLock<LiveServerSettings>>,
+    workflow_allowed_roots: Arc<RwLock<Option<Vec<std::path::PathBuf>>>>,
     access_urls: Arc<RwLock<Vec<AccessEndpoint>>>,
+    tunnel: Arc<NgrokTunnelManager>,
     ui_event_tx: Arc<Mutex<Vec<mpsc::Sender<ServerUiEvent>>>>,
     acp: Arc<AgentRuntime>,
     auto_approve: Arc<AutoApproveManager>,
@@ -76,7 +97,7 @@ pub struct EmbeddedServerHandle {
 impl fmt::Debug for EmbeddedServerHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EmbeddedServerHandle")
-            .field("status", &self.status)
+            .field("status", &self.status())
             .field("local_addr", &self.local_addr)
             .finish_non_exhaustive()
     }
@@ -85,7 +106,109 @@ impl fmt::Debug for EmbeddedServerHandle {
 impl EmbeddedServerHandle {
     /// Returns the runtime startup status reported for this server instance.
     pub fn status(&self) -> ServerRuntimeStatus {
-        self.status.clone()
+        match self.status.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Returns a snapshot of the active live server settings.
+    pub fn live_settings(&self) -> LiveServerSettings {
+        read_unpoisoned(&self.live_settings).clone()
+    }
+
+    /// Returns the current ngrok tunnel lifecycle state.
+    pub fn tunnel_state(&self) -> TunnelState {
+        self.tunnel.state()
+    }
+
+    /// Starts the ngrok HTTPS tunnel targeting this server's bound port.
+    pub fn start_tunnel(&self) -> TunnelState {
+        self.tunnel.start(self.local_addr.port())
+    }
+
+    /// Stops any active ngrok HTTPS tunnel cleanly.
+    pub fn stop_tunnel(&self) -> TunnelState {
+        self.tunnel.stop()
+    }
+
+    /// Validates, persists, and applies remote server settings live without restarting
+    /// the HTTP listener, workflows, automations, or active agent sessions.
+    pub fn apply_live_settings(
+        &self,
+        next: &RemoteServerSettings,
+        home_dir: &std::path::Path,
+    ) -> Result<AppliedServerSettings, String> {
+        let normalized = next.validate_and_normalize(home_dir)?;
+        let allowed_roots: Option<Vec<std::path::PathBuf>> = if normalized.allowed_roots.is_empty()
+        {
+            None
+        } else {
+            let mut paths = Vec::with_capacity(normalized.allowed_roots.len());
+            for raw in &normalized.allowed_roots {
+                let path = std::path::PathBuf::from(raw);
+                if !path.is_dir() {
+                    return Err(format!(
+                        "Thư mục workspace không tồn tại hoặc không phải thư mục: {raw}"
+                    ));
+                }
+                paths.push(path);
+            }
+            Some(paths)
+        };
+
+        if let Some(store) = self.settings_store.as_deref() {
+            store
+                .set_remote_server_settings(&normalized)
+                .map_err(|err| format!("Không thể lưu cấu hình server: {err}"))?;
+        }
+
+        let node_name = if normalized.node_name.is_empty() {
+            read_unpoisoned(&self.live_settings).node_name.clone()
+        } else {
+            normalized.node_name.clone()
+        };
+        let node_id = agent_desk_core::network::slugify_node_id(&node_name);
+        let updated = LiveServerSettings {
+            access_token: normalized.access_token.clone(),
+            allowed_roots: allowed_roots.clone(),
+            node_name,
+            node_id: node_id.clone(),
+            configured_port: normalized.port,
+            auto_start_tunnel: normalized.auto_start_tunnel,
+        };
+        let auth_enabled = updated
+            .access_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+
+        *write_unpoisoned(&self.live_settings) = updated.clone();
+        *write_unpoisoned(&self.workflow_allowed_roots) = allowed_roots;
+        self.workflow_engine.set_node_id(node_id.clone());
+        self.automation_engine.set_node_id(node_id);
+
+        let new_status = ServerRuntimeStatus::Running {
+            local_url: self.local_url.clone(),
+            bind_addr: self.local_addr.to_string(),
+            auth_enabled,
+        };
+        {
+            let mut guard = match self.status.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = new_status.clone();
+        }
+        emit_ui_event_to(
+            &self.ui_event_tx,
+            ServerUiEvent::ServerStatusUpdated(new_status),
+        );
+        let _ = self.ws_tx.send(WsServerMessage::Resync);
+
+        Ok(AppliedServerSettings {
+            port_restart_required: normalized.port != self.local_addr.port(),
+            settings: updated,
+        })
     }
 
     /// Returns the bound local socket address (including resolved port when bound to `:0`).
@@ -427,9 +550,6 @@ impl EmbeddedServerHandle {
     /// on the ACP bridge thread.
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
-        self.bridge_sync.mark_closed();
-        self.automation_engine.close();
-        self.workflow_engine.shutdown();
         {
             let mut guard = match self.ui_event_tx.lock() {
                 Ok(guard) => guard,
@@ -437,6 +557,10 @@ impl EmbeddedServerHandle {
             };
             guard.clear();
         }
+        self.tunnel.stop();
+        self.bridge_sync.mark_closed();
+        self.automation_engine.close();
+        self.workflow_engine.shutdown();
         let thread_handle = match self.http_thread.lock() {
             Ok(mut guard) => guard.take(),
             Err(poisoned) => poisoned.into_inner().take(),
@@ -473,10 +597,13 @@ pub fn start_embedded_server(
         auto_approve,
         false,
         true,
+        None,
     )
 }
 
 /// Starts the embedded Axum HTTP/WebSocket server allowing ephemeral port `0` (intended for loopback tests).
+///
+/// Injects a no-op tunnel backend so tests never spawn a real `ngrok` subprocess.
 pub fn start_embedded_server_on_ephemeral_port(
     config: ServerConfig,
     paths: WorkspacePaths,
@@ -496,6 +623,33 @@ pub fn start_embedded_server_on_ephemeral_port(
         auto_approve,
         true,
         false,
+        Some(Arc::new(NoopTunnelBackend)),
+    )
+}
+
+/// Starts the embedded server on an ephemeral port with a caller-supplied [`TunnelBackend`] (for tests).
+#[allow(clippy::too_many_arguments)]
+pub fn start_embedded_server_on_ephemeral_port_with_tunnel(
+    config: ServerConfig,
+    paths: WorkspacePaths,
+    acp: Arc<AgentRuntime>,
+    app_info: AppInfo,
+    keep_awake: Arc<KeepAwakeManager>,
+    settings_store: Option<Arc<SettingsStore>>,
+    auto_approve: Arc<AutoApproveManager>,
+    tunnel_backend: Arc<dyn TunnelBackend>,
+) -> Result<EmbeddedServerHandle, String> {
+    start_inner(
+        config,
+        paths,
+        acp,
+        app_info,
+        keep_awake,
+        settings_store,
+        auto_approve,
+        true,
+        false,
+        Some(tunnel_backend),
     )
 }
 
@@ -510,6 +664,7 @@ fn start_inner(
     auto_approve: Arc<AutoApproveManager>,
     allow_ephemeral_port: bool,
     discover_network: bool,
+    tunnel_backend: Option<Arc<dyn TunnelBackend>>,
 ) -> Result<EmbeddedServerHandle, String> {
     config.validate_for_bind(allow_ephemeral_port)?;
 
@@ -557,13 +712,74 @@ fn start_inner(
         acp.seed_models_catalog(cached_catalog.clone());
         write_unpoisoned(&live).apply_models_catalog(cached_catalog);
     }
-    let access_urls = Arc::new(RwLock::new(vec![AccessEndpoint {
+    let fallback_machine_name = if discover_network
+        && config
+            .node_name
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        Some(detect_default_machine_name())
+    } else {
+        None
+    };
+    let initial_live_settings =
+        LiveServerSettings::from_config(&config, fallback_machine_name.as_deref());
+    let initial_auto_start_tunnel = initial_live_settings.auto_start_tunnel;
+    let initial_node_id = initial_live_settings.node_id.clone();
+    let initial_allowed_roots = initial_live_settings.allowed_roots.clone();
+    let live_settings = Arc::new(RwLock::new(initial_live_settings));
+    let workflow_allowed_roots = Arc::new(RwLock::new(initial_allowed_roots));
+
+    let initial_endpoints = vec![AccessEndpoint {
         kind: AccessUrlKind::Local,
         label: "Local".to_string(),
-        url: local_url,
-    }]));
+        url: local_url.clone(),
+    }];
+    let base_access_urls = Arc::new(RwLock::new(initial_endpoints.clone()));
+    let access_urls = Arc::new(RwLock::new(initial_endpoints));
     let ui_event_tx: Arc<Mutex<Vec<mpsc::Sender<ServerUiEvent>>>> =
         Arc::new(Mutex::new(Vec::new()));
+    let tunnel = Arc::new(match tunnel_backend {
+        Some(backend) => NgrokTunnelManager::with_backend(backend),
+        None => NgrokTunnelManager::new_default(config.home_dir.clone()),
+    });
+    {
+        let sub_base = Arc::clone(&base_access_urls);
+        let sub_access = Arc::clone(&access_urls);
+        let sub_ui_tx = Arc::clone(&ui_event_tx);
+        let sub_ws_tx = ws_tx.clone();
+        let sub_shutdown_rx = shutdown_rx.clone();
+        tunnel.subscribe(Arc::new(move |next_state| {
+            if *sub_shutdown_rx.borrow() {
+                return;
+            }
+            let tunnel_url = match &next_state {
+                TunnelState::Running { public_url } => Some(public_url.as_str()),
+                _ => None,
+            };
+            let merged = merge_tunnel_endpoint(&read_unpoisoned(&sub_base), tunnel_url);
+            let urls_changed = {
+                let mut guard = write_unpoisoned(&sub_access);
+                if *guard != merged {
+                    *guard = merged.clone();
+                    true
+                } else {
+                    false
+                }
+            };
+            emit_ui_event_to(&sub_ui_tx, ServerUiEvent::TunnelStateChanged(next_state));
+            if urls_changed {
+                emit_ui_event_to(
+                    &sub_ui_tx,
+                    ServerUiEvent::AccessUrlsUpdated(merged.clone()),
+                );
+                let _ = sub_ws_tx.send(WsServerMessage::AccessUrlsUpdated {
+                    access_urls: merged,
+                });
+            }
+        }));
+    }
 
     let allow_loopback_push = allow_ephemeral_port;
     let vapid_subject = std::env::var("AGENT_DESK_VAPID_SUBJECT")
@@ -609,7 +825,7 @@ fn start_inner(
 
     let session_runner = Arc::new(ServerWorkflowRunner {
         paths: paths.clone(),
-        allowed_roots: config.allowed_roots.clone(),
+        allowed_roots: Arc::clone(&workflow_allowed_roots),
         home_dir: config.home_dir.clone(),
         settings_store: settings_store.clone(),
         acp: Arc::clone(&acp),
@@ -639,9 +855,10 @@ fn start_inner(
         settings_store: settings_store.clone(),
         runner: Some(wf_session_runner),
         notifier: Some(wf_notifier),
-        node_id: DEFAULT_WORKFLOW_NODE_ID.to_string(),
+        node_id: initial_node_id.clone(),
     }));
     let mut automation_cfg = AutomationEngineConfig::new(paths.clone());
+    automation_cfg.node_id = initial_node_id;
     automation_cfg.settings_store = settings_store.clone();
     automation_cfg.runner = Some(session_runner);
     automation_cfg.workflow = Some(workflow_engine.clone());
@@ -663,6 +880,7 @@ fn start_inner(
         std::time::Duration::from_millis(config.ls_poll_interval_ms.max(MIN_LS_POLL_INTERVAL_MS));
     let state = Arc::new(AppServerState {
         config,
+        live_settings: Arc::clone(&live_settings),
         paths: paths.clone(),
         acp,
         app_info,
@@ -890,8 +1108,11 @@ fn start_inner(
         Ok(Ok(())) => {
             if discover_network {
                 let discover_port = actual_addr.port();
+                let discover_base = Arc::clone(&base_access_urls);
                 let discover_urls = Arc::clone(&access_urls);
+                let discover_tunnel = Arc::clone(&tunnel);
                 let discover_ui_tx = Arc::clone(&ui_event_tx);
+                let discover_ws_tx = ws_tx.clone();
                 let discover_shutdown_rx = shutdown_rx;
                 let _ = thread::Builder::new()
                     .name("agent-desk-net-discover".to_string())
@@ -899,24 +1120,48 @@ fn start_inner(
                         if *discover_shutdown_rx.borrow() {
                             return;
                         }
-                        let urls = discover_access_endpoints(discover_port);
+                        let base = discover_access_endpoints(discover_port);
                         if *discover_shutdown_rx.borrow() {
                             return;
                         }
-                        {
-                            let mut guard = write_unpoisoned(&discover_urls);
-                            *guard = urls.clone();
-                        }
-                        emit_ui_event_to(&discover_ui_tx, ServerUiEvent::AccessUrlsUpdated(urls));
+                        *write_unpoisoned(&discover_base) = base.clone();
+                        let tunnel_state = discover_tunnel.state();
+                        let tunnel_url = match &tunnel_state {
+                            TunnelState::Running { public_url } => Some(public_url.as_str()),
+                            _ => None,
+                        };
+                        let merged = merge_tunnel_endpoint(&base, tunnel_url);
+                        *write_unpoisoned(&discover_urls) = merged.clone();
+                        emit_ui_event_to(
+                            &discover_ui_tx,
+                            ServerUiEvent::AccessUrlsUpdated(merged.clone()),
+                        );
+                        let _ = discover_ws_tx.send(WsServerMessage::AccessUrlsUpdated {
+                            access_urls: merged,
+                        });
                     });
+
+                if initial_auto_start_tunnel {
+                    let autostart_tunnel = Arc::clone(&tunnel);
+                    let autostart_port = actual_addr.port();
+                    let _ = thread::Builder::new()
+                        .name("agent-desk-tunnel-autostart".to_string())
+                        .spawn(move || {
+                            let _ = autostart_tunnel.start(autostart_port);
+                        });
+                }
             }
 
             Ok(EmbeddedServerHandle {
-                status,
+                status: Mutex::new(status),
+                local_url,
                 local_addr: actual_addr,
                 shutdown_tx,
                 ws_tx,
+                live_settings,
+                workflow_allowed_roots,
                 access_urls,
+                tunnel,
                 ui_event_tx,
                 acp: handle_acp,
                 auto_approve: handle_auto_approve,

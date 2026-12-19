@@ -9,6 +9,7 @@ use agent_desk_core::model_catalog::AgentModelCatalog;
 use agent_desk_core::models::{
     AgentType, PromptAttachment, Session, SessionLifecycleState, SessionStatus,
 };
+use agent_desk_core::network::AccessEndpoint;
 use agent_desk_core::workflow::{MAX_PREV_OUTPUT_CHARS, is_tool_only_message_content, tail_chars};
 use agent_desk_core::workspace::SUBAGENT_STOP_GUARD_MS;
 use serde::Serialize;
@@ -65,6 +66,9 @@ pub enum WsServerMessage {
     },
     AutoApproveChanged {
         auto_approve: AutoApproveConfig,
+    },
+    AccessUrlsUpdated {
+        access_urls: Vec<AccessEndpoint>,
     },
     Resync,
 }

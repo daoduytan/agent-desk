@@ -244,7 +244,7 @@ impl AcpBridgeSync {
 /// HookBridge, and SQLite/disk stores.
 pub(crate) struct ServerWorkflowRunner {
     pub(crate) paths: WorkspacePaths,
-    pub(crate) allowed_roots: Option<Vec<PathBuf>>,
+    pub(crate) allowed_roots: Arc<RwLock<Option<Vec<PathBuf>>>>,
     pub(crate) home_dir: Option<PathBuf>,
     pub(crate) settings_store: Option<Arc<SettingsStore>>,
     pub(crate) acp: Arc<AgentRuntime>,
@@ -257,10 +257,17 @@ pub(crate) struct ServerWorkflowRunner {
     pub(crate) bridge_sync: Arc<AcpBridgeSync>,
 }
 
+impl ServerWorkflowRunner {
+    fn current_allowed_roots(&self) -> Option<Vec<PathBuf>> {
+        read_unpoisoned(&self.allowed_roots).clone()
+    }
+}
+
 impl WorkflowSessionRunner for ServerWorkflowRunner {
     fn validate_workspace_path(&self, raw_path: &str) -> Result<(String, String), WorkflowError> {
+        let allowed_roots = self.current_allowed_roots();
         let canonical =
-            validate_workspace_dir(raw_path, self.allowed_roots.as_deref()).map_err(|err| {
+            validate_workspace_dir(raw_path, allowed_roots.as_deref()).map_err(|err| {
                 WorkflowError::InvalidInput {
                     code: "invalid_workspace",
                     message: err.message,
@@ -426,12 +433,13 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
         workspace_path: &str,
         allowed_workflow_run_id: Option<&str>,
     ) -> Result<Vec<agent_desk_core::models::PromptAttachment>, WorkflowError> {
+        let allowed_roots = self.current_allowed_roots();
         let resolved = resolve_prompt_attachments(
             self.settings_store.as_deref(),
             Some(self.paths.hub_db.as_path()),
             Some(workspace_path),
             attachments,
-            self.allowed_roots.as_deref(),
+            allowed_roots.as_deref(),
             self.home_dir.as_deref(),
             None,
             allowed_workflow_run_id,
@@ -471,7 +479,8 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
                 message: "prompt must not be empty".to_string(),
             });
         }
-        let canonical_ws = validate_workspace_dir(&workspace_path, self.allowed_roots.as_deref())
+        let allowed_roots = self.current_allowed_roots();
+        let canonical_ws = validate_workspace_dir(&workspace_path, allowed_roots.as_deref())
             .map_err(|err| WorkflowError::InvalidInput {
             code: "invalid_workspace",
             message: err.message,
@@ -486,7 +495,7 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
             Some(self.paths.hub_db.as_path()),
             Some(&clean_ws),
             &attachments,
-            self.allowed_roots.as_deref(),
+            allowed_roots.as_deref(),
             self.home_dir.as_deref(),
             None,
             Some(workflow_run_id.as_str()).filter(|s| !s.trim().is_empty()),
@@ -682,7 +691,8 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
                 message: "prompt must not be empty".to_string(),
             });
         }
-        let canonical_ws = validate_workspace_dir(&workspace_path, self.allowed_roots.as_deref())
+        let allowed_roots = self.current_allowed_roots();
+        let canonical_ws = validate_workspace_dir(&workspace_path, allowed_roots.as_deref())
             .map_err(|err| WorkflowError::InvalidInput {
             code: "invalid_workspace",
             message: err.message,
@@ -697,7 +707,7 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
             Some(self.paths.hub_db.as_path()),
             Some(&clean_ws),
             &attachments,
-            self.allowed_roots.as_deref(),
+            allowed_roots.as_deref(),
             self.home_dir.as_deref(),
             Some(sid),
             Some(workflow_run_id.as_str()).filter(|s| !s.trim().is_empty()),
@@ -895,7 +905,7 @@ mod tests {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let runner = ServerWorkflowRunner {
             paths,
-            allowed_roots: None,
+            allowed_roots: Arc::new(RwLock::new(None)),
             home_dir: None,
             settings_store: Some(Arc::clone(&store)),
             acp: Arc::new(acp),

@@ -10,11 +10,14 @@ pub mod runtime;
 pub mod static_ui;
 mod workflow_bridge;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agent_desk_core::AppInfo;
+use agent_desk_core::network::slugify_node_id;
+use agent_desk_core::settings_store::{RemoteServerSettings, parse_roots_list};
 
 pub use agent_desk_core::antigravity_ls::is_ls_permission_id;
+pub use agent_desk_core::tunnel::{TunnelBackend, TunnelState};
 pub use hook_bridge::{
     DEFAULT_HOOK_DECISION_TIMEOUT, HOOK_PERM_ID_PREFIX, HookBridge, HookDecision,
 };
@@ -29,6 +32,7 @@ pub use push::{
 pub use routes::{AppServerState, ServerUiEvent, StopSubagentOutcome, build_router};
 pub use runtime::{
     EmbeddedServerHandle, start_embedded_server, start_embedded_server_on_ephemeral_port,
+    start_embedded_server_on_ephemeral_port_with_tunnel,
 };
 
 pub const DEFAULT_HOST: &str = "0.0.0.0";
@@ -42,6 +46,8 @@ pub struct ServerConfig {
     pub access_token: Option<String>,
     pub allowed_roots: Option<Vec<PathBuf>>,
     pub home_dir: Option<PathBuf>,
+    pub node_name: Option<String>,
+    pub auto_start_tunnel: bool,
     pub enable_ls_permission_poller: bool,
     pub ls_poll_interval_ms: u64,
 }
@@ -54,10 +60,227 @@ impl Default for ServerConfig {
             access_token: None,
             allowed_roots: None,
             home_dir: None,
+            node_name: None,
+            auto_start_tunnel: false,
             enable_ls_permission_poller: false,
             ls_poll_interval_ms: DEFAULT_LS_POLL_INTERVAL_MS,
         }
     }
+}
+
+/// Optional CLI launch overrides applied above persisted settings and environment variables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerConfigOverrides {
+    pub port: Option<u16>,
+    pub token: Option<String>,
+    pub roots: Option<Vec<String>>,
+    pub name: Option<String>,
+    pub tunnel: bool,
+}
+
+/// Mutable server settings applied live without restarting the HTTP listener or engines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveServerSettings {
+    pub access_token: Option<String>,
+    pub allowed_roots: Option<Vec<PathBuf>>,
+    pub node_name: String,
+    pub node_id: String,
+    pub configured_port: u16,
+    pub auto_start_tunnel: bool,
+}
+
+impl LiveServerSettings {
+    /// Initializes live settings from a startup [`ServerConfig`] and optional fallback machine name.
+    pub fn from_config(cfg: &ServerConfig, fallback_machine_name: Option<&str>) -> Self {
+        let access_token = cfg.normalized_access_token().map(ToString::to_string);
+        let node_name = cfg
+            .node_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                fallback_machine_name
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("Mac")
+            .to_string();
+        let node_id = slugify_node_id(&node_name);
+        let configured_port = if cfg.port > 0 { cfg.port } else { DEFAULT_PORT };
+        Self {
+            access_token,
+            allowed_roots: cfg.allowed_roots.clone(),
+            node_name,
+            node_id,
+            configured_port,
+            auto_start_tunnel: cfg.auto_start_tunnel,
+        }
+    }
+}
+
+/// Result returned after applying updated server settings live.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedServerSettings {
+    pub settings: LiveServerSettings,
+    pub port_restart_required: bool,
+}
+
+/// Resolves effective startup [`ServerConfig`] following precedence:
+/// defaults -> persisted `state.db` -> environment variables -> CLI overrides.
+pub fn resolve_server_config_with_precedence(
+    persisted: Option<&RemoteServerSettings>,
+    get: impl Fn(&str) -> Option<String>,
+    overrides: &ServerConfigOverrides,
+    home_dir: Option<&Path>,
+) -> ServerConfig {
+    let mut cfg = ServerConfig::default();
+    let effective_home = home_dir.map(Path::to_path_buf).or_else(|| {
+        get("HOME")
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+    });
+    cfg.home_dir = effective_home.clone();
+
+    if let Some(saved) = persisted {
+        if saved.port > 0 {
+            cfg.port = saved.port;
+        }
+        cfg.access_token = saved
+            .access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(ToString::to_string);
+        let trimmed_name = saved.node_name.trim();
+        if !trimmed_name.is_empty() {
+            cfg.node_name = Some(trimmed_name.to_string());
+        }
+        let expanded_roots = expand_root_strings(&saved.allowed_roots, effective_home.as_deref());
+        if !expanded_roots.is_empty() {
+            cfg.allowed_roots = Some(expanded_roots);
+        }
+        cfg.auto_start_tunnel = saved.auto_start_tunnel;
+    }
+
+    apply_env_overrides(&mut cfg, &get);
+
+    if let Some(port) = overrides.port
+        && port > 0
+    {
+        cfg.port = port;
+    }
+    if let Some(ref raw_token) = overrides.token {
+        let trimmed = raw_token.trim();
+        cfg.access_token = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(ref raw_roots) = overrides.roots {
+        let expanded = expand_root_strings(raw_roots, cfg.home_dir.as_deref());
+        cfg.allowed_roots = (!expanded.is_empty()).then_some(expanded);
+    }
+    if let Some(ref raw_name) = overrides.name {
+        let trimmed = raw_name.trim();
+        if !trimmed.is_empty() {
+            cfg.node_name = Some(trimmed.to_string());
+        }
+    }
+    if overrides.tunnel {
+        cfg.auto_start_tunnel = true;
+    }
+
+    cfg
+}
+
+fn expand_root_strings(raw_roots: &[String], home_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw in raw_roots {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = if trimmed == "~" {
+            home_dir
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from(trimmed))
+        } else if let Some(rest) = trimmed.strip_prefix("~/") {
+            home_dir
+                .map(|home| home.join(rest))
+                .unwrap_or_else(|| PathBuf::from(trimmed))
+        } else {
+            PathBuf::from(trimmed)
+        };
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn apply_env_overrides(cfg: &mut ServerConfig, get: &impl Fn(&str) -> Option<String>) {
+    if let Some(host) = get("AGENT_DESK_HOST") {
+        let trimmed = host.trim();
+        if !trimmed.is_empty() {
+            cfg.host = trimmed.to_string();
+        }
+    }
+
+    if let Some(raw_port) = get("AGENT_DESK_PORT")
+        && let Ok(port) = raw_port.trim().parse::<u16>()
+        && port > 0
+    {
+        cfg.port = port;
+    }
+
+    if let Some(token) = get("AGENT_DESK_TOKEN") {
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
+            cfg.access_token = Some(trimmed.to_string());
+        }
+    }
+
+    if let Some(home) = get("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            cfg.home_dir = Some(PathBuf::from(trimmed));
+        }
+    }
+
+    if let Some(raw_roots) = get("AGENT_DESK_ROOTS") {
+        let parsed = parse_roots_list(&raw_roots);
+        let expanded = expand_root_strings(&parsed, cfg.home_dir.as_deref());
+        if !expanded.is_empty() {
+            cfg.allowed_roots = Some(expanded);
+        }
+    }
+
+    if let Some(name) = get("AGENT_DESK_NAME") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            cfg.node_name = Some(trimmed.to_string());
+        }
+    }
+
+    if let Some(raw_tunnel) = get("AGENT_DESK_TUNNEL") {
+        let lower = raw_tunnel.trim().to_ascii_lowercase();
+        if matches!(lower.as_str(), "1" | "true" | "yes" | "on") {
+            cfg.auto_start_tunnel = true;
+        } else if matches!(lower.as_str(), "0" | "false" | "no" | "off") {
+            cfg.auto_start_tunnel = false;
+        }
+    }
+
+    cfg.enable_ls_permission_poller = !matches!(
+        get("AGENT_DESK_LS_POLL")
+            .as_deref()
+            .map(str::trim)
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "false" | "no" | "off")
+    );
 }
 
 /// Live startup status of the embedded server surfaced to the desktop UI.
@@ -80,44 +303,7 @@ impl ServerConfig {
     /// Pure helper for `from_env()` so tests do not mutate global process state.
     pub(crate) fn from_env_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
         let mut cfg = Self::default();
-
-        if let Some(host) = get("AGENT_DESK_HOST") {
-            let trimmed = host.trim();
-            if !trimmed.is_empty() {
-                cfg.host = trimmed.to_string();
-            }
-        }
-
-        if let Some(raw_port) = get("AGENT_DESK_PORT")
-            && let Ok(port) = raw_port.trim().parse::<u16>()
-            && port > 0
-        {
-            cfg.port = port;
-        }
-
-        if let Some(token) = get("AGENT_DESK_TOKEN") {
-            let trimmed = token.trim();
-            if !trimmed.is_empty() {
-                cfg.access_token = Some(trimmed.to_string());
-            }
-        }
-
-        if let Some(home) = get("HOME") {
-            let trimmed = home.trim();
-            if !trimmed.is_empty() {
-                cfg.home_dir = Some(PathBuf::from(trimmed));
-            }
-        }
-
-        cfg.enable_ls_permission_poller = !matches!(
-            get("AGENT_DESK_LS_POLL")
-                .as_deref()
-                .map(str::trim)
-                .map(|s| s.to_ascii_lowercase())
-                .as_deref(),
-            Some("0" | "false" | "no" | "off")
-        );
-
+        apply_env_overrides(&mut cfg, &get);
         cfg
     }
 
@@ -406,5 +592,59 @@ mod tests {
         let enabled =
             ServerConfig::from_env_lookup(|k| (k == "AGENT_DESK_LS_POLL").then(|| "1".to_string()));
         assert!(enabled.enable_ls_permission_poller);
+    }
+
+    #[test]
+    fn from_env_lookup_reads_roots_name_and_tunnel_flags() {
+        let cfg = ServerConfig::from_env_lookup(|k| match k {
+            "HOME" => Some("/Users/dev".to_string()),
+            "AGENT_DESK_ROOTS" => Some(" ~/proj , /opt/repos ".to_string()),
+            "AGENT_DESK_NAME" => Some("  Mac Mini Lab  ".to_string()),
+            "AGENT_DESK_TUNNEL" => Some("true".to_string()),
+            _ => None,
+        });
+        assert_eq!(
+            cfg.allowed_roots,
+            Some(vec![
+                PathBuf::from("/Users/dev/proj"),
+                PathBuf::from("/opt/repos"),
+            ])
+        );
+        assert_eq!(cfg.node_name.as_deref(), Some("Mac Mini Lab"));
+        assert!(cfg.auto_start_tunnel);
+    }
+
+    #[test]
+    fn resolve_server_config_applies_default_persisted_env_cli_precedence() {
+        let home = PathBuf::from("/Users/dev");
+        let persisted = RemoteServerSettings {
+            port: 8001,
+            access_token: Some("db-pin".to_string()),
+            node_name: "DB Mac".to_string(),
+            allowed_roots: vec!["/db-root".to_string()],
+            auto_start_tunnel: false,
+        };
+        let cli = ServerConfigOverrides {
+            port: Some(9001),
+            token: None,
+            roots: None,
+            name: Some("CLI Mac".to_string()),
+            tunnel: true,
+        };
+        let resolved = resolve_server_config_with_precedence(
+            Some(&persisted),
+            |k| match k {
+                "AGENT_DESK_TOKEN" => Some("env-pin".to_string()),
+                "AGENT_DESK_PORT" => Some("8500".to_string()),
+                _ => None,
+            },
+            &cli,
+            Some(&home),
+        );
+        assert_eq!(resolved.port, 9001);
+        assert_eq!(resolved.access_token.as_deref(), Some("env-pin"));
+        assert_eq!(resolved.node_name.as_deref(), Some("CLI Mac"));
+        assert_eq!(resolved.allowed_roots, Some(vec![PathBuf::from("/db-root")]));
+        assert!(resolved.auto_start_tunnel);
     }
 }

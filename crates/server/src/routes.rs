@@ -61,6 +61,7 @@ use agent_desk_core::questions::{
 };
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::{SkillInfo, discover_installed_skills, skills_for_workspace};
+use agent_desk_core::tunnel::TunnelState;
 use agent_desk_core::workflow::{
     CancelRunInput, CheckpointDecisionInput, MAX_FINISHED_WORKFLOW_RUNS_IN_STATE, ResumeRunInput,
     StartRunInput, TemplateInput, WorkflowEngine, WorkflowError, WorkflowRun, WorkflowStepSpec,
@@ -91,7 +92,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc as tokio_mpsc, watch};
 
-use crate::ServerConfig;
 use crate::auth::{
     build_auth_cookie_header, build_clear_auth_cookie_header, constant_time_eq, is_authorized,
 };
@@ -100,6 +100,7 @@ use crate::live::{ServerLiveState, ServerStreamingTurn, WsServerMessage};
 use crate::ls_poller::{LsDecideError, LsPermissionManager, is_external_permission_id};
 use crate::push::{PushPayload, PushService, PushSubscription};
 use crate::static_ui;
+use crate::{LiveServerSettings, ServerConfig, ServerRuntimeStatus};
 
 const DEFAULT_MESSAGES_LIMIT: usize = 30;
 const MIN_MESSAGES_LIMIT: usize = 1;
@@ -114,6 +115,8 @@ const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 pub enum ServerUiEvent {
     KeepAwakeChanged(bool),
     AccessUrlsUpdated(Vec<AccessEndpoint>),
+    TunnelStateChanged(TunnelState),
+    ServerStatusUpdated(ServerRuntimeStatus),
     AutoApproveChanged(AutoApproveConfig),
     HookPermissionRequested(PendingPermissionInfo),
     HookPermissionResolved { perm_id: String, session_id: String },
@@ -124,6 +127,7 @@ pub enum ServerUiEvent {
 /// Shared state passed to every Axum HTTP and WebSocket route handler.
 pub struct AppServerState {
     pub config: ServerConfig,
+    pub live_settings: Arc<RwLock<LiveServerSettings>>,
     pub paths: WorkspacePaths,
     pub acp: Arc<AgentRuntime>,
     pub app_info: AppInfo,
@@ -153,6 +157,31 @@ impl AppServerState {
     /// Pushes a [`ServerUiEvent`] to all live desktop UI subscribers, pruning closed channels.
     pub fn emit_ui_event(&self, event: ServerUiEvent) {
         emit_ui_event_to(&self.ui_event_tx, event);
+    }
+
+    /// Returns the active trimmed PIN/access token, if auth is currently enabled.
+    pub fn live_access_token(&self) -> Option<String> {
+        read_unpoisoned(&self.live_settings)
+            .access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(ToString::to_string)
+    }
+
+    /// Returns `true` when PIN authentication is currently active.
+    pub fn has_live_auth_token(&self) -> bool {
+        self.live_access_token().is_some()
+    }
+
+    /// Returns the active allowed workspace root restriction, if configured.
+    pub fn live_allowed_roots(&self) -> Option<Vec<PathBuf>> {
+        read_unpoisoned(&self.live_settings).allowed_roots.clone()
+    }
+
+    /// Returns the active machine display name (`nodeName`).
+    pub fn live_node_name(&self) -> String {
+        read_unpoisoned(&self.live_settings).node_name.clone()
     }
 }
 
@@ -393,11 +422,8 @@ async fn require_auth(
     next: Next,
 ) -> Response {
     let query_token = auth_query.ok().and_then(|Query(q)| q.token);
-    if !is_authorized(
-        state.config.normalized_access_token(),
-        &headers,
-        query_token.as_deref(),
-    ) {
+    let expected = state.live_access_token();
+    if !is_authorized(expected.as_deref(), &headers, query_token.as_deref()) {
         return ApiError::unauthorized().into_response();
     }
     next.run(request).await
@@ -408,6 +434,7 @@ async fn require_auth(
 struct HealthResponse {
     ok: bool,
     app: AppInfo,
+    node_name: String,
     auth_required: bool,
 }
 
@@ -415,7 +442,8 @@ async fn get_health(State(state): State<Arc<AppServerState>>) -> Json<HealthResp
     Json(HealthResponse {
         ok: true,
         app: state.app_info.clone(),
-        auth_required: state.config.has_auth_token(),
+        node_name: state.live_node_name(),
+        auth_required: state.has_live_auth_token(),
     })
 }
 
@@ -433,12 +461,12 @@ async fn verify_auth(
     let Json(body) = payload.map_err(|err| ApiError::bad_request(err.body_text()))?;
     let mut headers = HeaderMap::new();
 
-    if let Some(expected) = state.config.normalized_access_token() {
+    if let Some(expected) = state.live_access_token() {
         let provided = body.token.as_deref().unwrap_or("");
         if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
             return Err(ApiError::unauthorized());
         }
-        let cookie_str = build_auth_cookie_header(expected);
+        let cookie_str = build_auth_cookie_header(&expected);
         let cookie_val = HeaderValue::from_str(&cookie_str)
             .map_err(|err| ApiError::internal(format!("failed to format auth cookie: {err}")))?;
         headers.insert(header::SET_COOKIE, cookie_val);
@@ -877,6 +905,7 @@ async fn report_push_presence(
 #[serde(rename_all = "camelCase")]
 struct StateResponse {
     app: AppInfo,
+    node_name: String,
     sessions: Vec<Session>,
     projects: Vec<Project>,
     labels: Vec<SessionLabel>,
@@ -1017,6 +1046,7 @@ async fn get_state(
 
     Ok(Json(StateResponse {
         app: state.app_info.clone(),
+        node_name: state.live_node_name(),
         sessions,
         projects: snapshot.projects,
         labels: snapshot.labels,
@@ -1684,7 +1714,7 @@ async fn get_skills(
     }
 
     let home_dir = state.config.home_dir.clone();
-    let allowed_roots = state.config.allowed_roots.clone();
+    let allowed_roots = state.live_allowed_roots();
     let paths = state.paths.clone();
     let settings_store = state.settings_store.clone();
 
@@ -1963,7 +1993,7 @@ async fn prepare_branched_session_launch(
             )
         })?;
 
-    let allowed_roots = state.config.allowed_roots.clone();
+    let allowed_roots = state.live_allowed_roots();
     let paths = state.paths.clone();
     let store_for_load = Arc::clone(&store);
     let req_ws = body.workspace_path.unwrap_or_default();
@@ -2101,7 +2131,7 @@ async fn prepare_standard_session_launch(
     };
 
     let raw_ws = body.workspace_path.unwrap_or_default();
-    let allowed_roots = state.config.allowed_roots.clone();
+    let allowed_roots = state.live_allowed_roots();
     let canonical_ws = tokio::task::spawn_blocking(move || {
         validate_workspace_dir(&raw_ws, allowed_roots.as_deref())
     })
@@ -2470,7 +2500,7 @@ async fn list_workspace_files_handler(
         None => DEFAULT_WORKSPACE_FILES_LIMIT,
     };
     let cache = Arc::clone(&state.workspace_file_cache);
-    let allowed_roots = state.config.allowed_roots.clone();
+    let allowed_roots = state.live_allowed_roots();
     let home_dir = state.config.home_dir.clone();
     let response = tokio::task::spawn_blocking(move || {
         list_workspace_files(
@@ -2506,7 +2536,7 @@ async fn get_workspace_file_content_handler(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::bad_request("relPath is required"))?
         .to_string();
-    let allowed_roots = state.config.allowed_roots.clone();
+    let allowed_roots = state.live_allowed_roots();
     let home_dir = state.config.home_dir.clone();
     let (data, mime_type, name) = tokio::task::spawn_blocking(move || {
         read_workspace_image_file(
@@ -2687,7 +2717,7 @@ async fn resolve_session_prompt_attachments(
     let hub_db = state.paths.hub_db.clone();
     let workspace = workspace_path.to_string();
     let attachments = attachments.to_vec();
-    let allowed_roots = state.config.allowed_roots.clone();
+    let allowed_roots = state.live_allowed_roots();
     let home_dir = state.config.home_dir.clone();
     let target = target_session_id.map(str::to_string);
     tokio::task::spawn_blocking(move || {
@@ -3258,7 +3288,7 @@ async fn get_session_diff(
     }
 
     let paths = state.paths.clone();
-    let allowed_roots = state.config.allowed_roots.clone();
+    let allowed_roots = state.live_allowed_roots();
     let summary = tokio::task::spawn_blocking(move || {
         let scope = collect_session_diff_scope(&paths, &session, None);
         compute_workspace_diff_summary(
@@ -3301,7 +3331,7 @@ async fn get_session_diff_file(
     }
 
     let paths = state.paths.clone();
-    let allowed_roots = state.config.allowed_roots.clone();
+    let allowed_roots = state.live_allowed_roots();
     let file_diff = tokio::task::spawn_blocking(move || {
         let ws = Path::new(&session.workspace_path);
         let scope = collect_session_diff_scope(&paths, &session, None);
