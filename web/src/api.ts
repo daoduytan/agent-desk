@@ -152,6 +152,7 @@ export function formatApiError(err: unknown, fallback: string): string {
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
+  headers.set("ngrok-skip-browser-warning", "true");
   if (init?.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }

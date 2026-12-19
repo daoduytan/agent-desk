@@ -180,6 +180,7 @@ export function App() {
   const [pushBusy, setPushBusy] = useState(false);
   const [pushMessage, setPushMessage] = useState<string | null>(null);
   const [accessUrls, setAccessUrls] = useState<AccessEndpoint[]>([]);
+  const [nodeName, setNodeName] = useState<string>("");
 
   const [loadingState, setLoadingState] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
@@ -273,6 +274,7 @@ export function App() {
       setAutoApprove(normalizeAutoApprove(state.autoApprove));
       setPushSupported(Boolean(state.pushSupported));
       setAccessUrls(state.accessUrls ?? []);
+      setNodeName(state.nodeName ?? "");
       setAuthenticated(true);
       setAuthError(null);
       setGlobalError(null);
@@ -335,6 +337,7 @@ export function App() {
         if (cancelled) return;
         setAppInfo(health.app);
         setAuthRequired(health.authRequired);
+        setNodeName(health.nodeName ?? "");
 
         await loadState();
       } catch (err) {
@@ -776,6 +779,9 @@ export function App() {
             break;
           case "keepAwakeChanged":
             setKeepAwake(msg.keepAwake);
+            break;
+          case "accessUrlsUpdated":
+            setAccessUrls(msg.accessUrls);
             break;
           case "remoteInterceptChanged":
             setRemoteIntercept(msg.remoteIntercept);
@@ -1479,6 +1485,7 @@ export function App() {
         pushBusy={pushBusy}
         pushMessage={pushMessage}
         accessUrls={accessUrls}
+        nodeName={nodeName}
         authRequired={authRequired}
         onKeepAwakeUpdated={setKeepAwake}
         onAutoApproveUpdated={(next) =>
