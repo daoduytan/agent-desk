@@ -1890,6 +1890,13 @@ pub struct AgentDeskView {
     pub(crate) pm_clone_folder_input: Entity<ComposerView>,
     pub(crate) pm_clone_token_input: Entity<ComposerView>,
     pub(crate) pm_default_ws_input: Entity<ComposerView>,
+    pub(crate) gf_comment_input: Entity<ComposerView>,
+    pub(crate) gf_merge_message_input: Entity<ComposerView>,
+    pub(crate) gf_branch_search_input: Entity<ComposerView>,
+    pub(crate) gf_account_label_input: Entity<ComposerView>,
+    pub(crate) gf_account_base_url_input: Entity<ComposerView>,
+    pub(crate) gf_account_token_input: Entity<ComposerView>,
+    pub(crate) gf_remote_query_input: Entity<ComposerView>,
     active_wizard_perm_id: Option<String>,
     synced_wizard_target: Option<(String, usize)>,
     pub(crate) synced_wf_checkpoint_key: Option<(String, isize)>,
@@ -2316,8 +2323,106 @@ impl AgentDeskView {
             make_wf_modal_input("PAT dùng 1 lần (không lưu đĩa)...", true, cx);
         let pm_default_ws_input =
             make_wf_modal_input("/Users/dev/Documents/my-project...", true, cx);
+        let gf_comment_input = make_wf_modal_input(
+            "Viết bình luận hoặc phản hồi review cho PR / MR...",
+            false,
+            cx,
+        );
+        let gf_merge_message_input =
+            make_wf_modal_input("Commit message tùy chọn khi merge...", true, cx);
+        let gf_branch_search_input = make_wf_modal_input("Tìm nhánh đích...", true, cx);
+        let gf_account_label_input = make_wf_modal_input(
+            "Tên gợi nhớ (VD: GitHub cá nhân, GitLab Công ty)...",
+            true,
+            cx,
+        );
+        let gf_account_base_url_input = make_wf_modal_input(
+            "Base URL (để trống cho github.com / gitlab.com hoặc domain tự host)...",
+            true,
+            cx,
+        );
+        let gf_account_token_input = make_wf_modal_input(
+            "Personal Access Token (ghp_... hoặc glpat-...)...",
+            true,
+            cx,
+        );
+        let gf_remote_query_input = make_wf_modal_input("Lọc tên repo...", true, cx);
 
         let wf_observe_subscriptions = vec![
+            cx.observe(&gf_comment_input, |this, input, cx| {
+                if this.state.chat_view_mode != ChatViewMode::PullRequests {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.gitforge.comment_draft != text {
+                    this.state.gitforge.comment_draft = text;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&gf_merge_message_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::GitForgeMergeConfirm {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if let Some(d) = this.state.gitforge.merge_dialog.as_mut()
+                    && d.commit_message_draft != text
+                {
+                    d.commit_message_draft = text;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&gf_branch_search_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::GitForgeCherryPick {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if let Some(d) = this.state.gitforge.cherry_pick_dialog.as_mut()
+                    && d.branch_search_draft != text
+                {
+                    d.branch_search_draft = text;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&gf_account_label_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::GitForgeAccounts {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.gitforge.new_account_label_draft != text {
+                    this.state.gitforge.new_account_label_draft = text;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&gf_account_base_url_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::GitForgeAccounts {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.gitforge.new_account_base_url_draft != text {
+                    this.state.gitforge.new_account_base_url_draft = text;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&gf_account_token_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::GitForgeAccounts {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.gitforge.new_account_token_draft != text {
+                    this.state.gitforge.new_account_token_draft = text;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&gf_remote_query_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::GitForgeAccounts {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.gitforge.remote_repo_query_draft != text {
+                    this.state.gitforge.remote_repo_query_draft = text;
+                    cx.notify();
+                }
+            }),
             cx.observe(&pm_create_name_input, |this, input, cx| {
                 if this.state.active_modal != ActiveModal::ProjectManager {
                     return;
@@ -2615,6 +2720,9 @@ impl AgentDeskView {
             state.editors = handle.editors_snapshot();
             state.project_clone_jobs = handle.project_clone_jobs();
             state.default_workspace_dir = handle.default_workspace_dir();
+            if let Some(gf) = handle.git_forge() {
+                state.gitforge.apply_snapshot(gf.state_snapshot());
+            }
         }
         state.hidden_projects =
             effective_hidden_projects_list(&paths, settings_store.as_deref()).unwrap_or_default();
@@ -2673,6 +2781,13 @@ impl AgentDeskView {
             pm_clone_folder_input,
             pm_clone_token_input,
             pm_default_ws_input,
+            gf_comment_input,
+            gf_merge_message_input,
+            gf_branch_search_input,
+            gf_account_label_input,
+            gf_account_base_url_input,
+            gf_account_token_input,
+            gf_remote_query_input,
             active_wizard_perm_id: None,
             synced_wizard_target: None,
             synced_wf_checkpoint_key: None,
@@ -2870,6 +2985,9 @@ impl AgentDeskView {
             self.access_urls = handle.access_urls();
             self.state.project_clone_jobs = handle.project_clone_jobs();
             self.state.default_workspace_dir = handle.default_workspace_dir();
+            if let Some(gf) = handle.git_forge() {
+                self.state.gitforge.apply_snapshot(gf.state_snapshot());
+            }
         }
         self.state.hidden_projects =
             effective_hidden_projects_list(&self.paths, self.settings_store.as_deref())
@@ -3068,6 +3186,12 @@ impl AgentDeskView {
             ServerUiEvent::EditorsUpdated(editors) => {
                 self.state.editors = editors;
                 cx.notify();
+            }
+            ServerUiEvent::GitForgeUpdated => {
+                self.sync_gitforge_snapshot(cx);
+                if self.state.chat_view_mode == ChatViewMode::PullRequests {
+                    self.load_gitforge_prs(false, cx);
+                }
             }
             ServerUiEvent::WorkspaceMetadataChanged => {
                 self.trigger_background_reload(false, cx);
@@ -3298,6 +3422,13 @@ impl AgentDeskView {
             self.pm_clone_folder_input.read(cx).focus_handle(),
             self.pm_clone_token_input.read(cx).focus_handle(),
             self.pm_default_ws_input.read(cx).focus_handle(),
+            self.gf_comment_input.read(cx).focus_handle(),
+            self.gf_merge_message_input.read(cx).focus_handle(),
+            self.gf_branch_search_input.read(cx).focus_handle(),
+            self.gf_account_label_input.read(cx).focus_handle(),
+            self.gf_account_base_url_input.read(cx).focus_handle(),
+            self.gf_account_token_input.read(cx).focus_handle(),
+            self.gf_remote_query_input.read(cx).focus_handle(),
         ];
         if !modal_handles.contains(&&current) {
             self.modal_previous_focus = Some(current);
@@ -3309,8 +3440,10 @@ impl AgentDeskView {
         let target = match self.modal_previous_focus.take() {
             Some(prev)
                 if prev == *composer_handle
-                    && (self.state.chat_view_mode == ChatViewMode::Workflows
-                        || !self.state.composer_eligibility().is_editable()) =>
+                    && (matches!(
+                        self.state.chat_view_mode,
+                        ChatViewMode::Workflows | ChatViewMode::PullRequests
+                    ) || !self.state.composer_eligibility().is_editable()) =>
             {
                 self.focus_handle.clone()
             }
@@ -3542,6 +3675,7 @@ impl AgentDeskView {
             input.restore_text(String::new(), cx);
         });
         self.clear_project_manager_inputs(cx);
+        self.clear_gitforge_sensitive_inputs(cx);
         self.sync_composer_state(cx);
     }
 
@@ -3716,6 +3850,19 @@ impl AgentDeskView {
                         {
                             self.handle_open_folder(ws, cx);
                         }
+                    }
+                    SpotlightActionKind::OpenPullRequests => {
+                        self.open_pull_requests_view(true, cx);
+                    }
+                    SpotlightActionKind::OpenGitAccounts => {
+                        self.open_gitforge_accounts_modal(
+                            crate::gitforge_state::GitForgeAccountsTab::Accounts,
+                            window,
+                            cx,
+                        );
+                    }
+                    SpotlightActionKind::RefreshPullRequests => {
+                        self.open_pull_requests_view(true, cx);
                     }
                 }
             }
@@ -4608,6 +4755,13 @@ impl AgentDeskView {
             &self.pm_clone_folder_input,
             &self.pm_clone_token_input,
             &self.pm_default_ws_input,
+            &self.gf_comment_input,
+            &self.gf_merge_message_input,
+            &self.gf_branch_search_input,
+            &self.gf_account_label_input,
+            &self.gf_account_base_url_input,
+            &self.gf_account_token_input,
+            &self.gf_remote_query_input,
         ]
         .into_iter()
         .any(|input| {
@@ -4914,6 +5068,11 @@ impl AgentDeskView {
             }
             ChatViewMode::Workflows => {
                 self.refresh_workflows_from_engine(cx);
+                cx.notify();
+            }
+            ChatViewMode::PullRequests => {
+                self.sync_gitforge_snapshot(cx);
+                self.load_gitforge_prs(false, cx);
                 cx.notify();
             }
         }
@@ -8634,16 +8793,36 @@ impl AgentDeskView {
             "Tất cả phiên",
             self.state.snapshot.sessions.len(),
             self.state.selected_project.is_none()
-                && self.state.chat_view_mode != ChatViewMode::Workflows,
+                && !matches!(
+                    self.state.chat_view_mode,
+                    ChatViewMode::Workflows | ChatViewMode::PullRequests
+                ),
             None,
         )
         .on_click(cx.listener(|this, _event, _window, cx| {
             this.update_selection_and_notify(cx, |state| {
-                if state.chat_view_mode == ChatViewMode::Workflows {
+                if matches!(
+                    state.chat_view_mode,
+                    ChatViewMode::Workflows | ChatViewMode::PullRequests
+                ) {
                     state.set_chat_view_mode(ChatViewMode::Chat);
                 }
                 state.select_project(None);
             });
+        }));
+
+        let open_pr_count = self.state.gitforge.open_pr_count;
+        let is_prs_mode = self.state.chat_view_mode == ChatViewMode::PullRequests;
+        let pr_dot = (open_pr_count > 0).then_some(0x3b82f6);
+        let prs_row = sidebar_filter_row(
+            "sidebar-prs-btn",
+            "PR / MR",
+            open_pr_count,
+            is_prs_mode,
+            pr_dot,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.open_pull_requests_view(true, cx);
         }));
 
         let active_wf_count = self.state.active_workflow_runs_count();
@@ -8694,7 +8873,8 @@ impl AgentDeskView {
                             .flex_col()
                             .gap(px(4.0))
                             .child(all_row)
-                            .child(workflows_row),
+                            .child(workflows_row)
+                            .child(prs_row),
                     )
                     .child(self.render_sidebar_projects(cx))
                     .child(self.render_sidebar_lifecycles(cx))
@@ -10167,7 +10347,10 @@ impl AgentDeskView {
                         "Subagent này chưa ghi nhận tin nhắn nào."
                     }
                 }
-                ChatViewMode::Chat | ChatViewMode::Diff | ChatViewMode::Workflows => {
+                ChatViewMode::Chat
+                | ChatViewMode::Diff
+                | ChatViewMode::Workflows
+                | ChatViewMode::PullRequests => {
                     chat_empty_state_text(self.state.load_error.as_deref())
                 }
             };
@@ -10222,17 +10405,19 @@ impl AgentDeskView {
                                 .subagent_messages
                                 .get(subagent_id)
                                 .and_then(|msgs| msgs.get(*message_index)),
-                            ChatViewMode::Chat | ChatViewMode::Diff | ChatViewMode::Workflows => {
-                                view.state
-                                    .selected_session_id
-                                    .as_deref()
-                                    .and_then(|session_id| {
-                                        view.state
-                                            .messages_by_session
-                                            .get(session_id)
-                                            .and_then(|msgs| msgs.get(*message_index))
-                                    })
-                            }
+                            ChatViewMode::Chat
+                            | ChatViewMode::Diff
+                            | ChatViewMode::Workflows
+                            | ChatViewMode::PullRequests => view
+                                .state
+                                .selected_session_id
+                                .as_deref()
+                                .and_then(|session_id| {
+                                    view.state
+                                        .messages_by_session
+                                        .get(session_id)
+                                        .and_then(|msgs| msgs.get(*message_index))
+                                }),
                         };
                         let Some(msg) = msg else {
                             return div().into_any_element();
@@ -17541,6 +17726,18 @@ impl AgentDeskView {
                 "project-manager-backdrop",
                 self.render_project_manager_modal(cx),
             ),
+            ActiveModal::GitForgeAccounts => (
+                "gitforge-accounts-backdrop",
+                self.render_gitforge_accounts_modal(cx),
+            ),
+            ActiveModal::GitForgeMergeConfirm => (
+                "gitforge-merge-confirm-backdrop",
+                self.render_gitforge_merge_modal(cx),
+            ),
+            ActiveModal::GitForgeCherryPick => (
+                "gitforge-cherry-pick-backdrop",
+                self.render_gitforge_cherry_pick_modal(cx),
+            ),
             ActiveModal::Shortcuts => ("shortcuts-backdrop", self.render_shortcuts_modal(cx)),
         };
 
@@ -19590,8 +19787,10 @@ impl Render for AgentDeskView {
             root = root.child(self.render_sidebar(cx));
         }
 
-        let is_split_active = self.state.chat_view_mode != ChatViewMode::Workflows
-            && self.state.new_session_draft.is_none()
+        let is_split_active = !matches!(
+            self.state.chat_view_mode,
+            ChatViewMode::Workflows | ChatViewMode::PullRequests
+        ) && self.state.new_session_draft.is_none()
             && self
                 .state
                 .split_workspace
@@ -19599,6 +19798,8 @@ impl Render for AgentDeskView {
                 .is_some_and(SplitWorkspaceLayout::is_split);
         let col3: AnyElement = if self.state.chat_view_mode == ChatViewMode::Workflows {
             self.render_workflows_view(now_ms, cx).into_any_element()
+        } else if self.state.chat_view_mode == ChatViewMode::PullRequests {
+            self.render_pull_requests_view(cx).into_any_element()
         } else if is_split_active {
             self.render_split_workspace_grid(now_ms, cx)
         } else {

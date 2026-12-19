@@ -81,6 +81,9 @@ impl AgentDeskView {
             self.state.default_workspace_dir = handle.default_workspace_dir();
             self.state.project_clone_jobs = handle.project_clone_jobs();
             self.state.editors = handle.editors_snapshot();
+            if let Some(gf) = handle.git_forge() {
+                self.state.gitforge.apply_snapshot(gf.state_snapshot());
+            }
         } else if self.state.default_workspace_dir.is_empty() {
             self.state.default_workspace_dir = resolve_home_dir().to_string_lossy().into_owned();
         }
@@ -408,6 +411,7 @@ impl AgentDeskView {
             .trim()
             .to_string();
         let token = (!token_raw.is_empty()).then_some(token_raw.clone());
+        let git_account_id = self.state.project_manager.clone_account_id.clone();
 
         // Immediately clear PAT from state and UI input before dispatching.
         self.clear_project_manager_inputs(cx);
@@ -426,6 +430,7 @@ impl AgentDeskView {
                             parent_dir,
                             folder_name,
                             token,
+                            git_account_id,
                             allowed_roots: None,
                         })
                         .map_err(|err| redact_secret(&err.to_string(), &token_raw))
@@ -1446,6 +1451,68 @@ impl AgentDeskView {
                         .text_color(rgb(0x71717a))
                         .child(format!("Đích: {preview}")),
                 )
+            })
+            .when(!self.state.gitforge.accounts.is_empty(), |el| {
+                let selected_id = self.state.project_manager.clone_account_id.clone();
+                let mut acc_row = div().flex().flex_wrap().gap(px(6.0)).child(
+                    div()
+                        .id("pm-clone-acc-none")
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_color(if selected_id.is_none() {
+                            rgb(0x3b82f6)
+                        } else {
+                            rgb(0x3f3f46)
+                        })
+                        .bg(if selected_id.is_none() {
+                            rgb_alpha(0x3b82f6, 0x22)
+                        } else {
+                            rgb(0x18181b)
+                        })
+                        .text_xs()
+                        .text_color(rgb(0xe4e4e7))
+                        .cursor_pointer()
+                        .child("Không chọn")
+                        .on_click(cx.listener(|this, _e, _w, cx| {
+                            this.state.project_manager.clone_account_id = None;
+                            cx.notify();
+                        })),
+                );
+                for acc in &self.state.gitforge.accounts {
+                    let aid = acc.id.clone();
+                    let active = selected_id.as_deref() == Some(acc.id.as_str());
+                    acc_row = acc_row.child(
+                        div()
+                            .id(SharedString::from(format!("pm-clone-acc-{}", acc.id)))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(if active { rgb(0x3b82f6) } else { rgb(0x3f3f46) })
+                            .bg(if active {
+                                rgb_alpha(0x3b82f6, 0x22)
+                            } else {
+                                rgb(0x18181b)
+                            })
+                            .text_xs()
+                            .text_color(rgb(0xe4e4e7))
+                            .cursor_pointer()
+                            .child(format!("{} · {}", acc.provider.display_name(), acc.label))
+                            .on_click(cx.listener(move |this, _e, _w, cx| {
+                                this.state.project_manager.clone_account_id = Some(aid.clone());
+                                cx.notify();
+                            })),
+                    );
+                }
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xa1a1aa))
+                        .child("Tài khoản Git đã lưu (tự dùng PAT phía máy chủ)"),
+                )
+                .child(acc_row)
             })
             .child(
                 div()

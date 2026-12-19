@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use crate::gitforge_state::GitForgeUiState;
 use crate::project_manager_state::ProjectManagerState;
 use crate::remote_access_state::RemoteAccessModalState;
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
@@ -93,6 +94,7 @@ pub enum ChatViewMode {
         subagent_id: String,
     },
     Workflows,
+    PullRequests,
 }
 
 /// File scope filter for the session Git diff viewer.
@@ -274,6 +276,9 @@ pub enum ActiveModal {
     RemoteAccess,
     Shortcuts,
     ProjectManager,
+    GitForgeAccounts,
+    GitForgeMergeConfirm,
+    GitForgeCherryPick,
 }
 
 /// Fullscreen image lightbox state, rendered as an overlay independent of
@@ -309,6 +314,9 @@ pub enum SpotlightActionKind {
     CleanIdleProjects,
     OpenActiveProjectInEditor,
     OpenActiveProjectInFinder,
+    OpenPullRequests,
+    OpenGitAccounts,
+    RefreshPullRequests,
 }
 
 /// Typed payload for each selectable row inside Spotlight.
@@ -615,6 +623,7 @@ pub struct WorkspaceState {
     pub automations: AutomationUiState,
     pub remote_access: RemoteAccessModalState,
     pub project_manager: ProjectManagerState,
+    pub gitforge: GitForgeUiState,
     pub editors: EditorsSnapshot,
     pub project_clone_jobs: Vec<ProjectCloneJob>,
     pub hidden_projects: Vec<String>,
@@ -712,6 +721,7 @@ impl WorkspaceState {
             automations: AutomationUiState::default(),
             remote_access: RemoteAccessModalState::default(),
             project_manager: ProjectManagerState::default(),
+            gitforge: GitForgeUiState::default(),
             editors: EditorsSnapshot::default(),
             project_clone_jobs: Vec::new(),
             hidden_projects: Vec::new(),
@@ -1631,7 +1641,10 @@ impl WorkspaceState {
     pub fn select_session(&mut self, session_id: String) {
         let exited_new_session_draft = self.new_session_draft.take().is_some();
         self.close_composer_pickers();
-        if matches!(self.chat_view_mode, ChatViewMode::Workflows) {
+        if matches!(
+            self.chat_view_mode,
+            ChatViewMode::Workflows | ChatViewMode::PullRequests
+        ) {
             self.chat_view_mode = ChatViewMode::Chat;
         }
         if self.selected_session_id.as_deref() == Some(session_id.as_str()) {
@@ -1803,7 +1816,10 @@ impl WorkspaceState {
     pub fn visible_messages(&self) -> (&[ChatMessage], usize) {
         let messages = match &self.chat_view_mode {
             ChatViewMode::Subagent { subagent_id, .. } => self.subagent_messages.get(subagent_id),
-            ChatViewMode::Chat | ChatViewMode::Diff | ChatViewMode::Workflows => self
+            ChatViewMode::Chat
+            | ChatViewMode::Diff
+            | ChatViewMode::Workflows
+            | ChatViewMode::PullRequests => self
                 .selected_session_id
                 .as_deref()
                 .and_then(|session_id| self.messages_by_session.get(session_id)),
@@ -2442,7 +2458,10 @@ impl WorkspaceState {
                 .values()
                 .filter(|perm| perm.session_id == *subagent_id)
                 .collect(),
-            ChatViewMode::Chat | ChatViewMode::Diff | ChatViewMode::Workflows => self
+            ChatViewMode::Chat
+            | ChatViewMode::Diff
+            | ChatViewMode::Workflows
+            | ChatViewMode::PullRequests => self
                 .pending_permissions
                 .values()
                 .filter(|perm| perm.belongs_to_session(session_id))
@@ -4805,7 +4824,7 @@ fn spotlight_quick_actions(
     sidebar_collapsed: bool,
     keep_awake: bool,
     global_auto_approve: bool,
-) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 11] {
+) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 14] {
     [
         (
             SpotlightActionKind::NewSession,
@@ -4894,6 +4913,38 @@ fn spotlight_quick_actions(
             "Mở dự án hiện tại trong Finder".to_string(),
             "Hiển thị thư mục workspace của phiên đang chọn trên macOS Finder".to_string(),
             &["finder", "open folder", "mo thu muc", "reveal"],
+        ),
+        (
+            SpotlightActionKind::OpenPullRequests,
+            "Mở danh sách GitHub & GitLab PR / MR".to_string(),
+            "Xem, review, duyệt, merge và cherry-pick các PR / MR đang theo dõi".to_string(),
+            &[
+                "pr",
+                "mr",
+                "pull request",
+                "merge request",
+                "github",
+                "gitlab",
+            ],
+        ),
+        (
+            SpotlightActionKind::OpenGitAccounts,
+            "Quản lý tài khoản GitHub / GitLab & Repo".to_string(),
+            "Kết nối PAT nhiều tài khoản và chọn repo theo dõi PR / MR".to_string(),
+            &[
+                "git account",
+                "pat",
+                "token",
+                "watched repo",
+                "github",
+                "gitlab",
+            ],
+        ),
+        (
+            SpotlightActionKind::RefreshPullRequests,
+            "Làm mới danh sách PR / MR".to_string(),
+            "Tải lại danh sách PR / MR mới nhất từ GitHub & GitLab".to_string(),
+            &["refresh pr", "reload pr", "lam moi pr", "git"],
         ),
     ]
 }
@@ -9766,9 +9817,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(counts_by_section, vec![6, 6, 6, 11]);
+        assert_eq!(counts_by_section, vec![6, 6, 6, 14]);
 
-        // Ensure quick actions contain all 11 expected SpotlightActionKind variants.
+        // Ensure quick actions contain all 14 expected SpotlightActionKind variants.
         let action_kinds: Vec<SpotlightActionKind> = empty_rows
             .iter()
             .filter_map(|row| match row.as_item() {
@@ -9793,6 +9844,9 @@ mod tests {
                 SpotlightActionKind::CleanIdleProjects,
                 SpotlightActionKind::OpenActiveProjectInEditor,
                 SpotlightActionKind::OpenActiveProjectInFinder,
+                SpotlightActionKind::OpenPullRequests,
+                SpotlightActionKind::OpenGitAccounts,
+                SpotlightActionKind::RefreshPullRequests,
             ]
         );
 
