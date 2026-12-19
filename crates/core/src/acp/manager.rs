@@ -4671,6 +4671,7 @@ mod tests {
             source: "superpowers".to_string(),
             path: "/home/.gemini/skills/brainstorming/SKILL.md".to_string(),
             workspace_path: "/ws/repo".to_string(),
+            model_binding: None,
         })
         .expect("SkillInfo should serialize");
         assert_eq!(
