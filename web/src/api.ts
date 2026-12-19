@@ -16,12 +16,16 @@ import {
   type CancelWorkflowRunInput,
   type CheckpointDecisionInput,
   type DeleteSessionResponse,
+  type DirListing,
+  type EditorsSnapshot,
   type GroupsResponse,
   type HealthResponse,
   type KeepAwakeResponse,
   type LabelsResponse,
   type MessagesResponse,
   type OkResponse,
+  type Project,
+  type ProjectCloneJob,
   type PromptAttachment,
   type PushSubscriptionPayload,
   type PushTestResponse,
@@ -128,6 +132,15 @@ const ERROR_CODE_MESSAGES: Record<string, string> = {
   unsupported_attachment_type:
     "Định dạng tệp không được hỗ trợ. Chỉ chấp nhận ảnh PNG/JPEG/WebP/GIF hoặc tệp văn bản UTF-8.",
   invalid_attachment: "Tệp đính kèm không hợp lệ.",
+  project_path_exists: "Thư mục dự án này đã được đăng ký rồi.",
+  project_active:
+    "Không thể ẩn dự án khi còn phiên, hàng đợi hoặc workflow đang hoạt động.",
+  outside_home: "Đường dẫn nằm ngoài thư mục người dùng hoặc vùng workspace cho phép.",
+  sensitive_path: "Không được truy cập thư mục hệ thống nhạy cảm.",
+  clone_in_progress: "Đang có tác vụ clone vào thư mục đích này.",
+  invalid_project_name: "Tên thư mục dự án không hợp lệ.",
+  invalid_remote_url: "Git URL không hợp lệ.",
+  already_exists: "Thư mục đích đã tồn tại trên đĩa.",
 };
 
 export function formatApiError(err: unknown, fallback: string): string {
@@ -1151,4 +1164,139 @@ export function connectWebSocket(
       options.onStatusChange("disconnected");
     },
   };
+}
+
+export async function listFsDirs(path?: string): Promise<DirListing> {
+  const qs =
+    path && path.trim().length > 0
+      ? `?path=${encodeURIComponent(path.trim())}`
+      : "";
+  return requestJson<DirListing>(`/api/fs/dirs${qs}`);
+}
+
+export async function importLocalProject(
+  path: string
+): Promise<{ project: Project }> {
+  return requestJson<{ project: Project }>("/api/projects/import-local", {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  });
+}
+
+export async function createLocalProject(input: {
+  name: string;
+  parentDir: string;
+  initGit: boolean;
+}): Promise<{ project: Project }> {
+  return requestJson<{ project: Project }>("/api/projects/create-local", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function cloneGitProject(input: {
+  url: string;
+  parentDir: string;
+  folderName?: string;
+  token?: string;
+}): Promise<{ job: ProjectCloneJob }> {
+  return requestJson<{ job: ProjectCloneJob }>("/api/projects/clone", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function unregisterProject(projectId: string): Promise<OkResponse> {
+  return requestJson<OkResponse>(
+    `/api/projects/${encodeURIComponent(projectId)}`,
+    { method: "DELETE" }
+  );
+}
+
+export async function hideProject(input: {
+  projectName: string;
+  workspacePath: string;
+}): Promise<OkResponse> {
+  return requestJson<OkResponse>("/api/projects/delete", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function unhideProject(input: {
+  projectName: string;
+  workspacePath?: string;
+}): Promise<OkResponse> {
+  return requestJson<OkResponse>("/api/projects/unhide", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function cleanIdleProjects(): Promise<{
+  ok: boolean;
+  cleaned: number;
+  hiddenProjects: string[];
+}> {
+  return requestJson<{
+    ok: boolean;
+    cleaned: number;
+    hiddenProjects: string[];
+  }>("/api/projects/clean", { method: "POST" });
+}
+
+export async function updateDefaultWorkspaceDir(
+  path: string
+): Promise<{ defaultWorkspaceDir: string }> {
+  return requestJson<{ defaultWorkspaceDir: string }>(
+    "/api/settings/workspace-dir",
+    {
+      method: "PATCH",
+      body: JSON.stringify({ path }),
+    }
+  );
+}
+
+export async function refreshEditors(): Promise<EditorsSnapshot> {
+  return requestJson<EditorsSnapshot>("/api/editors/refresh", {
+    method: "POST",
+  });
+}
+
+export async function setDefaultEditor(
+  editorId: string
+): Promise<EditorsSnapshot> {
+  return requestJson<EditorsSnapshot>("/api/settings/default-editor", {
+    method: "PUT",
+    body: JSON.stringify({ editorId }),
+  });
+}
+
+export async function openInEditor(input: {
+  targetType: "file" | "project";
+  sessionId?: string;
+  path?: string;
+  workspacePath?: string;
+  line?: number;
+  editorId?: string;
+}): Promise<{
+  ok: boolean;
+  editorId: string;
+  editorName: string;
+  openedPath: string;
+}> {
+  return requestJson("/api/editors/open", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function openProjectFolder(input: {
+  sessionId?: string;
+  workspacePath?: string;
+}): Promise<{ ok: boolean; openedPath: string }> {
+  return requestJson("/api/editors/open-folder", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
 }

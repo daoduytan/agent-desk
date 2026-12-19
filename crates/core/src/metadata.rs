@@ -37,6 +37,9 @@ pub const MAX_LABELS_PER_SESSION: usize = 10;
 const SETTING_BUCKET: &str = "setting";
 const SETTING_LABELS_SEEDED: &str = "labels_seeded";
 
+pub(crate) const BUCKET_PROJECT: &str = "project";
+pub(crate) const BUCKET_DELETED_PROJECT: &str = "deleted_project";
+pub(crate) const BUCKET_HIDDEN_PROJECT: &str = "hidden_project";
 const BUCKET_SESSION_TITLE: &str = "session_title";
 const BUCKET_SESSION_PIN: &str = "session_pin";
 const BUCKET_SESSION_LIFECYCLE: &str = "session_lifecycle";
@@ -45,9 +48,9 @@ const BUCKET_DELETED_LABEL: &str = "deleted_label";
 const BUCKET_SESSION_LABELS: &str = "session_labels";
 const BUCKET_SESSION_PROJECT: &str = "session_project";
 const BUCKET_DELETED_SESSION: &str = "deleted_session";
-const BUCKET_SESSION_GROUP_DEF: &str = "session_group_def";
-const BUCKET_DELETED_GROUP: &str = "deleted_group";
-const BUCKET_SESSION_GROUP: &str = "session_group";
+pub(crate) const BUCKET_SESSION_GROUP_DEF: &str = "session_group_def";
+pub(crate) const BUCKET_DELETED_GROUP: &str = "deleted_group";
+pub(crate) const BUCKET_SESSION_GROUP: &str = "session_group";
 const BUCKET_SESSION_PARENT: &str = "session_parent";
 const BUCKET_SESSION_BRANCH: &str = "session_branch";
 
@@ -115,9 +118,12 @@ pub enum TitleOverride {
     Cleared,
 }
 
-/// Writable session/label/group/hierarchy overrides and tombstones read from `state.db`.
+/// Writable project/session/label/group/hierarchy overrides and tombstones read from `state.db`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StateOverrides {
+    pub projects: HashMap<String, Project>,
+    pub deleted_projects: HashSet<String>,
+    pub hidden_project_overrides: HashMap<String, bool>,
     pub session_titles: HashMap<String, TitleOverride>,
     pub session_pins: HashMap<String, Option<i64>>,
     pub session_lifecycles: HashMap<String, Option<SessionLifecycleState>>,
@@ -133,8 +139,8 @@ pub struct StateOverrides {
     pub session_branch_origins: HashMap<String, SessionBranchOrigin>,
 }
 
-struct ParsedStateOverrides {
-    overrides: StateOverrides,
+pub(crate) struct ParsedStateOverrides {
+    pub(crate) overrides: StateOverrides,
     label_created_at: HashMap<String, i64>,
     group_created_at: HashMap<String, i64>,
     warnings: Vec<String>,
@@ -669,6 +675,7 @@ pub fn set_session_project(
     store.with_transaction(|tx| {
         tx.set_kv(BUCKET_SESSION_PROJECT, sid, &payload)?;
         tx.set_kv(BUCKET_SESSION_GROUP, sid, &clear_group_payload)?;
+        unhide_project_tx(tx, &project_name, &clean_path)?;
         Ok(())
     })?;
 
@@ -676,6 +683,103 @@ pub fn set_session_project(
         workspace_path: clean_path,
         project_name,
     })
+}
+
+/// Atomically writes `{"hidden": false}` into `state.db`'s `hidden_project` bucket for
+/// `project_name`, normalized `workspace_path`, and workspace basename so read-only `hub.db`
+/// hidden entries are cleanly overridden.
+pub(crate) fn unhide_project_tx(
+    tx: &SettingsTx<'_>,
+    project_name: &str,
+    workspace_path: &str,
+) -> Result<(), CoreError> {
+    let payload = to_json_string(
+        &HiddenProjectRecord { hidden: false },
+        BUCKET_HIDDEN_PROJECT,
+    )?;
+    let mut keys = BTreeSet::new();
+    let name_key = project_name.trim().to_lowercase();
+    if !name_key.is_empty() {
+        keys.insert(name_key);
+    }
+    let ws_trimmed = workspace_path.trim();
+    if !ws_trimmed.is_empty() {
+        let ws_clean = clean_unix_path(ws_trimmed);
+        if !ws_clean.is_empty() {
+            keys.insert(ws_clean.to_lowercase());
+            let base_key = workspace_basename(&ws_clean).to_lowercase();
+            if !base_key.is_empty() {
+                keys.insert(base_key);
+            }
+        }
+        keys.insert(ws_trimmed.to_lowercase());
+    }
+    for key in keys {
+        tx.set_kv(BUCKET_HIDDEN_PROJECT, &key, &payload)?;
+    }
+    Ok(())
+}
+
+/// Atomically tombstones `session_ids`, clears their writable override buckets and message
+/// attachment bindings, detaches workflow-owned uploads, and returns unbound upload IDs for
+/// post-commit directory cleanup.
+pub(crate) fn tombstone_sessions_tx(
+    tx: &SettingsTx<'_>,
+    session_ids: &[String],
+    now_ms: i64,
+) -> Result<Vec<String>, CoreError> {
+    let mut target_set = HashSet::new();
+    for raw in session_ids {
+        let sid = raw.trim();
+        if !sid.is_empty() {
+            target_set.insert(sid.to_string());
+        }
+    }
+    if target_set.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let tombstone_payload = to_json_string(
+        &DeletedAtRecord { deleted_at: now_ms },
+        BUCKET_DELETED_SESSION,
+    )?;
+    for sid in &target_set {
+        tx.set_kv(BUCKET_DELETED_SESSION, sid, &tombstone_payload)?;
+        for bucket in [
+            BUCKET_SESSION_TITLE,
+            BUCKET_SESSION_PIN,
+            BUCKET_SESSION_LIFECYCLE,
+            BUCKET_SESSION_LABELS,
+            BUCKET_SESSION_PROJECT,
+            BUCKET_SESSION_GROUP,
+            BUCKET_SESSION_PARENT,
+            BUCKET_SESSION_BRANCH,
+            crate::attachments::BUCKET_SESSION_MSG_ATTACHMENTS,
+        ] {
+            tx.delete_kv(bucket, sid)?;
+        }
+    }
+
+    let mut removed_ids = Vec::new();
+    for (att_id, raw) in tx.list_bucket(crate::attachments::BUCKET_ATTACHMENT)? {
+        let Ok(mut rec) = serde_json::from_str::<crate::attachments::AttachmentRecord>(&raw) else {
+            continue;
+        };
+        if !target_set.contains(rec.session_id.trim()) {
+            continue;
+        }
+        if !rec.workflow_run_id.trim().is_empty() {
+            rec.session_id.clear();
+            if let Ok(payload) = serde_json::to_string(&rec) {
+                tx.set_kv(crate::attachments::BUCKET_ATTACHMENT, &att_id, &payload)?;
+            }
+            continue;
+        }
+        tx.delete_kv(crate::attachments::BUCKET_ATTACHMENT, &att_id)?;
+        removed_ids.push(att_id);
+    }
+
+    Ok(removed_ids)
 }
 
 /// Atomically hides/deletes `session_id` via a `deleted_session` tombstone and removes its
@@ -696,50 +800,9 @@ pub fn delete_session(
         });
     }
 
-    let removed_attachment_ids = store.with_transaction(|tx| {
-        let tombstone_payload = to_json_string(
-            &DeletedAtRecord { deleted_at: now_ms },
-            BUCKET_DELETED_SESSION,
-        )?;
-        tx.set_kv(BUCKET_DELETED_SESSION, sid, &tombstone_payload)?;
-        for bucket in [
-            BUCKET_SESSION_TITLE,
-            BUCKET_SESSION_PIN,
-            BUCKET_SESSION_LIFECYCLE,
-            BUCKET_SESSION_LABELS,
-            BUCKET_SESSION_PROJECT,
-            BUCKET_SESSION_GROUP,
-            BUCKET_SESSION_PARENT,
-            BUCKET_SESSION_BRANCH,
-            crate::attachments::BUCKET_SESSION_MSG_ATTACHMENTS,
-        ] {
-            tx.delete_kv(bucket, sid)?;
-        }
-
-        // Remove/detach this session's upload records.
-        // - If bound to a workflow run: detach session_id (workflow owns lifecycle/cleanup).
-        // - If unbound workflow-wise: delete record+dir when not referenced elsewhere.
-        let mut removed_ids = Vec::new();
-        for (att_id, raw) in tx.list_bucket(crate::attachments::BUCKET_ATTACHMENT)? {
-            let Ok(mut rec) = serde_json::from_str::<crate::attachments::AttachmentRecord>(&raw)
-            else {
-                continue;
-            };
-            if rec.session_id.trim() != sid {
-                continue;
-            }
-            if !rec.workflow_run_id.trim().is_empty() {
-                rec.session_id.clear();
-                if let Ok(payload) = serde_json::to_string(&rec) {
-                    tx.set_kv(crate::attachments::BUCKET_ATTACHMENT, &att_id, &payload)?;
-                }
-                continue;
-            }
-            tx.delete_kv(crate::attachments::BUCKET_ATTACHMENT, &att_id)?;
-            removed_ids.push(att_id);
-        }
-        Ok(removed_ids)
-    })?;
+    let target_ids = [sid.to_string()];
+    let removed_attachment_ids =
+        store.with_transaction(|tx| tombstone_sessions_tx(tx, &target_ids, now_ms))?;
 
     let attachments_dir = store.attachments_dir();
     for att_id in &removed_attachment_ids {
@@ -1856,12 +1919,22 @@ fn load_effective_labels_tx(
     Ok((parsed, effective))
 }
 
-fn read_state_overrides_tx(tx: &SettingsTx<'_>) -> Result<ParsedStateOverrides, CoreError> {
+pub(crate) fn read_state_overrides_tx(
+    tx: &SettingsTx<'_>,
+) -> Result<ParsedStateOverrides, CoreError> {
     let mut overrides = StateOverrides::default();
     let mut label_created_at = HashMap::new();
     let mut group_created_at = HashMap::new();
     let mut warnings = Vec::new();
 
+    read_projects_bucket(tx, &mut overrides.projects, &mut warnings)?;
+    read_deleted_tombstone_bucket(
+        tx,
+        BUCKET_DELETED_PROJECT,
+        &mut overrides.deleted_projects,
+        &mut warnings,
+    )?;
+    read_hidden_projects_bucket(tx, &mut overrides.hidden_project_overrides, &mut warnings)?;
     read_label_defs_bucket(
         tx,
         &mut overrides.labels,
@@ -1907,6 +1980,70 @@ fn read_state_overrides_tx(tx: &SettingsTx<'_>) -> Result<ParsedStateOverrides, 
         group_created_at,
         warnings,
     })
+}
+
+fn read_projects_bucket(
+    tx: &SettingsTx<'_>,
+    projects: &mut HashMap<String, Project>,
+    warnings: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    for (raw_id, payload) in tx.list_bucket(BUCKET_PROJECT)? {
+        let Some(mut proj) =
+            parse_state_row::<Project>(warnings, BUCKET_PROJECT, &raw_id, &payload)
+        else {
+            continue;
+        };
+        let pid = {
+            let trimmed = proj.id.trim();
+            if trimmed.is_empty() {
+                raw_id.trim().to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        if pid.is_empty() {
+            continue;
+        }
+        proj.id = pid.clone();
+        proj.path = clean_unix_path(proj.path.trim());
+        proj.name = proj.name.trim().to_string();
+        if proj.name.is_empty() && !proj.path.is_empty() {
+            proj.name = path_basename(&proj.path);
+        }
+        proj.node_id = proj.node_id.trim().to_string();
+        proj.source = proj.source.trim().to_string();
+        proj.git_account_id = proj.git_account_id.trim().to_string();
+        proj.remote_full_name = proj.remote_full_name.trim().to_string();
+        projects.insert(pid, proj);
+    }
+    Ok(())
+}
+
+fn read_hidden_projects_bucket(
+    tx: &SettingsTx<'_>,
+    overrides: &mut HashMap<String, bool>,
+    warnings: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    for (raw_id, payload) in tx.list_bucket(BUCKET_HIDDEN_PROJECT)? {
+        let key = raw_id.trim().to_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        let trimmed = payload.trim();
+        if let Ok(flag) = serde_json::from_str::<bool>(trimmed) {
+            overrides.insert(key, flag);
+            continue;
+        }
+        if let Some(rec) = parse_state_row::<HiddenProjectRecord>(
+            warnings,
+            BUCKET_HIDDEN_PROJECT,
+            &raw_id,
+            trimmed,
+        ) {
+            overrides.insert(key, rec.hidden);
+        }
+    }
+    Ok(())
 }
 
 fn read_label_defs_bucket(
@@ -2492,7 +2629,7 @@ fn resolve_target_project<'a>(
     })
 }
 
-fn normalize_project_path(raw: &str) -> String {
+pub(crate) fn normalize_project_path(raw: &str) -> String {
     let cleaned = clean_unix_path(raw);
     if cleaned.is_empty() {
         return String::new();
@@ -2503,7 +2640,7 @@ fn normalize_project_path(raw: &str) -> String {
     cleaned.trim_end_matches('/').to_lowercase()
 }
 
-fn to_json_string<T: Serialize>(value: &T, bucket: &str) -> Result<String, CoreError> {
+pub(crate) fn to_json_string<T: Serialize>(value: &T, bucket: &str) -> Result<String, CoreError> {
     serde_json::to_string(value)
         .map_err(|err| CoreError::Parse(format!("failed to serialize {bucket} payload: {err}")))
 }
@@ -2569,10 +2706,16 @@ struct SessionProjectRecord {
     project_name: String,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HiddenProjectRecord {
+    pub(crate) hidden: bool,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DeletedAtRecord {
-    deleted_at: i64,
+pub(crate) struct DeletedAtRecord {
+    pub(crate) deleted_at: i64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2589,8 +2732,8 @@ struct SessionGroupDefRecord {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SessionGroupAssignRecord {
-    group_id: Option<String>,
+pub(crate) struct SessionGroupAssignRecord {
+    pub(crate) group_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

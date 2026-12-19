@@ -231,6 +231,13 @@ impl AgentDeskView {
             &self.ra_name_input,
             &self.ra_port_input,
             &self.ra_roots_input,
+            &self.pm_create_name_input,
+            &self.pm_create_parent_input,
+            &self.pm_clone_url_input,
+            &self.pm_clone_parent_input,
+            &self.pm_clone_folder_input,
+            &self.pm_clone_token_input,
+            &self.pm_default_ws_input,
         ]
         .into_iter()
         .any(|input| input.read(cx).focus_handle().is_focused(window))

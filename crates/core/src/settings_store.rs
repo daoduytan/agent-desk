@@ -20,6 +20,8 @@ const SETTING_BUCKET: &str = "setting";
 const KEEP_AWAKE_KEY: &str = "keep_awake";
 const REMOTE_INTERCEPT_KEY: &str = "remote_intercept";
 const REMOTE_SERVER_SETTINGS_KEY: &str = "remote_server_settings";
+const DEFAULT_WORKSPACE_DIR_KEY: &str = "default_workspace_dir";
+const DEFAULT_EDITOR_KEY: &str = "default_editor";
 const AUTO_APPROVE_BUCKET: &str = "auto_approve_config";
 const AUTO_APPROVE_ID: &str = "default";
 
@@ -343,6 +345,52 @@ impl SettingsStore {
             CoreError::Parse(format!("failed to serialize remote_server_settings: {err}"))
         })?;
         self.set_kv(SETTING_BUCKET, REMOTE_SERVER_SETTINGS_KEY, &payload)
+    }
+
+    /// Reads the persisted default workspace directory (`None` when unset or blank).
+    pub fn get_default_workspace_dir(&self) -> Result<Option<String>, CoreError> {
+        self.get_optional_string_setting(DEFAULT_WORKSPACE_DIR_KEY)
+    }
+
+    /// Persists the default workspace directory into `setting/default_workspace_dir`.
+    pub fn set_default_workspace_dir(&self, path: &str) -> Result<(), CoreError> {
+        self.set_string_setting(DEFAULT_WORKSPACE_DIR_KEY, path.trim())
+    }
+
+    /// Reads the persisted default local editor ID (`None` when unset or blank).
+    pub fn get_default_editor(&self) -> Result<Option<String>, CoreError> {
+        self.get_optional_string_setting(DEFAULT_EDITOR_KEY)
+    }
+
+    /// Persists the default local editor ID into `setting/default_editor`.
+    pub fn set_default_editor(&self, editor_id: &str) -> Result<(), CoreError> {
+        self.set_string_setting(DEFAULT_EDITOR_KEY, editor_id.trim())
+    }
+
+    fn get_optional_string_setting(&self, key: &str) -> Result<Option<String>, CoreError> {
+        let Some(raw) = self.get_kv(SETTING_BUCKET, key)? else {
+            return Ok(None);
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let parsed = match serde_json::from_str::<String>(trimmed) {
+            Ok(s) => s,
+            Err(_) => trimmed.to_string(),
+        };
+        let clean = parsed.trim();
+        if clean.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(clean.to_string()))
+        }
+    }
+
+    fn set_string_setting(&self, key: &str, value: &str) -> Result<(), CoreError> {
+        let payload = serde_json::to_string(value)
+            .map_err(|err| CoreError::Parse(format!("failed to serialize setting {key}: {err}")))?;
+        self.set_kv(SETTING_BUCKET, key, &payload)
     }
 
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {

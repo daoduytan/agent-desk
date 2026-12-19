@@ -62,6 +62,8 @@ interface SessionInboxProps {
     workspacePath?: string;
     groupId?: string;
   }) => void;
+  activeCloneCount: number;
+  onOpenProjects: () => void;
   onOpenWorkflows: () => void;
   onOpenSettings: () => void;
 }
@@ -174,6 +176,8 @@ export function SessionInbox({
   onRefresh,
   onSelectSession,
   onOpenNewSession,
+  activeCloneCount,
+  onOpenProjects,
   onOpenWorkflows,
   onOpenSettings,
 }: SessionInboxProps) {
@@ -791,6 +795,20 @@ export function SessionInbox({
         </div>
 
         <div className="header-actions">
+          <button
+            type="button"
+            className={`wf-header-btn ${
+              activeCloneCount > 0 ? "wf-header-btn--active" : ""
+            }`}
+            aria-label="Quản lý dự án"
+            title="Dự án"
+            onClick={onOpenProjects}
+          >
+            <span className="wf-header-label">Dự án</span>
+            {activeCloneCount > 0 && (
+              <span className="wf-header-badge">{activeCloneCount}</span>
+            )}
+          </button>
           <button
             type="button"
             className={`wf-header-btn ${

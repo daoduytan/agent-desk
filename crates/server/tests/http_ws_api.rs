@@ -2194,6 +2194,21 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
     //    and push endpoints return 503 when PushService is None.
     let (ws_tx, _) = broadcast::channel::<WsServerMessage>(16);
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let bare_fs = Arc::new(agent_desk_core::projectfs::ProjectFsService::new(
+        cfg.home_dir.clone().unwrap_or_else(|| PathBuf::from(".")),
+    ));
+    let bare_cloner = Arc::new(agent_desk_core::projectfs::ProjectCloneManager::new(
+        agent_desk_core::projectfs::CloneManagerConfig {
+            fs: Arc::clone(&bare_fs),
+            runner: None,
+            timeout: None,
+            on_complete: None,
+            on_change: None,
+        },
+    ));
+    let bare_editors = Arc::new(agent_desk_core::editors::EditorManager::new(Arc::new(
+        EmptyTestEditorEnv,
+    )));
     let bare_state = Arc::new(AppServerState {
         live_settings: Arc::new(RwLock::new(
             agent_desk_server::LiveServerSettings::from_config(&cfg, None),
@@ -2219,6 +2234,9 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
         workspace_file_cache: Arc::new(agent_desk_core::workspace_files::WorkspaceFileCache::new()),
         protected_attachment_ids: Arc::new(RwLock::new(HashSet::new())),
         ls_permissions: Arc::new(agent_desk_server::LsPermissionManager::new()),
+        project_fs: bare_fs,
+        project_cloner: bare_cloner,
+        editors: bare_editors,
     });
     let bare_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bare_addr = bare_listener.local_addr().unwrap();
@@ -8818,6 +8836,21 @@ async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() 
         home_dir: Some(temp.path().to_path_buf()),
         ..Default::default()
     };
+    let state_fs = Arc::new(agent_desk_core::projectfs::ProjectFsService::new(
+        temp.path().to_path_buf(),
+    ));
+    let state_cloner = Arc::new(agent_desk_core::projectfs::ProjectCloneManager::new(
+        agent_desk_core::projectfs::CloneManagerConfig {
+            fs: Arc::clone(&state_fs),
+            runner: None,
+            timeout: None,
+            on_complete: None,
+            on_change: None,
+        },
+    ));
+    let state_editors = Arc::new(agent_desk_core::editors::EditorManager::new(Arc::new(
+        EmptyTestEditorEnv,
+    )));
     let state = Arc::new(AppServerState {
         live_settings: Arc::new(RwLock::new(
             agent_desk_server::LiveServerSettings::from_config(&cfg, None),
@@ -8843,6 +8876,9 @@ async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() 
         workspace_file_cache: Arc::new(agent_desk_core::workspace_files::WorkspaceFileCache::new()),
         protected_attachment_ids: Arc::new(RwLock::new(HashSet::new())),
         ls_permissions: Arc::new(agent_desk_server::LsPermissionManager::new()),
+        project_fs: state_fs,
+        project_cloner: state_cloner,
+        editors: state_editors,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -13671,5 +13707,727 @@ async fn tunnel_lifecycle_updates_access_urls_ui_events_and_ws_clients() {
 
     handle.shutdown();
     assert!(backend.stop_calls.load(Ordering::SeqCst) >= 2);
+    runtime.shutdown();
+}
+
+struct EmptyTestEditorEnv;
+
+impl agent_desk_core::editors::EditorEnv for EmptyTestEditorEnv {
+    fn os_name(&self) -> &str {
+        "macos"
+    }
+
+    fn home_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
+    fn look_path(&self, _name: &str) -> Option<PathBuf> {
+        None
+    }
+
+    fn stat_kind(&self, _path: &Path) -> agent_desk_core::editors::EditorFileKind {
+        agent_desk_core::editors::EditorFileKind::Missing
+    }
+
+    fn launch(&self, _cmd: &agent_desk_core::editors::LaunchCommand) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct MockStage5EditorEnv {
+    home: PathBuf,
+    launched: Mutex<Vec<agent_desk_core::editors::LaunchCommand>>,
+    has_zed: AtomicBool,
+}
+
+impl agent_desk_core::editors::EditorEnv for MockStage5EditorEnv {
+    fn os_name(&self) -> &str {
+        "macos"
+    }
+
+    fn home_dir(&self) -> Option<PathBuf> {
+        Some(self.home.clone())
+    }
+
+    fn look_path(&self, name: &str) -> Option<PathBuf> {
+        match name {
+            "code" => Some(PathBuf::from("/usr/local/bin/code")),
+            "zed" if self.has_zed.load(Ordering::SeqCst) => {
+                Some(PathBuf::from("/usr/local/bin/zed"))
+            }
+            "open" => Some(PathBuf::from("/usr/bin/open")),
+            _ => None,
+        }
+    }
+
+    fn stat_kind(&self, _path: &Path) -> agent_desk_core::editors::EditorFileKind {
+        agent_desk_core::editors::EditorFileKind::Missing
+    }
+
+    fn launch(&self, cmd: &agent_desk_core::editors::LaunchCommand) -> Result<(), String> {
+        self.launched.lock().unwrap().push(cmd.clone());
+        Ok(())
+    }
+}
+
+struct MockStage5CloneRunner {
+    fail_with: Mutex<Option<String>>,
+    delay: Duration,
+}
+
+impl agent_desk_core::projectfs::GitCloneRunner for MockStage5CloneRunner {
+    fn clone_repo(
+        &self,
+        _clone_url: &str,
+        target_path: &Path,
+        _extra_env: &[(String, String)],
+        cancel: &AtomicBool,
+        _timeout: Duration,
+    ) -> Result<(), String> {
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err("cancelled".to_string());
+        }
+        if let Some(msg) = self.fail_with.lock().unwrap().clone() {
+            std::fs::create_dir_all(target_path).unwrap();
+            return Err(msg);
+        }
+        std::fs::create_dir_all(target_path.join(".git")).unwrap();
+        Ok(())
+    }
+}
+
+fn seed_stage5_hub_db(hub_db: &Path) {
+    let _ = SettingsStore::open(hub_db.to_path_buf()).unwrap();
+}
+
+#[tokio::test]
+async fn stage5_fs_import_create_and_workspace_dir_endpoints() {
+    let temp = TempDir::new("stage5-fs");
+    let home = temp.path();
+    let ws = home.join("Documents/ws");
+    let existing = ws.join("existing-app");
+    std::fs::create_dir_all(existing.join(".git")).unwrap();
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::create_dir_all(home.join(".agent-desk")).unwrap();
+
+    let paths = WorkspacePaths::from_home(home);
+    seed_stage5_hub_db(&paths.hub_db);
+    let store = Arc::new(SettingsStore::open(home.join(".agent-desk/state.db")).unwrap());
+    let (runtime, _rx) = AgentRuntime::new(AcpConfig::default_antigravity(Some(home)));
+    let runtime = Arc::new(runtime);
+    let keep_awake = Arc::new(KeepAwakeManager::with_inhibitor(Arc::new(
+        FakeSleepInhibitor::new(),
+    )));
+    let editor_env = Arc::new(MockStage5EditorEnv {
+        home: home.to_path_buf(),
+        launched: Mutex::new(Vec::new()),
+        has_zed: AtomicBool::new(false),
+    });
+    let clone_runner = Arc::new(MockStage5CloneRunner {
+        fail_with: Mutex::new(None),
+        delay: Duration::ZERO,
+    });
+    let handle = agent_desk_server::start_embedded_server_on_ephemeral_port_for_stage5_test(
+        ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            home_dir: Some(home.to_path_buf()),
+            ..Default::default()
+        },
+        paths,
+        Arc::clone(&runtime),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+        editor_env,
+        clone_runner,
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+
+    let dirs = send_http(addr, "GET", "/api/fs/dirs", &[], None).await;
+    assert_eq!(dirs.status, 200);
+    let dirs_json = dirs.json();
+    assert!(dirs_json["entries"].is_array());
+
+    let json_hdr = [("Content-Type", "application/json")];
+    let import_ok = send_http(
+        addr,
+        "POST",
+        "/api/projects/import-local",
+        &json_hdr,
+        Some(&json!({ "path": existing.to_string_lossy() }).to_string()),
+    )
+    .await;
+    assert_eq!(import_ok.status, 201, "body={}", import_ok.body);
+    assert_eq!(import_ok.json()["project"]["name"], "existing-app");
+
+    let import_dup = send_http(
+        addr,
+        "POST",
+        "/api/projects/import-local",
+        &json_hdr,
+        Some(&json!({ "path": existing.to_string_lossy() }).to_string()),
+    )
+    .await;
+    assert_eq!(import_dup.status, 409);
+
+    let import_sens = send_http(
+        addr,
+        "POST",
+        "/api/projects/import-local",
+        &json_hdr,
+        Some(&json!({ "path": home.join(".ssh").to_string_lossy() }).to_string()),
+    )
+    .await;
+    assert_eq!(import_sens.status, 400);
+
+    let import_outside = send_http(
+        addr,
+        "POST",
+        "/api/projects/import-local",
+        &json_hdr,
+        Some(&json!({ "path": "/tmp" }).to_string()),
+    )
+    .await;
+    assert_eq!(import_outside.status, 400);
+
+    let created = send_http(
+        addr,
+        "POST",
+        "/api/projects/create-local",
+        &json_hdr,
+        Some(
+            &json!({
+                "name": "brand-new",
+                "parentDir": ws.to_string_lossy(),
+                "initGit": true
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, 201, "body={}", created.body);
+    assert!(ws.join("brand-new/.git").exists());
+
+    let created_dup = send_http(
+        addr,
+        "POST",
+        "/api/projects/create-local",
+        &json_hdr,
+        Some(
+            &json!({
+                "name": "brand-new",
+                "parentDir": ws.to_string_lossy(),
+                "initGit": false
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(created_dup.status, 409);
+
+    let patch_ws = send_http(
+        addr,
+        "PATCH",
+        "/api/settings/workspace-dir",
+        &json_hdr,
+        Some(&json!({ "path": ws.to_string_lossy() }).to_string()),
+    )
+    .await;
+    assert_eq!(patch_ws.status, 200);
+    let canon_ws = std::fs::canonicalize(&ws).unwrap();
+    assert_eq!(
+        patch_ws.json()["defaultWorkspaceDir"],
+        canon_ws.to_string_lossy().as_ref()
+    );
+
+    // Enforce live allowed_roots BEFORE creating any directory on disk.
+    let allowed = ws.join("allowed");
+    let forbidden_parent = ws.join("forbidden");
+    std::fs::create_dir_all(&allowed).unwrap();
+    handle
+        .apply_live_settings(
+            &agent_desk_core::settings_store::RemoteServerSettings {
+                port: addr.port(),
+                allowed_roots: vec![allowed.to_string_lossy().into_owned()],
+                ..Default::default()
+            },
+            home,
+        )
+        .unwrap();
+    let blocked_create = send_http(
+        addr,
+        "POST",
+        "/api/projects/create-local",
+        &json_hdr,
+        Some(
+            &json!({
+                "name": "should-not-exist",
+                "parentDir": forbidden_parent.to_string_lossy(),
+                "initGit": false
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(blocked_create.status, 400);
+    assert!(!forbidden_parent.join("should-not-exist").exists());
+
+    handle.shutdown();
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn stage5_clone_async_ws_broadcast_duplicate_guard_and_token_redaction() {
+    let temp = TempDir::new("stage5-clone");
+    let home = temp.path();
+    let ws = home.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let paths = WorkspacePaths::from_home(home);
+    seed_stage5_hub_db(&paths.hub_db);
+    let store = Arc::new(SettingsStore::open(home.join(".agent-desk/state.db")).unwrap());
+    let (runtime, _rx) = AgentRuntime::new(AcpConfig::default_antigravity(Some(home)));
+    let runtime = Arc::new(runtime);
+    let keep_awake = Arc::new(KeepAwakeManager::with_inhibitor(Arc::new(
+        FakeSleepInhibitor::new(),
+    )));
+    let editor_env = Arc::new(MockStage5EditorEnv {
+        home: home.to_path_buf(),
+        launched: Mutex::new(Vec::new()),
+        has_zed: AtomicBool::new(false),
+    });
+    let clone_runner = Arc::new(MockStage5CloneRunner {
+        fail_with: Mutex::new(None),
+        delay: Duration::from_millis(80),
+    });
+    let handle = agent_desk_server::start_embedded_server_on_ephemeral_port_for_stage5_test(
+        ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            home_dir: Some(home.to_path_buf()),
+            ..Default::default()
+        },
+        paths,
+        Arc::clone(&runtime),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+        editor_env,
+        Arc::clone(&clone_runner) as Arc<dyn agent_desk_core::projectfs::GitCloneRunner>,
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+    let mut ws_stream = RawWsClient::connect(addr, "/ws").await.unwrap();
+    let _ = read_ws_until(&mut ws_stream, |v| v["type"] == "hello").await;
+
+    let json_hdr = [("Content-Type", "application/json")];
+    let started = send_http(
+        addr,
+        "POST",
+        "/api/projects/clone",
+        &json_hdr,
+        Some(
+            &json!({
+                "url": "https://github.com/acme/demo-repo.git",
+                "parentDir": ws.to_string_lossy(),
+                "folderName": "demo-repo"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(started.status, 202, "body={}", started.body);
+    assert_eq!(started.json()["job"]["status"], "cloning");
+
+    let dup = send_http(
+        addr,
+        "POST",
+        "/api/projects/clone",
+        &json_hdr,
+        Some(
+            &json!({
+                "url": "https://github.com/acme/demo-repo.git",
+                "parentDir": ws.to_string_lossy(),
+                "folderName": "demo-repo"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(dup.status, 409);
+
+    let done_ws = read_ws_until(&mut ws_stream, |v| {
+        v["type"] == "projectCloneJobsUpdated"
+            && v["projectCloneJobs"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|j| j["status"] == "done"))
+    })
+    .await;
+    assert!(done_ws["projectCloneJobs"][0]["project"]["name"] == "demo-repo");
+
+    let state = send_http(addr, "GET", "/api/state", &[], None).await;
+    assert_eq!(state.status, 200);
+    assert!(
+        state.json()["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "demo-repo")
+    );
+
+    // Token redaction on clone failure.
+    let secret = "ghp_secret_token+42";
+    *clone_runner.fail_with.lock().unwrap() = Some(format!("fatal: auth rejected for {secret}"));
+    let fail_started = send_http(
+        addr,
+        "POST",
+        "/api/projects/clone",
+        &json_hdr,
+        Some(
+            &json!({
+                "url": "https://github.com/acme/private-repo.git",
+                "parentDir": ws.to_string_lossy(),
+                "token": secret
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(fail_started.status, 202, "body={}", fail_started.body);
+    let failed_job_id = fail_started.json()["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let failed_ws = read_ws_until(&mut ws_stream, |v| {
+        v["type"] == "projectCloneJobsUpdated"
+            && v["projectCloneJobs"].as_array().is_some_and(|arr| {
+                arr.iter()
+                    .any(|j| j["id"] == failed_job_id && j["status"] == "failed")
+            })
+    })
+    .await;
+    let err_msg = failed_ws["projectCloneJobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["id"] == failed_job_id)
+        .unwrap()["error"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!err_msg.contains(secret), "secret leaked: {err_msg}");
+    assert!(err_msg.contains("[REDACTED]"));
+
+    handle.shutdown();
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn stage5_unregister_hide_unhide_clean_and_local_editor_guard() {
+    let temp = TempDir::new("stage5-manage-editors");
+    let home = temp.path();
+    let active_dir = home.join("ws/active-proj");
+    let idle_dir = home.join("ws/idle-proj");
+    std::fs::create_dir_all(&active_dir).unwrap();
+    std::fs::create_dir_all(&idle_dir).unwrap();
+    std::fs::write(active_dir.join("main.rs"), "fn main() {}\n").unwrap();
+
+    let paths = WorkspacePaths::from_home(home);
+    seed_stage5_hub_db(&paths.hub_db);
+    {
+        let hub_store = SettingsStore::open(paths.hub_db.clone()).unwrap();
+        hub_store
+            .set_kv(
+                "session",
+                "s-active",
+                &json!({
+                    "id": "s-active",
+                    "projectName": "active-proj",
+                    "workspacePath": active_dir.to_string_lossy(),
+                    "status": "running"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        hub_store
+            .set_kv(
+                "session",
+                "s-idle",
+                &json!({
+                    "id": "s-idle",
+                    "projectName": "idle-proj",
+                    "workspacePath": idle_dir.to_string_lossy(),
+                    "status": "idle"
+                })
+                .to_string(),
+            )
+            .unwrap();
+    }
+
+    let store = Arc::new(SettingsStore::open(home.join(".agent-desk/state.db")).unwrap());
+    let (runtime, _rx) = AgentRuntime::new(AcpConfig::default_antigravity(Some(home)));
+    let runtime = Arc::new(runtime);
+    let keep_awake = Arc::new(KeepAwakeManager::with_inhibitor(Arc::new(
+        FakeSleepInhibitor::new(),
+    )));
+    let editor_env = Arc::new(MockStage5EditorEnv {
+        home: home.to_path_buf(),
+        launched: Mutex::new(Vec::new()),
+        has_zed: AtomicBool::new(false),
+    });
+    let clone_runner = Arc::new(MockStage5CloneRunner {
+        fail_with: Mutex::new(None),
+        delay: Duration::ZERO,
+    });
+    let handle = agent_desk_server::start_embedded_server_on_ephemeral_port_for_stage5_test(
+        ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            home_dir: Some(home.to_path_buf()),
+            ..Default::default()
+        },
+        paths,
+        Arc::clone(&runtime),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        make_default_auto_approve(),
+        Arc::clone(&editor_env) as Arc<dyn agent_desk_core::editors::EditorEnv>,
+        clone_runner,
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+
+    let json_hdr = [("Content-Type", "application/json")];
+    // Register idle project and create a group inside it, then unregister (group cascades).
+    let imported = send_http(
+        addr,
+        "POST",
+        "/api/projects/import-local",
+        &json_hdr,
+        Some(&json!({ "path": idle_dir.to_string_lossy() }).to_string()),
+    )
+    .await;
+    assert_eq!(imported.status, 201, "body={}", imported.body);
+    let idle_proj_id = imported.json()["project"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let grp = send_http(
+        addr,
+        "POST",
+        "/api/groups",
+        &json_hdr,
+        Some(&json!({ "projectId": idle_proj_id, "name": "G1" }).to_string()),
+    )
+    .await;
+    assert_eq!(grp.status, 201, "body={}", grp.body);
+    let grp_id = grp.json()["id"].as_str().unwrap().to_string();
+
+    let unreg = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/projects/{idle_proj_id}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(unreg.status, 200);
+    let st_after_unreg = send_http(addr, "GET", "/api/state", &[], None).await.json();
+    assert!(
+        st_after_unreg["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|g| g["id"] != grp_id)
+    );
+    assert!(idle_dir.is_dir());
+
+    // Hide active project -> 409 conflict.
+    let hide_active = send_http(
+        addr,
+        "POST",
+        "/api/projects/delete",
+        &json_hdr,
+        Some(&json!({ "projectName": "active-proj" }).to_string()),
+    )
+    .await;
+    assert_eq!(hide_active.status, 409);
+
+    // Clean idle -> removes s-idle, protects s-active.
+    let clean = send_http(addr, "POST", "/api/projects/clean", &[], None).await;
+    assert_eq!(clean.status, 200);
+    let st_clean = send_http(addr, "GET", "/api/state", &[], None).await.json();
+    assert!(
+        st_clean["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "s-active")
+    );
+    assert!(
+        st_clean["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["id"] != "s-idle")
+    );
+
+    // Unhide idle-proj restores project key.
+    let unhide = send_http(
+        addr,
+        "POST",
+        "/api/projects/unhide",
+        &json_hdr,
+        Some(&json!({ "projectName": "idle-proj" }).to_string()),
+    )
+    .await;
+    assert_eq!(unhide.status, 200);
+    let st_unhide = send_http(addr, "GET", "/api/state", &[], None).await.json();
+    assert!(
+        st_unhide["hiddenProjects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|k| k != "idle-proj")
+    );
+
+    // Host-local editor detection vs remote proxy headers.
+    assert_eq!(st_unhide["editors"]["localSupported"], true);
+    let proxied = send_http(
+        addr,
+        "GET",
+        "/api/state",
+        &[("X-Forwarded-For", "203.0.113.10")],
+        None,
+    )
+    .await;
+    assert_eq!(proxied.json()["editors"]["localSupported"], false);
+    let ts_proxied = send_http(
+        addr,
+        "GET",
+        "/api/state",
+        &[("Tailscale-User-Login", "alice@example.com")],
+        None,
+    )
+    .await;
+    assert_eq!(ts_proxied.json()["editors"]["localSupported"], false);
+
+    // Remote editor mutation -> 403 Forbidden.
+    let remote_open = send_http(
+        addr,
+        "POST",
+        "/api/editors/open",
+        &[
+            ("Content-Type", "application/json"),
+            ("X-Forwarded-For", "203.0.113.10"),
+        ],
+        Some(
+            &json!({
+                "targetType": "project",
+                "workspacePath": active_dir.to_string_lossy()
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(remote_open.status, 403);
+
+    // Refresh editors picks up newly installed zed, and setting default works.
+    editor_env.has_zed.store(true, Ordering::SeqCst);
+    let refreshed = send_http(addr, "POST", "/api/editors/refresh", &[], None).await;
+    assert_eq!(refreshed.status, 200);
+    assert!(
+        refreshed.json()["editors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == "zed")
+    );
+    let set_def = send_http(
+        addr,
+        "PUT",
+        "/api/settings/default-editor",
+        &json_hdr,
+        Some(&json!({ "editorId": "zed" }).to_string()),
+    )
+    .await;
+    assert_eq!(set_def.status, 200);
+    assert_eq!(set_def.json()["defaultEditor"], "zed");
+
+    // Open project, file with line jump, folder, and reject traversal.
+    let open_proj = send_http(
+        addr,
+        "POST",
+        "/api/editors/open",
+        &json_hdr,
+        Some(
+            &json!({
+                "targetType": "project",
+                "workspacePath": active_dir.to_string_lossy()
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(open_proj.status, 200);
+    let open_file = send_http(
+        addr,
+        "POST",
+        "/api/editors/open",
+        &json_hdr,
+        Some(
+            &json!({
+                "targetType": "file",
+                "sessionId": "s-active",
+                "path": "main.rs",
+                "line": 12
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(open_file.status, 200);
+    let traversal = send_http(
+        addr,
+        "POST",
+        "/api/editors/open",
+        &json_hdr,
+        Some(
+            &json!({
+                "targetType": "file",
+                "sessionId": "s-active",
+                "path": "../secret"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(traversal.status, 400);
+    let open_folder = send_http(
+        addr,
+        "POST",
+        "/api/editors/open-folder",
+        &json_hdr,
+        Some(&json!({ "sessionId": "s-active" }).to_string()),
+    )
+    .await;
+    assert_eq!(open_folder.status, 200);
+
+    let launched = editor_env.launched.lock().unwrap().clone();
+    assert_eq!(launched.len(), 3);
+    assert_eq!(launched[1].program, "/usr/local/bin/zed");
+    assert!(launched[1].args[0].ends_with("main.rs:12"));
+    assert_eq!(launched[2].program, "/usr/bin/open");
+
+    handle.shutdown();
     runtime.shutdown();
 }

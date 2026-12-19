@@ -41,8 +41,9 @@ use agent_desk_core::metadata::{
 };
 use agent_desk_core::model_catalog::save_cached_model_catalog;
 use agent_desk_core::models::{
-    AgentType, ChatMessage, PromptAttachment, Session, SessionBranchOrigin, SessionGroup,
-    SessionLabel, SessionLifecycleState, SessionStatus, SubagentInfo, WorkspaceSnapshot,
+    AgentType, ChatMessage, ProjectCloneStatus, PromptAttachment, Session, SessionBranchOrigin,
+    SessionGroup, SessionLabel, SessionLifecycleState, SessionStatus, SubagentInfo,
+    WorkspaceSnapshot,
 };
 #[cfg(test)]
 use agent_desk_core::network::AccessUrlKind;
@@ -56,8 +57,8 @@ use agent_desk_core::workflow::{
 };
 use agent_desk_core::workspace::{
     SUBAGENT_STOP_GUARD_MS, WorkspacePaths, WorkspaceSnapshotWithMeta,
-    load_session_messages_with_store, load_subagent_messages_for_parent,
-    load_workspace_snapshot_with_meta, read_state_overrides,
+    effective_hidden_projects_list, load_session_messages_with_store,
+    load_subagent_messages_for_parent, load_workspace_snapshot_with_meta, read_state_overrides,
 };
 use agent_desk_core::workspace_files::{
     WorkspaceFileCache, list_workspace_files, resolve_prompt_attachments,
@@ -90,6 +91,7 @@ use crate::desktop_ux_view::{
     ActiveSplitDrag, composer_allows_empty_submit, render_quote_action_chip,
     resolve_shortcut_dispatch,
 };
+use crate::project_manager_state::{ProjectDeleteTarget, ProjectManagerState, ProjectManagerTab};
 use crate::quote_reply::{
     compose_prompt_with_quote, detect_leading_skill_token, quote_from_chat_message,
     quote_from_tool_output,
@@ -1881,6 +1883,13 @@ pub struct AgentDeskView {
     pub(crate) ra_name_input: Entity<ComposerView>,
     pub(crate) ra_port_input: Entity<ComposerView>,
     pub(crate) ra_roots_input: Entity<ComposerView>,
+    pub(crate) pm_create_name_input: Entity<ComposerView>,
+    pub(crate) pm_create_parent_input: Entity<ComposerView>,
+    pub(crate) pm_clone_url_input: Entity<ComposerView>,
+    pub(crate) pm_clone_parent_input: Entity<ComposerView>,
+    pub(crate) pm_clone_folder_input: Entity<ComposerView>,
+    pub(crate) pm_clone_token_input: Entity<ComposerView>,
+    pub(crate) pm_default_ws_input: Entity<ComposerView>,
     active_wizard_perm_id: Option<String>,
     synced_wizard_target: Option<(String, usize)>,
     pub(crate) synced_wf_checkpoint_key: Option<(String, isize)>,
@@ -1908,6 +1917,7 @@ pub struct AgentDeskView {
     pub(crate) wf_modal_scroll: ScrollHandle,
     pub(crate) aut_schedules_scroll: ScrollHandle,
     pub(crate) remote_access_scroll: ScrollHandle,
+    pub(crate) project_manager_scroll: ScrollHandle,
     pub(crate) shortcuts_modal_scroll: ScrollHandle,
     pub(crate) secondary_pane_scrolls: HashMap<String, ScrollHandle>,
     pub(crate) active_split_drag: Option<ActiveSplitDrag>,
@@ -2293,8 +2303,97 @@ impl AgentDeskView {
             false,
             cx,
         );
+        let pm_create_name_input = make_wf_modal_input("VD: my-awesome-app...", true, cx);
+        let pm_create_parent_input =
+            make_wf_modal_input("/Users/dev/Documents/my-project...", true, cx);
+        let pm_clone_url_input =
+            make_wf_modal_input("https://github.com/owner/repo.git hoặc git@...", true, cx);
+        let pm_clone_parent_input =
+            make_wf_modal_input("/Users/dev/Documents/my-project...", true, cx);
+        let pm_clone_folder_input =
+            make_wf_modal_input("Để trống để tự suy từ tên repository...", true, cx);
+        let pm_clone_token_input =
+            make_wf_modal_input("PAT dùng 1 lần (không lưu đĩa)...", true, cx);
+        let pm_default_ws_input =
+            make_wf_modal_input("/Users/dev/Documents/my-project...", true, cx);
 
         let wf_observe_subscriptions = vec![
+            cx.observe(&pm_create_name_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::ProjectManager {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.project_manager.create_name_draft != text {
+                    this.state.project_manager.create_name_draft = text;
+                    this.state.project_manager.error = None;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&pm_create_parent_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::ProjectManager {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.project_manager.create_parent_draft != text {
+                    this.state.project_manager.create_parent_draft = text;
+                    this.state.project_manager.error = None;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&pm_clone_url_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::ProjectManager {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.project_manager.clone_url_draft != text {
+                    this.state.project_manager.clone_url_draft = text;
+                    this.state.project_manager.error = None;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&pm_clone_parent_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::ProjectManager {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.project_manager.clone_parent_draft != text {
+                    this.state.project_manager.clone_parent_draft = text;
+                    this.state.project_manager.error = None;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&pm_clone_folder_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::ProjectManager {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.project_manager.clone_folder_draft != text {
+                    this.state.project_manager.clone_folder_custom = !text.trim().is_empty();
+                    this.state.project_manager.clone_folder_draft = text;
+                    this.state.project_manager.error = None;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&pm_clone_token_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::ProjectManager {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.project_manager.clone_token_draft != text {
+                    this.state.project_manager.clone_token_draft = text;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&pm_default_ws_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::ProjectManager {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.project_manager.default_workspace_dir_draft != text {
+                    this.state.project_manager.default_workspace_dir_draft = text;
+                    cx.notify();
+                }
+            }),
             cx.observe(&ra_pin_input, |this, input, cx| {
                 if this.state.active_modal != ActiveModal::RemoteAccess {
                     return;
@@ -2511,6 +2610,14 @@ impl AgentDeskView {
             .map(|handle| handle.tunnel_state())
             .unwrap_or(TunnelState::Stopped);
         let keep_awake_enabled = keep_awake.is_enabled();
+        let mut state = state;
+        if let Some(handle) = &server_handle {
+            state.editors = handle.editors_snapshot();
+            state.project_clone_jobs = handle.project_clone_jobs();
+            state.default_workspace_dir = handle.default_workspace_dir();
+        }
+        state.hidden_projects =
+            effective_hidden_projects_list(&paths, settings_store.as_deref()).unwrap_or_default();
 
         let mut view = Self {
             paths,
@@ -2559,6 +2666,13 @@ impl AgentDeskView {
             ra_name_input,
             ra_port_input,
             ra_roots_input,
+            pm_create_name_input,
+            pm_create_parent_input,
+            pm_clone_url_input,
+            pm_clone_parent_input,
+            pm_clone_folder_input,
+            pm_clone_token_input,
+            pm_default_ws_input,
             active_wizard_perm_id: None,
             synced_wizard_target: None,
             synced_wf_checkpoint_key: None,
@@ -2586,6 +2700,7 @@ impl AgentDeskView {
             wf_modal_scroll: ScrollHandle::new(),
             aut_schedules_scroll: ScrollHandle::new(),
             remote_access_scroll: ScrollHandle::new(),
+            project_manager_scroll: ScrollHandle::new(),
             shortcuts_modal_scroll: ScrollHandle::new(),
             secondary_pane_scrolls: HashMap::new(),
             active_split_drag: None,
@@ -2753,7 +2868,12 @@ impl AgentDeskView {
                 Some(handle.active_stopped_subagents()),
             );
             self.access_urls = handle.access_urls();
+            self.state.project_clone_jobs = handle.project_clone_jobs();
+            self.state.default_workspace_dir = handle.default_workspace_dir();
         }
+        self.state.hidden_projects =
+            effective_hidden_projects_list(&self.paths, self.settings_store.as_deref())
+                .unwrap_or_default();
         self.keep_awake_enabled = self.keep_awake.is_enabled();
 
         match result {
@@ -2939,6 +3059,14 @@ impl AgentDeskView {
             }
             ServerUiEvent::ModelsCatalogUpdated(catalog) => {
                 self.state.apply_models_catalog(catalog);
+                cx.notify();
+            }
+            ServerUiEvent::ProjectCloneJobsUpdated(jobs) => {
+                self.state.project_clone_jobs = jobs;
+                cx.notify();
+            }
+            ServerUiEvent::EditorsUpdated(editors) => {
+                self.state.editors = editors;
                 cx.notify();
             }
             ServerUiEvent::WorkspaceMetadataChanged => {
@@ -3163,6 +3291,13 @@ impl AgentDeskView {
             self.ra_name_input.read(cx).focus_handle(),
             self.ra_port_input.read(cx).focus_handle(),
             self.ra_roots_input.read(cx).focus_handle(),
+            self.pm_create_name_input.read(cx).focus_handle(),
+            self.pm_create_parent_input.read(cx).focus_handle(),
+            self.pm_clone_url_input.read(cx).focus_handle(),
+            self.pm_clone_parent_input.read(cx).focus_handle(),
+            self.pm_clone_folder_input.read(cx).focus_handle(),
+            self.pm_clone_token_input.read(cx).focus_handle(),
+            self.pm_default_ws_input.read(cx).focus_handle(),
         ];
         if !modal_handles.contains(&&current) {
             self.modal_previous_focus = Some(current);
@@ -3406,6 +3541,7 @@ impl AgentDeskView {
         self.ra_pin_input.update(cx, |input, cx| {
             input.restore_text(String::new(), cx);
         });
+        self.clear_project_manager_inputs(cx);
         self.sync_composer_state(cx);
     }
 
@@ -3554,6 +3690,32 @@ impl AgentDeskView {
                     }
                     SpotlightActionKind::OpenShortcuts => {
                         self.open_shortcuts_modal(ShortcutsModalTab::Help, window, cx);
+                    }
+                    SpotlightActionKind::OpenProjectManager => {
+                        self.open_project_manager_modal(ProjectManagerTab::ImportLocal, window, cx);
+                    }
+                    SpotlightActionKind::CleanIdleProjects => {
+                        self.handle_clean_idle_projects(cx);
+                    }
+                    SpotlightActionKind::OpenActiveProjectInEditor => {
+                        if let Some(ws) = self
+                            .state
+                            .active_session()
+                            .map(|s| s.workspace_path.clone())
+                            .filter(|p| !p.trim().is_empty())
+                        {
+                            self.handle_open_project_in_editor(ws, None, cx);
+                        }
+                    }
+                    SpotlightActionKind::OpenActiveProjectInFinder => {
+                        if let Some(ws) = self
+                            .state
+                            .active_session()
+                            .map(|s| s.workspace_path.clone())
+                            .filter(|p| !p.trim().is_empty())
+                        {
+                            self.handle_open_folder(ws, cx);
+                        }
                     }
                 }
             }
@@ -4439,6 +4601,13 @@ impl AgentDeskView {
             &self.ra_name_input,
             &self.ra_port_input,
             &self.ra_roots_input,
+            &self.pm_create_name_input,
+            &self.pm_create_parent_input,
+            &self.pm_clone_url_input,
+            &self.pm_clone_parent_input,
+            &self.pm_clone_folder_input,
+            &self.pm_clone_token_input,
+            &self.pm_default_ws_input,
         ]
         .into_iter()
         .any(|input| {
@@ -8963,11 +9132,77 @@ impl AgentDeskView {
             .map(|name| name.trim().to_lowercase());
         let group_counts = group_usage_counts(&self.state);
 
-        let mut section = div()
+        let active_clones = self
+            .state
+            .project_clone_jobs
+            .iter()
+            .filter(|j| j.status == ProjectCloneStatus::Cloning)
+            .count();
+        let proj_hdr = div()
             .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(section_heading("Dự án"));
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(section_heading("Dự án"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .when(active_clones > 0, |el| {
+                        el.child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(999.0))
+                                .bg(rgb_alpha(0x2563eb, 0x33))
+                                .text_size(px(10.0))
+                                .text_color(rgb(0x93c5fd))
+                                .child(format!("↓{active_clones}")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("sidebar-add-project-btn")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x27272a))
+                            .hover(|s| s.bg(rgb(0x3f3f46)))
+                            .cursor_pointer()
+                            .text_size(px(10.0))
+                            .text_color(rgb(0xe4e4e7))
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.open_project_manager_modal(
+                                    ProjectManagerTab::ImportLocal,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child("+ Thêm"),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-manage-projects-btn")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x27272a))
+                            .hover(|s| s.bg(rgb(0x3f3f46)))
+                            .cursor_pointer()
+                            .text_size(px(10.0))
+                            .text_color(rgb(0xd4d4d8))
+                            .on_click(cx.listener(|this, _event, window, cx| {
+                                this.open_project_manager_modal(
+                                    ProjectManagerTab::ManageAndEditors,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child("Quản lý"),
+                    ),
+            );
+        let mut section = div().flex().flex_col().gap(px(4.0)).child(proj_hdr);
 
         if projects.is_empty() {
             return section.child(
@@ -9004,6 +9239,92 @@ impl AgentDeskView {
             if is_selected {
                 let groups = self.state.groups_for_project_name(&entry.name);
                 let resolved_project_id = self.state.resolve_project_id_for_name(&entry.name);
+                let project_ws_path = self
+                    .state
+                    .snapshot
+                    .projects
+                    .iter()
+                    .find(|p| p.name.trim().eq_ignore_ascii_case(entry.name.trim()))
+                    .map(|p| p.path.clone())
+                    .filter(|p| !p.trim().is_empty());
+
+                let mut quick_actions = div()
+                    .ml(px(10.0))
+                    .mb(px(2.0))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0));
+                if let Some(ws) = project_ws_path.clone() {
+                    if !self.state.editors.editors.is_empty() {
+                        let ws_ed = ws.clone();
+                        quick_actions = quick_actions.child(
+                            div()
+                                .id("sidebar-proj-open-editor-btn")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(0x27272a))
+                                .hover(|s| s.bg(rgb(0x3f3f46)))
+                                .cursor_pointer()
+                                .text_size(px(10.0))
+                                .text_color(rgb(0xe4e4e7))
+                                .on_click(cx.listener(move |this, _event, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.handle_open_project_in_editor(ws_ed.clone(), None, cx);
+                                }))
+                                .child("Editor"),
+                        );
+                    }
+                    let ws_fd = ws.clone();
+                    quick_actions = quick_actions.child(
+                        div()
+                            .id("sidebar-proj-open-finder-btn")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0x27272a))
+                            .hover(|s| s.bg(rgb(0x3f3f46)))
+                            .cursor_pointer()
+                            .text_size(px(10.0))
+                            .text_color(rgb(0xd4d4d8))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                cx.stop_propagation();
+                                this.handle_open_folder(ws_fd.clone(), cx);
+                            }))
+                            .child("Finder"),
+                    );
+                }
+                let hide_target = ProjectDeleteTarget {
+                    name: entry.name.clone(),
+                    path: project_ws_path.unwrap_or_default(),
+                    project_id: resolved_project_id.clone(),
+                };
+                quick_actions = quick_actions.child(
+                    div()
+                        .id("sidebar-proj-hide-btn")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(0x27272a))
+                        .hover(|s| s.bg(rgb(0x3f3f46)))
+                        .cursor_pointer()
+                        .text_size(px(10.0))
+                        .text_color(rgb(0xfca5a5))
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            cx.stop_propagation();
+                            this.open_project_manager_modal(
+                                ProjectManagerTab::ManageAndEditors,
+                                window,
+                                cx,
+                            );
+                            this.state.project_manager.confirm_hide_project =
+                                Some(hide_target.clone());
+                            cx.notify();
+                        }))
+                        .child("Ẩn"),
+                );
+                section = section.child(quick_actions);
 
                 let mut sub_header = div()
                     .px(px(6.0))
@@ -11322,6 +11643,64 @@ impl AgentDeskView {
                     .child(diff_tab);
 
                 header_right = header_right.child(mode_segment);
+                if !sess.workspace_path.trim().is_empty() {
+                    let ws_for_ed = sess.workspace_path.clone();
+                    let ws_for_fd = sess.workspace_path.clone();
+                    if !self.state.editors.editors.is_empty() {
+                        let default_ed_name =
+                            ProjectManagerState::resolve_default_editor(&self.state.editors)
+                                .map(|e| e.name.as_str())
+                                .unwrap_or("Editor");
+                        header_right = header_right.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .child(
+                                    header_button(
+                                        "chat-open-editor-btn",
+                                        format!("↗ {default_ed_name}"),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _event, _window, cx| {
+                                            this.handle_open_project_in_editor(
+                                                ws_for_ed.clone(),
+                                                None,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .when(self.state.editors.editors.len() > 1, |el| {
+                                    let picker_open = self.state.active_header_popover
+                                        == ActiveHeaderPopover::EditorPicker;
+                                    el.child(
+                                        header_button(
+                                            "chat-open-editor-picker-btn",
+                                            "▾",
+                                            picker_open,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _event, _window, cx| {
+                                                this.state.toggle_header_popover(
+                                                    ActiveHeaderPopover::EditorPicker,
+                                                );
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        );
+                    }
+                    header_right = header_right.child(
+                        header_button("chat-open-finder-btn", "Finder", false).on_click(
+                            cx.listener(move |this, _event, _window, cx| {
+                                this.handle_open_folder(ws_for_fd.clone(), cx);
+                            }),
+                        ),
+                    );
+                }
                 header_right = header_right.child(self.render_split_header_controls(&sess.id, cx));
 
                 if is_diff_mode {
@@ -11808,6 +12187,57 @@ impl AgentDeskView {
     ) -> Option<Stateful<Div>> {
         let card: Div = match self.state.active_header_popover {
             ActiveHeaderPopover::None => return None,
+            ActiveHeaderPopover::EditorPicker => {
+                let ws_path = sess.workspace_path.clone();
+                let mut col = div().flex().flex_col().gap(px(4.0));
+                for ed in &self.state.editors.editors {
+                    let ed_id = ed.id.clone();
+                    let ws_open = ws_path.clone();
+                    let is_def = self.state.editors.default_editor == ed.id;
+                    col = col.child(
+                        div()
+                            .id(SharedString::from(format!("hdr-ed-opt-{}", ed.id)))
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(if is_def {
+                                rgb_alpha(0x2563eb, 0x33)
+                            } else {
+                                rgb(0x18181b)
+                            })
+                            .hover(|s| s.bg(rgb(0x27272a)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(0xf4f4f5))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.state.close_header_popover();
+                                this.handle_open_project_in_editor(
+                                    ws_open.clone(),
+                                    Some(ed_id.clone()),
+                                    cx,
+                                );
+                            }))
+                            .child(if is_def {
+                                format!("{} (mặc định)", ed.name)
+                            } else {
+                                ed.name.clone()
+                            }),
+                    );
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xe4e4e7))
+                            .child("Mở bằng editor"),
+                    )
+                    .child(col)
+            }
             ActiveHeaderPopover::Group => {
                 let project_groups = self.state.groups_for_session(sess);
                 let resolved_project_id =
@@ -12433,7 +12863,7 @@ impl AgentDeskView {
                     line_idx,
                 } => {
                     let is_last = view.is_last_row_for_diff_file(ix, path);
-                    view.render_diff_line(path, *hunk_idx, *line_idx, is_last)
+                    view.render_diff_line(path, *hunk_idx, *line_idx, is_last, view_entity.clone())
                         .into_any_element()
                 }
                 DiffRow::FileTruncated { path } => {
@@ -12861,6 +13291,40 @@ impl AgentDeskView {
                         .child(format!("-{}", file.deletions)),
                 );
         }
+        if file.status != DiffFileStatus::Deleted
+            && !self.state.editors.editors.is_empty()
+            && let Some(ws) = self
+                .state
+                .active_session()
+                .map(|s| s.workspace_path.clone())
+                .filter(|p| !p.trim().is_empty())
+        {
+            let open_rel = path.to_string();
+            let open_entity = view_entity.clone();
+            right = right.child(
+                div()
+                    .id(SharedString::from(format!("diff-file-open-{ix}")))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(rgb(0x3f3f46))
+                    .bg(rgb(0x27272a))
+                    .hover(|s| s.bg(rgb(0x3f3f46)))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(rgb(0xe4e4e7))
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        let ws_c = ws.clone();
+                        let rel_c = open_rel.clone();
+                        open_entity.update(cx, |this, cx| {
+                            this.handle_open_file_in_editor(ws_c, rel_c, None, None, cx);
+                        });
+                    })
+                    .child("Mở"),
+            );
+        }
         right = right.child(
             div()
                 .w(px(14.0))
@@ -12991,7 +13455,14 @@ impl AgentDeskView {
             .child(header.to_string())
     }
 
-    fn render_diff_line(&self, path: &str, hunk_idx: usize, line_idx: usize, is_last: bool) -> Div {
+    fn render_diff_line(
+        &self,
+        path: &str,
+        hunk_idx: usize,
+        line_idx: usize,
+        is_last: bool,
+        view_entity: Entity<Self>,
+    ) -> Div {
         let Some(line) = self
             .state
             .active_diff_state()
@@ -13001,6 +13472,21 @@ impl AgentDeskView {
         else {
             return div();
         };
+        let is_deleted = self
+            .state
+            .active_diff_state()
+            .and_then(|diff| diff.summary.as_ref())
+            .and_then(|sum| sum.files.iter().find(|f| f.path == path))
+            .is_some_and(|f| f.status == DiffFileStatus::Deleted);
+        let can_jump_line = !is_deleted
+            && line.new_line > 0
+            && ProjectManagerState::resolve_default_editor(&self.state.editors)
+                .is_some_and(|e| e.supports_line_jump);
+        let jump_ws = self
+            .state
+            .active_session()
+            .map(|s| s.workspace_path.clone())
+            .filter(|p| !p.trim().is_empty());
 
         let (row_bg, sign, sign_color, content_color) = match line.line_type {
             DiffLineType::Add => (rgba(0x16a34a26), "+", rgb(0x4ade80), rgb(0xdcfce7)),
@@ -13048,7 +13534,38 @@ impl AgentDeskView {
                     .text_color(rgb(0x71717a))
                     .child(old_num),
             )
-            .child(
+            .child(if let Some(ws) = jump_ws.filter(|_| can_jump_line) {
+                let rel = path.to_string();
+                let line_no = line.new_line;
+                div()
+                    .id(SharedString::from(format!(
+                        "diff-ln-{hunk_idx}-{line_idx}-{line_no}"
+                    )))
+                    .w(px(40.0))
+                    .flex_shrink_0()
+                    .pr(px(6.0))
+                    .flex()
+                    .justify_end()
+                    .cursor_pointer()
+                    .text_color(rgb(0x93c5fd))
+                    .hover(|s| s.underline())
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        let ws_c = ws.clone();
+                        let rel_c = rel.clone();
+                        view_entity.update(cx, |this, cx| {
+                            this.handle_open_file_in_editor(
+                                ws_c,
+                                rel_c,
+                                usize::try_from(line_no).ok(),
+                                None,
+                                cx,
+                            );
+                        });
+                    })
+                    .child(new_num)
+                    .into_any_element()
+            } else {
                 div()
                     .w(px(40.0))
                     .flex_shrink_0()
@@ -13056,8 +13573,9 @@ impl AgentDeskView {
                     .flex()
                     .justify_end()
                     .text_color(rgb(0x71717a))
-                    .child(new_num),
-            )
+                    .child(new_num)
+                    .into_any_element()
+            })
             .child(
                 div()
                     .w(px(16.0))
@@ -13111,12 +13629,14 @@ impl AgentDeskView {
             &self.state.active_modal,
             self.state.workflows.action_error.as_deref(),
         );
+        let editor_feedback = self.state.editor_feedback.as_ref();
         let warnings_summary = format_warnings_summary(&self.state.snapshot.warnings);
         if error.is_none()
             && session_error.is_none()
             && subagent_error.is_none()
             && metadata_error.is_none()
             && workflow_action_error.is_none()
+            && editor_feedback.is_none()
             && warnings_summary.is_none()
         {
             return None;
@@ -13128,6 +13648,39 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .flex_shrink_0();
+        if let Some((ok, msg)) = editor_feedback {
+            let (border, bg, text) = if *ok {
+                (rgb(0x166534), rgb_alpha(0x16a34a, 0x1c), rgb(0x86efac))
+            } else {
+                (rgb(0x7f1d1d), rgb_alpha(0xdc2626, 0x20), rgb(0xfca5a5))
+            };
+            strip = strip.child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .border_b_1()
+                    .border_color(border)
+                    .bg(bg)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .text_xs()
+                    .text_color(text)
+                    .child(msg.clone())
+                    .child(
+                        div()
+                            .id("editor-feedback-dismiss-btn")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.state.editor_feedback = None;
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    ),
+            );
+        }
         if let Some(err) = error {
             strip = strip.child(
                 div()
@@ -16983,6 +17536,10 @@ impl AgentDeskView {
             ActiveModal::RemoteAccess => (
                 "remote-access-backdrop",
                 self.render_remote_access_modal(cx),
+            ),
+            ActiveModal::ProjectManager => (
+                "project-manager-backdrop",
+                self.render_project_manager_modal(cx),
             ),
             ActiveModal::Shortcuts => ("shortcuts-backdrop", self.render_shortcuts_modal(cx)),
         };
