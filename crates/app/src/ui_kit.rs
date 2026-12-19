@@ -11,9 +11,6 @@
 //! Widget geometry is ported from `../agent-manager/web/src/styles.css`;
 //! icon geometry comes from `crate::icons` (Lucide, ISC license).
 
-// Widgets ship complete for Parts 2–5; not every item is consumed yet.
-#![allow(dead_code)]
-
 use std::sync::Arc;
 
 use gpui::{

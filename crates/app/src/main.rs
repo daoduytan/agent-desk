@@ -51,7 +51,7 @@ use agent_desk_server::{
 };
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
-    WindowBounds, WindowOptions, px, size,
+    WindowBounds, WindowOptions, point, px, size,
 };
 use view::{AgentDeskView, CloseWindow, Quit, ReloadWorkspace, ToggleSidebar, ToggleSpotlight};
 
@@ -459,10 +459,17 @@ fn run_gui_app(overrides: GuiLaunchOverrides) {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    // Custom titlebar: the 38px band in Column 1 hosts the
+                    // macOS traffic lights (spec §4.5).
                     titlebar: Some(TitlebarOptions {
                         title: Some(app_info.name.into()),
-                        ..Default::default()
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(14.0), px(2.0))),
                     }),
+                    window_min_size: Some(size(
+                        px(crate::shell_layout::WINDOW_MIN_WIDTH),
+                        px(crate::shell_layout::WINDOW_MIN_HEIGHT),
+                    )),
                     ..Default::default()
                 },
                 |window, cx| {

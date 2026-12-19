@@ -3,13 +3,10 @@
 //! Port of `../agent-manager/web/src/themes.css` + `styles.css` `:root`
 //! blocks: 8 color schemes × Dark/Light = 16 palettes, 62 tokens each.
 
-// Token tables ship complete for Parts 2–5; not every item is consumed yet.
-#![allow(dead_code)]
-
 mod palettes;
 
 use agent_desk_core::settings_store::SettingsStore;
-use gpui::Rgba;
+use gpui::{Rgba, rgb};
 use serde::{Deserialize, Serialize};
 
 pub const THEME_SETTING_BUCKET: &str = "setting";
@@ -201,16 +198,59 @@ pub fn palette(scheme: ColorSchemeId, mode: ThemeMode) -> &'static ThemeTokens {
     palettes::palette(scheme, mode)
 }
 
+// Legacy dark content surfaces kept for Columns 2/3 while the chrome
+// (sidebar, titlebar band, resize handles, popovers, modals) goes light.
+// Port of the pre-theme hardcoded values `0x09090b` / `0x111113` / `0x27272a`.
+const LEGACY_CONTENT_BG: u32 = 0x09090b;
+const LEGACY_INBOX_BG: u32 = 0x111113;
+const LEGACY_INBOX_BORDER: u32 = 0x27272a;
+
+/// Surface colors for the 3-column shell (spec §4.5 `content_surfaces`).
+///
+/// `Dark`: every column follows the active palette. `Light`: the Sidebar,
+/// titlebar band, handles, popovers and modals use the light palette, but
+/// Columns 2 (Inbox) and 3 (Chat) keep their legacy dark surfaces so the
+/// not-yet-retokenized content stays readable — Part 2–3 removes the
+/// exception.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContentSurfaces {
+    /// Root background behind the whole column row.
+    pub root_bg: Rgba,
+    /// Inbox (Column 2) background.
+    pub col2_bg: Rgba,
+    /// Inbox right border (hairline between Columns 2 and 3).
+    pub col2_border: Rgba,
+    /// Chat (Column 3) wrapper background.
+    pub col3_bg: Rgba,
+}
+
+/// Resolves the column content surfaces for a theme mode. `p` must be the
+/// palette for the same mode (i.e. `palette(sel.scheme, sel.mode)`).
+pub fn content_surfaces(mode: ThemeMode, p: &'static ThemeTokens) -> ContentSurfaces {
+    match mode {
+        ThemeMode::Dark => ContentSurfaces {
+            root_bg: p.bg_deep,
+            col2_bg: p.bg_session_list,
+            col2_border: p.border_hairline,
+            col3_bg: p.bg_session_detail,
+        },
+        ThemeMode::Light => ContentSurfaces {
+            root_bg: rgb(LEGACY_CONTENT_BG),
+            col2_bg: rgb(LEGACY_INBOX_BG),
+            col2_border: rgb(LEGACY_INBOX_BORDER),
+            col3_bg: rgb(LEGACY_CONTENT_BG),
+        },
+    }
+}
+
 /// Swatch preview metadata for one polarity of a color scheme (port of
 /// `ColorSchemeMeta`/`VariantMeta` in `lib/theme.ts`).
-#[allow(dead_code)] // consumed by the Appearance tab in Task 8
 #[derive(Debug, Clone, Copy)]
 pub struct VariantMeta {
     pub flavor_label: &'static str,
     pub swatches: [u32; 4],
 }
 
-#[allow(dead_code)] // consumed by the Appearance tab in Task 8
 #[derive(Debug, Clone, Copy)]
 pub struct ColorSchemeMeta {
     pub id: ColorSchemeId,
@@ -220,7 +260,6 @@ pub struct ColorSchemeMeta {
 }
 
 /// Theme picker metadata, ported verbatim from spec table / `lib/theme.ts`.
-#[allow(dead_code)] // consumed by the Appearance tab in Task 8
 pub const COLOR_SCHEME_META: [ColorSchemeMeta; 8] = [
     ColorSchemeMeta {
         id: ColorSchemeId::Default,
@@ -538,6 +577,27 @@ mod tests {
         assert!((out.r - 0.5).abs() < 0.001);
         assert!((out.g - 0.0).abs() < 0.001);
         assert!((out.b - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn content_surfaces_dark_follows_palette_and_light_keeps_dark_content() {
+        // Dark: every column tracks the palette tokens.
+        let dark_p = palette(ColorSchemeId::Gruvbox, ThemeMode::Dark);
+        let dark = content_surfaces(ThemeMode::Dark, dark_p);
+        assert_eq!(to_hex8(dark.root_bg), to_hex8(dark_p.bg_deep));
+        assert_eq!(to_hex8(dark.col2_bg), to_hex8(dark_p.bg_session_list));
+        assert_eq!(to_hex8(dark.col2_border), to_hex8(dark_p.border_hairline));
+        assert_eq!(to_hex8(dark.col3_bg), to_hex8(dark_p.bg_session_detail));
+
+        // Light: identical legacy dark content surfaces for every scheme.
+        for scheme in ColorSchemeId::ALL {
+            let light_p = palette(scheme, ThemeMode::Light);
+            let light = content_surfaces(ThemeMode::Light, light_p);
+            assert_eq!(to_hex8(light.root_bg), 0x09090bff, "{scheme:?} root");
+            assert_eq!(to_hex8(light.col2_bg), 0x111113ff, "{scheme:?} col2");
+            assert_eq!(to_hex8(light.col2_border), 0x27272aff, "{scheme:?} border");
+            assert_eq!(to_hex8(light.col3_bg), 0x09090bff, "{scheme:?} col3");
+        }
     }
 
     #[test]

@@ -481,8 +481,7 @@ impl AgentDeskView {
     }
 
     /// Flips Dark ↔ Light and persists the result.
-    /// Consumed by the sidebar footer theme button (Task 9).
-    #[allow(dead_code)]
+    /// Consumed by the sidebar footer theme button.
     pub(crate) fn toggle_theme_mode(&mut self, cx: &mut Context<Self>) {
         self.state.theme.toggle_mode();
         self.persist_theme_selection();

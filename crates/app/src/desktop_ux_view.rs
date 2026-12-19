@@ -30,8 +30,6 @@ use crate::view::{
     truncate_chars,
 };
 
-pub(crate) const SIDEBAR_WIDTH_PX: f32 = 240.0;
-pub(crate) const INBOX_WIDTH_PX: f32 = 320.0;
 pub(crate) const MIN_COLUMN3_WIDTH_PX: f32 = 320.0;
 pub(crate) const MIN_COLUMN3_HEIGHT_PX: f32 = 240.0;
 pub(crate) const SPLIT_DIVIDER_SIZE_PX: f32 = 6.0;
@@ -49,24 +47,19 @@ pub(crate) struct ActiveSplitDrag {
     pub axis_span_px: f32,
 }
 
-/// Computes the pixel span of a split branch along its drag axis, accounting
-/// for sidebar/inbox widths and nested ancestor split fractions.
+/// Computes the pixel span of a split branch along its drag axis. `column3_width_px`
+/// is the effective Column-3 width from `shell_layout::column3_width` (already
+/// accounts for sidebar/inbox widths, collapse state, and resize gutters);
+/// `viewport_h` backs the Row direction. Nested ancestor split fractions scale
+/// the result (spec §4.5).
 pub(crate) fn compute_split_axis_span_px(
-    viewport_w: f32,
     viewport_h: f32,
-    sidebar_collapsed: bool,
+    column3_width_px: f32,
     direction: SplitDirection,
     branch_axis_fraction: f32,
 ) -> f32 {
     let base_span = match direction {
-        SplitDirection::Column => {
-            let sidebar = if sidebar_collapsed {
-                0.0
-            } else {
-                SIDEBAR_WIDTH_PX
-            };
-            (viewport_w - sidebar - INBOX_WIDTH_PX).max(MIN_COLUMN3_WIDTH_PX)
-        }
+        SplitDirection::Column => column3_width_px.max(MIN_COLUMN3_WIDTH_PX),
         SplitDirection::Row => (viewport_h - 40.0).max(MIN_COLUMN3_HEIGHT_PX),
     };
     let frac = if branch_axis_fraction.is_finite() && branch_axis_fraction > 0.0 {
@@ -1527,6 +1520,16 @@ impl AgentDeskView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Column resize drags take priority over split-pane divider drags
+        // (spec §4.5).
+        if self.column_drag.is_some() {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.finish_column_drag(cx);
+                return;
+            }
+            self.on_column_drag_move(f32::from(event.position.x), cx);
+            return;
+        }
         let Some(drag) = self.active_split_drag.clone() else {
             return;
         };
@@ -1558,6 +1561,11 @@ impl AgentDeskView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Column resize drags finalize before split-pane drags (spec §4.5).
+        if self.column_drag.is_some() {
+            self.finish_column_drag(cx);
+            return;
+        }
         if self.active_split_drag.take().is_some() {
             self.persist_split_layouts();
             cx.notify();
@@ -1793,10 +1801,17 @@ impl AgentDeskView {
                                         return;
                                     }
                                     let vp = window.viewport_size();
-                                    let axis_span_px = compute_split_axis_span_px(
+                                    // Effective Column-3 width honors the
+                                    // persisted shell layout and collapse
+                                    // state (spec §4.5).
+                                    let column3_w = crate::shell_layout::column3_width(
+                                        &this.state.shell_layout,
                                         f32::from(vp.width),
-                                        f32::from(vp.height),
                                         this.state.sidebar_collapsed,
+                                    );
+                                    let axis_span_px = compute_split_axis_span_px(
+                                        f32::from(vp.height),
+                                        column3_w,
                                         direction,
                                         branch_frac,
                                     );
@@ -2487,12 +2502,12 @@ mod tests {
 
     #[test]
     fn split_drag_span_and_delta_compute_nested_pixels_accurately() {
-        let span = compute_split_axis_span_px(1560.0, 900.0, false, SplitDirection::Column, 0.5);
-        // (1560 - 240 - 320) * 0.5 = 500
+        // Column direction consumes the effective Column-3 width directly;
+        // the caller resolves it via `shell_layout::column3_width`.
+        let span = compute_split_axis_span_px(900.0, 1000.0, SplitDirection::Column, 0.5);
         assert!((span - 500.0).abs() < 0.01);
 
-        let collapsed_span =
-            compute_split_axis_span_px(1560.0, 900.0, true, SplitDirection::Column, 1.0);
+        let collapsed_span = compute_split_axis_span_px(900.0, 1240.0, SplitDirection::Column, 1.0);
         assert!((collapsed_span - 1240.0).abs() < 0.01);
 
         let drag = ActiveSplitDrag {

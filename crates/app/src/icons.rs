@@ -271,7 +271,6 @@ impl AssetSource for AgentDeskAssets {
 }
 
 /// Renders an icon tinted with `color` at `size` px (square).
-#[allow(dead_code)] // Consumed by the sidebar/modal render in later Part 1 tasks.
 pub fn icon(name: IconName, color: Rgba, size: Pixels) -> Svg {
     svg()
         .path(name.asset_path())
