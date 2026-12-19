@@ -3308,6 +3308,7 @@ impl AgentDeskView {
     /// Toggles sidebar visibility and schedules a UI re-render.
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.state.toggle_sidebar();
+        self.close_sidebar_popover(cx);
         cx.notify();
     }
 
@@ -19234,7 +19235,10 @@ impl Render for AgentDeskView {
         root = root.child(col3_wrapped);
 
         // Project `…` popover sits above the columns but below modals/lightbox.
-        if let Some(popover) = self.sidebar_popover.clone() {
+        // Never render it over an open modal, even if state is stale.
+        if self.state.active_modal == ActiveModal::None
+            && let Some(popover) = self.sidebar_popover.clone()
+        {
             root = root.child(self.render_sidebar_popover(&popover, window, cx));
         }
 

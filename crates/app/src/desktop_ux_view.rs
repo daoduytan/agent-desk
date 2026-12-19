@@ -16,6 +16,7 @@ use crate::attachment_state::{ComposerAttachmentItem, can_submit_composer};
 use crate::quote_reply::{
     QuotedSelection, quote_from_chat_message, quote_from_tool_output, quote_preview_snippet,
 };
+use crate::shell_layout::MIN_CHAT_WIDTH;
 use crate::shortcuts::{
     RecordBindingOutcome, SHORTCUT_CATEGORY_ORDER, SHORTCUT_DEFINITIONS, ShortcutActionId,
     ShortcutsModalTab, binding_requires_non_input_focus, definition_for, format_binding_mac,
@@ -30,7 +31,6 @@ use crate::view::{
     truncate_chars,
 };
 
-pub(crate) const MIN_COLUMN3_WIDTH_PX: f32 = 320.0;
 pub(crate) const MIN_COLUMN3_HEIGHT_PX: f32 = 240.0;
 pub(crate) const SPLIT_DIVIDER_SIZE_PX: f32 = 6.0;
 const SECONDARY_PANE_MAX_MESSAGES: usize = 60;
@@ -59,7 +59,7 @@ pub(crate) fn compute_split_axis_span_px(
     branch_axis_fraction: f32,
 ) -> f32 {
     let base_span = match direction {
-        SplitDirection::Column => column3_width_px.max(MIN_COLUMN3_WIDTH_PX),
+        SplitDirection::Column => column3_width_px.max(MIN_CHAT_WIDTH),
         SplitDirection::Row => (viewport_h - 40.0).max(MIN_COLUMN3_HEIGHT_PX),
     };
     let frac = if branch_axis_fraction.is_finite() && branch_axis_fraction > 0.0 {
