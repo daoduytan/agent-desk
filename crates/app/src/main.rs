@@ -3,6 +3,8 @@ mod attachment_state;
 mod automation_state;
 mod automation_view;
 mod composer;
+mod remote_access_state;
+mod remote_access_view;
 mod state;
 mod view;
 mod workflow_state;
@@ -24,9 +26,12 @@ use agent_desk_core::hooks::{
 use agent_desk_core::keepawake::KeepAwakeManager;
 use agent_desk_core::metadata::ensure_default_labels_seeded;
 use agent_desk_core::model_catalog::load_cached_model_catalog;
-use agent_desk_core::settings_store::{SettingsStore, default_state_db_path};
+use agent_desk_core::settings_store::{SettingsStore, default_state_db_path, parse_roots_list};
 use agent_desk_core::workspace::{WorkspacePaths, resolve_subagent_parent_with_name};
-use agent_desk_server::{ServerConfig, ServerRuntimeStatus, start_embedded_server};
+use agent_desk_server::{
+    ServerConfigOverrides, ServerRuntimeStatus, resolve_server_config_with_precedence,
+    start_embedded_server,
+};
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
     WindowBounds, WindowOptions, px, size,
@@ -57,13 +62,76 @@ fn app_menus() -> Vec<Menu> {
     }]
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct GuiLaunchOverrides {
+    port: Option<u16>,
+    token: Option<String>,
+    roots: Option<Vec<String>>,
+    name: Option<String>,
+    tunnel: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CliCommand {
-    Gui,
+    Gui(GuiLaunchOverrides),
     Hook { event: String },
     InstallHooks { port: Option<u16> },
     UninstallHooks,
     Help,
+}
+
+fn parse_gui_overrides(args: &[&str]) -> Result<GuiLaunchOverrides, String> {
+    let mut overrides = GuiLaunchOverrides::default();
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx];
+        let take_value =
+            |flag: &str, inline: Option<&str>, idx: &mut usize| -> Result<String, String> {
+                if let Some(val) = inline {
+                    *idx = idx.saturating_add(1);
+                    Ok(val.to_string())
+                } else if let Some(&next) = args.get(idx.saturating_add(1)) {
+                    *idx = idx.saturating_add(2);
+                    Ok(next.to_string())
+                } else {
+                    Err(format!("Missing value for {flag}"))
+                }
+            };
+
+        if arg == "--tunnel" {
+            overrides.tunnel = true;
+            idx = idx.saturating_add(1);
+        } else if arg == "--port" || arg.starts_with("--port=") {
+            if overrides.port.is_some() {
+                return Err("Duplicate --port option".to_string());
+            }
+            let raw = take_value("--port", arg.strip_prefix("--port="), &mut idx)?;
+            overrides.port = Some(parse_port_value(&raw)?);
+        } else if arg == "--token" || arg.starts_with("--token=") {
+            if overrides.token.is_some() {
+                return Err("Duplicate --token option".to_string());
+            }
+            overrides.token = Some(take_value(
+                "--token",
+                arg.strip_prefix("--token="),
+                &mut idx,
+            )?);
+        } else if arg == "--roots" || arg.starts_with("--roots=") {
+            if overrides.roots.is_some() {
+                return Err("Duplicate --roots option".to_string());
+            }
+            let raw = take_value("--roots", arg.strip_prefix("--roots="), &mut idx)?;
+            overrides.roots = Some(parse_roots_list(&raw));
+        } else if arg == "--name" || arg.starts_with("--name=") {
+            if overrides.name.is_some() {
+                return Err("Duplicate --name option".to_string());
+            }
+            overrides.name = Some(take_value("--name", arg.strip_prefix("--name="), &mut idx)?);
+        } else {
+            return Err(format!("Unknown argument: '{arg}'"));
+        }
+    }
+    Ok(overrides)
 }
 
 fn parse_port_value(raw: &str) -> Result<u16, String> {
@@ -85,10 +153,15 @@ fn parse_cli_command(args: &[String]) -> Result<CliCommand, String> {
         .collect();
 
     let Some((&cmd, rest)) = filtered.split_first() else {
-        return Ok(CliCommand::Gui);
+        return Ok(CliCommand::Gui(GuiLaunchOverrides::default()));
     };
 
+    if cmd.starts_with("--") && cmd != "--help" {
+        return Ok(CliCommand::Gui(parse_gui_overrides(&filtered)?));
+    }
+
     match cmd {
+        "up" => Ok(CliCommand::Gui(parse_gui_overrides(rest)?)),
         "--help" | "-h" | "help" => {
             if !rest.is_empty() {
                 return Err(format!("Unexpected argument for help: '{}'", rest[0]));
@@ -151,7 +224,8 @@ fn parse_cli_command(args: &[String]) -> Result<CliCommand, String> {
 
 fn cli_usage() -> &'static str {
     "Usage:
-  agent-desk                          Launch desktop GPUI app + embedded mobile server
+  agent-desk [up] [FLAGS]             Launch desktop GPUI app + embedded mobile server
+                                      Flags: --port N  --token T  --roots A,B  --name X  --tunnel
   agent-desk hook [Event]             Forward Antigravity hook stdin to local server (default: PreToolUse)
   agent-desk install-hooks [--port N] Install opt-in \"agent-desk\" entry into ~/.gemini/config/hooks.json
   agent-desk uninstall-hooks          Remove \"agent-desk\" entry from ~/.gemini/config/hooks.json
@@ -241,12 +315,12 @@ fn main() {
                 }
             }
         }
-        CliCommand::Gui => run_gui_app(),
+        CliCommand::Gui(overrides) => run_gui_app(overrides),
     }
 }
 
-fn run_gui_app() {
-    Application::new().run(|cx: &mut App| {
+fn run_gui_app(overrides: GuiLaunchOverrides) {
+    Application::new().run(move |cx: &mut App| {
         cx.bind_keys(app_keybindings());
         cx.set_menus(app_menus());
         cx.on_action(|_: &Quit, cx| cx.quit());
@@ -305,10 +379,23 @@ fn run_gui_app() {
                 )
         }));
 
-        let mut server_config = ServerConfig::from_env();
-        if server_config.home_dir.is_none() {
-            server_config.home_dir = Some(home_dir.clone());
-        }
+        let persisted_server_settings = settings_store
+            .as_deref()
+            .and_then(|store| store.get_remote_server_settings().ok())
+            .flatten();
+        let cli_overrides = ServerConfigOverrides {
+            port: overrides.port,
+            token: overrides.token,
+            roots: overrides.roots,
+            name: overrides.name,
+            tunnel: overrides.tunnel,
+        };
+        let server_config = resolve_server_config_with_precedence(
+            persisted_server_settings.as_ref(),
+            |key| std::env::var(key).ok(),
+            &cli_overrides,
+            Some(&home_dir),
+        );
         let keep_awake = Arc::new(KeepAwakeManager::new_default());
         if settings_store
             .as_deref()
@@ -459,10 +546,13 @@ mod tests {
 
     #[test]
     fn parse_cli_command_handles_gui_and_macos_psn_flags() {
-        assert_eq!(parse_cli_command(&s(&[])), Ok(CliCommand::Gui));
+        assert_eq!(
+            parse_cli_command(&s(&[])),
+            Ok(CliCommand::Gui(GuiLaunchOverrides::default()))
+        );
         assert_eq!(
             parse_cli_command(&s(&["-psn_0_12345"])),
-            Ok(CliCommand::Gui)
+            Ok(CliCommand::Gui(GuiLaunchOverrides::default()))
         );
         assert_eq!(
             parse_cli_command(&s(&["-psn_0_999", "hook", "Stop"])),
@@ -523,5 +613,54 @@ mod tests {
         assert_eq!(parse_cli_command(&s(&["-h"])), Ok(CliCommand::Help));
         assert_eq!(parse_cli_command(&s(&["help"])), Ok(CliCommand::Help));
         assert!(parse_cli_command(&s(&["unknown-cmd"])).is_err());
+    }
+
+    #[test]
+    fn parse_cli_command_handles_gui_and_up_launch_overrides() {
+        assert_eq!(
+            parse_cli_command(&s(&[
+                "up",
+                "--port",
+                "8420",
+                "--token",
+                "PIN-1234",
+                "--roots",
+                "~/a, /opt/b",
+                "--name",
+                "Mac Studio",
+                "--tunnel",
+            ])),
+            Ok(CliCommand::Gui(GuiLaunchOverrides {
+                port: Some(8420),
+                token: Some("PIN-1234".to_string()),
+                roots: Some(vec!["~/a".to_string(), "/opt/b".to_string()]),
+                name: Some("Mac Studio".to_string()),
+                tunnel: true,
+            }))
+        );
+
+        assert_eq!(
+            parse_cli_command(&s(&[
+                "-psn_0_42",
+                "--port=9000",
+                "--token=MYPIN",
+                "--roots=/tmp/r1",
+                "--name=Desk",
+            ])),
+            Ok(CliCommand::Gui(GuiLaunchOverrides {
+                port: Some(9000),
+                token: Some("MYPIN".to_string()),
+                roots: Some(vec!["/tmp/r1".to_string()]),
+                name: Some("Desk".to_string()),
+                tunnel: false,
+            }))
+        );
+
+        // Invalid / duplicate flags rejected.
+        assert!(parse_cli_command(&s(&["up", "--port", "0"])).is_err());
+        assert!(parse_cli_command(&s(&["up", "--port", "7420", "--port=8000"])).is_err());
+        assert!(parse_cli_command(&s(&["--token"])).is_err());
+        assert!(parse_cli_command(&s(&["up", "--bogus"])).is_err());
+        assert!(parse_cli_command(&s(&["up", "extra-positional"])).is_err());
     }
 }
