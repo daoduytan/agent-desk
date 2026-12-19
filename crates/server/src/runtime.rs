@@ -770,10 +770,7 @@ fn start_inner(
             };
             emit_ui_event_to(&sub_ui_tx, ServerUiEvent::TunnelStateChanged(next_state));
             if urls_changed {
-                emit_ui_event_to(
-                    &sub_ui_tx,
-                    ServerUiEvent::AccessUrlsUpdated(merged.clone()),
-                );
+                emit_ui_event_to(&sub_ui_tx, ServerUiEvent::AccessUrlsUpdated(merged.clone()));
                 let _ = sub_ws_tx.send(WsServerMessage::AccessUrlsUpdated {
                     access_urls: merged,
                 });

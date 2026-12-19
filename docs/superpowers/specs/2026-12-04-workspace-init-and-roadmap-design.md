@@ -125,13 +125,13 @@ Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** 
 - [x] `app`: Khung soạn prompt cơ bản (chọn Model, Skill Picker, tạo phiên mới, gửi/xếp hàng/dừng phiên) — *đã xong, gồm chọn đa Agent (Antigravity, Cline, Grok Build/Cursor, Devin, OpenCode, Codex)*
 - [x] `app` + `web`: Thẻ duyệt **Permission Card**, hộp thoại **Question Wizard** nhiều bước (`ask_question`), và **Git Diff Viewer**
 
-### Chặng 3 — Thay thế hoàn toàn Server Go & Truy cập Điện thoại *(Đang triển khai — gần hoàn tất)*
+### Chặng 3 — Thay thế hoàn toàn Server Go & Truy cập Điện thoại *(Hoàn thành)*
 - [x] `server`: Máy chủ HTTP + WebSocket (`axum` + `tokio`), xác thực Bearer/Cookie/Query PIN token, đồng bộ trạng thái realtime (`/api/state`, `/ws`)
 - [x] `server`: REST endpoints cho các tính năng Chặng 1–4A, 4C & 4D-1 (`/api/health`, `/api/auth/*`, `/api/state`, `/api/labels/*`, `/api/groups/*`, `/api/skills`, `/api/sessions/*`, `/api/sessions/*/subagents*`, `/api/permissions/*/decide`, `/api/settings/*`, `/api/push/*`, `/api/workflows/{templates,runs}*`, `/api/automations*`, `/hook/{event}`) — *các endpoint của Chặng 4B/5 bổ sung theo từng chặng*
 - [x] `server` + `web`: Nhúng tĩnh và phục vụ giao diện **React Mobile PWA** (`web/dist/` qua `rust-embed`)
 - [x] `server`: **Web Push Notification** chuẩn VAPID (ES256) + mã hóa RFC 8291 (`aes128gcm`) và quản lý subscription/presence
 - [x] `core` + `app`: Phát hiện địa chỉ truy cập (**Local / LAN / Bonjour / Tailscale**) và **Keep-Awake** chống ngủ máy trên macOS
-- [ ] `core` + `app`: Hỗ trợ **ngrok / tunnel** (`--tunnel`), QR code, và CLI `up` với bộ flags đầy đủ (`--port`, `--token`, `--roots`, `--name`, `--tunnel`)
+- [x] `core` + `server` + `app` + `web`: **Truy cập từ xa App-First (Chặng 3C)** — mã **QR** vẽ trực tiếp trong Desktop GPUI (`qrcode 0.14`, quiet zone 4 module, tùy chọn nhúng `?token=` chuẩn RFC 3986), quản lý **ngrok HTTPS Tunnel** (generation guard, process group cleanup, cảnh báo chưa có PIN, header `ngrok-skip-browser-warning` ở Mobile PWA), hộp thoại **Truy cập từ xa & Server** chỉnh **PIN / Tên máy / Roots / Auto-start Tunnel** áp dụng nóng (lưu `state.db`), đổi **Port** áp dụng khi mở lại app, nút 1 chạm Cài/Gỡ **Antigravity Hooks**, và tùy chọn CLI launch flags khi mở GUI (`[up] --port --token --roots --name --tunnel`)
 
 ### Chặng 4 — Không gian làm việc nâng cao (Tasks, Workflows, Automations) *(Đang triển khai — đã xong 4A, 4C & 4D)*
 - [x] `core` + `app` + `server` + `web`: Quản lý metadata Session 2 chiều (sửa tiêu đề, đổi project, ẩn/xóa phiên qua tombstone, CRUD **Labels** + gán nhãn, ghim/bỏ ghim **Pin**, vòng đời `active`/`on_hold`/`complete`/`dropped`)

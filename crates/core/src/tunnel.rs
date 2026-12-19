@@ -95,7 +95,10 @@ impl NgrokTunnelManager {
 
     /// Starts (or restarts) the tunnel targeting `port`, returning the resulting immediate state.
     pub fn start(&self, port: u16) -> TunnelState {
-        let current_gen = self.generation.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        let current_gen = self
+            .generation
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
         self.backend.stop();
         self.set_state_if_gen(current_gen, TunnelState::Starting);
 
@@ -124,7 +127,10 @@ impl NgrokTunnelManager {
 
     /// Stops any active tunnel and transitions immediately to [`TunnelState::Stopped`].
     pub fn stop(&self) -> TunnelState {
-        let current_gen = self.generation.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+        let current_gen = self
+            .generation
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
         self.backend.stop();
         self.set_state_if_gen(current_gen, TunnelState::Stopped);
         TunnelState::Stopped
@@ -311,9 +317,7 @@ pub fn query_ngrok_api_tunnels(web_addr: &str, timeout: Duration) -> Option<Stri
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    let req = format!(
-        "GET /api/tunnels HTTP/1.1\r\nHost: {trimmed}\r\nConnection: close\r\n\r\n"
-    );
+    let req = format!("GET /api/tunnels HTTP/1.1\r\nHost: {trimmed}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
 
     let mut raw = Vec::new();
@@ -380,10 +384,15 @@ impl TunnelBackend for NgrokProcessBackend {
         })?;
 
         let mut cmd = Command::new(&ngrok_bin);
-        cmd.args(["http", &port.to_string(), "--log=stdout", "--log-format=json"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args([
+            "http",
+            &port.to_string(),
+            "--log=stdout",
+            "--log-format=json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
         #[cfg(unix)]
         {
@@ -610,7 +619,7 @@ mod tests {
         start_calls: AtomicUsize,
         stop_calls: AtomicUsize,
         last_port: Mutex<Option<u16>>,
-        last_cb: Mutex<Option<Arc<dyn Fn(TunnelState) + Send + Sync>>>,
+        last_cb: Mutex<Option<TunnelListener>>,
         fail_start: Mutex<Option<String>>,
     }
 
@@ -666,7 +675,8 @@ mod tests {
             })
         );
 
-        let web = r#"{"lvl":"info","msg":"starting web service","obj":"web","addr":"127.0.0.1:4041"}"#;
+        let web =
+            r#"{"lvl":"info","msg":"starting web service","obj":"web","addr":"127.0.0.1:4041"}"#;
         assert_eq!(
             parse_ngrok_json_log_line(web),
             Some(NgrokLogEvent::WebAddr {
@@ -683,7 +693,10 @@ mod tests {
         );
 
         assert_eq!(parse_ngrok_json_log_line("not json at all"), None);
-        assert_eq!(parse_ngrok_json_log_line(r#"{"lvl":"info","msg":"other"}"#), None);
+        assert_eq!(
+            parse_ngrok_json_log_line(r#"{"lvl":"info","msg":"other"}"#),
+            None
+        );
     }
 
     #[test]
@@ -715,7 +728,10 @@ mod tests {
         assert!(auth.contains("ngrok config add-authtoken"), "got: {auth}");
 
         let limit = format_ngrok_error_hint("ERR_NGROK_108 simultaneous agent sessions");
-        assert!(limit.contains("phien") || limit.contains("phiên"), "got: {limit}");
+        assert!(
+            limit.contains("phien") || limit.contains("phiên"),
+            "got: {limit}"
+        );
 
         let other = format_ngrok_error_hint("connection reset by peer");
         assert_eq!(other, "connection reset by peer");
@@ -735,7 +751,8 @@ mod tests {
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
                         let mut buf = [0u8; 1024];
                         let _ = stream.read(&mut buf);
-                        let body = r#"{"tunnels":[{"public_url":"https://mock-tunnel.ngrok-free.app"}]}"#;
+                        let body =
+                            r#"{"tunnels":[{"public_url":"https://mock-tunnel.ngrok-free.app"}]}"#;
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -755,11 +772,11 @@ mod tests {
         });
 
         let found = query_ngrok_api_tunnels(&addr.to_string(), Duration::from_secs(1));
-        assert!(server.join().unwrap(), "mock server timed out waiting for client");
-        assert_eq!(
-            found.as_deref(),
-            Some("https://mock-tunnel.ngrok-free.app")
+        assert!(
+            server.join().unwrap(),
+            "mock server timed out waiting for client"
         );
+        assert_eq!(found.as_deref(), Some("https://mock-tunnel.ngrok-free.app"));
     }
 
     #[test]
