@@ -55,6 +55,8 @@ import {
 import { AttachmentStrip } from "./AttachmentStrip";
 import { FileMentionPicker } from "./FileMentionPicker";
 import { ImageLightboxModal } from "./ImageLightboxModal";
+import { useVoiceRuntime } from "../lib/useVoiceRuntime";
+import { appendTranscriptToPrompt } from "../lib/voiceDispatch";
 
 interface NewSessionSheetProps {
   open: boolean;
@@ -112,6 +114,7 @@ export function NewSessionSheet({
   projectsRef.current = projects;
   const promptRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const voice = useVoiceRuntime();
 
   const att = useComposerAttachments({
     items: attItems,
@@ -198,9 +201,10 @@ export function NewSessionSheet({
     );
   }, [workspacePath]);
 
-  // Clean up draft uploads whenever the sheet closes.
+  // Clean up draft uploads and stop voice dictation whenever the sheet closes.
   useEffect(() => {
     if (open) return;
+    voice.stopListening();
     att.clearAttachments({ deleteDrafts: true });
     setAttItems([]);
     mention.dismiss();
@@ -680,6 +684,25 @@ export function NewSessionSheet({
               >
                 <span>@ File</span>
               </button>
+              {voice.voiceSettings.enabled && voice.capabilities.sttSupported && (
+                <button
+                  type="button"
+                  className={`composer-pill ${voice.listening ? "is-listening" : ""}`}
+                  disabled={submitting}
+                  aria-pressed={voice.listening}
+                  onClick={() => {
+                    if (voice.listening) {
+                      voice.stopListening();
+                    } else {
+                      voice.startListening((transcript) => {
+                        setPrompt((prev) => appendTranscriptToPrompt(prev, transcript));
+                      });
+                    }
+                  }}
+                >
+                  <span>{voice.listening ? "⏹ Dừng nói" : "🎤 Nói yêu cầu"}</span>
+                </button>
+              )}
               <input
                 ref={fileInputRef}
                 type="file"

@@ -36,6 +36,11 @@ import {
 import { CollapsibleBlock } from "./CollapsibleBlock";
 import { PermissionCard } from "./PermissionCard";
 import { QuestionWizardCard } from "./QuestionWizardCard";
+import { VoiceStatusStrip } from "./VoiceStatusStrip";
+import { useVoiceRuntime } from "../lib/useVoiceRuntime";
+import { dispatchVoiceTranscript } from "../lib/voiceDispatch";
+import { sanitizeForSpeech } from "../lib/voiceSanitizer";
+import { buildQuestionAnswers, formatAnswerSummary } from "../lib/questions";
 
 interface SubagentDetailProps {
   parentSession: Session;
@@ -73,6 +78,13 @@ export function SubagentDetail({
   const [questionDrafts, setQuestionDrafts] = useState<
     Record<string, QuestionWizardDraft>
   >({});
+  const voice = useVoiceRuntime();
+  const subPermsRef = useRef<PendingPermissionInfo[]>([]);
+  const questionDraftsRef = useRef<Record<string, QuestionWizardDraft>>({});
+  const handleDecidePermRef = useRef<
+    (permId: string, allow: boolean, opts?: { reason?: string; answers?: AskQuestionAnswer[] }) => Promise<void>
+  >(async () => {});
+  questionDraftsRef.current = questionDrafts;
 
   const loadGenRef = useRef(0);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
@@ -310,6 +322,119 @@ export function SubagentDetail({
     }
   };
 
+  subPermsRef.current = subagentPermissions;
+  handleDecidePermRef.current = handleDecidePermission;
+
+  const dispatchVoiceTranscriptForSubagent = useCallback(
+    (transcript: string) => {
+      dispatchVoiceTranscript({
+        transcript,
+        voiceSettings: voice.voiceSettings,
+        inlinePermissions: subPermsRef.current,
+        questionDrafts: questionDraftsRef.current,
+        isSubagentView: true,
+        runtime: voice,
+        decidePermission: (permId, allow) => {
+          void handleDecidePermRef.current(permId, allow);
+        },
+        toggleQuestionOption: (permId, opt) => {
+          const perm = subPermsRef.current.find((p) => p.id === permId);
+          if (!perm) return;
+          const qs = extractQuestionsFromPermission(perm);
+          if (qs.length === 0) return;
+          setQuestionDrafts((prev) => {
+            const cur = prev[permId] ?? { stepIndex: 0, answers: {} };
+            const stepIdx = Math.min(Math.max(0, cur.stepIndex ?? 0), qs.length - 1);
+            const curStep = cur.answers[stepIdx] ?? { selectedOptions: [], customText: "" };
+            const isMulti = qs[stepIdx].isMultiSelect;
+            const prevSel = curStep.selectedOptions ?? [];
+            const nextSel = isMulti
+              ? prevSel.includes(opt)
+                ? prevSel.filter((x) => x !== opt)
+                : [...prevSel, opt]
+              : prevSel.includes(opt)
+                ? []
+                : [opt];
+            const nextDraft: QuestionWizardDraft = {
+              ...cur,
+              answers: { ...cur.answers, [stepIdx]: { ...curStep, selectedOptions: nextSel } },
+            };
+            questionDraftsRef.current = { ...questionDraftsRef.current, [permId]: nextDraft };
+            return { ...prev, [permId]: nextDraft };
+          });
+        },
+        setQuestionCustomText: (permId, text) => {
+          const perm = subPermsRef.current.find((p) => p.id === permId);
+          if (!perm) return;
+          const qs = extractQuestionsFromPermission(perm);
+          if (qs.length === 0) return;
+          setQuestionDrafts((prev) => {
+            const cur = prev[permId] ?? { stepIndex: 0, answers: {} };
+            const stepIdx = Math.min(Math.max(0, cur.stepIndex ?? 0), qs.length - 1);
+            const curStep = cur.answers[stepIdx] ?? { selectedOptions: [], customText: "" };
+            const nextDraft: QuestionWizardDraft = {
+              ...cur,
+              answers: { ...cur.answers, [stepIdx]: { ...curStep, customText: text } },
+            };
+            questionDraftsRef.current = { ...questionDraftsRef.current, [permId]: nextDraft };
+            return { ...prev, [permId]: nextDraft };
+          });
+        },
+        stepQuestion: (permId, delta) => {
+          const perm = subPermsRef.current.find((p) => p.id === permId);
+          if (!perm) return;
+          const qs = extractQuestionsFromPermission(perm);
+          if (qs.length === 0) return;
+          setQuestionDrafts((prev) => {
+            const cur = prev[permId] ?? { stepIndex: 0, answers: {} };
+            const nextStep = Math.min(
+              Math.max(0, (cur.stepIndex ?? 0) + delta),
+              qs.length - 1
+            );
+            if (nextStep !== (cur.stepIndex ?? 0)) {
+              voice.speakPermissionStep(
+                perm,
+                nextStep,
+                (fetchedParent ?? parentSession).projectName,
+                true
+              );
+            }
+            const nextDraft: QuestionWizardDraft = { ...cur, stepIndex: nextStep };
+            questionDraftsRef.current = { ...questionDraftsRef.current, [permId]: nextDraft };
+            return { ...prev, [permId]: nextDraft };
+          });
+        },
+        submitQuestionAnswers: (permId) => {
+          const perm = subPermsRef.current.find((p) => p.id === permId);
+          if (!perm) return;
+          const qs = extractQuestionsFromPermission(perm);
+          if (qs.length === 0) return;
+          const answers = buildQuestionAnswers(qs, questionDraftsRef.current[permId]);
+          const reason = formatAnswerSummary(answers);
+          void handleDecidePermRef.current(permId, true, {
+            reason: reason.trim().length > 0 ? reason : undefined,
+            answers,
+          });
+        },
+      });
+    },
+    [fetchedParent, parentSession, voice]
+  );
+
+  useEffect(() => {
+    const unregisterMsgs = voice.registerActiveMessagesProvider(
+      () => messagesStateRef.current.messages
+    );
+    const unregisterAuto = voice.registerAutoListenHandler(
+      dispatchVoiceTranscriptForSubagent,
+      () => subPermsRef.current.length === 1
+    );
+    return () => {
+      unregisterMsgs();
+      unregisterAuto();
+    };
+  }, [dispatchVoiceTranscriptForSubagent, voice]);
+
   const subName = subagentDisplayName(subagentId, activeSubagent);
   const subRole = activeSubagent?.role?.trim() ?? "";
   const effectiveStatus =
@@ -371,6 +496,27 @@ export function SubagentDetail({
             <span className="status-dot" />
             <span>{statusLabelText}</span>
           </span>
+
+          <button
+            type="button"
+            className={`voice-header-btn ${voice.voiceSettings.enabled ? "is-active" : ""}`}
+            aria-pressed={voice.voiceSettings.enabled}
+            onClick={() => {
+              const next = !voice.voiceSettings.enabled;
+              if (next) voice.unlockAudio();
+              voice.updateVoiceSettings({ enabled: next });
+            }}
+          >
+            <span>{voice.voiceSettings.enabled ? "🔊 Voice: Bật" : "🔈 Voice"}</span>
+          </button>
+          <button
+            type="button"
+            className="voice-header-btn"
+            aria-label="Cài đặt Voice"
+            onClick={() => voice.setVoiceSettingsModalOpen(true)}
+          >
+            <span>⚙ Voice</span>
+          </button>
 
           {canStop && (
             <button
@@ -537,12 +683,44 @@ export function SubagentDetail({
                   )}
                 </div>
 
-                {(msg.model || msg.createdAt > 0) && (
+                {(msg.model ||
+                  msg.createdAt > 0 ||
+                  (!isUser &&
+                    voice.voiceSettings.enabled &&
+                    voice.capabilities.ttsSupported &&
+                    sanitizeForSpeech(msg.content, { lang: voice.voiceSettings.lang }).length >
+                      0)) && (
                   <div className="msg-meta">
                     {!isUser && msg.model && <span>{msg.model}</span>}
                     {msg.createdAt > 0 && (
                       <span>{formatTime(msg.createdAt)}</span>
                     )}
+                    {!isUser &&
+                      voice.voiceSettings.enabled &&
+                      voice.capabilities.ttsSupported &&
+                      sanitizeForSpeech(msg.content, { lang: voice.voiceSettings.lang }).length >
+                        0 && (
+                        <button
+                          type="button"
+                          className={`voice-msg-speak-btn ${
+                            voice.speaking && voice.speakingMessageId === key ? "is-speaking" : ""
+                          }`}
+                          aria-label={
+                            voice.speaking && voice.speakingMessageId === key
+                              ? "Dừng đọc tin nhắn"
+                              : "Đọc tin nhắn"
+                          }
+                          onClick={() => {
+                            if (voice.speaking && voice.speakingMessageId === key) {
+                              voice.stopSpeaking();
+                            } else {
+                              voice.speakMessage({ id: key, content: msg.content });
+                            }
+                          }}
+                        >
+                          {voice.speaking && voice.speakingMessageId === key ? "⏹ Dừng" : "🔊 Đọc"}
+                        </button>
+                      )}
                   </div>
                 )}
               </div>
@@ -568,9 +746,18 @@ export function SubagentDetail({
                       stepIndex: 0,
                       answers: {},
                     };
+                    const updated = updater(current);
+                    if (updated.stepIndex !== current.stepIndex) {
+                      voice.speakPermissionStep(
+                        perm,
+                        updated.stepIndex,
+                        (fetchedParent ?? parentSession).projectName,
+                        true
+                      );
+                    }
                     return {
                       ...prev,
-                      [perm.id]: updater(current),
+                      [perm.id]: updated,
                     };
                   });
                 }}
@@ -600,10 +787,30 @@ export function SubagentDetail({
         <div ref={chatEndRef} />
       </div>
 
+      <VoiceStatusStrip embedded />
       <footer className="subagent-footer">
         <span className="subagent-footer-text">
           Đang xem tiến độ Subagent (chỉ đọc)
         </span>
+        {voice.voiceSettings.enabled &&
+          voice.capabilities.sttSupported &&
+          subagentPermissions.length === 1 && (
+            <button
+              type="button"
+              className={`voice-mic-btn ${voice.listening ? "is-listening" : ""}`}
+              aria-label={voice.listening ? "Dừng nghe" : "Trả lời bằng giọng nói"}
+              aria-pressed={voice.listening}
+              onClick={() => {
+                if (voice.listening) {
+                  voice.stopListening();
+                } else {
+                  voice.startListening(dispatchVoiceTranscriptForSubagent);
+                }
+              }}
+            >
+              {voice.listening ? "⏹" : "🎤"}
+            </button>
+          )}
         <button
           type="button"
           className="btn subagent-footer-back-btn"
