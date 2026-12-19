@@ -1897,6 +1897,14 @@ pub struct AgentDeskView {
     pub(crate) gf_account_base_url_input: Entity<ComposerView>,
     pub(crate) gf_account_token_input: Entity<ComposerView>,
     pub(crate) gf_remote_query_input: Entity<ComposerView>,
+    pub(crate) ext_search_input: Entity<ComposerView>,
+    pub(crate) ext_name_input: Entity<ComposerView>,
+    pub(crate) ext_title_input: Entity<ComposerView>,
+    pub(crate) ext_desc_input: Entity<ComposerView>,
+    pub(crate) ext_body_input: Entity<ComposerView>,
+    pub(crate) ext_skills_input: Entity<ComposerView>,
+    pub(crate) ext_kv_key_input: Entity<ComposerView>,
+    pub(crate) ext_kv_val_input: Entity<ComposerView>,
     active_wizard_perm_id: Option<String>,
     synced_wizard_target: Option<(String, usize)>,
     pub(crate) synced_wf_checkpoint_key: Option<(String, isize)>,
@@ -2347,8 +2355,48 @@ impl AgentDeskView {
             cx,
         );
         let gf_remote_query_input = make_wf_modal_input("Lọc tên repo...", true, cx);
+        let ext_search_input = make_wf_modal_input("Tìm kiếm Extensions...", true, cx);
+        let ext_name_input = make_wf_modal_input("Handle / Slug / Tên...", true, cx);
+        let ext_title_input = make_wf_modal_input("Tên hiển thị / Command / URL...", true, cx);
+        let ext_desc_input = make_wf_modal_input("Mô tả / Args / JSON...", false, cx);
+        let ext_body_input = make_wf_modal_input("Instructions / SKILL.md body...", false, cx);
+        let ext_skills_input = make_wf_modal_input("Skills CSV / Model ID...", true, cx);
+        let ext_kv_key_input = make_wf_modal_input("KEY", true, cx);
+        let ext_kv_val_input = make_wf_modal_input("VALUE", true, cx);
 
         let wf_observe_subscriptions = vec![
+            cx.observe(&ext_search_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.observe_ext_input_change("search", text, cx);
+            }),
+            cx.observe(&ext_name_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.observe_ext_input_change("name", text, cx);
+            }),
+            cx.observe(&ext_title_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.observe_ext_input_change("title", text, cx);
+            }),
+            cx.observe(&ext_desc_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.observe_ext_input_change("desc", text, cx);
+            }),
+            cx.observe(&ext_body_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.observe_ext_input_change("body", text, cx);
+            }),
+            cx.observe(&ext_skills_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.observe_ext_input_change("skills", text, cx);
+            }),
+            cx.observe(&ext_kv_key_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.observe_ext_input_change("kv_key", text, cx);
+            }),
+            cx.observe(&ext_kv_val_input, |this, input, cx| {
+                let text = input.read(cx).content().to_string();
+                this.observe_ext_input_change("kv_val", text, cx);
+            }),
             cx.observe(&gf_comment_input, |this, input, cx| {
                 if this.state.chat_view_mode != ChatViewMode::PullRequests {
                     return;
@@ -2788,6 +2836,14 @@ impl AgentDeskView {
             gf_account_base_url_input,
             gf_account_token_input,
             gf_remote_query_input,
+            ext_search_input,
+            ext_name_input,
+            ext_title_input,
+            ext_desc_input,
+            ext_body_input,
+            ext_skills_input,
+            ext_kv_key_input,
+            ext_kv_val_input,
             active_wizard_perm_id: None,
             synced_wizard_target: None,
             synced_wf_checkpoint_key: None,
@@ -2856,6 +2912,7 @@ impl AgentDeskView {
         view.sync_wizard_input_to_active_step(cx);
         view.sync_queued_sessions_to_server();
         view.request_skills_discovery(cx);
+        view.sync_extensions_summary(cx);
         view.sync_subagent_polling(cx);
         view.refresh_workflows_from_engine(cx);
         view.refresh_automations_from_engine(cx);
@@ -3193,6 +3250,15 @@ impl AgentDeskView {
                     self.load_gitforge_prs(false, cx);
                 }
             }
+            ServerUiEvent::ExtensionsUpdated { skills_changed } => {
+                self.sync_extensions_summary(cx);
+                if self.state.chat_view_mode == ChatViewMode::Extensions {
+                    self.load_extensions_snapshot(false, cx);
+                }
+                if skills_changed {
+                    self.request_skills_discovery(cx);
+                }
+            }
             ServerUiEvent::WorkspaceMetadataChanged => {
                 self.trigger_background_reload(false, cx);
                 if let ChatViewMode::Subagent {
@@ -3429,6 +3495,14 @@ impl AgentDeskView {
             self.gf_account_base_url_input.read(cx).focus_handle(),
             self.gf_account_token_input.read(cx).focus_handle(),
             self.gf_remote_query_input.read(cx).focus_handle(),
+            self.ext_search_input.read(cx).focus_handle(),
+            self.ext_name_input.read(cx).focus_handle(),
+            self.ext_title_input.read(cx).focus_handle(),
+            self.ext_desc_input.read(cx).focus_handle(),
+            self.ext_body_input.read(cx).focus_handle(),
+            self.ext_skills_input.read(cx).focus_handle(),
+            self.ext_kv_key_input.read(cx).focus_handle(),
+            self.ext_kv_val_input.read(cx).focus_handle(),
         ];
         if !modal_handles.contains(&&current) {
             self.modal_previous_focus = Some(current);
@@ -3442,7 +3516,9 @@ impl AgentDeskView {
                 if prev == *composer_handle
                     && (matches!(
                         self.state.chat_view_mode,
-                        ChatViewMode::Workflows | ChatViewMode::PullRequests
+                        ChatViewMode::Workflows
+                            | ChatViewMode::PullRequests
+                            | ChatViewMode::Extensions
                     ) || !self.state.composer_eligibility().is_editable()) =>
             {
                 self.focus_handle.clone()
@@ -3863,6 +3939,30 @@ impl AgentDeskView {
                     }
                     SpotlightActionKind::RefreshPullRequests => {
                         self.open_pull_requests_view(true, cx);
+                    }
+                    SpotlightActionKind::OpenExtensionsSubagents => {
+                        self.open_extensions_view(
+                            crate::extensions_state::ExtensionsTab::Subagents,
+                            false,
+                            cx,
+                        );
+                    }
+                    SpotlightActionKind::OpenExtensionsSkills => {
+                        self.open_extensions_view(
+                            crate::extensions_state::ExtensionsTab::Skills,
+                            false,
+                            cx,
+                        );
+                    }
+                    SpotlightActionKind::OpenExtensionsMcp => {
+                        self.open_extensions_view(
+                            crate::extensions_state::ExtensionsTab::Mcp,
+                            false,
+                            cx,
+                        );
+                    }
+                    SpotlightActionKind::RescanExtensions => {
+                        self.open_extensions_view(self.state.extensions.active_tab, true, cx);
                     }
                 }
             }
@@ -4762,6 +4862,14 @@ impl AgentDeskView {
             &self.gf_account_base_url_input,
             &self.gf_account_token_input,
             &self.gf_remote_query_input,
+            &self.ext_search_input,
+            &self.ext_name_input,
+            &self.ext_title_input,
+            &self.ext_desc_input,
+            &self.ext_body_input,
+            &self.ext_skills_input,
+            &self.ext_kv_key_input,
+            &self.ext_kv_val_input,
         ]
         .into_iter()
         .any(|input| {
@@ -5075,6 +5183,11 @@ impl AgentDeskView {
                 self.load_gitforge_prs(false, cx);
                 cx.notify();
             }
+            ChatViewMode::Extensions => {
+                self.sync_extensions_summary(cx);
+                self.load_extensions_snapshot(false, cx);
+                cx.notify();
+            }
         }
     }
 
@@ -5111,18 +5224,23 @@ impl AgentDeskView {
         self.request_diff_file_load(session_id, path, cx);
     }
 
-    fn request_skills_discovery(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn request_skills_discovery(&mut self, cx: &mut Context<Self>) {
         self.skills_generation = self.skills_generation.saturating_add(1);
         let generation = self.skills_generation;
         let workspace_paths = collect_skill_workspace_paths(&self.state);
         let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        let ext_mgr = self.server_handle.as_ref().and_then(|h| h.extensions());
 
         cx.spawn(async move |this, cx| {
             let skills = cx
                 .background_executor()
-                .spawn(
-                    async move { discover_installed_skills(home_dir.as_deref(), &workspace_paths) },
-                )
+                .spawn(async move {
+                    let mut list = discover_installed_skills(home_dir.as_deref(), &workspace_paths);
+                    if let Some(mgr) = ext_mgr {
+                        mgr.attach_skill_model_bindings(&mut list);
+                    }
+                    list
+                })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
@@ -5796,6 +5914,50 @@ impl AgentDeskView {
             &raw_prompt,
             detect_leading_skill_token(&raw_prompt),
         );
+        let (composed_prompt, subagent_cleared) = {
+            let ws_for_sub = self
+                .state
+                .new_session_draft
+                .as_ref()
+                .map(|d| d.workspace_path.as_str())
+                .or_else(|| {
+                    self.state
+                        .active_session()
+                        .map(|s| s.workspace_path.as_str())
+                })
+                .unwrap_or("");
+            let agent_for_sub = self
+                .state
+                .new_session_draft
+                .as_ref()
+                .map(|d| d.agent_type.clone())
+                .or_else(|| self.state.active_session().map(|s| s.agent_type.clone()))
+                .unwrap_or(AgentType::Antigravity);
+            if self.state.dismissed_subagent_mention_prompt.as_deref() == Some(raw_prompt.as_str())
+            {
+                (composed_prompt, true)
+            } else if let Some(m) = self.state.extensions.resolve_composer_subagent_mention(
+                &raw_prompt,
+                ws_for_sub,
+                &agent_for_sub,
+            ) {
+                let body = if m.body.is_empty() {
+                    composed_prompt
+                } else {
+                    m.body
+                };
+                (
+                    agent_desk_core::branch::prepend_hidden_context(&m.hidden_context, &body),
+                    true,
+                )
+            } else {
+                (composed_prompt, false)
+            }
+        };
+        if subagent_cleared {
+            self.state.dismissed_subagent_mention_prompt = None;
+        }
+        self.state.skill_model_hint = None;
 
         // Stage 2E-2: composer attachments compose into the attached workflow
         // run (Step 0 for `Append`, first agent_prompt step for `TemplateVars`).
@@ -8046,6 +8208,7 @@ impl AgentDeskView {
         self.composer.update(cx, |composer, cx| {
             composer.insert_skill_command(&skill_name, cx);
         });
+        self.apply_skill_model_binding_on_select(&skill_name, cx);
         self.state.close_composer_pickers();
         let focus_handle = self.composer.read(cx).focus_handle().clone();
         window.focus(&focus_handle);
@@ -8825,6 +8988,19 @@ impl AgentDeskView {
             this.open_pull_requests_view(true, cx);
         }));
 
+        let ext_badge_count = self.state.extensions.total_badge_count();
+        let is_ext_mode = self.state.chat_view_mode == ChatViewMode::Extensions;
+        let ext_row = sidebar_filter_row(
+            "sidebar-ext-btn",
+            "Extensions",
+            ext_badge_count,
+            is_ext_mode,
+            (ext_badge_count > 0).then_some(0xa855f7),
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.open_extensions_view(this.state.extensions.active_tab, false, cx);
+        }));
+
         let active_wf_count = self.state.active_workflow_runs_count();
         let is_workflows_mode = self.state.chat_view_mode == ChatViewMode::Workflows;
         let has_waiting_cp = self
@@ -8874,7 +9050,8 @@ impl AgentDeskView {
                             .gap(px(4.0))
                             .child(all_row)
                             .child(workflows_row)
-                            .child(prs_row),
+                            .child(prs_row)
+                            .child(ext_row),
                     )
                     .child(self.render_sidebar_projects(cx))
                     .child(self.render_sidebar_lifecycles(cx))
@@ -10350,7 +10527,8 @@ impl AgentDeskView {
                 ChatViewMode::Chat
                 | ChatViewMode::Diff
                 | ChatViewMode::Workflows
-                | ChatViewMode::PullRequests => {
+                | ChatViewMode::PullRequests
+                | ChatViewMode::Extensions => {
                     chat_empty_state_text(self.state.load_error.as_deref())
                 }
             };
@@ -10408,7 +10586,8 @@ impl AgentDeskView {
                             ChatViewMode::Chat
                             | ChatViewMode::Diff
                             | ChatViewMode::Workflows
-                            | ChatViewMode::PullRequests => view
+                            | ChatViewMode::PullRequests
+                            | ChatViewMode::Extensions => view
                                 .state
                                 .selected_session_id
                                 .as_deref()
@@ -16204,6 +16383,21 @@ impl AgentDeskView {
                     );
 
                 let source = skill.source.trim();
+                if let Some(binding) = skill.model_binding.as_ref()
+                    && binding.mode != agent_desk_core::extensions::ExtensionModelMode::Inherit
+                {
+                    top_row = top_row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(rgb_alpha(0x3b82f6, 0x26))
+                            .text_xs()
+                            .text_color(rgb(0x93c5fd))
+                            .child(crate::extensions_state::format_model_binding_label(binding)),
+                    );
+                }
                 if !source.is_empty() {
                     top_row = top_row.child(
                         div()
@@ -17252,6 +17446,9 @@ impl AgentDeskView {
 
         if let Some(quote_bar) = self.render_quote_reply_bar(cx) {
             bar = bar.child(quote_bar);
+        }
+        if let Some(ext_pills) = self.render_ext_composer_pills(cx) {
+            bar = bar.child(ext_pills);
         }
         bar = bar.child(toolbar_row);
         if let Some(strip) = self.render_composer_attachment_strip(cx) {
@@ -19789,7 +19986,7 @@ impl Render for AgentDeskView {
 
         let is_split_active = !matches!(
             self.state.chat_view_mode,
-            ChatViewMode::Workflows | ChatViewMode::PullRequests
+            ChatViewMode::Workflows | ChatViewMode::PullRequests | ChatViewMode::Extensions
         ) && self.state.new_session_draft.is_none()
             && self
                 .state
@@ -19800,6 +19997,8 @@ impl Render for AgentDeskView {
             self.render_workflows_view(now_ms, cx).into_any_element()
         } else if self.state.chat_view_mode == ChatViewMode::PullRequests {
             self.render_pull_requests_view(cx).into_any_element()
+        } else if self.state.chat_view_mode == ChatViewMode::Extensions {
+            self.render_extensions_view(cx).into_any_element()
         } else if is_split_active {
             self.render_split_workspace_grid(now_ms, cx)
         } else {

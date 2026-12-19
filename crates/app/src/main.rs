@@ -4,6 +4,8 @@ mod automation_state;
 mod automation_view;
 mod composer;
 mod desktop_ux_view;
+mod extensions_state;
+mod extensions_view;
 mod gitforge_state;
 mod gitforge_view;
 mod project_manager_state;
