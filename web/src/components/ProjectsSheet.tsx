@@ -18,6 +18,7 @@ import {
 import type {
   DirListing,
   EditorsSnapshot,
+  GitAccountPublic,
   Project,
   ProjectCloneJob,
 } from "../types";
@@ -30,6 +31,7 @@ interface ProjectsSheetProps {
   hiddenProjects: string[];
   defaultWorkspaceDir: string;
   cloneJobs: ProjectCloneJob[];
+  gitAccounts: GitAccountPublic[];
   editors: EditorsSnapshot | null;
   onEditorsUpdated: (next: EditorsSnapshot) => void;
   onCloneJobsUpdated: (next: ProjectCloneJob[]) => void;
@@ -43,6 +45,7 @@ export function ProjectsSheet({
   hiddenProjects,
   defaultWorkspaceDir,
   cloneJobs,
+  gitAccounts,
   editors,
   onEditorsUpdated,
   onCloneJobsUpdated,
@@ -60,6 +63,7 @@ export function ProjectsSheet({
   const [cloneUrl, setCloneUrl] = useState("");
   const [cloneParentDir, setCloneParentDir] = useState("");
   const [cloneFolderName, setCloneFolderName] = useState("");
+  const [cloneAccountId, setCloneAccountId] = useState("");
   const [cloneToken, setCloneToken] = useState("");
 
   const [defaultWsDraft, setDefaultWsDraft] = useState("");
@@ -97,6 +101,7 @@ export function ProjectsSheet({
     setCloneUrl("");
     setCloneParentDir(defaultWorkspaceDir);
     setCloneFolderName("");
+    setCloneAccountId("");
     setCloneToken("");
     setDefaultWsDraft(defaultWorkspaceDir);
     setError(null);
@@ -164,6 +169,7 @@ export function ProjectsSheet({
         parentDir: cloneParentDir.trim(),
         folderName: cloneFolderName.trim() || undefined,
         token: tokenValue || undefined,
+        gitAccountId: cloneAccountId || undefined,
       });
       setCloneToken("");
       setCloneUrl("");
@@ -497,8 +503,34 @@ export function ProjectsSheet({
                 value={cloneFolderName}
                 onChange={(e) => setCloneFolderName(e.target.value)}
               />
+              {gitAccounts.length > 0 && (
+                <>
+                  <label className="field-label" htmlFor="pm-clone-account">
+                    Tài khoản Git đã lưu (tự dùng PAT trên máy chủ)
+                  </label>
+                  <select
+                    id="pm-clone-account"
+                    className="select-input"
+                    value={cloneAccountId}
+                    onChange={(e) => {
+                      setCloneAccountId(e.target.value);
+                      if (e.target.value) setCloneToken("");
+                    }}
+                  >
+                    <option value="">Không chọn (repo công khai hoặc nhập PAT bên dưới)</option>
+                    {gitAccounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.provider === "gitlab" ? "GitLab" : "GitHub"} ·{" "}
+                        {acc.label || acc.username} (@{acc.username})
+                      </option>
+                    ))}
+                  </select>
+                </>
+              )}
               <label className="field-label" htmlFor="pm-clone-token">
-                Access Token / PAT dùng 1 lần (không lưu đĩa)
+                {cloneAccountId
+                  ? "Hoặc ghi đè bằng PAT dùng 1 lần (tùy chọn)"
+                  : "Access Token / PAT dùng 1 lần (không lưu đĩa)"}
               </label>
               <input
                 id="pm-clone-token"

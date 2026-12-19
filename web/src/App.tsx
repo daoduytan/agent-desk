@@ -19,6 +19,7 @@ import { AutomationJobSheet } from "./components/AutomationJobSheet";
 import { NewSessionSheet } from "./components/NewSessionSheet";
 import { PinGate } from "./components/PinGate";
 import { ProjectsSheet } from "./components/ProjectsSheet";
+import { PullRequestsView } from "./components/PullRequestsView";
 import { SessionDetail } from "./components/SessionDetail";
 import { SessionInbox } from "./components/SessionInbox";
 import { SettingsSheet } from "./components/SettingsSheet";
@@ -41,6 +42,12 @@ import {
   mergeDiscoveredModelsIntoCatalog,
 } from "./lib/agents";
 import {
+  hashForPrDetail,
+  hashForPrList,
+  parsePrRouteFromHash,
+  type ParsedPrRoute,
+} from "./lib/gitforge";
+import {
   hashForWorkflows,
   parseWorkflowRouteFromHash,
   type ParsedWorkflowRoute,
@@ -59,6 +66,7 @@ import {
   type AutomationJob,
   type AutomationRun,
   type EditorsSnapshot,
+  type GitAccountPublic,
   type PendingPermissionInfo,
   type Project,
   type ProjectCloneJob,
@@ -66,6 +74,7 @@ import {
   type Session,
   type SessionGroup,
   type SessionLabel,
+  type WatchedRepo,
   type WorkflowRun,
   type WorkflowTemplate,
   type WsConnectionStatus,
@@ -190,6 +199,10 @@ export function App() {
   );
   const [editors, setEditors] = useState<EditorsSnapshot | null>(null);
   const [hiddenProjects, setHiddenProjects] = useState<string[]>([]);
+  const [openPrCount, setOpenPrCount] = useState(0);
+  const [gitAccounts, setGitAccounts] = useState<GitAccountPublic[]>([]);
+  const [watchedRepos, setWatchedRepos] = useState<WatchedRepo[]>([]);
+  const [prRefreshSignal, setPrRefreshSignal] = useState(0);
   const [projectsSheetOpen, setProjectsSheetOpen] = useState(false);
 
   const [loadingState, setLoadingState] = useState(false);
@@ -200,6 +213,9 @@ export function App() {
   );
   const [workflowRoute, setWorkflowRoute] = useState<ParsedWorkflowRoute>(() =>
     parseWorkflowRouteFromHash(window.location.hash)
+  );
+  const [prRoute, setPrRoute] = useState<ParsedPrRoute>(() =>
+    parsePrRouteFromHash(window.location.hash)
   );
   const activeSessionId = route.sessionId;
   const activeSubagentId = route.subagentId;
@@ -289,6 +305,9 @@ export function App() {
       setProjectCloneJobs(state.projectCloneJobs ?? []);
       setEditors(state.editors ?? null);
       setHiddenProjects(state.hiddenProjects ?? []);
+      setOpenPrCount(state.openPrCount ?? 0);
+      setGitAccounts(state.gitAccounts ?? []);
+      setWatchedRepos(state.watchedRepos ?? []);
       setAuthenticated(true);
       setAuthError(null);
       setGlobalError(null);
@@ -381,6 +400,7 @@ export function App() {
       awaitingCreateKindRef.current = null;
       setRoute(parseRouteFromHash(window.location.hash));
       setWorkflowRoute(parseWorkflowRouteFromHash(window.location.hash));
+      setPrRoute(parsePrRouteFromHash(window.location.hash));
     };
     window.addEventListener("hashchange", onHashChange);
 
@@ -393,6 +413,7 @@ export function App() {
           navigateToHash(parsed.hash);
           setRoute(parseRouteFromHash(parsed.hash));
           setWorkflowRoute(parseWorkflowRouteFromHash(parsed.hash));
+          setPrRoute(parsePrRouteFromHash(parsed.hash));
         }
       } catch {
         // Ignore invalid navigation payload.
@@ -800,6 +821,10 @@ export function App() {
           case "projectCloneJobsUpdated":
             setProjectCloneJobs(msg.projectCloneJobs ?? []);
             break;
+          case "gitForgeUpdated":
+            setPrRefreshSignal((prev) => prev + 1);
+            void loadState();
+            break;
           case "remoteInterceptChanged":
             setRemoteIntercept(msg.remoteIntercept);
             break;
@@ -1007,6 +1032,7 @@ export function App() {
     navigateToHash("#/");
     setRoute({ sessionId: null, subagentId: null });
     setWorkflowRoute({ isWorkflows: false, tab: "runs", runId: null });
+    setPrRoute({ open: false, repoId: null, number: null });
   }, []);
 
   const handleNavigateWorkflows = useCallback(
@@ -1397,6 +1423,27 @@ export function App() {
             });
           }}
         />
+      ) : prRoute.open ? (
+        <PullRequestsView
+          accounts={gitAccounts}
+          watchedRepos={watchedRepos}
+          selectedRepoId={prRoute.repoId}
+          selectedNumber={prRoute.number}
+          refreshSignal={prRefreshSignal}
+          onBackToInbox={handleBackToInbox}
+          onSelectPr={(repoId, number) => {
+            const hash = hashForPrDetail(repoId, number);
+            navigateToHash(hash);
+            setPrRoute({ open: true, repoId, number });
+          }}
+          onBackToList={() => {
+            const hash = hashForPrList();
+            navigateToHash(hash);
+            setPrRoute({ open: true, repoId: null, number: null });
+          }}
+          onOpenGitSettings={() => setSettingsOpen(true)}
+          onStateChanged={handleMetadataUpdated}
+        />
       ) : workflowRoute.isWorkflows ? (
         <WorkflowsView
           tab={workflowRoute.tab}
@@ -1462,7 +1509,13 @@ export function App() {
           activeCloneCount={
             projectCloneJobs.filter((j) => j.status === "cloning").length
           }
+          openPrCount={openPrCount}
           onOpenProjects={() => setProjectsSheetOpen(true)}
+          onOpenPullRequests={() => {
+            const hash = hashForPrList();
+            navigateToHash(hash);
+            setPrRoute({ open: true, repoId: null, number: null });
+          }}
           onOpenWorkflows={() => handleNavigateWorkflows({ tab: "runs" })}
           onOpenSettings={() => setSettingsOpen(true)}
         />
@@ -1502,6 +1555,8 @@ export function App() {
         sessions={sessions}
         labels={labels}
         groups={groups}
+        gitAccounts={gitAccounts}
+        watchedRepos={watchedRepos}
         pushSupported={pushSupported}
         pushSubscribed={pushSubscribed}
         pushBusy={pushBusy}
@@ -1587,6 +1642,7 @@ export function App() {
         hiddenProjects={hiddenProjects}
         defaultWorkspaceDir={defaultWorkspaceDir}
         cloneJobs={projectCloneJobs}
+        gitAccounts={gitAccounts}
         editors={editors}
         onEditorsUpdated={setEditors}
         onCloneJobsUpdated={setProjectCloneJobs}
