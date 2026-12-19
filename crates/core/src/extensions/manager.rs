@@ -14,10 +14,10 @@ use crate::extensions::models::{
     ExtensionSkillRecord, ExtensionSyncTargets, ExtensionsError, ExtensionsSnapshot,
     ExtensionsSummary, ImportExternalSubagentInput, MCPImportExternalInput, MCPImportJSONInput,
     MCPImportJSONResult, MCPServerInput, MCPServerPublic, MCPServerRecord, MCPTestDraftInput,
-    MCPTestResult, MCPTestSummary, ManagedSkillOverlay, SecretKVInput,
-    SkillContentResult, SkillCreateInput, SkillDuplicateInput, SkillOverlayInput, SkillUpdateInput,
-    SubagentInput, is_likely_secret_key, sanitize_mcp_server_public,
-    validate_mcp_server_name, validate_model_binding, validate_subagent_handle,
+    MCPTestResult, MCPTestSummary, ManagedSkillOverlay, SecretKVInput, SkillContentResult,
+    SkillCreateInput, SkillDuplicateInput, SkillOverlayInput, SkillUpdateInput, SubagentInput,
+    is_likely_secret_key, sanitize_mcp_server_public, validate_mcp_server_name,
+    validate_model_binding, validate_subagent_handle,
 };
 use crate::extensions::skills::{
     create_skill, delete_skill, discover_extension_skills, duplicate_skill, read_skill_content,
@@ -131,7 +131,8 @@ impl ExtensionsManager {
         let subagents = self.store.list_subagents().unwrap_or_default();
         let skill_overlays = self.store.list_skill_overlays().unwrap_or_default();
         let mcp_count = self.store.list_mcp_servers().unwrap_or_default().len();
-        let external_sub = discover_external_subagents(&self.store, &self.home_dir, &projects).len();
+        let external_sub =
+            discover_external_subagents(&self.store, &self.home_dir, &projects).len();
         let external_mcp =
             discover_external_mcp_servers(&self.store, &self.home_dir, &projects).len();
         ExtensionsSummary {
@@ -216,7 +217,13 @@ impl ExtensionsManager {
             sync_targets: targets,
             ..Default::default()
         })?;
-        let status = sync_subagent(&self.store, &self.home_dir, &created, None, input.force_adopt)?;
+        let status = sync_subagent(
+            &self.store,
+            &self.home_dir,
+            &created,
+            None,
+            input.force_adopt,
+        )?;
         let mut updated = created;
         updated.sync_status = status;
         self.store.upsert_subagent(updated)
@@ -264,8 +271,13 @@ impl ExtensionsManager {
             next.sync_targets = targets;
 
             let saved = self.store.upsert_subagent(next)?;
-            let status =
-                sync_subagent(&self.store, &self.home_dir, &saved, Some(&prev), input.force_adopt)?;
+            let status = sync_subagent(
+                &self.store,
+                &self.home_dir,
+                &saved,
+                Some(&prev),
+                input.force_adopt,
+            )?;
             let mut final_rec = saved;
             final_rec.sync_status = status;
             self.store.upsert_subagent(final_rec)?
@@ -383,7 +395,10 @@ impl ExtensionsManager {
 
     // --- Skills ---
 
-    pub fn read_skill_content(&self, skill_path: &str) -> Result<SkillContentResult, ExtensionsError> {
+    pub fn read_skill_content(
+        &self,
+        skill_path: &str,
+    ) -> Result<SkillContentResult, ExtensionsError> {
         let _g = self.lock();
         let projects = self.projects();
         let roots = self.workspace_roots();
@@ -486,10 +501,9 @@ impl ExtensionsManager {
     ) -> Result<MCPServerPublic, ExtensionsError> {
         let res = {
             let _g = self.lock();
-            let prev = self
-                .store
-                .get_mcp_server(id)?
-                .ok_or_else(|| ExtensionsError::NotFound(format!("MCP server \"{id}\" not found")))?;
+            let prev = self.store.get_mcp_server(id)?.ok_or_else(|| {
+                ExtensionsError::NotFound(format!("MCP server \"{id}\" not found"))
+            })?;
             let mut next = self.build_mcp_record_locked(Some(&prev), &input)?;
             next.id = prev.id.clone();
             next.created_at = prev.created_at;
@@ -514,10 +528,9 @@ impl ExtensionsManager {
     pub fn delete_mcp_server(&self, id: &str) -> Result<(), ExtensionsError> {
         {
             let _g = self.lock();
-            let prev = self
-                .store
-                .get_mcp_server(id)?
-                .ok_or_else(|| ExtensionsError::NotFound(format!("MCP server \"{id}\" not found")))?;
+            let prev = self.store.get_mcp_server(id)?.ok_or_else(|| {
+                ExtensionsError::NotFound(format!("MCP server \"{id}\" not found"))
+            })?;
             self.store.delete_mcp_server(id)?;
             self.reconcile_mcp_scope_locked(prev.scope, &prev.workspace_path, "", None);
         }
@@ -533,10 +546,9 @@ impl ExtensionsManager {
     ) -> Result<MCPServerPublic, ExtensionsError> {
         let res = {
             let _g = self.lock();
-            let srv = self
-                .store
-                .get_mcp_server(id)?
-                .ok_or_else(|| ExtensionsError::NotFound(format!("MCP server \"{id}\" not found")))?;
+            let srv = self.store.get_mcp_server(id)?.ok_or_else(|| {
+                ExtensionsError::NotFound(format!("MCP server \"{id}\" not found"))
+            })?;
             self.reconcile_mcp_scope_locked(
                 srv.scope,
                 &srv.workspace_path,
@@ -688,12 +700,16 @@ impl ExtensionsManager {
     pub fn test_mcp(&self, id: &str) -> Result<(MCPTestResult, MCPServerPublic), ExtensionsError> {
         let srv = {
             let _g = self.lock();
-            self.store
-                .get_mcp_server(id)?
-                .ok_or_else(|| ExtensionsError::NotFound(format!("MCP server \"{id}\" not found")))?
+            self.store.get_mcp_server(id)?.ok_or_else(|| {
+                ExtensionsError::NotFound(format!("MCP server \"{id}\" not found"))
+            })?
         };
         // Probe outside mutex so UI reads/mutations stay responsive.
-        let result = probe_mcp_server(&srv, self.http_transport.as_ref(), DEFAULT_MCP_PROBE_TIMEOUT);
+        let result = probe_mcp_server(
+            &srv,
+            self.http_transport.as_ref(),
+            DEFAULT_MCP_PROBE_TIMEOUT,
+        );
 
         let updated_pub = {
             let _g = self.lock();
@@ -714,7 +730,10 @@ impl ExtensionsManager {
         Ok((result, updated_pub))
     }
 
-    pub fn test_mcp_draft(&self, input: MCPTestDraftInput) -> Result<MCPTestResult, ExtensionsError> {
+    pub fn test_mcp_draft(
+        &self,
+        input: MCPTestDraftInput,
+    ) -> Result<MCPTestResult, ExtensionsError> {
         let draft = {
             let _g = self.lock();
             let base = if !input.source_server_id.trim().is_empty() {
@@ -723,7 +742,11 @@ impl ExtensionsManager {
                 None
             };
             let prev_env = base.as_ref().map(|b| &b.env).cloned().unwrap_or_default();
-            let prev_hdrs = base.as_ref().map(|b| &b.headers).cloned().unwrap_or_default();
+            let prev_hdrs = base
+                .as_ref()
+                .map(|b| &b.headers)
+                .cloned()
+                .unwrap_or_default();
             let (env, secret_env_keys) = merge_secret_kv_inputs(&input.env_entries, &prev_env);
             let (headers, secret_header_keys) =
                 merge_secret_kv_inputs(&input.header_entries, &prev_hdrs);
@@ -900,8 +923,7 @@ fn find_skill_overlay<'a>(
                 || (!name_slug.is_empty() && ov_slug == name_slug);
             let norm_ws = ov.workspace_path.trim().trim_end_matches('/');
             let within = !norm_ws.is_empty()
-                && (skill_path == norm_ws
-                    || skill_path.starts_with(&format!("{norm_ws}/")));
+                && (skill_path == norm_ws || skill_path.starts_with(&format!("{norm_ws}/")));
             if slug_matches && within {
                 return Some(ov);
             }
@@ -971,9 +993,10 @@ mod tests {
             }
             Ok(McpHttpResponse {
                 status: 200,
-                headers: HashMap::from([
-                    ("content-type".to_string(), "application/json".to_string()),
-                ]),
+                headers: HashMap::from([(
+                    "content-type".to_string(),
+                    "application/json".to_string(),
+                )]),
                 body: br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo"}]}}"#.to_vec(),
             })
         }
@@ -1016,7 +1039,11 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert!(!serde_json::to_string(&created).unwrap().contains("top-secret-token"));
+        assert!(
+            !serde_json::to_string(&created)
+                .unwrap()
+                .contains("top-secret-token")
+        );
 
         // Update preserving existing secret value
         let updated = mgr

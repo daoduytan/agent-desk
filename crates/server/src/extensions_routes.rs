@@ -25,10 +25,7 @@ pub(crate) fn build_extensions_router() -> Router<Arc<AppServerState>> {
     Router::new()
         .route("/api/extensions", get(get_extensions_snapshot_handler))
         .route("/api/extensions/rescan", post(rescan_extensions_handler))
-        .route(
-            "/api/extensions/subagents",
-            post(create_subagent_handler),
-        )
+        .route("/api/extensions/subagents", post(create_subagent_handler))
         .route(
             "/api/extensions/subagents/import",
             post(import_external_subagent_handler),
@@ -68,7 +65,10 @@ pub(crate) fn build_extensions_router() -> Router<Arc<AppServerState>> {
             "/api/extensions/mcp/import-external",
             post(import_external_mcp_handler),
         )
-        .route("/api/extensions/mcp/test-draft", post(test_mcp_draft_handler))
+        .route(
+            "/api/extensions/mcp/test-draft",
+            post(test_mcp_draft_handler),
+        )
         .route(
             "/api/extensions/mcp/{id}",
             put(update_mcp_handler).delete(delete_mcp_handler),
@@ -165,7 +165,10 @@ async fn create_subagent_handler(
         .await
         .map_err(|err| ExtApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
         .map_err(ExtApiError::from_ext)?;
-    Ok((StatusCode::CREATED, axum::Json(json!({ "subagent": created }))))
+    Ok((
+        StatusCode::CREATED,
+        axum::Json(json!({ "subagent": created })),
+    ))
 }
 
 async fn import_external_subagent_handler(
@@ -391,7 +394,10 @@ async fn import_mcp_json_handler(
     } else {
         StatusCode::CREATED
     };
-    Ok((status, axum::Json(serde_json::to_value(res).unwrap_or_default())))
+    Ok((
+        status,
+        axum::Json(serde_json::to_value(res).unwrap_or_default()),
+    ))
 }
 
 async fn import_external_mcp_handler(

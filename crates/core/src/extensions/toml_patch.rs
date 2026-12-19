@@ -513,12 +513,12 @@ fn parse_string_array(raw: &str) -> Vec<String> {
         if i >= bytes.len() {
             break;
         }
-        if matches!(bytes[i], b'"' | b'\'') {
-            if let Ok((s, next)) = parse_toml_string_at(inner, i) {
-                out.push(s);
-                i = next;
-                continue;
-            }
+        if matches!(bytes[i], b'"' | b'\'')
+            && let Ok((s, next)) = parse_toml_string_at(inner, i)
+        {
+            out.push(s);
+            i = next;
+            continue;
         }
         break;
     }
@@ -878,8 +878,10 @@ pub fn patch_codex_toml_mcp(
             ));
         }
     }
-    let mut before = strip_unmanaged_sections(&doc.outside_before, &doc.before_sections, force_adopt_names);
-    let mut after = strip_unmanaged_sections(&doc.outside_after, &doc.after_sections, force_adopt_names);
+    let mut before =
+        strip_unmanaged_sections(&doc.outside_before, &doc.before_sections, force_adopt_names);
+    let mut after =
+        strip_unmanaged_sections(&doc.outside_after, &doc.after_sections, force_adopt_names);
 
     // Trim only excessive trailing/leading blank lines around the splice point.
     while before.ends_with("\n\n\n") {
@@ -998,7 +1000,11 @@ pub(crate) fn is_bearer_auth_header(key: &str, val: &str) -> bool {
 
 pub(crate) fn partition_headers(
     srv: &MCPServerRecord,
-) -> (Option<String>, HashMap<String, String>, HashMap<String, String>) {
+) -> (
+    Option<String>,
+    HashMap<String, String>,
+    HashMap<String, String>,
+) {
     let mut secret_by_lower: HashMap<String, String> = HashMap::new();
     for raw_k in &srv.secret_header_keys {
         let tk = raw_k.trim();
@@ -1041,7 +1047,8 @@ pub(crate) fn partition_headers(
 }
 
 fn sorted_pairs(map: &HashMap<String, String>) -> Vec<(String, String)> {
-    let mut pairs: Vec<(String, String)> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let mut pairs: Vec<(String, String)> =
+        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     pairs
 }

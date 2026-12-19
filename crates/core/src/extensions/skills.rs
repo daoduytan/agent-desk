@@ -318,7 +318,10 @@ pub fn validate_skill_file_path(
             continue;
         };
         if is_path_strictly_inside_dir(&resolved_root, &resolved) {
-            if Path::new(candidate.trim()).file_name().and_then(|s| s.to_str()) != Some("SKILL.md")
+            if Path::new(candidate.trim())
+                .file_name()
+                .and_then(|s| s.to_str())
+                != Some("SKILL.md")
                 || resolved.file_name().and_then(|s| s.to_str()) != Some("SKILL.md")
             {
                 return Err(ExtensionsError::ForbiddenPath(
@@ -523,8 +526,8 @@ fn symlink_points_to_canonical(link_path: &Path, canonical_dir: &Path) -> bool {
     let Ok(resolved_link) = fs::canonicalize(link_path) else {
         return false;
     };
-    let resolved_canon =
-        fs::canonicalize(canonical_dir).unwrap_or_else(|_| clean_path_lexical(&canonical_dir.to_string_lossy()));
+    let resolved_canon = fs::canonicalize(canonical_dir)
+        .unwrap_or_else(|_| clean_path_lexical(&canonical_dir.to_string_lossy()));
     resolved_link == resolved_canon
 }
 
@@ -540,12 +543,7 @@ fn is_path_in_manifest(store: &ExtensionsStore, root_dir: &Path, target_path: &P
         .any(|p| clean_path_lexical(p).to_string_lossy() == clean_target)
 }
 
-fn update_manifest_path(
-    store: &ExtensionsStore,
-    root_dir: &Path,
-    target_path: &Path,
-    add: bool,
-) {
+fn update_manifest_path(store: &ExtensionsStore, root_dir: &Path, target_path: &Path, add: bool) {
     let clean_root = clean_path_lexical(&root_dir.to_string_lossy())
         .to_string_lossy()
         .into_owned();
@@ -592,7 +590,8 @@ fn copy_dir_managed(src: &Path, dst: &Path) -> Result<(), ExtensionsError> {
 fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<(), ExtensionsError> {
     for entry in sorted_entries(src) {
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path).map_err(|err| ExtensionsError::Io(err.to_string()))?;
+        let meta =
+            fs::symlink_metadata(&path).map_err(|err| ExtensionsError::Io(err.to_string()))?;
         if meta.file_type().is_symlink() {
             continue;
         }
@@ -866,9 +865,7 @@ pub fn discover_extension_skills(
             } else {
                 String::new()
             };
-            let model_binding = overlay
-                .map(|o| o.model_binding.clone())
-                .unwrap_or_default();
+            let model_binding = overlay.map(|o| o.model_binding.clone()).unwrap_or_default();
             let sync_targets = overlay
                 .map(|o| o.sync_targets)
                 .unwrap_or_else(ExtensionSyncTargets::all_enabled);
@@ -988,8 +985,12 @@ pub fn create_skill(
     input: &SkillCreateInput,
 ) -> Result<ExtensionSkillRecord, ExtensionsError> {
     let slug = validate_skill_slug(&input.slug)?;
-    let (project_id, workspace_path) =
-        resolve_project_scope(projects, input.scope, &input.project_id, &input.workspace_path)?;
+    let (project_id, workspace_path) = resolve_project_scope(
+        projects,
+        input.scope,
+        &input.project_id,
+        &input.workspace_path,
+    )?;
     validate_model_binding(&input.model_binding)?;
     let targets = input
         .sync_targets
@@ -1080,7 +1081,9 @@ pub fn update_skill(
     let (_, roots) = collect_workspace_roots(projects, workspace_roots);
     let (resolved, root_entry) = validate_skill_file_path(home_dir, &roots, &input.path, true)?;
     if !resolved.is_file() {
-        return Err(ExtensionsError::NotFound("skill file not found".to_string()));
+        return Err(ExtensionsError::NotFound(
+            "skill file not found".to_string(),
+        ));
     }
     validate_model_binding(&input.model_binding)?;
 
@@ -1180,8 +1183,12 @@ pub fn update_skill_overlay(
     input: &SkillOverlayInput,
 ) -> Result<ManagedSkillOverlay, ExtensionsError> {
     let slug = validate_skill_slug(&input.slug)?;
-    let (project_id, workspace_path) =
-        resolve_project_scope(projects, input.scope, &input.project_id, &input.workspace_path)?;
+    let (project_id, workspace_path) = resolve_project_scope(
+        projects,
+        input.scope,
+        &input.project_id,
+        &input.workspace_path,
+    )?;
     validate_model_binding(&input.model_binding)?;
 
     let key = if input.overlay_key.trim().is_empty() {
@@ -1405,9 +1412,18 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(created.sync_status.antigravity.state, ExtensionSyncState::Synced);
-        assert_eq!(created.sync_status.opencode.state, ExtensionSyncState::Synced);
-        assert_eq!(created.sync_status.codex.state, ExtensionSyncState::AutoLoaded);
+        assert_eq!(
+            created.sync_status.antigravity.state,
+            ExtensionSyncState::Synced
+        );
+        assert_eq!(
+            created.sync_status.opencode.state,
+            ExtensionSyncState::Synced
+        );
+        assert_eq!(
+            created.sync_status.codex.state,
+            ExtensionSyncState::AutoLoaded
+        );
 
         let content = read_skill_content(&home, &[], &created.path).unwrap();
         assert_eq!(content.description, "Review Rust code");
@@ -1432,14 +1448,20 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(updated.sync_status.opencode.state, ExtensionSyncState::Disabled);
+        assert_eq!(
+            updated.sync_status.opencode.state,
+            ExtensionSyncState::Disabled
+        );
         assert!(!home.join(".config/opencode/skills/review-rust").exists());
 
         // Builtin skill cannot be deleted, but CAN receive overlay model binding
-        let builtin_file = home
-            .join(".gemini/antigravity/builtin/skills/built-in/SKILL.md");
+        let builtin_file = home.join(".gemini/antigravity/builtin/skills/built-in/SKILL.md");
         fs::create_dir_all(builtin_file.parent().unwrap()).unwrap();
-        fs::write(&builtin_file, "---\nname: built-in\ndescription: Builtin\n---\nBody\n").unwrap();
+        fs::write(
+            &builtin_file,
+            "---\nname: built-in\ndescription: Builtin\n---\nBody\n",
+        )
+        .unwrap();
         assert!(matches!(
             delete_skill(&store, &home, &[], &[], &builtin_file.to_string_lossy()),
             Err(ExtensionsError::ForbiddenPath(_))

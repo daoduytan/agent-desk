@@ -56,7 +56,10 @@ pub fn parse_jsonc_mcp_map(src: &[u8]) -> Result<Map<String, Value>, String> {
 }
 
 /// Patches only the top-level `"mcp"` property inside `orig`, preserving comments and sibling keys.
-pub fn patch_opencode_jsonc_mcp(orig: &[u8], new_mcp: &Map<String, Value>) -> Result<Vec<u8>, String> {
+pub fn patch_opencode_jsonc_mcp(
+    orig: &[u8],
+    new_mcp: &Map<String, Value>,
+) -> Result<Vec<u8>, String> {
     if orig.iter().all(|b| b.is_ascii_whitespace()) {
         if new_mcp.is_empty() {
             return Ok(b"{}\n".to_vec());
@@ -91,7 +94,10 @@ pub fn patch_opencode_jsonc_mcp(orig: &[u8], new_mcp: &Map<String, Value>) -> Re
         let tail = &doc.raw[doc.last_prop_end..];
         if !tail.starts_with(b"\n") && !tail.starts_with(b"\r\n") {
             let trimmed_tail = skip_leading_ws(tail);
-            if trimmed_tail == b"}" || trimmed_tail.starts_with(b"}\n") || trimmed_tail.starts_with(b"}\r") {
+            if trimmed_tail == b"}"
+                || trimmed_tail.starts_with(b"}\n")
+                || trimmed_tail.starts_with(b"}\r")
+            {
                 out.push(b'\n');
             }
         }
@@ -345,7 +351,10 @@ fn scan_value_end(src: &[u8], start: usize) -> Result<usize, String> {
 
 fn parse_jsonc_document(orig: &[u8]) -> Result<JsoncDocument, String> {
     // Strip UTF-8 BOM from raw copy so indices match cleanly.
-    let raw = orig.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(orig).to_vec();
+    let raw = orig
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(orig)
+        .to_vec();
     // Ensure input is syntactically valid JSONC first.
     let _ = parse_jsonc_mcp_map(&raw)?;
 

@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::extensions::models::{MCPServerRecord, MCPTestResult, MCPToolInfo, MCPTransport, now_epoch_ms};
+use crate::extensions::models::{
+    MCPServerRecord, MCPTestResult, MCPToolInfo, MCPTransport, now_epoch_ms,
+};
 
 pub const DEFAULT_MCP_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_MCP_PROBE_RESPONSE_BYTES: usize = 256 * 1024;
@@ -557,7 +559,9 @@ fn do_http_jsonrpc(
         };
     }
 
-    if expected_id.is_none() || resp.status == 202 || resp.body.iter().all(|b| b.is_ascii_whitespace())
+    if expected_id.is_none()
+        || resp.status == 202
+        || resp.body.iter().all(|b| b.is_ascii_whitespace())
     {
         return Ok((None, next_session));
     }
@@ -587,7 +591,11 @@ fn do_http_jsonrpc(
 fn parse_sse_response(body: &[u8], expected_id: i64) -> Result<JsonRpcResponse, String> {
     let text = String::from_utf8_lossy(body);
     let mut data_lines: Vec<&str> = Vec::new();
-    for line in text.replace("\r\n", "\n").split('\n').chain(std::iter::once("")) {
+    for line in text
+        .replace("\r\n", "\n")
+        .split('\n')
+        .chain(std::iter::once(""))
+    {
         if line.is_empty() {
             if !data_lines.is_empty() {
                 let payload = data_lines.join("\n");
@@ -662,7 +670,10 @@ fn parse_initialize_response(resp: &JsonRpcResponse) -> Result<McpInitializeResu
     if let Some(err) = &resp.error {
         return Err(format!("initialize failed ({}): {}", err.code, err.message));
     }
-    let val = resp.result.clone().unwrap_or(Value::Object(Default::default()));
+    let val = resp
+        .result
+        .clone()
+        .unwrap_or(Value::Object(Default::default()));
     serde_json::from_value(val).map_err(|err| format!("invalid initialize result: {err}"))
 }
 
@@ -719,10 +730,8 @@ fn summarize_input_schema(schema: Option<&Value>) -> (Vec<String>, String) {
             }
         }
     }
-    let mut required_keys: Vec<&String> = props
-        .keys()
-        .filter(|k| required_set.contains(*k))
-        .collect();
+    let mut required_keys: Vec<&String> =
+        props.keys().filter(|k| required_set.contains(*k)).collect();
     required_keys.sort();
     let mut optional_keys: Vec<&String> = props
         .keys()
@@ -770,7 +779,8 @@ mod tests {
 
     impl McpHttpTransport for MockHttpTransport {
         fn send(&self, request: McpHttpRequest) -> Result<McpHttpResponse, String> {
-            let body_str = String::from_utf8_lossy(request.body.as_deref().unwrap_or(b"")).into_owned();
+            let body_str =
+                String::from_utf8_lossy(request.body.as_deref().unwrap_or(b"")).into_owned();
             self.seen.lock().unwrap().push(request);
             if self.status >= 400 {
                 return Ok(McpHttpResponse {
@@ -893,7 +903,11 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ping","description":"P
             ..Default::default()
         };
         let t0 = Instant::now();
-        let hang_res = probe_mcp_server(&hang, &UnavailableMcpHttpTransport, Duration::from_millis(250));
+        let hang_res = probe_mcp_server(
+            &hang,
+            &UnavailableMcpHttpTransport,
+            Duration::from_millis(250),
+        );
         assert!(!hang_res.ok);
         assert!(hang_res.error.contains("timed out"));
         assert!(t0.elapsed() < Duration::from_secs(3));

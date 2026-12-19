@@ -201,9 +201,7 @@ fn is_force_adopt(
     force_id: &str,
     force_cli: Option<&AgentType>,
 ) -> bool {
-    !force_id.trim().is_empty()
-        && srv.id == force_id
-        && force_cli.map(|c| c == cli).unwrap_or(true)
+    !force_id.trim().is_empty() && srv.id == force_id && force_cli.map(|c| c == cli).unwrap_or(true)
 }
 
 /// Reconciles all MCP servers belonging to `(scope, workspace_path)` onto Antigravity,
@@ -357,8 +355,7 @@ fn sync_antigravity_file(
             };
             continue;
         }
-        let exists_unmanaged =
-            mcp_map.contains_key(&srv.name) && !prev_managed.contains(&srv.name);
+        let exists_unmanaged = mcp_map.contains_key(&srv.name) && !prev_managed.contains(&srv.name);
         if exists_unmanaged && !is_force_adopt(srv, &AgentType::Antigravity, force_id, force_cli) {
             st.antigravity = ExtensionCLISyncEntry {
                 state: ExtensionSyncState::Conflict,
@@ -477,8 +474,7 @@ fn sync_opencode_file(
             };
             continue;
         }
-        let exists_unmanaged =
-            mcp_map.contains_key(&srv.name) && !prev_managed.contains(&srv.name);
+        let exists_unmanaged = mcp_map.contains_key(&srv.name) && !prev_managed.contains(&srv.name);
         if exists_unmanaged && !is_force_adopt(srv, &AgentType::OpenCode, force_id, force_cli) {
             st.opencode = ExtensionCLISyncEntry {
                 state: ExtensionSyncState::Conflict,
@@ -705,9 +701,9 @@ pub fn parse_mcp_import_json(raw: &str) -> Result<Vec<MCPServerRecord>, Extensio
     }
     let root: Value = serde_json::from_str(trimmed)
         .map_err(|err| ExtensionsError::InvalidInput(format!("invalid MCP JSON: {err}")))?;
-    let top = root
-        .as_object()
-        .ok_or_else(|| ExtensionsError::InvalidInput("MCP JSON input must be an object".to_string()))?;
+    let top = root.as_object().ok_or_else(|| {
+        ExtensionsError::InvalidInput("MCP JSON input must be an object".to_string())
+    })?;
 
     let server_map = if let Some(Value::Object(m)) = top.get("mcpServers") {
         m
@@ -727,8 +723,8 @@ pub fn parse_mcp_import_json(raw: &str) -> Result<Vec<MCPServerRecord>, Extensio
     let mut out = Vec::with_capacity(names.len());
     for raw_name in names {
         let name = validate_mcp_server_name(raw_name)?;
-        let spec: RawImportServer = serde_json::from_value(server_map[raw_name].clone())
-            .map_err(|err| {
+        let spec: RawImportServer =
+            serde_json::from_value(server_map[raw_name].clone()).map_err(|err| {
                 ExtensionsError::InvalidInput(format!(
                     "invalid definition for MCP server \"{name}\": {err}"
                 ))
@@ -883,7 +879,8 @@ pub fn discover_external_mcp_raw(
             .into_iter()
             .collect();
         for (name, val) in srvs {
-            if manifest_keys.contains(name) || managed_names.contains(&(String::new(), name.clone()))
+            if manifest_keys.contains(name)
+                || managed_names.contains(&(String::new(), name.clone()))
             {
                 continue;
             }
@@ -929,7 +926,8 @@ pub fn discover_external_mcp_raw(
                     .into_iter()
                     .collect();
                 for (name, val) in srvs {
-                    if manifest_keys.contains(name) || managed_names.contains(&(ws.clone(), name.clone()))
+                    if manifest_keys.contains(name)
+                        || managed_names.contains(&(ws.clone(), name.clone()))
                     {
                         continue;
                     }
@@ -966,7 +964,8 @@ pub fn discover_external_mcp_raw(
                 };
                 let mut forced_env = parsed.env_vars.clone();
                 forced_env.sort();
-                let mut forced_hdrs: Vec<String> = parsed.env_http_headers.keys().cloned().collect();
+                let mut forced_hdrs: Vec<String> =
+                    parsed.env_http_headers.keys().cloned().collect();
                 if !parsed.bearer_token_env_var.is_empty() {
                     forced_hdrs.push("Authorization".to_string());
                 }
@@ -995,7 +994,12 @@ pub fn discover_external_mcp_raw(
         }
     }
 
-    out.sort_by(|a, b| a.public.name.cmp(&b.public.name).then_with(|| a.public.id.cmp(&b.public.id)));
+    out.sort_by(|a, b| {
+        a.public
+            .name
+            .cmp(&b.public.name)
+            .then_with(|| a.public.id.cmp(&b.public.id))
+    });
     out
 }
 
@@ -1115,7 +1119,10 @@ mod tests {
                 transport: MCPTransport::Http,
                 url: "https://sentry.example/mcp".to_string(),
                 headers: HashMap::from([
-                    ("Authorization".to_string(), "Bearer super-secret-pat".to_string()),
+                    (
+                        "Authorization".to_string(),
+                        "Bearer super-secret-pat".to_string(),
+                    ),
                     ("X-Org".to_string(), "acme".to_string()),
                 ]),
                 secret_header_keys: vec!["Authorization".to_string()],
