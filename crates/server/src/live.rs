@@ -7,7 +7,7 @@ use agent_desk_core::agent_store::agent_type_from_session_id;
 use agent_desk_core::auto_approve::AutoApproveConfig;
 use agent_desk_core::model_catalog::AgentModelCatalog;
 use agent_desk_core::models::{
-    AgentType, PromptAttachment, Session, SessionLifecycleState, SessionStatus,
+    AgentType, ProjectCloneJob, PromptAttachment, Session, SessionLifecycleState, SessionStatus,
 };
 use agent_desk_core::network::AccessEndpoint;
 use agent_desk_core::workflow::{MAX_PREV_OUTPUT_CHARS, is_tool_only_message_content, tail_chars};
@@ -69,6 +69,9 @@ pub enum WsServerMessage {
     },
     AccessUrlsUpdated {
         access_urls: Vec<AccessEndpoint>,
+    },
+    ProjectCloneJobsUpdated {
+        project_clone_jobs: Vec<ProjectCloneJob>,
     },
     Resync,
 }

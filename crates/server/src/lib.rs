@@ -32,6 +32,7 @@ pub use push::{
 pub use routes::{AppServerState, ServerUiEvent, StopSubagentOutcome, build_router};
 pub use runtime::{
     EmbeddedServerHandle, start_embedded_server, start_embedded_server_on_ephemeral_port,
+    start_embedded_server_on_ephemeral_port_for_stage5_test,
     start_embedded_server_on_ephemeral_port_with_tunnel,
 };
 
