@@ -3410,7 +3410,7 @@ impl AgentDeskView {
         .detach();
     }
 
-    fn toggle_auto_approve(
+    pub(crate) fn toggle_auto_approve(
         &mut self,
         scope: AutoApproveScope,
         target: Option<String>,
