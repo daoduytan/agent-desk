@@ -4828,3 +4828,172 @@ button:disabled {
   object-fit: contain;
   border-radius: 8px;
 }
+
+.projects-sheet-panel {
+  max-width: 640px;
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.projects-tabs {
+  margin: 0 16px 12px;
+}
+
+.projects-sheet-body {
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.projects-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.projects-path-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.projects-path-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.projects-dir-list,
+.projects-list,
+.projects-hidden-list,
+.projects-clone-jobs {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.projects-dir-row,
+.projects-item-row,
+.projects-hidden-row,
+.projects-clone-job-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-card);
+}
+
+.projects-dir-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: none;
+  border: none;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  padding: 0;
+  font-size: 13px;
+}
+
+.projects-item-meta,
+.projects-clone-job-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.projects-item-meta .muted-text,
+.projects-clone-job-meta .muted-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+.projects-item-actions,
+.projects-inline-row,
+.detail-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.detail-editor-actions {
+  margin-left: auto;
+}
+
+.projects-manage-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.projects-manage-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.projects-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.projects-clone-err {
+  font-size: 11px;
+  color: var(--status-negative-ink);
+  word-break: break-word;
+}
+
+.projects-clone-status--cloning {
+  color: #93c5fd;
+}
+
+.projects-clone-status--done {
+  color: #86efac;
+}
+
+.projects-clone-status--failed {
+  color: var(--status-negative-ink);
+}
+
+.diff-open-btn {
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.diff-gutter--jump {
+  cursor: pointer;
+  color: #93c5fd;
+}
+
+.diff-gutter--jump:hover {
+  text-decoration: underline;
+}
+
