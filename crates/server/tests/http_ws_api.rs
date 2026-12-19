@@ -2195,6 +2195,7 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
     let (ws_tx, _) = broadcast::channel::<WsServerMessage>(16);
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     let bare_state = Arc::new(AppServerState {
+        live_settings: Arc::new(RwLock::new(agent_desk_server::LiveServerSettings::from_config(&cfg, None))),
         config: cfg,
         paths,
         acp: Arc::clone(&acp),
@@ -8816,6 +8817,7 @@ async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() 
         ..Default::default()
     };
     let state = Arc::new(AppServerState {
+        live_settings: Arc::new(RwLock::new(agent_desk_server::LiveServerSettings::from_config(&cfg, None))),
         config: cfg,
         paths,
         acp: Arc::clone(&acp),
@@ -13373,5 +13375,291 @@ async fn ls_permission_poller_surfaces_decides_guards_double_tap_and_handles_sub
     );
 
     handle.shutdown();
+    runtime.shutdown();
+}
+
+struct FakeServerTunnelBackend {
+    last_port: Mutex<Option<u16>>,
+    last_cb: Mutex<Option<Arc<dyn Fn(agent_desk_core::tunnel::TunnelState) + Send + Sync>>>,
+    stop_calls: AtomicUsize,
+}
+
+impl FakeServerTunnelBackend {
+    fn new() -> Self {
+        Self {
+            last_port: Mutex::new(None),
+            last_cb: Mutex::new(None),
+            stop_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn emit(&self, state: agent_desk_core::tunnel::TunnelState) {
+        if let Some(cb) = self.last_cb.lock().unwrap().clone() {
+            cb(state);
+        }
+    }
+}
+
+impl agent_desk_server::TunnelBackend for FakeServerTunnelBackend {
+    fn start(
+        &self,
+        port: u16,
+        on_state: Arc<dyn Fn(agent_desk_core::tunnel::TunnelState) + Send + Sync>,
+    ) -> Result<(), String> {
+        *self.last_port.lock().unwrap() = Some(port);
+        *self.last_cb.lock().unwrap() = Some(on_state);
+        Ok(())
+    }
+
+    fn stop(&self) {
+        self.stop_calls.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn live_server_settings_update_auth_node_name_roots_and_port_restart_flag() {
+    let temp = TempDir::new("live-settings");
+    let home = temp.path();
+    let root_a = home.join("root-a");
+    let root_b = home.join("root-b");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+
+    let paths = WorkspacePaths::from_home(home);
+    let store = Arc::new(SettingsStore::open(home.join(".agent-desk").join("state.db")).unwrap());
+    let (runtime, _rx) = AgentRuntime::new(AcpConfig::default_antigravity(Some(home)));
+    let runtime = Arc::new(runtime);
+    let keep_awake = Arc::new(KeepAwakeManager::with_inhibitor(Arc::new(
+        FakeSleepInhibitor::new(),
+    )));
+    let auto_approve = make_default_auto_approve();
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        home_dir: Some(home.to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = start_embedded_server_on_ephemeral_port(
+        cfg,
+        paths,
+        Arc::clone(&runtime),
+        AppInfo::default(),
+        keep_awake,
+        Some(Arc::clone(&store)),
+        auto_approve,
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+    let ui_rx = handle.subscribe_ui_events();
+
+    // Open mode initially -> /api/state returns 200.
+    let open_health = send_http(addr, "GET", "/api/health", &[], None)
+        .await
+        .json();
+    assert_eq!(open_health["authRequired"], false);
+    assert_eq!(
+        send_http(addr, "GET", "/api/state", &[], None).await.status,
+        200
+    );
+
+    // Enable PIN + nodeName + allowed_roots + different configured port.
+    let target_port = addr.port().checked_add(1).unwrap_or(addr.port() - 1);
+    let next = agent_desk_core::settings_store::RemoteServerSettings {
+        port: target_port,
+        access_token: Some("PIN-9999".to_string()),
+        node_name: "Mac Studio Home".to_string(),
+        allowed_roots: vec![root_a.to_string_lossy().into_owned()],
+        auto_start_tunnel: false,
+    };
+    let applied = handle.apply_live_settings(&next, home).unwrap();
+    assert!(applied.port_restart_required);
+    assert_eq!(applied.settings.node_name, "Mac Studio Home");
+    assert_eq!(applied.settings.node_id, "mac-studio-home");
+    assert_eq!(applied.settings.configured_port, target_port);
+
+    // Persisted in state.db.
+    assert_eq!(
+        store.get_remote_server_settings().unwrap(),
+        Some(next.clone())
+    );
+
+    // Health and auth update immediately.
+    let locked_health = send_http(addr, "GET", "/api/health", &[], None)
+        .await
+        .json();
+    assert_eq!(locked_health["authRequired"], true);
+    assert_eq!(locked_health["nodeName"], "Mac Studio Home");
+    assert_eq!(
+        send_http(addr, "GET", "/api/state", &[], None).await.status,
+        401
+    );
+
+    let verify = send_http(
+        addr,
+        "POST",
+        "/api/auth/verify",
+        &[("Content-Type", "application/json")],
+        Some(r#"{"token":"PIN-9999"}"#),
+    )
+    .await;
+    assert_eq!(verify.status, 200);
+
+    let auth = ("Authorization", "Bearer PIN-9999");
+    let locked_state = send_http(addr, "GET", "/api/state", &[auth], None)
+        .await
+        .json();
+    assert_eq!(locked_state["nodeName"], "Mac Studio Home");
+
+    // allowed_roots enforced live: root_b rejected (403), root_a accepted (200).
+    let root_b_enc: String =
+        url::form_urlencoded::byte_serialize(root_b.to_string_lossy().as_bytes()).collect();
+    let root_a_enc: String =
+        url::form_urlencoded::byte_serialize(root_a.to_string_lossy().as_bytes()).collect();
+    let root_b_q = format!("/api/workspace-files?workspacePath={root_b_enc}");
+    let root_a_q = format!("/api/workspace-files?workspacePath={root_a_enc}");
+    assert_eq!(
+        send_http(addr, "GET", &root_b_q, &[auth], None).await.status,
+        403
+    );
+    assert_eq!(
+        send_http(addr, "GET", &root_a_q, &[auth], None).await.status,
+        200
+    );
+
+    // Saving non-existent root is rejected without mutating live settings.
+    let bad_root = agent_desk_core::settings_store::RemoteServerSettings {
+        allowed_roots: vec![home.join("does-not-exist").to_string_lossy().into_owned()],
+        ..next.clone()
+    };
+    assert!(handle.apply_live_settings(&bad_root, home).is_err());
+    assert_eq!(
+        handle.live_settings().access_token.as_deref(),
+        Some("PIN-9999")
+    );
+
+    // Disable PIN live -> open mode restored immediately.
+    let open_again = agent_desk_core::settings_store::RemoteServerSettings {
+        port: addr.port(),
+        access_token: None,
+        ..next
+    };
+    let applied_open = handle.apply_live_settings(&open_again, home).unwrap();
+    assert!(!applied_open.port_restart_required);
+    assert_eq!(
+        send_http(addr, "GET", "/api/state", &[], None).await.status,
+        200
+    );
+
+    // ServerStatusUpdated emitted.
+    let mut saw_status_update = false;
+    while let Ok(ev) = ui_rx.try_recv() {
+        if matches!(ev, ServerUiEvent::ServerStatusUpdated(_)) {
+            saw_status_update = true;
+        }
+    }
+    assert!(saw_status_update);
+
+    handle.shutdown();
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn tunnel_lifecycle_updates_access_urls_ui_events_and_ws_clients() {
+    let temp = TempDir::new("tunnel-lifecycle");
+    let home = temp.path();
+    let paths = WorkspacePaths::from_home(home);
+    let (runtime, _rx) = AgentRuntime::new(AcpConfig::default_antigravity(Some(home)));
+    let runtime = Arc::new(runtime);
+    let keep_awake = Arc::new(KeepAwakeManager::with_inhibitor(Arc::new(
+        FakeSleepInhibitor::new(),
+    )));
+    let auto_approve = make_default_auto_approve();
+    let backend = Arc::new(FakeServerTunnelBackend::new());
+    let cfg = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        home_dir: Some(home.to_path_buf()),
+        ..Default::default()
+    };
+
+    let handle = agent_desk_server::start_embedded_server_on_ephemeral_port_with_tunnel(
+        cfg,
+        paths,
+        Arc::clone(&runtime),
+        AppInfo::default(),
+        keep_awake,
+        None,
+        auto_approve,
+        backend.clone(),
+    )
+    .unwrap();
+    let addr = handle.local_addr();
+    let ui_rx = handle.subscribe_ui_events();
+
+    let mut ws = RawWsClient::connect(addr, "/ws").await.unwrap();
+    let hello = read_ws_until(&mut ws, |v| v["type"] == "hello").await;
+    assert_eq!(hello["type"], "hello");
+
+    assert_eq!(
+        handle.start_tunnel(),
+        agent_desk_server::TunnelState::Starting
+    );
+    assert_eq!(*backend.last_port.lock().unwrap(), Some(addr.port()));
+
+    backend.emit(agent_desk_server::TunnelState::Running {
+        public_url: "https://live-demo.ngrok-free.app".to_string(),
+    });
+
+    // Access URLs now prepend Tunnel endpoint.
+    let urls = handle.access_urls();
+    assert_eq!(
+        urls[0].kind,
+        agent_desk_core::network::AccessUrlKind::Tunnel
+    );
+    assert_eq!(urls[0].url, "https://live-demo.ngrok-free.app");
+
+    // WS receives accessUrlsUpdated with tunnel at index 0.
+    let ws_msg = read_ws_until(&mut ws, |v| v["type"] == "accessUrlsUpdated").await;
+    assert_eq!(ws_msg["accessUrls"][0]["kind"], "tunnel");
+    assert_eq!(
+        ws_msg["accessUrls"][0]["url"],
+        "https://live-demo.ngrok-free.app"
+    );
+
+    // Stop removes tunnel endpoint and broadcasts updated accessUrls.
+    assert_eq!(
+        handle.stop_tunnel(),
+        agent_desk_server::TunnelState::Stopped
+    );
+    let urls_after = handle.access_urls();
+    assert!(
+        urls_after
+            .iter()
+            .all(|u| u.kind != agent_desk_core::network::AccessUrlKind::Tunnel)
+    );
+
+    let ws_after = read_ws_until(&mut ws, |v| v["type"] == "accessUrlsUpdated").await;
+    assert!(
+        ws_after["accessUrls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|u| u["kind"] != "tunnel")
+    );
+
+    let mut saw_running = false;
+    while let Ok(ev) = ui_rx.try_recv() {
+        if matches!(
+            ev,
+            ServerUiEvent::TunnelStateChanged(agent_desk_server::TunnelState::Running { .. })
+        ) {
+            saw_running = true;
+        }
+    }
+    assert!(saw_running);
+
+    handle.shutdown();
+    assert!(backend.stop_calls.load(Ordering::SeqCst) >= 2);
     runtime.shutdown();
 }
