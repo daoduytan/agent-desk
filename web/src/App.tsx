@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import {
   ApiError,
   connectWebSocket,
@@ -25,6 +25,14 @@ import { SessionDetail } from "./components/SessionDetail";
 import { SessionInbox } from "./components/SessionInbox";
 import { SettingsSheet } from "./components/SettingsSheet";
 import { SubagentDetail } from "./components/SubagentDetail";
+import { VoiceSettingsModal } from "./components/VoiceSettingsModal";
+import { VoiceStatusStrip } from "./components/VoiceStatusStrip";
+import {
+  VoiceRuntimeProvider,
+  useVoiceRuntime,
+  type VoiceViewContext,
+} from "./lib/useVoiceRuntime";
+import { createVoiceEventTracker, type VoiceEvent } from "./lib/voiceEvents";
 import { WorkflowRunSheet } from "./components/WorkflowRunSheet";
 import { WorkflowsView } from "./components/WorkflowsView";
 import { WorkflowTemplateSheet } from "./components/WorkflowTemplateSheet";
@@ -158,6 +166,23 @@ function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
   return output;
 }
 
+function VoiceEventBridge({
+  emitterRef,
+}: {
+  emitterRef: MutableRefObject<
+    ((events: VoiceEvent[], permissions: PendingPermissionInfo[]) => void) | null
+  >;
+}) {
+  const { emitVoiceEvents } = useVoiceRuntime();
+  useEffect(() => {
+    emitterRef.current = emitVoiceEvents;
+    return () => {
+      emitterRef.current = null;
+    };
+  }, [emitVoiceEvents, emitterRef]);
+  return null;
+}
+
 export function App() {
   const [booting, setBooting] = useState(true);
   const [authRequired, setAuthRequired] = useState(false);
@@ -274,6 +299,12 @@ export function App() {
   const sessionsRef = useRef<Session[]>([]);
   const pendingPermissionsRef = useRef<PendingPermissionInfo[]>([]);
   const streamingTurnsRef = useRef<Record<string, ServerStreamingTurn>>({});
+  const sessionErrorsRef = useRef<Record<string, string>>({});
+  const voiceTrackerRef = useRef(createVoiceEventTracker());
+  const voiceInitializedRef = useRef(false);
+  const voiceEmitRef = useRef<
+    ((events: VoiceEvent[], permissions: PendingPermissionInfo[]) => void) | null
+  >(null);
   const loadGenRef = useRef(0);
   activeSessionIdRef.current = activeSessionId;
   activeSubagentIdRef.current = activeSubagentId;
@@ -281,6 +312,7 @@ export function App() {
   sessionsRef.current = sessions;
   pendingPermissionsRef.current = pendingPermissions;
   streamingTurnsRef.current = streamingTurns;
+  sessionErrorsRef.current = sessionErrors;
 
   const loadState = useCallback(async () => {
     const gen = ++loadGenRef.current;
@@ -312,6 +344,23 @@ export function App() {
       setDefaultModelId(state.defaultModelId);
       setModelsCatalog(state.modelsCatalog ?? {});
       setSessionErrors(state.sessionErrors);
+      sessionErrorsRef.current = state.sessionErrors;
+      if (!voiceInitializedRef.current) {
+        voiceInitializedRef.current = true;
+        voiceTrackerRef.current.seedFromSnapshot(
+          state.sessions,
+          state.pendingPermissions
+        );
+      } else {
+        const voiceEvents = voiceTrackerRef.current.onSnapshotLoaded(
+          state.sessions,
+          state.pendingPermissions,
+          state.sessionErrors
+        );
+        if (voiceEvents.length > 0) {
+          voiceEmitRef.current?.(voiceEvents, state.pendingPermissions);
+        }
+      }
       setKeepAwake(Boolean(state.keepAwake));
       setRemoteIntercept(Boolean(state.remoteIntercept));
       setAutoApprove(normalizeAutoApprove(state.autoApprove));
@@ -550,6 +599,7 @@ export function App() {
 
         case "turnStarted": {
           const { sessionId, prompt, attachments } = event.data;
+          voiceTrackerRef.current.onTurnStarted(sessionId);
           const nextTurns = {
             ...streamingTurnsRef.current,
             [sessionId]: {
@@ -661,6 +711,13 @@ export function App() {
           if (!matchedParent || !subagentKnown) {
             void loadState();
           }
+          const permVoiceEvents = voiceTrackerRef.current.onPermissionRequested(
+            perm,
+            sessionsRef.current
+          );
+          if (permVoiceEvents.length > 0) {
+            voiceEmitRef.current?.(permVoiceEvents, pendingPermissionsRef.current);
+          }
           break;
         }
 
@@ -709,7 +766,22 @@ export function App() {
         }
 
         case "turnCompleted": {
-          const { sessionId, error } = event.data;
+          const { sessionId, cancelled, error } = event.data;
+          const capturedAssistantText =
+            streamingTurnsRef.current[sessionId]?.assistantText;
+          const completedSession = sessionsRef.current.find(
+            (s) => s.id === sessionId
+          );
+          const voiceEvents = voiceTrackerRef.current.onTurnCompleted({
+            sessionId,
+            cancelled: Boolean(cancelled),
+            error: error ?? null,
+            assistantText: capturedAssistantText,
+            session: completedSession ?? null,
+          });
+          if (voiceEvents.length > 0) {
+            voiceEmitRef.current?.(voiceEvents, pendingPermissionsRef.current);
+          }
           if (sessionId in streamingTurnsRef.current) {
             const nextTurns = { ...streamingTurnsRef.current };
             delete nextTurns[sessionId];
@@ -1382,9 +1454,34 @@ export function App() {
     );
   }
 
+  const voiceViewContext: VoiceViewContext = useMemo(
+    () =>
+      activeSession && activeSubagentId
+        ? {
+            screen: "subagent",
+            activeSessionId: activeSession.id,
+            activeSubagentId,
+          }
+        : activeSession
+          ? {
+              screen: "chat",
+              activeSessionId: activeSession.id,
+              activeSubagentId: null,
+            }
+          : {
+              screen: "other",
+              activeSessionId: null,
+              activeSubagentId: null,
+            },
+    [activeSession, activeSubagentId]
+  );
+
   return (
-    <div className="app-shell">
-      {activeSession && activeSubagentId ? (
+    <VoiceRuntimeProvider viewContext={voiceViewContext}>
+      <VoiceEventBridge emitterRef={voiceEmitRef} />
+      <div className="app-shell">
+        {!activeSession && <VoiceStatusStrip compact />}
+        {activeSession && activeSubagentId ? (
         <SubagentDetail
           key={`${activeSession.id}:${activeSubagentId}`}
           parentSession={activeSession}
@@ -1698,6 +1795,8 @@ export function App() {
         onMetadataUpdated={handleMetadataUpdated}
         onClose={() => setProjectsSheetOpen(false)}
       />
+      <VoiceSettingsModal />
     </div>
+    </VoiceRuntimeProvider>
   );
 }
