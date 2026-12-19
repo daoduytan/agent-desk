@@ -52,6 +52,7 @@ use agent_desk_core::questions::{AskQuestionAnswer, split_recommended_option};
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::discover_installed_skills;
 use agent_desk_core::tunnel::TunnelState;
+use agent_desk_core::voice::engine::{DesktopVoiceRuntime, MacOsSayBackend};
 use agent_desk_core::workflow::{
     MAX_FINISHED_WORKFLOW_RUNS_IN_STATE, StartRunInput, WorkflowError, WorkflowRunStatus,
 };
@@ -104,6 +105,7 @@ use crate::state::{
     SpotlightActionKind, SpotlightItem, SpotlightItemKind, SpotlightRow, StreamingTurn,
     WorkspaceState, chat_load_more_splice, format_relative_time,
 };
+use crate::voice_state::{DesktopVoiceState, VoiceTarget, resolve_active_voice_target};
 use crate::workflow_state::{
     WorkflowAttachCombineMode, WorkflowAttachDraft, WorkflowStepEditorTarget, WorkflowTab,
     can_send_with_attach,
@@ -1915,6 +1917,11 @@ pub struct AgentDeskView {
     _wf_observe_subscriptions: Vec<Subscription>,
     _acp_pump_task: Task<()>,
     _server_ui_pump_task: Option<Task<()>>,
+    _voice_event_pump_task: Task<()>,
+    pub(crate) voice_runtime: DesktopVoiceRuntime,
+    pub(crate) voice_req_seq: u64,
+    pub(crate) last_voice_target: Option<VoiceTarget>,
+    pub(crate) voice_settings_modal_scroll: ScrollHandle,
     pub(crate) focus_handle: FocusHandle,
     modal_previous_focus: Option<FocusHandle>,
     sidebar_scroll: ScrollHandle,
@@ -2754,6 +2761,32 @@ impl AgentDeskView {
             })
         });
 
+        let initial_voice_settings = settings_store
+            .as_ref()
+            .and_then(|s| s.load_voice_settings().ok())
+            .unwrap_or_default();
+        let (voice_runtime, mut voice_rx) =
+            DesktopVoiceRuntime::new(Arc::new(MacOsSayBackend::new()));
+        voice_runtime.refresh_voices();
+        let voice_event_pump_task = cx.spawn(async move |this, cx| {
+            loop {
+                let (ev, rx_back) = cx
+                    .background_executor()
+                    .spawn(async move { (voice_rx.recv().ok(), voice_rx) })
+                    .await;
+                voice_rx = rx_back;
+                let Some(ev) = ev else {
+                    break;
+                };
+                if this
+                    .update(cx, |view, cx| view.handle_voice_runtime_event(ev, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
         let access_urls = server_handle
             .as_ref()
             .map(|handle| handle.access_urls())
@@ -2774,6 +2807,11 @@ impl AgentDeskView {
         }
         state.hidden_projects =
             effective_hidden_projects_list(&paths, settings_store.as_deref()).unwrap_or_default();
+        state.voice = DesktopVoiceState::new(initial_voice_settings);
+        state
+            .voice
+            .seed_from_snapshot(&state.snapshot.sessions, &[]);
+        let last_voice_target = resolve_active_voice_target(&state);
 
         let mut view = Self {
             paths,
@@ -2854,6 +2892,11 @@ impl AgentDeskView {
             _wf_observe_subscriptions: wf_observe_subscriptions,
             _acp_pump_task: acp_pump_task,
             _server_ui_pump_task: server_ui_pump_task,
+            _voice_event_pump_task: voice_event_pump_task,
+            voice_runtime,
+            voice_req_seq: 0,
+            last_voice_target,
+            voice_settings_modal_scroll: ScrollHandle::new(),
             focus_handle,
             modal_previous_focus: None,
             sidebar_scroll: ScrollHandle::new(),
@@ -3056,6 +3099,16 @@ impl AgentDeskView {
                 let now_ms = now_epoch_ms();
                 self.state
                     .replace_snapshot_with_meta(meta, overrides.as_ref(), now_ms);
+                let voice_target = resolve_active_voice_target(&self.state);
+                let voice_perms: Vec<PendingPermissionInfo> =
+                    self.state.pending_permissions.values().cloned().collect();
+                let planned_voice = self.state.voice.plan_snapshot_diff_speech(
+                    &self.state.snapshot.sessions,
+                    &voice_perms,
+                    &self.state.session_errors,
+                    voice_target.as_ref(),
+                );
+                self.dispatch_planned_voice_speech(planned_voice);
                 if let Some((loaded_sid, msg_res)) = loaded_messages
                     && self.state.selected_session_id.as_deref() == Some(loaded_sid.as_str())
                 {
@@ -3213,7 +3266,29 @@ impl AgentDeskView {
                 cx.notify();
             }
             ServerUiEvent::HookPermissionRequested(info) => {
+                let perm_copy = info.clone();
                 let unknown = self.state.apply_hook_permission_requested(info);
+                let root_id = perm_copy.effective_session_id().to_string();
+                let project_name = self
+                    .state
+                    .snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == root_id)
+                    .map(|s| s.project_name.clone())
+                    .unwrap_or_default();
+                let active_target = resolve_active_voice_target(&self.state);
+                let sub_id = perm_copy
+                    .parent_session_id
+                    .as_deref()
+                    .filter(|p| !p.trim().is_empty() && perm_copy.session_id != *p)
+                    .map(|_| perm_copy.session_id.as_str());
+                let is_active = active_target.is_some_and(|t| t.matches_event(&root_id, sub_id));
+                let planned =
+                    self.state
+                        .voice
+                        .plan_permission_speech(&perm_copy, &project_name, is_active);
+                self.dispatch_planned_voice_speech(planned);
                 self.sync_inbox_list(false);
                 self.sync_wizard_input_to_active_step(cx);
                 self.sync_subagent_polling(cx);
@@ -3963,6 +4038,25 @@ impl AgentDeskView {
                     }
                     SpotlightActionKind::RescanExtensions => {
                         self.open_extensions_view(self.state.extensions.active_tab, true, cx);
+                    }
+                    SpotlightActionKind::ToggleVoiceMode => {
+                        self.close_active_modal_without_focus(cx);
+                        self.handle_toggle_voice_enabled(cx);
+                        self.restore_previous_focus(window, cx);
+                    }
+                    SpotlightActionKind::OpenVoiceSettings => {
+                        self.close_active_modal_without_focus(cx);
+                        self.open_voice_settings_modal(window, cx);
+                    }
+                    SpotlightActionKind::StopVoiceSpeaking => {
+                        self.close_active_modal_without_focus(cx);
+                        self.handle_stop_voice_speaking(cx);
+                        self.restore_previous_focus(window, cx);
+                    }
+                    SpotlightActionKind::ReplayVoiceAnnouncement => {
+                        self.close_active_modal_without_focus(cx);
+                        self.handle_replay_voice_announcement(cx);
+                        self.restore_previous_focus(window, cx);
                     }
                 }
             }
@@ -5302,6 +5396,9 @@ impl AgentDeskView {
             _ => None,
         };
         match &event {
+            AcpEvent::TurnStarted { session_id, .. } => {
+                self.state.voice.record_turn_started(session_id);
+            }
             AcpEvent::PermissionResolved { perm_id, .. } => {
                 self.expanded_perm_args.remove(perm_id);
             }
@@ -5312,6 +5409,27 @@ impl AgentDeskView {
             _ => {}
         }
 
+        let captured_voice_turn = match &event {
+            AcpEvent::TurnCompleted {
+                session_id,
+                cancelled,
+                error,
+            } => Some((
+                session_id.clone(),
+                *cancelled,
+                error.clone(),
+                self.state
+                    .streaming_turns
+                    .get(session_id)
+                    .map(|t| t.assistant_text.clone()),
+            )),
+            _ => None,
+        };
+        let captured_voice_perm = match &event {
+            AcpEvent::PermissionRequested(info) => Some(info.clone()),
+            _ => None,
+        };
+
         let now_ms = now_epoch_ms();
         let prev_load_error = self.state.load_error.clone();
         let prev_selected_id_before_event = self.state.selected_session_id.clone();
@@ -5321,6 +5439,48 @@ impl AgentDeskView {
             .as_ref()
             .and_then(|_| current_attachment_draft_key(&self.state));
         let effect = self.state.apply_acp_event(event, now_ms);
+        if let Some((sid, cancelled, err, assistant_text)) = captured_voice_turn {
+            let sess = self
+                .state
+                .snapshot
+                .sessions
+                .iter()
+                .find(|s| s.id == sid)
+                .cloned();
+            let active_target = resolve_active_voice_target(&self.state);
+            let planned = self.state.voice.plan_turn_completed_speech(
+                &sid,
+                cancelled,
+                err.as_deref(),
+                assistant_text.as_deref(),
+                sess.as_ref(),
+                active_target.as_ref(),
+            );
+            self.dispatch_planned_voice_speech(planned);
+        }
+        if let Some(perm) = captured_voice_perm {
+            let root_id = perm.effective_session_id().to_string();
+            let project_name = self
+                .state
+                .snapshot
+                .sessions
+                .iter()
+                .find(|s| s.id == root_id)
+                .map(|s| s.project_name.clone())
+                .unwrap_or_default();
+            let active_target = resolve_active_voice_target(&self.state);
+            let sub_id = perm
+                .parent_session_id
+                .as_deref()
+                .filter(|p| !p.trim().is_empty() && perm.session_id != *p)
+                .map(|_| perm.session_id.as_str());
+            let is_active = active_target.is_some_and(|t| t.matches_event(&root_id, sub_id));
+            let planned = self
+                .state
+                .voice
+                .plan_permission_speech(&perm, &project_name, is_active);
+            self.dispatch_planned_voice_speech(planned);
+        }
         if let Some(key) = draft_key_before_create {
             self.state.attachments.clear_key(&key);
             self.sync_protected_attachment_ids();
@@ -8287,6 +8447,7 @@ impl AgentDeskView {
         self.sync_chat_list_reset();
         self.sync_composer_state(cx);
         self.sync_wizard_input_to_active_step(cx);
+        self.handle_voice_target_changed(cx);
         window.focus(&self.focus_handle);
         self.request_subagent_messages_load(parent_session_id, subagent_id, true, cx);
         self.sync_subagent_polling(cx);
@@ -8303,6 +8464,7 @@ impl AgentDeskView {
         self.sync_chat_list_reset();
         self.sync_composer_state(cx);
         self.sync_wizard_input_to_active_step(cx);
+        self.handle_voice_target_changed(cx);
         self.sync_subagent_polling(cx);
         cx.notify();
     }
@@ -8701,6 +8863,26 @@ impl AgentDeskView {
     ) {
         self.flush_wizard_input_to_draft(cx);
         self.state.step_question(perm_id, delta, total_steps);
+        if let Some(perm) = self.state.pending_permissions.get(perm_id).cloned()
+            && let Some(draft) = self.state.question_drafts.get(perm_id)
+        {
+            let root_id = perm.effective_session_id().to_string();
+            let project_name = self
+                .state
+                .snapshot
+                .sessions
+                .iter()
+                .find(|s| s.id == root_id)
+                .map(|s| s.project_name.clone())
+                .unwrap_or_default();
+            if let Some(planned) =
+                self.state
+                    .voice
+                    .plan_question_step_speech(&perm, draft.step_index, &project_name)
+            {
+                self.dispatch_planned_voice_speech(vec![planned]);
+            }
+        }
         self.active_wizard_perm_id = Some(perm_id.to_string());
         self.sync_wizard_input_to_active_step(cx);
         cx.notify();
@@ -8923,6 +9105,7 @@ impl AgentDeskView {
         self.ensure_visible_split_sessions_loaded();
         self.sync_secondary_pane_scrolls();
         self.sync_inbox_list(false);
+        self.handle_voice_target_changed(cx);
         if self.state.selected_session_id != prev_session_id
             || was_draft != self.state.new_session_draft.is_some()
             || was_subagent != matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. })
@@ -9406,7 +9589,8 @@ impl AgentDeskView {
                         this.open_remote_access_modal(window, cx);
                     }))
                     .child("QR & Cài đặt"),
-            );
+            )
+            .child(self.render_voice_header_controls("sidebar", cx));
 
         if model.has_multiple_urls {
             let toggle_text = if self.show_access_urls {
@@ -10638,6 +10822,9 @@ impl AgentDeskView {
 
         if let Some(banner) = self.render_status_banners(cx) {
             col = col.child(banner);
+        }
+        if let Some(voice_strip) = self.render_voice_status_strip(false, cx) {
+            col = col.child(voice_strip);
         }
 
         if draft.is_none()
@@ -12109,7 +12296,15 @@ impl AgentDeskView {
             .justify_between()
             .gap(px(12.0))
             .child(header_left)
-            .child(header_right);
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_shrink_0()
+                    .child(self.render_voice_header_controls("chat-header", cx))
+                    .child(header_right),
+            );
 
         let mut header_wrap = div()
             .flex_shrink_0()
@@ -17650,6 +17845,19 @@ impl AgentDeskView {
                     .child("Rẽ nhánh"),
             );
         }
+        if self.state.voice.can_speak_message(msg) {
+            let msg_key = if msg.id.trim().is_empty() {
+                format!("{row_ix}-{}", msg.step_index)
+            } else {
+                msg.id.clone()
+            };
+            meta_right = meta_right.child(self.render_message_speak_button(
+                row_ix,
+                msg_key,
+                msg.content.clone(),
+                view_entity.clone(),
+            ));
+        }
 
         let meta_row = div()
             .flex()
@@ -17936,6 +18144,10 @@ impl AgentDeskView {
                 self.render_gitforge_cherry_pick_modal(cx),
             ),
             ActiveModal::Shortcuts => ("shortcuts-backdrop", self.render_shortcuts_modal(cx)),
+            ActiveModal::VoiceSettings => (
+                "voice-settings-backdrop",
+                self.render_voice_settings_modal(cx),
+            ),
         };
 
         Some(
@@ -20004,7 +20216,30 @@ impl Render for AgentDeskView {
         } else {
             self.render_chat(now_ms, cx).into_any_element()
         };
-        root = root.child(self.render_inbox(now_ms, cx)).child(col3);
+        if matches!(
+            self.state.chat_view_mode,
+            ChatViewMode::Workflows | ChatViewMode::PullRequests | ChatViewMode::Extensions
+        ) || is_split_active
+            || self.state.new_session_draft.is_some()
+        {
+            if let Some(strip) = self.render_voice_status_strip(true, cx) {
+                let col3_wrapped = div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(strip)
+                    .child(col3);
+                root = root
+                    .child(self.render_inbox(now_ms, cx))
+                    .child(col3_wrapped);
+            } else {
+                root = root.child(self.render_inbox(now_ms, cx)).child(col3);
+            }
+        } else {
+            root = root.child(self.render_inbox(now_ms, cx)).child(col3);
+        }
 
         if let Some(modal) = self.render_active_modal(cx) {
             root = root.child(modal);

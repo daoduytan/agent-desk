@@ -1395,6 +1395,7 @@ impl AgentDeskView {
         self.sync_inbox_list(false);
         self.sync_composer_state(cx);
         self.sync_subagent_polling(cx);
+        self.handle_voice_target_changed(cx);
         self.persist_split_layouts();
         cx.notify();
     }
@@ -1441,6 +1442,7 @@ impl AgentDeskView {
         self.sync_inbox_list(false);
         self.sync_composer_state(cx);
         self.sync_subagent_polling(cx);
+        self.handle_voice_target_changed(cx);
         self.persist_split_layouts();
         cx.notify();
     }
@@ -1479,6 +1481,7 @@ impl AgentDeskView {
         self.sync_inbox_list(false);
         self.sync_composer_state(cx);
         self.sync_subagent_polling(cx);
+        self.handle_voice_target_changed(cx);
         self.persist_split_layouts();
         cx.notify();
     }
