@@ -1304,7 +1304,11 @@ pub fn build_redacted_secret_kv_entries(
 
 /// Formats the hidden context directive injected when invoking a custom subagent.
 pub fn build_subagent_hidden_context(sub: &CustomSubagent) -> String {
-    let clean_handle = sub.handle.trim().trim_start_matches('@').to_ascii_lowercase();
+    let clean_handle = sub
+        .handle
+        .trim()
+        .trim_start_matches('@')
+        .to_ascii_lowercase();
     let handle = if clean_handle.is_empty() {
         if sub.id.trim().is_empty() {
             "subagent".to_string()
@@ -1320,7 +1324,9 @@ pub fn build_subagent_hidden_context(sub: &CustomSubagent) -> String {
         sub.name.trim()
     };
 
-    let mut lines = vec![format!("[Custom Subagent Role: {display_name} (@{handle})]")];
+    let mut lines = vec![format!(
+        "[Custom Subagent Role: {display_name} (@{handle})]"
+    )];
     let instructions = sub.instructions.trim();
     if !instructions.is_empty() {
         lines.push(instructions.to_string());
@@ -1366,7 +1372,11 @@ pub fn get_scoped_subagents<'a>(
         if sub.scope != ExtensionScope::Global {
             continue;
         }
-        let handle = sub.handle.trim().trim_start_matches('@').to_ascii_lowercase();
+        let handle = sub
+            .handle
+            .trim()
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
         let key = if handle.is_empty() {
             format!("id:{}", sub.id)
         } else {
@@ -1389,7 +1399,11 @@ pub fn get_scoped_subagents<'a>(
             if !pid_match && !ws_match {
                 continue;
             }
-            let handle = sub.handle.trim().trim_start_matches('@').to_ascii_lowercase();
+            let handle = sub
+                .handle
+                .trim()
+                .trim_start_matches('@')
+                .to_ascii_lowercase();
             let key = if handle.is_empty() {
                 format!("id:{}", sub.id)
             } else {
@@ -1457,7 +1471,10 @@ mod tests {
         assert!(validate_subagent_handle("-bad").is_err());
         assert!(validate_subagent_handle("").is_err());
 
-        assert_eq!(validate_mcp_server_name("github.mcp-1").unwrap(), "github.mcp-1");
+        assert_eq!(
+            validate_mcp_server_name("github.mcp-1").unwrap(),
+            "github.mcp-1"
+        );
         assert!(validate_mcp_server_name(".leading-dot").is_err());
         assert!(validate_mcp_server_name("has space").is_err());
 
@@ -1510,7 +1527,10 @@ mod tests {
 
     #[test]
     fn derives_antigravity_tier_without_matching_gemini_as_flash() {
-        assert_eq!(derive_antigravity_subagent_tier("gemini-2.5-pro", ""), "pro");
+        assert_eq!(
+            derive_antigravity_subagent_tier("gemini-2.5-pro", ""),
+            "pro"
+        );
         assert_eq!(
             derive_antigravity_subagent_tier("gemini-2.5-flash", ""),
             "flash"
@@ -1544,7 +1564,10 @@ mod tests {
             transport: MCPTransport::Http,
             url: "https://example.com/mcp".to_string(),
             headers: HashMap::from([
-                ("Authorization".to_string(), "Bearer super-secret".to_string()),
+                (
+                    "Authorization".to_string(),
+                    "Bearer super-secret".to_string(),
+                ),
                 ("X-Env".to_string(), "prod".to_string()),
             ]),
             secret_header_keys: vec!["Authorization".to_string()],
@@ -1594,7 +1617,8 @@ mod tests {
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].name, "Project Reviewer");
 
-        let (matched, body) = parse_leading_subagent_mention("@reviewer check this PR", &scoped).unwrap();
+        let (matched, body) =
+            parse_leading_subagent_mention("@reviewer check this PR", &scoped).unwrap();
         assert_eq!(matched.id, "sub_p");
         assert_eq!(body, "check this PR");
 

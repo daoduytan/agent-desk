@@ -210,8 +210,11 @@ impl ExtensionsStore {
         ov.workspace_path = ws;
         ov.overlay_key = ov.overlay_key.trim().to_string();
         if ov.overlay_key.is_empty() {
-            ov.overlay_key =
-                crate::extensions::models::skill_overlay_key(ov.scope, &ov.workspace_path, &ov.slug);
+            ov.overlay_key = crate::extensions::models::skill_overlay_key(
+                ov.scope,
+                &ov.workspace_path,
+                &ov.slug,
+            );
         }
         ov.updated_at = now_epoch_ms();
 

@@ -176,7 +176,11 @@ async fn extensions_api_full_lifecycle_auth_and_secret_masking() {
     // 3. Subagent CRUD + conflict + forceAdopt + delete
     let oc_agents = root.join("home/.config/opencode/agents");
     fs::create_dir_all(&oc_agents).unwrap();
-    fs::write(oc_agents.join("auditor.md"), "---\ndescription: Old\n---\nOld\n").unwrap();
+    fs::write(
+        oc_agents.join("auditor.md"),
+        "---\ndescription: Old\n---\nOld\n",
+    )
+    .unwrap();
 
     let (st, sub_text) = send_json(
         &client,
@@ -202,7 +206,10 @@ async fn extensions_api_full_lifecycle_auth_and_secret_masking() {
     assert_eq!(st, StatusCode::CREATED);
     let sub_json: Value = serde_json::from_str(&sub_text).unwrap();
     let sub_id = sub_json["subagent"]["id"].as_str().unwrap().to_string();
-    assert_eq!(sub_json["subagent"]["syncStatus"]["opencode"]["state"], "conflict");
+    assert_eq!(
+        sub_json["subagent"]["syncStatus"]["opencode"]["state"],
+        "conflict"
+    );
 
     let (st, sync_text) = send_json(
         &client,
@@ -214,7 +221,10 @@ async fn extensions_api_full_lifecycle_auth_and_secret_masking() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let sync_json: Value = serde_json::from_str(&sync_text).unwrap();
-    assert_eq!(sync_json["subagent"]["syncStatus"]["opencode"]["state"], "synced");
+    assert_eq!(
+        sync_json["subagent"]["syncStatus"]["opencode"]["state"],
+        "synced"
+    );
 
     let del_sub = client
         .delete(format!("{base}/api/extensions/subagents/{sub_id}"))
@@ -256,10 +266,15 @@ async fn extensions_api_full_lifecycle_auth_and_secret_masking() {
         .iter()
         .find(|s| s["name"] == "audit-flow")
         .expect("audit-flow should be returned by /api/skills");
-    assert_eq!(found_skill["modelBinding"]["pinnedModel"], "opencode/sonnet");
+    assert_eq!(
+        found_skill["modelBinding"]["pinnedModel"],
+        "opencode/sonnet"
+    );
 
     let bad_del = client
-        .delete(format!("{base}/api/extensions/skills?path=/etc/../etc/passwd"))
+        .delete(format!(
+            "{base}/api/extensions/skills?path=/etc/../etc/passwd"
+        ))
         .bearer_auth(token)
         .send()
         .await

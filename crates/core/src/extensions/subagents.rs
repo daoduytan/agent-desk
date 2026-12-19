@@ -168,7 +168,10 @@ pub fn render_codex_subagent_toml(sub: &CustomSubagent) -> String {
             sub.id.trim()
         ));
     }
-    out.push_str(&format!("name = {}\n", format_toml_basic_string(&sub.handle)));
+    out.push_str(&format!(
+        "name = {}\n",
+        format_toml_basic_string(&sub.handle)
+    ));
     out.push_str(&format!(
         "description = {}\n",
         format_toml_basic_string(&sub.description)
@@ -280,11 +283,7 @@ fn validate_parent_containment(target: &Path) -> Result<(), ExtensionsError> {
     Ok(())
 }
 
-fn write_managed_file(
-    target: &Path,
-    content: &[u8],
-    force_adopt: bool,
-) -> ExtensionCLISyncEntry {
+fn write_managed_file(target: &Path, content: &[u8], force_adopt: bool) -> ExtensionCLISyncEntry {
     let path_str = target.to_string_lossy().into_owned();
     if let Err(err) = validate_parent_containment(target) {
         return ExtensionCLISyncEntry {
@@ -508,7 +507,10 @@ fn parse_markdown_agent_file(
     (name, desc, model, perm, body)
 }
 
-fn parse_toml_agent_file(content: &str, fallback_handle: &str) -> (String, String, String, String, String) {
+fn parse_toml_agent_file(
+    content: &str,
+    fallback_handle: &str,
+) -> (String, String, String, String, String) {
     let mut name = fallback_handle.to_string();
     let mut desc = String::new();
     let mut model = String::new();
@@ -747,7 +749,11 @@ mod tests {
 
         // External discovery sees the unmanaged file under a different handle
         let ext_file = home.join(".config/opencode/agents/planner.md");
-        fs::write(&ext_file, "---\ndescription: Plans work\n---\nPlan carefully\n").unwrap();
+        fs::write(
+            &ext_file,
+            "---\ndescription: Plans work\n---\nPlan carefully\n",
+        )
+        .unwrap();
         let ext = discover_external_subagents(&store, &home, &[]);
         assert_eq!(ext.len(), 1);
         assert_eq!(ext[0].handle, "planner");
@@ -763,7 +769,11 @@ mod tests {
         cleanup_subagent_sync(&store, &home, &sub);
         assert!(!oc_file.exists());
         assert!(!home.join(".codex/agents/reviewer.toml").exists());
-        assert!(!home.join(".gemini/config/skills/agent-manager-subagents/SKILL.md").exists());
+        assert!(
+            !home
+                .join(".gemini/config/skills/agent-manager-subagents/SKILL.md")
+                .exists()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

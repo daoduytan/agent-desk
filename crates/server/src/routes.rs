@@ -31,10 +31,10 @@ use agent_desk_core::automation::{
 };
 use agent_desk_core::branch::{build_branch_handoff_prompt, filter_messages_up_to_step};
 use agent_desk_core::editors::{EditorError, EditorManager};
+use agent_desk_core::extensions::{ExtensionsManager, ExtensionsSummary};
 use agent_desk_core::gitdiff::{
     collect_session_diff_scope, compute_workspace_diff_summary, compute_workspace_file_diff,
 };
-use agent_desk_core::extensions::{ExtensionsManager, ExtensionsSummary};
 use agent_desk_core::gitforge::{GitAccountPublic, GitForgeManager, WatchedRepo};
 use agent_desk_core::handoff::{
     HandoffDispatchRequest, delete_multi_agent_session_data, dispatch_session_prompt,
@@ -2033,8 +2033,10 @@ async fn create_session(
             .dispatched_prompt
             .clone()
             .unwrap_or_else(|| launch.display_prompt.clone());
-        launch.options.dispatched_prompt =
-            Some(agent_desk_core::branch::prepend_hidden_context(&hc, &base_prompt));
+        launch.options.dispatched_prompt = Some(agent_desk_core::branch::prepend_hidden_context(
+            &hc,
+            &base_prompt,
+        ));
     }
 
     if agent == AgentType::Cline
