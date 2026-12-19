@@ -644,7 +644,10 @@ mod tests {
         assert_eq!(resolved.port, 9001);
         assert_eq!(resolved.access_token.as_deref(), Some("env-pin"));
         assert_eq!(resolved.node_name.as_deref(), Some("CLI Mac"));
-        assert_eq!(resolved.allowed_roots, Some(vec![PathBuf::from("/db-root")]));
+        assert_eq!(
+            resolved.allowed_roots,
+            Some(vec![PathBuf::from("/db-root")])
+        );
         assert!(resolved.auto_start_tunnel);
     }
 }

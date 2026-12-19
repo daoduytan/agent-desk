@@ -482,9 +482,9 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
         let allowed_roots = self.current_allowed_roots();
         let canonical_ws = validate_workspace_dir(&workspace_path, allowed_roots.as_deref())
             .map_err(|err| WorkflowError::InvalidInput {
-            code: "invalid_workspace",
-            message: err.message,
-        })?;
+                code: "invalid_workspace",
+                message: err.message,
+            })?;
         let clean_ws = canonical_ws.to_string_lossy().into_owned();
         let normalized_model = model
             .map(|m| m.trim().to_string())
@@ -694,9 +694,9 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
         let allowed_roots = self.current_allowed_roots();
         let canonical_ws = validate_workspace_dir(&workspace_path, allowed_roots.as_deref())
             .map_err(|err| WorkflowError::InvalidInput {
-            code: "invalid_workspace",
-            message: err.message,
-        })?;
+                code: "invalid_workspace",
+                message: err.message,
+            })?;
         let clean_ws = canonical_ws.to_string_lossy().into_owned();
         let normalized_model = model
             .map(|m| m.trim().to_string())

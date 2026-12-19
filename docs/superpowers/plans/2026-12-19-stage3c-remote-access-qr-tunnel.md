@@ -29,40 +29,40 @@
 ---
 
 ### Task 1: `crates/core` — `qrcode`, `qr.rs`, `network.rs`, `settings_store.rs`, `hooks.rs`
-- [ ] Add `qrcode = { version = "0.14", default-features = false }` to root `Cargo.toml` and `crates/core/Cargo.toml`; expose `pub mod qr;` and `pub mod tunnel;` in `crates/core/src/lib.rs`.
-- [ ] Write failing unit tests for `qr.rs` (empty error, matrix corners, `build_phone_access_url` encoding/fragments), `network.rs` (`AccessUrlKind::Tunnel`, `access_url_priority`, `merge_tunnel_endpoint`, `slugify_node_id`), `settings_store.rs` (`RemoteServerSettings` roundtrip, validation, `~/` expansion, dedupe, `generate_access_pin`), and `hooks.rs` (`inspect_antigravity_hooks` missing/other-key/default-port/custom-port/uninstalled).
-- [ ] Run `cargo test -p agent-desk-core` to confirm RED.
-- [ ] Implement minimal code in `qr.rs`, `network.rs`, `settings_store.rs`, `hooks.rs`.
-- [ ] Run `cargo test -p agent-desk-core` to confirm GREEN and commit.
+- [x] Add `qrcode = { version = "0.14", default-features = false }` to root `Cargo.toml` and `crates/core/Cargo.toml`; expose `pub mod qr;` and `pub mod tunnel;` in `crates/core/src/lib.rs`.
+- [x] Write failing unit tests for `qr.rs` (empty error, matrix corners, `build_phone_access_url` encoding/fragments), `network.rs` (`AccessUrlKind::Tunnel`, `access_url_priority`, `merge_tunnel_endpoint`, `slugify_node_id`), `settings_store.rs` (`RemoteServerSettings` roundtrip, validation, `~/` expansion, dedupe, `generate_access_pin`), and `hooks.rs` (`inspect_antigravity_hooks` missing/other-key/default-port/custom-port/uninstalled).
+- [x] Run `cargo test -p agent-desk-core` to confirm RED.
+- [x] Implement minimal code in `qr.rs`, `network.rs`, `settings_store.rs`, `hooks.rs`.
+- [x] Run `cargo test -p agent-desk-core` to confirm GREEN and commit.
 
 ### Task 2: `crates/core` — `tunnel.rs` & live `node_id` on Workflow/Automation engines
-- [ ] Write failing unit tests for `tunnel.rs` (`parse_ngrok_json_log_line`, `parse_ngrok_api_tunnels_json`, `format_ngrok_error_hint`, mock TCP `query_ngrok_api_tunnels` with nonblocking deadline, `NgrokTunnelManager` state transitions & generation guard) and `set_node_id` tests in `workflow/engine.rs` and `automation/engine.rs`.
-- [ ] Run `cargo test -p agent-desk-core` to confirm RED.
-- [ ] Implement `tunnel.rs` (`TunnelState`, `TunnelBackend`, `NgrokTunnelManager`, `NgrokProcessBackend` with Unix `process_group(0)` + bounded pipe draining + startup API poller + SIGKILL cleanup) and `RwLock<String>` `node_id` with `set_node_id` in both engines.
-- [ ] Run `cargo test -p agent-desk-core` to confirm GREEN and commit.
+- [x] Write failing unit tests for `tunnel.rs` (`parse_ngrok_json_log_line`, `parse_ngrok_api_tunnels_json`, `format_ngrok_error_hint`, mock TCP `query_ngrok_api_tunnels` with nonblocking deadline, `NgrokTunnelManager` state transitions & generation guard) and `set_node_id` tests in `workflow/engine.rs` and `automation/engine.rs`.
+- [x] Run `cargo test -p agent-desk-core` to confirm RED.
+- [x] Implement `tunnel.rs` (`TunnelState`, `TunnelBackend`, `NgrokTunnelManager`, `NgrokProcessBackend` with Unix `process_group(0)` + bounded pipe draining + startup API poller + SIGKILL cleanup) and `RwLock<String>` `node_id` with `set_node_id` in both engines.
+- [x] Run `cargo test -p agent-desk-core` to confirm GREEN and commit.
 
 ### Task 3: `crates/server` — `LiveServerSettings`, tunnel lifecycle, WS `accessUrlsUpdated`, tests
-- [ ] Write failing integration tests in `crates/server/tests/http_ws_api.rs` covering live PIN enable/change/disable, live `nodeName` + `port_restart_required`, live `allowed_roots` enforcement, and fake-backend tunnel lifecycle emitting `ServerUiEvent` + WS `accessUrlsUpdated`.
-- [ ] Run `cargo test -p agent-desk-server` to confirm RED.
-- [ ] Update `crates/server/src/lib.rs` (`ServerConfig` fields + env + `resolve_server_config_with_precedence` + `LiveServerSettings` + `AppliedServerSettings`), `live.rs` (`WsServerMessage::AccessUrlsUpdated`), `routes.rs` & `workflow_bridge.rs` (dynamic auth, dynamic `allowed_roots`, `nodeName`), and `runtime.rs` (`NgrokTunnelManager`, `base_access_urls` re-merge, `apply_live_settings`, `start_tunnel`/`stop_tunnel`/`tunnel_state`/`live_settings`, clean shutdown, auto-start when `discover_network && auto_start_tunnel`).
-- [ ] Run `cargo test -p agent-desk-server` to confirm GREEN and commit.
+- [x] Write failing integration tests in `crates/server/tests/http_ws_api.rs` covering live PIN enable/change/disable, live `nodeName` + `port_restart_required`, live `allowed_roots` enforcement, and fake-backend tunnel lifecycle emitting `ServerUiEvent` + WS `accessUrlsUpdated`.
+- [x] Run `cargo test -p agent-desk-server` to confirm RED.
+- [x] Update `crates/server/src/lib.rs` (`ServerConfig` fields + env + `resolve_server_config_with_precedence` + `LiveServerSettings` + `AppliedServerSettings`), `live.rs` (`WsServerMessage::AccessUrlsUpdated`), `routes.rs` & `workflow_bridge.rs` (dynamic auth, dynamic `allowed_roots`, `nodeName`), and `runtime.rs` (`NgrokTunnelManager`, `base_access_urls` re-merge, `apply_live_settings`, `start_tunnel`/`stop_tunnel`/`tunnel_state`/`live_settings`, clean shutdown, auto-start when `discover_network && auto_start_tunnel`).
+- [x] Run `cargo test -p agent-desk-server` to confirm GREEN and commit.
 
 ### Task 4: `web/` — `ngrok-skip-browser-warning`, tunnel kind, WS `accessUrlsUpdated`, `nodeName`
-- [ ] Update `web/src/api.ts`, `web/src/types.ts`, `web/src/App.tsx`, and `web/src/components/SettingsSheet.tsx`.
-- [ ] Run `cd web && npx tsc --noEmit && npm run build` and verify clean `web/dist/`.
-- [ ] Run `cargo test -p agent-desk-server --test http_ws_api` to confirm embedded bundle still passes and commit.
+- [x] Update `web/src/api.ts`, `web/src/types.ts`, `web/src/App.tsx`, and `web/src/components/SettingsSheet.tsx`.
+- [x] Run `cd web && npx tsc --noEmit && npm run build` and verify clean `web/dist/`.
+- [x] Run `cargo test -p agent-desk-server --test http_ws_api` to confirm embedded bundle still passes and commit.
 
 ### Task 5: `crates/app` — `remote_access_state.rs`, `remote_access_view.rs`, sidebar/Spotlight/CLI overrides
-- [ ] Write failing unit tests in `crates/app/src/remote_access_state.rs` (priority selection, QR URL/token encoding, unprotected tunnel warning, form validation, hooks port mismatch) and `crates/app/src/main.rs` (`parse_cli_command` with `[up]`, `--port`, `--token`, `--roots`, `--name`, `--tunnel`, `=` syntax, `-psn_*`, duplicate/invalid flags, precedence check).
-- [ ] Run `cargo test -p agent-desk-app` to confirm RED.
-- [ ] Implement `remote_access_state.rs`, `remote_access_view.rs` (`QrCodeElement` + 2-tab `ActiveModal::RemoteAccess`), wire `state.rs`, `view.rs` (sidebar footer button + Tunnel badge, Spotlight action, focus handles, `ServerUiEvent` handlers), and `main.rs` (`GuiLaunchOverrides` + precedence resolution).
-- [ ] Run `cargo test -p agent-desk-app` to confirm GREEN and commit.
+- [x] Write failing unit tests in `crates/app/src/remote_access_state.rs` (priority selection, QR URL/token encoding, unprotected tunnel warning, form validation, hooks port mismatch) and `crates/app/src/main.rs` (`parse_cli_command` with `[up]`, `--port`, `--token`, `--roots`, `--name`, `--tunnel`, `=` syntax, `-psn_*`, duplicate/invalid flags, precedence check).
+- [x] Run `cargo test -p agent-desk-app` to confirm RED.
+- [x] Implement `remote_access_state.rs`, `remote_access_view.rs` (`QrCodeElement` + 2-tab `ActiveModal::RemoteAccess`), wire `state.rs`, `view.rs` (sidebar footer button + Tunnel badge, Spotlight action, focus handles, `ServerUiEvent` handlers), and `main.rs` (`GuiLaunchOverrides` + precedence resolution).
+- [x] Run `cargo test -p agent-desk-app` to confirm GREEN and commit.
 
 ### Task 6: Full 4-Gate Verification & Finalize Stage 3 Roadmap
-- [ ] Run `cd web && npx tsc --noEmit && npm run build`.
-- [ ] Run `cargo fmt --all -- --check`.
-- [ ] Run `cargo clippy --workspace --all-targets -- -D warnings`.
-- [ ] Run `cargo test --workspace`.
-- [ ] Run `cargo build --bin agent-desk`.
-- [ ] Mark all checkboxes `[x]` in this plan and mark **Chặng 3** complete in `docs/superpowers/specs/2026-12-04-workspace-init-and-roadmap-design.md`.
-- [ ] Confirm clean `git status` and commit final doc update.
+- [x] Run `cd web && npx tsc --noEmit && npm run build`.
+- [x] Run `cargo fmt --all -- --check`.
+- [x] Run `cargo clippy --workspace --all-targets -- -D warnings`.
+- [x] Run `cargo test --workspace`.
+- [x] Run `cargo build --bin agent-desk`.
+- [x] Mark all checkboxes `[x]` in this plan and mark **Chặng 3** complete in `docs/superpowers/specs/2026-12-04-workspace-init-and-roadmap-design.md`.
+- [x] Confirm clean `git status` and commit final doc update.

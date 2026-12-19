@@ -127,7 +127,11 @@ mod tests {
             "https://demo.ngrok-free.app?foo=1&token=AB-23_c.~"
         );
         assert_eq!(
-            build_phone_access_url("https://demo.ngrok-free.app/#/session/1", Some("PIN1"), true),
+            build_phone_access_url(
+                "https://demo.ngrok-free.app/#/session/1",
+                Some("PIN1"),
+                true
+            ),
             "https://demo.ngrok-free.app/?token=PIN1#/session/1"
         );
         assert_eq!(

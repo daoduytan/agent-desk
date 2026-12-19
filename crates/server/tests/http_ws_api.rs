@@ -2195,7 +2195,9 @@ async fn hook_pre_tool_use_waits_for_permission_decide_and_cleans_up_on_disconne
     let (ws_tx, _) = broadcast::channel::<WsServerMessage>(16);
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     let bare_state = Arc::new(AppServerState {
-        live_settings: Arc::new(RwLock::new(agent_desk_server::LiveServerSettings::from_config(&cfg, None))),
+        live_settings: Arc::new(RwLock::new(
+            agent_desk_server::LiveServerSettings::from_config(&cfg, None),
+        )),
         config: cfg,
         paths,
         acp: Arc::clone(&acp),
@@ -8817,7 +8819,9 @@ async fn stop_subagent_and_parent_clear_acp_pending_permissions_synchronously() 
         ..Default::default()
     };
     let state = Arc::new(AppServerState {
-        live_settings: Arc::new(RwLock::new(agent_desk_server::LiveServerSettings::from_config(&cfg, None))),
+        live_settings: Arc::new(RwLock::new(
+            agent_desk_server::LiveServerSettings::from_config(&cfg, None),
+        )),
         config: cfg,
         paths,
         acp: Arc::clone(&acp),
@@ -13378,9 +13382,11 @@ async fn ls_permission_poller_surfaces_decides_guards_double_tap_and_handles_sub
     runtime.shutdown();
 }
 
+type TunnelStateCallback = Arc<dyn Fn(agent_desk_core::tunnel::TunnelState) + Send + Sync>;
+
 struct FakeServerTunnelBackend {
     last_port: Mutex<Option<u16>>,
-    last_cb: Mutex<Option<Arc<dyn Fn(agent_desk_core::tunnel::TunnelState) + Send + Sync>>>,
+    last_cb: Mutex<Option<TunnelStateCallback>>,
     stop_calls: AtomicUsize,
 }
 
@@ -13519,11 +13525,15 @@ async fn live_server_settings_update_auth_node_name_roots_and_port_restart_flag(
     let root_b_q = format!("/api/workspace-files?workspacePath={root_b_enc}");
     let root_a_q = format!("/api/workspace-files?workspacePath={root_a_enc}");
     assert_eq!(
-        send_http(addr, "GET", &root_b_q, &[auth], None).await.status,
+        send_http(addr, "GET", &root_b_q, &[auth], None)
+            .await
+            .status,
         403
     );
     assert_eq!(
-        send_http(addr, "GET", &root_a_q, &[auth], None).await.status,
+        send_http(addr, "GET", &root_a_q, &[auth], None)
+            .await
+            .status,
         200
     );
 

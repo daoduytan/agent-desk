@@ -543,10 +543,19 @@ utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
         };
         let json = serde_json::to_value(&ep).unwrap();
         assert_eq!(json["kind"], "tunnel");
-        assert!(access_url_priority(AccessUrlKind::Tunnel) < access_url_priority(AccessUrlKind::Tailscale));
-        assert!(access_url_priority(AccessUrlKind::Tailscale) < access_url_priority(AccessUrlKind::Lan));
-        assert!(access_url_priority(AccessUrlKind::Lan) < access_url_priority(AccessUrlKind::Bonjour));
-        assert!(access_url_priority(AccessUrlKind::Bonjour) < access_url_priority(AccessUrlKind::Local));
+        assert!(
+            access_url_priority(AccessUrlKind::Tunnel)
+                < access_url_priority(AccessUrlKind::Tailscale)
+        );
+        assert!(
+            access_url_priority(AccessUrlKind::Tailscale) < access_url_priority(AccessUrlKind::Lan)
+        );
+        assert!(
+            access_url_priority(AccessUrlKind::Lan) < access_url_priority(AccessUrlKind::Bonjour)
+        );
+        assert!(
+            access_url_priority(AccessUrlKind::Bonjour) < access_url_priority(AccessUrlKind::Local)
+        );
     }
 
     #[test]
