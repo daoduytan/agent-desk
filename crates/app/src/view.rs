@@ -19122,7 +19122,11 @@ impl Render for AgentDeskView {
             .flex_row()
             .size_full()
             .bg(surfaces.root_bg)
-            .text_color(p.text_primary)
+            // Spec §4.5 mandates fixed light text at the root: Columns 2/3
+            // content is not retokenized yet and stays on dark surfaces even
+            // in Light mode (spec-mandated exception to the no-hex rule).
+            // Sidebar/popover/Settings set their own token text colors.
+            .text_color(rgb(0xf4f4f5))
             .key_context("AgentDesk")
             .track_focus(self.focus_handle())
             .on_key_down(cx.listener(Self::on_root_key_down))

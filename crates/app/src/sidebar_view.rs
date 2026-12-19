@@ -426,15 +426,19 @@ pub(crate) struct SidebarPopoverState {
 }
 
 /// Estimated pixel height of the project menu for [`ui_kit::clamp_menu_position`];
-/// only used to decide whether the menu flips above the anchor.
+/// only used to decide whether the menu flips above the anchor. Values
+/// deliberately overestimate the rendered rows so the menu bottom never lands
+/// outside the viewport.
 fn project_menu_height_px(items: &[ProjectMenuItem]) -> f32 {
-    let mut height = 8.0f32; // menu p(4) top + bottom
+    let mut height = 12.0f32; // menu p(4) top + bottom, padded
     for item in items {
         height += match item {
-            ProjectMenuItem::Action { .. } => 30.0,
-            ProjectMenuItem::Divider => 9.0,   // 1px + my(4)
-            ProjectMenuItem::ColorRow => 76.0, // "Color" label + dot row + "None" row
-            ProjectMenuItem::IconGrid => 4.0 * 32.0 + 30.0, // "Icon" label + 4 rows
+            ProjectMenuItem::Action { .. } => 32.0, // menu_item_row is exactly 30px
+            ProjectMenuItem::Divider => 10.0,       // 1px + my(4)
+            // "Color" caption + dot row + "None" row ≈ 90px rendered.
+            ProjectMenuItem::ColorRow => 100.0,
+            // "Icon" caption + 4 rows of 30px cells + gaps ≈ 170px rendered.
+            ProjectMenuItem::IconGrid => 195.0,
         };
     }
     height
@@ -740,7 +744,7 @@ impl AgentDeskView {
                     .bg(p.bg_card)
                     .border_1()
                     .border_color(p.border_strong)
-                    .child(icon(IconName::Terminal, p.text_secondary, px(15.0))),
+                    .child(icon(IconName::Terminal, p.text_secondary, px(16.0))),
             )
             .child(
                 div()
@@ -1484,7 +1488,9 @@ impl AgentDeskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar_popover = None;
+        // Notify so the popover dismisses even when the action early-returns
+        // without its own notify (e.g. Open in Editor/Finder with no server).
+        self.close_sidebar_popover(cx);
         match action {
             ProjectMenuAction::OpenInEditor => {
                 if let Some(workspace) = self.sidebar_project_workspace_path(&project_name) {
@@ -1555,6 +1561,7 @@ impl AgentDeskView {
             .flex_col()
             .p(px(4.0))
             .bg(ui_kit::popover_menu_bg(p))
+            .text_color(p.text_primary)
             .border_1()
             .border_color(p.menu_border)
             .rounded(px(10.0))
