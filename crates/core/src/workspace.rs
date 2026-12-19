@@ -20,9 +20,10 @@ use crate::metadata::{
     resolve_base_title_or_fallback,
 };
 use crate::models::{
-    AgentType, ChatMessage, CoreError, Project, Session, SessionLifecycleState, SessionStatus,
-    SubagentInfo, WorkspaceSnapshot,
+    AgentType, ChatMessage, CoreError, PROJECT_SOURCE_INFERRED, Project, Session,
+    SessionLifecycleState, SessionStatus, SubagentInfo, WorkspaceSnapshot,
 };
+use crate::projects::{effective_hidden_projects, merge_effective_projects};
 use crate::settings_store::SettingsStore;
 
 /// Maximum number of top-level Antigravity conversation summaries loaded per refresh.
@@ -157,11 +158,16 @@ pub fn load_workspace_snapshot_with_meta(
         }
     }
 
+    let effective_hidden =
+        effective_hidden_projects(&hub_data.hidden_projects, &local_overrides);
+    let effective_projects =
+        merge_effective_projects(std::mem::take(&mut hub_data.projects), &local_overrides);
+
     let visible: Vec<Session> = merged
         .into_values()
         .filter(|sess| {
             !is_project_hidden(
-                &hub_data.hidden_projects,
+                &effective_hidden,
                 &sess.project_name,
                 &sess.workspace_path,
             )
@@ -219,11 +225,7 @@ pub fn load_workspace_snapshot_with_meta(
         &mut sessions,
     );
 
-    let projects = collect_projects(
-        std::mem::take(&mut hub_data.projects),
-        &hub_data.hidden_projects,
-        &sessions,
-    );
+    let projects = collect_projects(effective_projects, &effective_hidden, &sessions);
 
     let groups = merge_effective_groups(
         std::mem::take(&mut hub_data.groups),
@@ -1038,7 +1040,27 @@ fn apply_session_overlays(sess: &mut Session, hub_data: &HubData) {
     }
 }
 
-fn is_project_hidden(
+/// Returns the sorted list of currently effective hidden project keys after overlaying
+/// `state.db` `hidden_project` overrides onto read-only `hub.db`.
+pub fn effective_hidden_projects_list(
+    paths: &WorkspacePaths,
+    store: Option<&SettingsStore>,
+) -> Result<Vec<String>, CoreError> {
+    let hub_data = read_hub_data(&paths.hub_db)?;
+    let local_overrides = if let Some(store) = store {
+        read_state_overrides(store)?.0
+    } else {
+        StateOverrides::default()
+    };
+    let mut keys: Vec<String> =
+        effective_hidden_projects(&hub_data.hidden_projects, &local_overrides)
+            .into_iter()
+            .collect();
+    keys.sort();
+    Ok(keys)
+}
+
+pub(crate) fn is_project_hidden(
     hidden_projects: &HashSet<String>,
     project_name: &str,
     workspace_path: &str,
@@ -1097,45 +1119,66 @@ fn session_dedupe_key(sess: &Session) -> (String, String) {
 }
 
 fn collect_projects(
-    hub_projects: HashMap<String, Project>,
+    registered_projects: HashMap<String, Project>,
     hidden_projects: &HashSet<String>,
     sessions: &[Session],
 ) -> Vec<Project> {
     let mut projects = Vec::new();
     let mut name_to_index: HashMap<String, usize> = HashMap::new();
+    let mut path_to_index: HashMap<String, usize> = HashMap::new();
 
-    for proj in hub_projects.into_values() {
+    let mut sorted_registered: Vec<Project> = registered_projects.into_values().collect();
+    sorted_registered.sort_by(|a, b| compare_name_then_id(&a.name, &a.id, &b.name, &b.id));
+
+    for proj in sorted_registered {
         if is_project_hidden(hidden_projects, &proj.name, &proj.path) {
             continue;
         }
         let name_key = proj.name.trim().to_lowercase();
+        let path_key = crate::metadata::normalize_project_path(&proj.path);
         let idx = projects.len();
         projects.push(proj);
         if !name_key.is_empty() {
             name_to_index.entry(name_key).or_insert(idx);
         }
+        if !path_key.is_empty() {
+            path_to_index.entry(path_key).or_insert(idx);
+        }
     }
 
     for sess in sessions {
         let pname = sess.project_name.trim();
-        if pname.is_empty() || is_project_hidden(hidden_projects, pname, &sess.workspace_path) {
+        let sess_path_key = crate::metadata::normalize_project_path(&sess.workspace_path);
+        if is_project_hidden(hidden_projects, pname, &sess.workspace_path) {
+            continue;
+        }
+        if !sess_path_key.is_empty() && path_to_index.contains_key(&sess_path_key) {
+            continue;
+        }
+        if pname.is_empty() {
             continue;
         }
         let name_key = pname.to_lowercase();
         if let Some(&idx) = name_to_index.get(&name_key) {
             if projects[idx].path.trim().is_empty() && !sess.workspace_path.trim().is_empty() {
                 projects[idx].path = sess.workspace_path.clone();
+                if !sess_path_key.is_empty() {
+                    path_to_index.entry(sess_path_key).or_insert(idx);
+                }
             }
             continue;
         }
 
         let idx = projects.len();
         name_to_index.insert(name_key.clone(), idx);
+        if !sess_path_key.is_empty() {
+            path_to_index.entry(sess_path_key).or_insert(idx);
+        }
         projects.push(Project {
             id: format!("inferred:{name_key}"),
             name: pname.to_string(),
             path: sess.workspace_path.clone(),
-            source: "inferred".to_string(),
+            source: PROJECT_SOURCE_INFERRED.to_string(),
             ..Project::default()
         });
     }
