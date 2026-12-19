@@ -3,9 +3,6 @@
 //! Column widths, draggable resize state, collapsible sidebar sections, and
 //! `state.db` persistence under `"desktop_shell_layout_v1"`.
 
-// Consumed by view.rs / desktop_ux_view.rs wiring in later tasks.
-#![allow(dead_code)]
-
 use agent_desk_core::settings_store::SettingsStore;
 use serde::{Deserialize, Serialize};
 

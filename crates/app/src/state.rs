@@ -112,7 +112,6 @@ pub enum ChatViewMode {
 
 /// Top-nav status filter for the session list. `Running` and `RecentlyFinished`
 /// are mutually exclusive with each other (never both flags set at once).
-#[allow(dead_code)] // Consumed by the Sidebar nav render in Task 9.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SessionStatusFilter {
     #[default]
@@ -604,13 +603,10 @@ pub struct WorkspaceState {
     /// "Recently finished" quick filter; mutually exclusive with `only_active`.
     pub finished_only: bool,
     /// Persisted theme selection (8 schemes × Dark/Light), loaded from `state.db`.
-    #[allow(dead_code)] // Consumed by the root render/theme wiring in Task 9.
     pub theme: ThemeSelection,
     /// Persisted 3-column shell layout (widths + collapsed sidebar sections).
-    #[allow(dead_code)] // Consumed by the root render/resize wiring in Task 9.
     pub shell_layout: ShellLayout,
     /// Per-project color/icon overrides for the Sidebar.
-    #[allow(dead_code)] // Consumed by the Sidebar render in Task 9.
     pub project_appearance: ProjectAppearance,
     pub collapsed_parent_ids: HashSet<String>,
     pub selected_session_id: Option<String>,
@@ -2027,20 +2023,8 @@ impl WorkspaceState {
         self.select_default_session();
     }
 
-    /// Toggles the "Recently finished" quick filter and reconciles selection.
-    /// Enabling it clears `only_active` (the two status filters are mutually exclusive).
-    #[allow(dead_code)] // Consumed by the Sidebar nav in Task 9.
-    pub fn toggle_finished_only(&mut self) {
-        self.finished_only = !self.finished_only;
-        if self.finished_only {
-            self.only_active = false;
-        }
-        self.select_default_session();
-    }
-
     /// Returns the active top-nav status filter derived from `only_active`/`finished_only`.
     /// Invariant: the two flags are never both `true`, so this is unambiguous.
-    #[allow(dead_code)] // Consumed by the Sidebar nav + Inbox header in Task 9.
     pub fn status_filter(&self) -> SessionStatusFilter {
         if self.finished_only {
             SessionStatusFilter::RecentlyFinished
@@ -2053,7 +2037,6 @@ impl WorkspaceState {
 
     /// Sets the top-nav status filter, keeping `only_active`/`finished_only` mutually
     /// exclusive, and reconciles the default session selection.
-    #[allow(dead_code)] // Consumed by the Sidebar nav in Task 9.
     pub fn set_status_filter(&mut self, filter: SessionStatusFilter) {
         self.only_active = matches!(filter, SessionStatusFilter::Running);
         self.finished_only = matches!(filter, SessionStatusFilter::RecentlyFinished);
@@ -2062,7 +2045,6 @@ impl WorkspaceState {
 
     /// Counts sessions whose *effective* status is active (`Running`/`WaitingPermission`),
     /// matching the `only_active` branch of [`filtered_sessions`].
-    #[allow(dead_code)] // Consumed by the Sidebar "Running sessions" badge in Task 9.
     pub fn running_session_count(&self) -> usize {
         self.snapshot
             .sessions
@@ -2073,7 +2055,6 @@ impl WorkspaceState {
 
     /// Counts sessions matching the "Recently finished" rule at `now_ms`, using the same
     /// effective-status classification as [`filtered_sessions_at`] so badge and list agree.
-    #[allow(dead_code)] // Consumed by the Sidebar "Recently finished" badge in Task 9.
     pub fn recently_finished_count(&self, now_ms: i64) -> usize {
         self.snapshot
             .sessions
@@ -13466,12 +13447,12 @@ mod tests {
         assert!(!state.finished_only);
         assert_eq!(state.status_filter(), SessionStatusFilter::Running);
 
-        // Toggling finished on must clear only_active; toggling off leaves both clear.
+        // Setting All must clear finished_only; setting RecentlyFinished clears only_active.
         state.set_status_filter(SessionStatusFilter::RecentlyFinished);
-        state.toggle_finished_only();
+        state.set_status_filter(SessionStatusFilter::All);
         assert!(!state.finished_only);
         assert!(!state.only_active);
-        state.toggle_finished_only();
+        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
         assert!(state.finished_only);
         assert!(!state.only_active);
 
@@ -13596,7 +13577,7 @@ mod tests {
         let mut state = WorkspaceState::new(snapshot);
         assert!(!state.has_active_filters());
 
-        state.toggle_finished_only();
+        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
         assert!(state.finished_only);
         assert!(state.has_active_filters());
         assert_eq!(state.status_filter(), SessionStatusFilter::RecentlyFinished);
@@ -13608,7 +13589,7 @@ mod tests {
         assert_eq!(state.status_filter(), SessionStatusFilter::All);
 
         // Spotlight selection paths that clear competing filters also clear finished_only.
-        state.toggle_finished_only();
+        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
         state.select_project_from_spotlight("alpha");
         assert!(!state.finished_only);
         assert!(!state.only_active);

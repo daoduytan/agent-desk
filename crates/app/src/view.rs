@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent_desk_core::AppInfo;
 use agent_desk_core::acp::manager::{
     SessionCreateFailedCallback, SessionCreatedCallback, StartSessionOptions,
 };
@@ -41,13 +40,10 @@ use agent_desk_core::metadata::{
 };
 use agent_desk_core::model_catalog::save_cached_model_catalog;
 use agent_desk_core::models::{
-    AgentType, ChatMessage, ProjectCloneStatus, PromptAttachment, Session, SessionBranchOrigin,
-    SessionGroup, SessionLabel, SessionLifecycleState, SessionStatus, SubagentInfo,
-    WorkspaceSnapshot,
+    AgentType, ChatMessage, PromptAttachment, Session, SessionBranchOrigin, SessionGroup,
+    SessionLabel, SessionLifecycleState, SessionStatus, SubagentInfo, WorkspaceSnapshot,
 };
-#[cfg(test)]
-use agent_desk_core::network::AccessUrlKind;
-use agent_desk_core::network::{AccessEndpoint, access_url_priority};
+use agent_desk_core::network::AccessEndpoint;
 use agent_desk_core::questions::{AskQuestionAnswer, split_recommended_option};
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::discover_installed_skills;
@@ -72,8 +68,9 @@ use agent_desk_server::{
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, ExternalPaths, FocusHandle,
     FontWeight, Image, ImageFormat, IntoElement, KeyDownEvent, ListAlignment, ListState,
-    MouseButton, ObjectFit, PathPromptOptions, Render, Rgba, ScrollHandle, SharedString, Stateful,
-    Subscription, Task, Window, div, img, list, prelude::*, px, rgb, rgba,
+    MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, Render, Rgba, ScrollHandle,
+    SharedString, Stateful, Subscription, Task, Window, WindowControlArea, div, img, list,
+    prelude::*, px, rgb, rgba,
 };
 
 use crate::attachment_state::{
@@ -92,19 +89,25 @@ use crate::desktop_ux_view::{
     ActiveSplitDrag, composer_allows_empty_submit, render_quote_action_chip,
     resolve_shortcut_dispatch,
 };
-use crate::project_manager_state::{ProjectDeleteTarget, ProjectManagerState, ProjectManagerTab};
+use crate::project_manager_state::{ProjectManagerState, ProjectManagerTab};
 use crate::quote_reply::{
     compose_prompt_with_quote, detect_leading_skill_token, quote_from_chat_message,
     quote_from_tool_output,
 };
+use crate::shell_layout::{
+    self, ColumnResizeDrag, ResizeColumn, TITLEBAR_BAND_HEIGHT, TRAFFIC_LIGHT_RESERVED_WIDTH,
+};
 use crate::shortcuts::{ShortcutsModalTab, load_shortcut_overrides, resolve_effective_bindings};
+use crate::sidebar_view::SidebarPopoverState;
 use crate::split_layout::{SplitWorkspaceLayout, SplitWorkspaceManager};
 use crate::state::{
     ActiveHeaderPopover, ActiveModal, ChatRow, ChatViewMode, ComposerEligibility, DiffFilter,
     DiffRow, ImageLightboxState, InboxRow, InlineRenameState, NewSessionDraft, QueuedPrompt,
-    SpotlightActionKind, SpotlightItem, SpotlightItemKind, SpotlightRow, StreamingTurn,
-    WorkspaceState, chat_load_more_splice, format_relative_time,
+    SessionStatusFilter, SpotlightActionKind, SpotlightItem, SpotlightItemKind, SpotlightRow,
+    StreamingTurn, WorkspaceState, chat_load_more_splice, format_relative_time,
 };
+use crate::theme::{self, ContentSurfaces, ThemeTokens};
+use crate::ui_kit;
 use crate::voice_state::{DesktopVoiceState, VoiceTarget, resolve_active_voice_target};
 use crate::workflow_state::{
     WorkflowAttachCombineMode, WorkflowAttachDraft, WorkflowStepEditorTarget, WorkflowTab,
@@ -133,22 +136,12 @@ gpui::actions!(
 const TOOL_SUMMARY_MAX_CHARS: usize = 80;
 const THINKING_PREVIEW_MAX_CHARS: usize = 96;
 const BRANCH_PREVIEW_MAX_CHARS: usize = 72;
-const SERVER_ERROR_MAX_CHARS: usize = 48;
 const PROJECT_AUTO_APPROVE_MAX_CHARS: usize = 20;
 const MAX_DISPLAYED_WARNINGS: usize = 3;
 const MSG_LOAD_ERR_PREFIX: &str = "Không thể tải tin nhắn:";
 const AUTO_APPROVE_ERR_PREFIX: &str = "Auto-Approve lỗi:";
 const SUBAGENT_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const SUBAGENT_STOPPED_SUMMARY: &str = "Đã dừng bởi người dùng";
-
-/// Formats the Global Auto-Approve pill label for the sidebar footer.
-pub fn global_auto_approve_label(enabled: bool) -> &'static str {
-    if enabled {
-        "Tự duyệt: Bật"
-    } else {
-        "Tự duyệt: Tắt"
-    }
-}
 
 /// Formats the Project-scoped Auto-Approve pill label with UTF-8 char-safe truncation.
 pub fn project_auto_approve_label(project: &str, enabled: bool) -> String {
@@ -265,106 +258,6 @@ fn collect_session_projects(state: &WorkspaceState) -> HashMap<String, String> {
         }
     }
     session_projects
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ServerStatusBadgeModel {
-    is_running: bool,
-    primary_text: String,
-    badge_text: String,
-}
-
-fn server_status_badge_model(status: &ServerRuntimeStatus) -> ServerStatusBadgeModel {
-    match status {
-        ServerRuntimeStatus::Running {
-            local_url,
-            auth_enabled,
-            ..
-        } => ServerStatusBadgeModel {
-            is_running: true,
-            primary_text: local_url.clone(),
-            badge_text: if *auth_enabled { "PIN" } else { "Mở" }.to_string(),
-        },
-        ServerRuntimeStatus::Failed(msg) => {
-            let compact = truncate_chars(msg, SERVER_ERROR_MAX_CHARS);
-            let primary_text = if compact.is_empty() {
-                "Server tắt".to_string()
-            } else {
-                format!("Server tắt · {compact}")
-            };
-            ServerStatusBadgeModel {
-                is_running: false,
-                primary_text,
-                badge_text: "Lỗi".to_string(),
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ServerFooterModel {
-    is_running: bool,
-    primary_url: Option<String>,
-    primary_label: String,
-    primary_text: String,
-    badge_text: String,
-    keep_awake_enabled: bool,
-    keep_awake_label: String,
-    has_multiple_urls: bool,
-}
-
-fn server_footer_model(
-    status: &ServerRuntimeStatus,
-    access_urls: &[AccessEndpoint],
-    keep_awake_enabled: bool,
-) -> ServerFooterModel {
-    let badge = server_status_badge_model(status);
-    let keep_awake_label = if keep_awake_enabled {
-        "Giữ thức: Bật"
-    } else {
-        "Giữ thức: Tắt"
-    }
-    .to_string();
-
-    match status {
-        ServerRuntimeStatus::Running { local_url, .. } => {
-            let preferred = access_urls
-                .iter()
-                .min_by_key(|endpoint| access_url_priority(endpoint.kind));
-            let (primary_url, primary_label, primary_text) = match preferred {
-                Some(endpoint) => (
-                    Some(endpoint.url.clone()),
-                    endpoint.label.clone(),
-                    endpoint.url.clone(),
-                ),
-                None => (
-                    Some(local_url.clone()),
-                    "Local".to_string(),
-                    local_url.clone(),
-                ),
-            };
-            ServerFooterModel {
-                is_running: true,
-                primary_url,
-                primary_label,
-                primary_text,
-                badge_text: badge.badge_text,
-                keep_awake_enabled,
-                keep_awake_label,
-                has_multiple_urls: access_urls.len() > 1,
-            }
-        }
-        ServerRuntimeStatus::Failed(_) => ServerFooterModel {
-            is_running: false,
-            primary_url: None,
-            primary_label: String::new(),
-            primary_text: badge.primary_text,
-            badge_text: badge.badge_text,
-            keep_awake_enabled,
-            keep_awake_label,
-            has_multiple_urls: false,
-        },
-    }
 }
 
 /// Maps a label color name (`ValidLabelColors`) to a 24-bit RGB hex color.
@@ -1195,84 +1088,6 @@ pub(crate) fn header_button(
         .child(label.into())
 }
 
-fn sidebar_filter_row(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    count: usize,
-    active: bool,
-    dot_color: Option<u32>,
-) -> Stateful<Div> {
-    let bg = if active {
-        rgb_alpha(0x2563eb, 0x33)
-    } else {
-        rgb(0x18181b)
-    };
-    let border = if active {
-        rgb_alpha(0x3b82f6, 0x80)
-    } else {
-        rgb(0x18181b)
-    };
-    let hover_bg = if active {
-        rgb_alpha(0x2563eb, 0x44)
-    } else {
-        rgb(0x27272a)
-    };
-    let text_color = if active { rgb(0xffffff) } else { rgb(0xd4d4d8) };
-
-    let mut left = div()
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .flex_1()
-        .min_w(px(0.0));
-    if let Some(color_hex) = dot_color {
-        left = left.child(
-            div()
-                .w(px(8.0))
-                .h(px(8.0))
-                .rounded_full()
-                .flex_shrink_0()
-                .bg(rgb(color_hex)),
-        );
-    }
-    left = left.child(div().flex_1().min_w(px(0.0)).truncate().child(label.into()));
-
-    div()
-        .id(id)
-        .w_full()
-        .px(px(8.0))
-        .py(px(6.0))
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(border)
-        .bg(bg)
-        .hover(move |style| style.bg(hover_bg))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .text_sm()
-        .text_color(text_color)
-        .child(left)
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_xs()
-                .text_color(if active { rgb(0xbfdbfe) } else { rgb(0x71717a) })
-                .child(count.to_string()),
-        )
-}
-
-fn section_heading(title: &'static str) -> Div {
-    div()
-        .px(px(8.0))
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(0x71717a))
-        .child(title)
-}
-
 fn chat_empty_state_text(load_error: Option<&str>) -> &'static str {
     if load_error.is_some_and(|err| err.starts_with(MSG_LOAD_ERR_PREFIX)) {
         "Không thể tải lịch sử tin nhắn."
@@ -1360,7 +1175,7 @@ fn hydrate_created_session_in(
     }
 }
 
-fn group_usage_counts(state: &WorkspaceState) -> HashMap<String, usize> {
+pub(crate) fn group_usage_counts(state: &WorkspaceState) -> HashMap<String, usize> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut seen_sessions: HashSet<&str> = HashSet::new();
 
@@ -1852,7 +1667,6 @@ pub struct AgentDeskView {
     pub(crate) keep_awake_enabled: bool,
     pub(crate) keep_awake_pending: bool,
     auto_approve_pending: bool,
-    show_access_urls: bool,
     pub(crate) copied_url: Option<String>,
     pub(crate) composer: Entity<ComposerView>,
     pub(crate) wizard_input: Entity<ComposerView>,
@@ -1924,7 +1738,7 @@ pub struct AgentDeskView {
     pub(crate) voice_settings_modal_scroll: ScrollHandle,
     pub(crate) focus_handle: FocusHandle,
     modal_previous_focus: Option<FocusHandle>,
-    sidebar_scroll: ScrollHandle,
+    pub(crate) sidebar_scroll: ScrollHandle,
     spotlight_scroll: ScrollHandle,
     label_manager_scroll: ScrollHandle,
     group_manager_scroll: ScrollHandle,
@@ -1943,6 +1757,10 @@ pub struct AgentDeskView {
     pub(crate) shortcuts_modal_scroll: ScrollHandle,
     pub(crate) secondary_pane_scrolls: HashMap<String, ScrollHandle>,
     pub(crate) active_split_drag: Option<ActiveSplitDrag>,
+    /// In-progress column resize drag (sidebar/inbox gutters, spec §4.5).
+    pub(crate) column_drag: Option<ColumnResizeDrag>,
+    /// Open project `…` context menu popover (spec §4.6), rendered at root.
+    pub(crate) sidebar_popover: Option<SidebarPopoverState>,
     inbox_list: ListState,
     chat_list: ListState,
     diff_list: ListState,
@@ -2807,6 +2625,11 @@ impl AgentDeskView {
         }
         state.hidden_projects =
             effective_hidden_projects_list(&paths, settings_store.as_deref()).unwrap_or_default();
+        // Part 1 theme + shell layout + project appearance (spec §4.5/§4.6/§4.8).
+        state.theme = theme::load_theme(settings_store.as_deref());
+        state.shell_layout = shell_layout::load_shell_layout(settings_store.as_deref());
+        state.project_appearance =
+            crate::sidebar_view::load_project_appearance(settings_store.as_deref());
         state.voice = DesktopVoiceState::new(initial_voice_settings);
         state
             .voice
@@ -2827,7 +2650,6 @@ impl AgentDeskView {
             keep_awake_enabled,
             keep_awake_pending: false,
             auto_approve_pending: false,
-            show_access_urls: false,
             copied_url: None,
             composer,
             wizard_input,
@@ -2918,6 +2740,8 @@ impl AgentDeskView {
             shortcuts_modal_scroll: ScrollHandle::new(),
             secondary_pane_scrolls: HashMap::new(),
             active_split_drag: None,
+            column_drag: None,
+            sidebar_popover: None,
             inbox_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             chat_list: ListState::new(0, ListAlignment::Bottom, px(320.0)),
             diff_list: ListState::new(0, ListAlignment::Top, px(240.0)),
@@ -3847,7 +3671,7 @@ impl AgentDeskView {
         }
     }
 
-    fn open_spotlight_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_spotlight_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.capture_previous_focus(window, cx);
         self.state.open_modal(ActiveModal::Spotlight);
         self.spotlight_input.update(cx, |input, cx| {
@@ -4125,7 +3949,7 @@ impl AgentDeskView {
         );
     }
 
-    fn open_label_manager_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_label_manager_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.capture_previous_focus(window, cx);
         self.state.open_modal(ActiveModal::LabelManager);
         self.label_name_input.update(cx, |input, cx| {
@@ -4257,7 +4081,7 @@ impl AgentDeskView {
         );
     }
 
-    fn open_group_manager_modal(
+    pub(crate) fn open_group_manager_modal(
         &mut self,
         project_id: String,
         window: &mut Window,
@@ -4996,6 +4820,13 @@ impl AgentDeskView {
                 && !focused_composing
             {
                 self.dismiss_wf_step_mention_popup(cx);
+                cx.stop_propagation();
+                return;
+            }
+            // The project `…` popover closes on Escape BEFORE any modal
+            // (spec §4.4/§4.6).
+            if self.sidebar_popover.is_some() && !focused_composing {
+                self.close_sidebar_popover(cx);
                 cx.stop_propagation();
                 return;
             }
@@ -9133,928 +8964,15 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
-        let all_row = sidebar_filter_row(
-            "filter-all-sessions",
-            "Tất cả phiên",
-            self.state.snapshot.sessions.len(),
-            self.state.selected_project.is_none()
-                && !matches!(
-                    self.state.chat_view_mode,
-                    ChatViewMode::Workflows | ChatViewMode::PullRequests
-                ),
-            None,
-        )
-        .on_click(cx.listener(|this, _event, _window, cx| {
-            this.update_selection_and_notify(cx, |state| {
-                if matches!(
-                    state.chat_view_mode,
-                    ChatViewMode::Workflows | ChatViewMode::PullRequests
-                ) {
-                    state.set_chat_view_mode(ChatViewMode::Chat);
-                }
-                state.select_project(None);
-            });
-        }));
-
-        let open_pr_count = self.state.gitforge.open_pr_count;
-        let is_prs_mode = self.state.chat_view_mode == ChatViewMode::PullRequests;
-        let pr_dot = (open_pr_count > 0).then_some(0x3b82f6);
-        let prs_row = sidebar_filter_row(
-            "sidebar-prs-btn",
-            "PR / MR",
-            open_pr_count,
-            is_prs_mode,
-            pr_dot,
-        )
-        .on_click(cx.listener(|this, _event, _window, cx| {
-            this.open_pull_requests_view(true, cx);
-        }));
-
-        let ext_badge_count = self.state.extensions.total_badge_count();
-        let is_ext_mode = self.state.chat_view_mode == ChatViewMode::Extensions;
-        let ext_row = sidebar_filter_row(
-            "sidebar-ext-btn",
-            "Extensions",
-            ext_badge_count,
-            is_ext_mode,
-            (ext_badge_count > 0).then_some(0xa855f7),
-        )
-        .on_click(cx.listener(|this, _event, _window, cx| {
-            this.open_extensions_view(this.state.extensions.active_tab, false, cx);
-        }));
-
-        let active_wf_count = self.state.active_workflow_runs_count();
-        let is_workflows_mode = self.state.chat_view_mode == ChatViewMode::Workflows;
-        let has_waiting_cp = self
-            .state
-            .workflows
-            .runs
-            .iter()
-            .any(|run| run.status == WorkflowRunStatus::WaitingCheckpoint);
-        let wf_dot = if self.state.workflows.offline_unavailable {
-            Some(0x71717a)
-        } else if has_waiting_cp {
-            Some(0xf59e0b)
-        } else if active_wf_count > 0 {
-            Some(0x22c55e)
-        } else {
-            None
-        };
-        let workflows_row = sidebar_filter_row(
-            "sidebar-workflows-btn",
-            "Workflows",
-            active_wf_count,
-            is_workflows_mode,
-            wf_dot,
-        )
-        .on_click(cx.listener(|this, _event, window, cx| {
-            this.handle_open_workflows(WorkflowTab::Runs, None, window, cx);
-        }));
-
-        let scroll_body = div()
-            .id("sidebar-scroll")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .track_scroll(&self.sidebar_scroll)
-            .p(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .gap(px(14.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(all_row)
-                            .child(workflows_row)
-                            .child(prs_row)
-                            .child(ext_row),
-                    )
-                    .child(self.render_sidebar_projects(cx))
-                    .child(self.render_sidebar_lifecycles(cx))
-                    .child(self.render_sidebar_labels(cx)),
-            );
-
-        div()
-            .w(px(240.0))
-            .h_full()
-            .flex_shrink_0()
-            .bg(rgb(0x18181b))
-            .border_r_1()
-            .border_color(rgb(0x27272a))
-            .flex()
-            .flex_col()
-            .child(self.render_sidebar_header(cx))
-            .child(scroll_body)
-            .child(self.render_sidebar_server_status(cx))
-    }
-
-    fn render_sidebar_server_status(&self, cx: &mut Context<Self>) -> Div {
-        let model = server_footer_model(
-            &self.server_status,
-            &self.access_urls,
-            self.keep_awake_enabled,
-        );
-        let dot_color = if model.is_running { 0x22c55e } else { 0xf59e0b };
-        let primary_text_color = if model.is_running { 0xd4d4d8 } else { 0xfcd34d };
-
-        let (badge_border, badge_bg, badge_text_color) = match &self.server_status {
-            ServerRuntimeStatus::Running {
-                auth_enabled: true, ..
-            } => (
-                rgb_alpha(0x22c55e, 0x55),
-                rgb_alpha(0x22c55e, 0x22),
-                rgb(0x4ade80),
-            ),
-            ServerRuntimeStatus::Running {
-                auth_enabled: false,
-                ..
-            } => (rgb(0x3f3f46), rgb(0x27272a), rgb(0xa1a1aa)),
-            ServerRuntimeStatus::Failed(_) => (
-                rgb_alpha(0xf59e0b, 0x66),
-                rgb_alpha(0xf59e0b, 0x24),
-                rgb(0xfbbf24),
-            ),
-        };
-
-        let mut url_stack = div().flex().flex_1().min_w_0().flex_col().child(
-            div()
-                .w_full()
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .text_color(rgb(primary_text_color))
-                .child(model.primary_text),
-        );
-        if !model.primary_label.is_empty() {
-            url_stack = url_stack.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(10.0))
-                    .text_color(rgb(0x71717a))
-                    .child(model.primary_label),
-            );
-        }
-
-        let left = div()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .w(px(7.0))
-                    .h(px(7.0))
-                    .rounded_full()
-                    .flex_shrink_0()
-                    .bg(rgb(dot_color)),
-            )
-            .child(url_stack);
-
-        let badge = div()
-            .flex_shrink_0()
-            .px(px(5.0))
-            .py(px(1.0))
-            .rounded(px(999.0))
-            .border_1()
-            .border_color(badge_border)
-            .bg(badge_bg)
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(badge_text_color)
-            .child(model.badge_text);
-
-        let copy_button_colors = |is_copied: bool| {
-            if is_copied {
-                (
-                    rgb_alpha(0x22c55e, 0x66),
-                    rgb_alpha(0x22c55e, 0x22),
-                    rgb(0x4ade80),
-                )
-            } else {
-                (rgb(0x3f3f46), rgb(0x27272a), rgb(0xd4d4d8))
-            }
-        };
-
-        let mut row1_right = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .flex_shrink_0();
-
-        if let Some(primary_url) = model.primary_url.clone() {
-            let is_copied = self.copied_url.as_deref() == Some(primary_url.as_str());
-            let (copy_border, copy_bg, copy_text) = copy_button_colors(is_copied);
-            let copy_url = primary_url.clone();
-            row1_right = row1_right.child(
-                div()
-                    .id("sidebar-copy-primary-url")
-                    .cursor_pointer()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(5.0))
-                    .border_1()
-                    .border_color(copy_border)
-                    .bg(copy_bg)
-                    .hover(|style| style.bg(rgb(0x3f3f46)))
-                    .text_xs()
-                    .text_color(copy_text)
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.copy_access_url(copy_url.clone(), cx);
-                    }))
-                    .child(if is_copied { "Đã chép" } else { "Copy" }),
-            );
-        }
-        row1_right = row1_right.child(badge);
-        if matches!(self.tunnel_state, TunnelState::Running { .. }) {
-            row1_right = row1_right.child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(999.0))
-                    .border_1()
-                    .border_color(rgb_alpha(0x22c55e, 0x55))
-                    .bg(rgb_alpha(0x22c55e, 0x22))
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0x4ade80))
-                    .child("Tunnel"),
-            );
-        }
-
-        let row1 = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .child(left)
-            .child(row1_right);
-
-        let mut footer = div()
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(rgb(0x27272a))
-            .px(px(10.0))
-            .py(px(8.0))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(row1);
-
-        if self.show_access_urls
-            && model.has_multiple_urls
-            && model.is_running
-            && !self.access_urls.is_empty()
-        {
-            let mut sorted_urls: Vec<&AccessEndpoint> = self.access_urls.iter().collect();
-            sorted_urls.sort_by_key(|ep| access_url_priority(ep.kind));
-
-            let mut url_panel = div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .p(px(6.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(rgb(0x27272a))
-                .bg(rgb(0x111113));
-
-            for (idx, endpoint) in sorted_urls.into_iter().enumerate() {
-                let is_copied = self.copied_url.as_deref() == Some(endpoint.url.as_str());
-                let (copy_border, copy_bg, copy_text) = copy_button_colors(is_copied);
-                let url_to_copy = endpoint.url.clone();
-                let ep_row = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xa1a1aa))
-                            .child(endpoint.label.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(0xd4d4d8))
-                            .child(endpoint.url.clone()),
-                    )
-                    .child(
-                        div()
-                            .id(("sidebar-copy-access-url", idx))
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(copy_border)
-                            .bg(copy_bg)
-                            .hover(|style| style.bg(rgb(0x3f3f46)))
-                            .text_xs()
-                            .text_color(copy_text)
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                this.copy_access_url(url_to_copy.clone(), cx);
-                            }))
-                            .child(if is_copied { "Đã chép" } else { "Copy" }),
-                    );
-                url_panel = url_panel.child(ep_row);
-            }
-
-            footer = footer.child(url_panel);
-        }
-
-        let (awake_border, awake_bg, awake_text, awake_dot) = if self.keep_awake_pending {
-            (rgb(0x3f3f46), rgb(0x27272a), rgb(0xa1a1aa), 0x71717a)
-        } else if model.keep_awake_enabled {
-            (
-                rgb_alpha(0xf59e0b, 0x66),
-                rgb_alpha(0xf59e0b, 0x22),
-                rgb(0xfcd34d),
-                0xf59e0b,
-            )
-        } else {
-            (rgb(0x3f3f46), rgb(0x27272a), rgb(0xa1a1aa), 0x52525b)
-        };
-
-        let keep_awake_label = if self.keep_awake_pending {
-            "Đang đổi...".to_string()
-        } else {
-            model.keep_awake_label
-        };
-
-        let mut keep_awake_btn = div()
-            .id("sidebar-keep-awake-toggle")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(5.0))
-            .px(px(8.0))
-            .py(px(3.0))
-            .rounded(px(999.0))
-            .border_1()
-            .border_color(awake_border)
-            .bg(awake_bg)
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(awake_text)
-            .child(
-                div()
-                    .w(px(6.0))
-                    .h(px(6.0))
-                    .rounded_full()
-                    .flex_shrink_0()
-                    .bg(rgb(awake_dot)),
-            )
-            .child(keep_awake_label);
-
-        if !self.keep_awake_pending {
-            keep_awake_btn = keep_awake_btn
-                .cursor_pointer()
-                .hover(|style| {
-                    if model.keep_awake_enabled {
-                        style.bg(rgb_alpha(0xf59e0b, 0x33))
-                    } else {
-                        style.bg(rgb(0x3f3f46))
-                    }
-                })
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.toggle_keep_awake(cx);
-                }));
-        }
-
-        let global_auto_enabled = self.state.auto_approve.global;
-        let auto_approve_label = if self.auto_approve_pending {
-            "Đang đổi..."
-        } else {
-            global_auto_approve_label(global_auto_enabled)
-        };
-        let auto_approve_btn = auto_approve_pill_base(
-            "sidebar-auto-approve-toggle",
-            auto_approve_label,
-            self.auto_approve_pending,
-            global_auto_enabled,
-            false,
-        )
-        .when(!self.auto_approve_pending, |pill| {
-            pill.on_click(cx.listener(move |this, _event, _window, cx| {
-                this.toggle_auto_approve(AutoApproveScope::Global, None, !global_auto_enabled, cx);
-            }))
-        });
-
-        let mut row2 = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .child(keep_awake_btn)
-            .child(auto_approve_btn)
-            .child(
-                div()
-                    .id("sidebar-open-remote-access")
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .px(px(7.0))
-                    .py(px(3.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgb(0x3b82f6))
-                    .bg(rgb_alpha(0x2563eb, 0x22))
-                    .hover(|style| style.bg(rgb_alpha(0x2563eb, 0x35)))
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0x93c5fd))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.open_remote_access_modal(window, cx);
-                    }))
-                    .child("QR & Cài đặt"),
-            )
-            .child(self.render_voice_header_controls("sidebar", cx));
-
-        if model.has_multiple_urls {
-            let toggle_text = if self.show_access_urls {
-                "Link ▴"
-            } else {
-                "Link ▾"
-            };
-            row2 = row2.child(
-                div()
-                    .id("sidebar-toggle-access-urls")
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .px(px(6.0))
-                    .py(px(3.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x27272a))
-                    .hover(|style| style.bg(rgb(0x3f3f46)))
-                    .text_xs()
-                    .text_color(rgb(0xd4d4d8))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.show_access_urls = !this.show_access_urls;
-                        cx.notify();
-                    }))
-                    .child(toggle_text),
-            );
-        }
-
-        footer.child(row2)
-    }
-
-    fn render_sidebar_header(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .h(px(52.0))
-            .px(px(12.0))
-            .border_b_1()
-            .border_color(rgb(0x27272a))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .flex_shrink_0()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(AppInfo::default().name),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .flex_shrink_0()
-                    .child(
-                        header_button("sidebar-reload-btn", "Tải lại", false).on_click(
-                            cx.listener(|this, _event, _window, cx| {
-                                this.reload(cx);
-                            }),
-                        ),
-                    )
-                    .child(header_button("sidebar-collapse-btn", "«", false).on_click(
-                        cx.listener(|this, _event, _window, cx| {
-                            this.toggle_sidebar(cx);
-                        }),
-                    )),
-            )
-    }
-
-    fn render_sidebar_projects(&self, cx: &mut Context<Self>) -> Div {
-        let projects = self.state.project_entries();
-        let selected_project_key = self
-            .state
-            .selected_project
-            .as_deref()
-            .map(|name| name.trim().to_lowercase());
-        let group_counts = group_usage_counts(&self.state);
-
-        let active_clones = self
-            .state
-            .project_clone_jobs
-            .iter()
-            .filter(|j| j.status == ProjectCloneStatus::Cloning)
-            .count();
-        let proj_hdr = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .child(section_heading("Dự án"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .when(active_clones > 0, |el| {
-                        el.child(
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(999.0))
-                                .bg(rgb_alpha(0x2563eb, 0x33))
-                                .text_size(px(10.0))
-                                .text_color(rgb(0x93c5fd))
-                                .child(format!("↓{active_clones}")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("sidebar-add-project-btn")
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(rgb(0x27272a))
-                            .hover(|s| s.bg(rgb(0x3f3f46)))
-                            .cursor_pointer()
-                            .text_size(px(10.0))
-                            .text_color(rgb(0xe4e4e7))
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                this.open_project_manager_modal(
-                                    ProjectManagerTab::ImportLocal,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            .child("+ Thêm"),
-                    )
-                    .child(
-                        div()
-                            .id("sidebar-manage-projects-btn")
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(rgb(0x27272a))
-                            .hover(|s| s.bg(rgb(0x3f3f46)))
-                            .cursor_pointer()
-                            .text_size(px(10.0))
-                            .text_color(rgb(0xd4d4d8))
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                this.open_project_manager_modal(
-                                    ProjectManagerTab::ManageAndEditors,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            .child("Quản lý"),
-                    ),
-            );
-        let mut section = div().flex().flex_col().gap(px(4.0)).child(proj_hdr);
-
-        if projects.is_empty() {
-            return section.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .text_xs()
-                    .text_color(rgb(0x71717a))
-                    .child("Chưa có dự án"),
-            );
-        }
-
-        for (idx, entry) in projects.into_iter().enumerate() {
-            let is_selected = selected_project_key
-                .as_deref()
-                .is_some_and(|key| key == entry.name.trim().to_lowercase());
-            let project_name = entry.name.clone();
-            section = section.child(
-                sidebar_filter_row(
-                    ("sidebar-project", idx),
-                    entry.name.clone(),
-                    entry.session_count,
-                    is_selected,
-                    None,
-                )
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    let project = project_name.clone();
-                    this.update_selection_and_notify(cx, move |state| {
-                        state.select_project(Some(project));
-                    });
-                })),
-            );
-
-            if is_selected {
-                let groups = self.state.groups_for_project_name(&entry.name);
-                let resolved_project_id = self.state.resolve_project_id_for_name(&entry.name);
-                let project_ws_path = self
-                    .state
-                    .snapshot
-                    .projects
-                    .iter()
-                    .find(|p| p.name.trim().eq_ignore_ascii_case(entry.name.trim()))
-                    .map(|p| p.path.clone())
-                    .filter(|p| !p.trim().is_empty());
-
-                let mut quick_actions = div()
-                    .ml(px(10.0))
-                    .mb(px(2.0))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(4.0));
-                if let Some(ws) = project_ws_path.clone() {
-                    if !self.state.editors.editors.is_empty() {
-                        let ws_ed = ws.clone();
-                        quick_actions = quick_actions.child(
-                            div()
-                                .id("sidebar-proj-open-editor-btn")
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(rgb(0x27272a))
-                                .hover(|s| s.bg(rgb(0x3f3f46)))
-                                .cursor_pointer()
-                                .text_size(px(10.0))
-                                .text_color(rgb(0xe4e4e7))
-                                .on_click(cx.listener(move |this, _event, _window, cx| {
-                                    cx.stop_propagation();
-                                    this.handle_open_project_in_editor(ws_ed.clone(), None, cx);
-                                }))
-                                .child("Editor"),
-                        );
-                    }
-                    let ws_fd = ws.clone();
-                    quick_actions = quick_actions.child(
-                        div()
-                            .id("sidebar-proj-open-finder-btn")
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(rgb(0x27272a))
-                            .hover(|s| s.bg(rgb(0x3f3f46)))
-                            .cursor_pointer()
-                            .text_size(px(10.0))
-                            .text_color(rgb(0xd4d4d8))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                cx.stop_propagation();
-                                this.handle_open_folder(ws_fd.clone(), cx);
-                            }))
-                            .child("Finder"),
-                    );
-                }
-                let hide_target = ProjectDeleteTarget {
-                    name: entry.name.clone(),
-                    path: project_ws_path.unwrap_or_default(),
-                    project_id: resolved_project_id.clone(),
-                };
-                quick_actions = quick_actions.child(
-                    div()
-                        .id("sidebar-proj-hide-btn")
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(rgb(0x27272a))
-                        .hover(|s| s.bg(rgb(0x3f3f46)))
-                        .cursor_pointer()
-                        .text_size(px(10.0))
-                        .text_color(rgb(0xfca5a5))
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            cx.stop_propagation();
-                            this.open_project_manager_modal(
-                                ProjectManagerTab::ManageAndEditors,
-                                window,
-                                cx,
-                            );
-                            this.state.project_manager.confirm_hide_project =
-                                Some(hide_target.clone());
-                            cx.notify();
-                        }))
-                        .child("Ẩn"),
-                );
-                section = section.child(quick_actions);
-
-                let mut sub_header = div()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x71717a))
-                            .child("Nhóm"),
-                    );
-                if let Some(pid) = resolved_project_id {
-                    sub_header = sub_header.child(
-                        div()
-                            .id("sidebar-manage-groups-btn")
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(rgb(0x27272a))
-                            .hover(|style| style.bg(rgb(0x3f3f46)))
-                            .cursor_pointer()
-                            .text_size(px(11.0))
-                            .text_color(rgb(0xd4d4d8))
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                this.open_group_manager_modal(pid.clone(), window, cx);
-                            }))
-                            .child("Quản lý"),
-                    );
-                }
-
-                let mut group_tree = div()
-                    .ml(px(10.0))
-                    .pl(px(8.0))
-                    .mt(px(2.0))
-                    .mb(px(4.0))
-                    .border_l_1()
-                    .border_color(rgb(0x27272a))
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(sub_header);
-
-                if groups.is_empty() {
-                    group_tree = group_tree.child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(3.0))
-                            .text_xs()
-                            .text_color(rgb(0x71717a))
-                            .child("Chưa có nhóm"),
-                    );
-                } else {
-                    for (g_idx, grp) in groups.into_iter().enumerate() {
-                        let g_active =
-                            self.state.selected_group_id.as_deref() == Some(grp.id.as_str());
-                        let g_count = group_counts.get(&grp.id).copied().unwrap_or(0);
-                        let gid = grp.id.clone();
-                        group_tree = group_tree.child(
-                            sidebar_filter_row(
-                                ("sidebar-group", g_idx),
-                                grp.name.clone(),
-                                g_count,
-                                g_active,
-                                Some(0x06b6d4),
-                            )
-                            .on_click(cx.listener(
-                                move |this, _event, _window, cx| {
-                                    let target_gid = (!g_active).then(|| gid.clone());
-                                    this.update_selection_and_notify(cx, move |state| {
-                                        state.select_group(target_gid);
-                                    });
-                                },
-                            )),
-                        );
-                    }
-                }
-
-                section = section.child(group_tree);
-            }
-        }
-
-        if selected_project_key.is_none() && !self.state.snapshot.groups.is_empty() {
-            section = section.child(
-                div()
-                    .px(px(8.0))
-                    .pt(px(2.0))
-                    .text_xs()
-                    .text_color(rgb(0x71717a))
-                    .child("Chọn một dự án ở trên để lọc theo Nhóm."),
-            );
-        }
-
-        section
-    }
-
-    fn render_sidebar_lifecycles(&self, cx: &mut Context<Self>) -> Div {
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(section_heading("Vòng đời"));
-
-        for (idx, (lc, count)) in self.state.lifecycle_counts().into_iter().enumerate() {
-            let is_selected = self.state.selected_lifecycle == Some(lc);
-            section = section.child(
-                sidebar_filter_row(
-                    ("sidebar-lifecycle", idx),
-                    lifecycle_label(lc),
-                    count,
-                    is_selected,
-                    None,
-                )
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.update_selection_and_notify(cx, move |state| {
-                        state.toggle_lifecycle(lc);
-                    });
-                })),
-            );
-        }
-        section
-    }
-
-    fn render_sidebar_labels(&self, cx: &mut Context<Self>) -> Div {
-        let labels = self.state.label_counts();
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .pr(px(4.0))
-            .child(section_heading("Nhãn"))
-            .child(
-                div()
-                    .id("sidebar-manage-labels-btn")
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(0x27272a))
-                    .hover(|style| style.bg(rgb(0x3f3f46)))
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(rgb(0xd4d4d8))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.open_label_manager_modal(window, cx);
-                    }))
-                    .child("Quản lý"),
-            );
-
-        let mut section = div().flex().flex_col().gap(px(4.0)).child(header);
-
-        if labels.is_empty() {
-            return section.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .text_xs()
-                    .text_color(rgb(0x71717a))
-                    .child("Chưa có nhãn"),
-            );
-        }
-
-        for (idx, (label, count)) in labels.into_iter().enumerate() {
-            let is_selected = self.state.selected_label_id.as_deref() == Some(label.id.as_str());
-            let label_id = label.id.clone();
-            let dot_color = label_color_rgb(&label.color);
-            section = section.child(
-                sidebar_filter_row(
-                    ("sidebar-label", idx),
-                    label.name.clone(),
-                    count,
-                    is_selected,
-                    Some(dot_color),
-                )
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    let target_id = label_id.clone();
-                    this.update_selection_and_notify(cx, move |state| {
-                        state.toggle_label(target_id);
-                    });
-                })),
-            );
-        }
-        section
-    }
-
-    fn render_inbox(&self, now_ms: i64, cx: &mut Context<Self>) -> Div {
+    fn render_inbox(
+        &self,
+        now_ms: i64,
+        inbox_width: f32,
+        p: &ThemeTokens,
+        surfaces: &ContentSurfaces,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let status_filter = self.state.status_filter();
         let mut left_controls = div().flex().items_center().gap(px(6.0));
         if self.state.sidebar_collapsed {
             left_controls = left_controls.child(
@@ -10065,27 +8983,33 @@ impl AgentDeskView {
                 )),
             );
         }
+        // Pills follow `status_filter()` (spec §4.8): `Tất cả` active on `All`,
+        // `Đang chạy` on `Running`, both off on `RecentlyFinished`.
         left_controls = left_controls
             .child(
-                header_button("filter-all-status", "Tất cả", !self.state.only_active).on_click(
-                    cx.listener(|this, _event, _window, cx| {
-                        if this.state.only_active {
-                            this.update_selection_and_notify(cx, |state| {
-                                state.toggle_only_active()
-                            });
-                        }
-                    }),
-                ),
+                header_button(
+                    "filter-all-status",
+                    "Tất cả",
+                    status_filter == SessionStatusFilter::All,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.update_selection_and_notify(cx, |state| {
+                        state.clear_filters();
+                        state.set_status_filter(SessionStatusFilter::All);
+                    });
+                })),
             )
             .child(
-                header_button("filter-running-status", "Đang chạy", self.state.only_active)
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        if !this.state.only_active {
-                            this.update_selection_and_notify(cx, |state| {
-                                state.toggle_only_active()
-                            });
-                        }
-                    })),
+                header_button(
+                    "filter-running-status",
+                    "Đang chạy",
+                    status_filter == SessionStatusFilter::Running,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.update_selection_and_notify(cx, |state| {
+                        state.set_status_filter(SessionStatusFilter::Running);
+                    });
+                })),
             );
 
         let mut right_controls = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
@@ -10135,7 +9059,7 @@ impl AgentDeskView {
             .px(px(12.0))
             .py(px(8.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
+            .border_color(surfaces.col2_border)
             .flex()
             .flex_wrap()
             .items_center()
@@ -10189,7 +9113,7 @@ impl AgentDeskView {
                     .px(px(12.0))
                     .py(px(6.0))
                     .border_b_1()
-                    .border_color(rgb(0x27272a))
+                    .border_color(surfaces.col2_border)
                     .bg(rgb(0x141417))
                     .flex()
                     .items_center()
@@ -10298,15 +9222,28 @@ impl AgentDeskView {
         };
 
         let mut inbox_col = div()
-            .w(px(320.0))
+            .w(px(inbox_width))
             .h_full()
             .flex_shrink_0()
-            .bg(rgb(0x111113))
+            .bg(surfaces.col2_bg)
             .border_r_1()
-            .border_color(rgb(0x27272a))
+            .border_color(surfaces.col2_border)
             .flex()
-            .flex_col()
-            .child(header);
+            .flex_col();
+        // When the sidebar is collapsed the traffic lights sit over Column 2,
+        // so it provides the 38px drag band (spec §4.5).
+        if self.state.sidebar_collapsed {
+            inbox_col = inbox_col.child(
+                div()
+                    .h(px(TITLEBAR_BAND_HEIGHT))
+                    .w_full()
+                    .flex_shrink_0()
+                    .bg(p.bg_deep)
+                    .pl(px(TRAFFIC_LIGHT_RESERVED_WIDTH))
+                    .window_control_area(WindowControlArea::Drag),
+            );
+        }
+        inbox_col = inbox_col.child(header);
         if let Some(subbar) = project_subbar {
             inbox_col = inbox_col.child(subbar);
         }
@@ -20166,16 +19103,26 @@ impl Render for ComposerToolbarTooltip {
 }
 
 impl Render for AgentDeskView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now_ms = now_epoch_ms();
+        let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let surfaces = theme::content_surfaces(self.state.theme.mode, p);
+        let window_w = f32::from(window.viewport_size().width);
+        // Collapsed Sidebar hides Column 1 entirely; effective widths account
+        // for the two 6px resize gutters when expanded (spec §4.5).
+        let (sidebar_w, inbox_w, _chat_w) = if self.state.sidebar_collapsed {
+            self.state.shell_layout.effective_widths_collapsed(window_w)
+        } else {
+            self.state.shell_layout.effective_widths(window_w)
+        };
 
         let mut root = div()
             .relative()
             .flex()
             .flex_row()
             .size_full()
-            .bg(rgb(0x09090b))
-            .text_color(rgb(0xf4f4f5))
+            .bg(surfaces.root_bg)
+            .text_color(p.text_primary)
             .key_context("AgentDesk")
             .track_focus(self.focus_handle())
             .on_key_down(cx.listener(Self::on_root_key_down))
@@ -20189,8 +19136,23 @@ impl Render for AgentDeskView {
             }))
             .on_action(|_: &CloseWindow, window, _| window.remove_window());
 
+        // Column 1 — resizable sidebar (spec §4.5/§4.6).
         if !self.state.sidebar_collapsed {
-            root = root.child(self.render_sidebar(cx));
+            root = root.child(self.render_sidebar(sidebar_w, now_ms, cx));
+            root = root.child(
+                ui_kit::column_resize_handle(
+                    "column-resize-sidebar",
+                    self.column_drag
+                        .is_some_and(|drag| drag.column == ResizeColumn::Sidebar),
+                    p,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                        this.on_column_resize_down(ResizeColumn::Sidebar, event, cx);
+                    }),
+                ),
+            );
         }
 
         let is_split_active = !matches!(
@@ -20213,29 +19175,63 @@ impl Render for AgentDeskView {
         } else {
             self.render_chat(now_ms, cx).into_any_element()
         };
-        if matches!(
+
+        // Column 2 — resizable inbox. The inbox↔col3 gutter exists in both
+        // collapse states (`effective_widths_collapsed` reserves one handle).
+        root = root.child(self.render_inbox(now_ms, inbox_w, p, &surfaces, cx));
+        root = root.child(
+            ui_kit::column_resize_handle(
+                "column-resize-inbox",
+                self.column_drag
+                    .is_some_and(|drag| drag.column == ResizeColumn::Inbox),
+                p,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                    this.on_column_resize_down(ResizeColumn::Inbox, event, cx);
+                }),
+            ),
+        );
+
+        // Column 3 — fills the remaining width.
+        let show_voice_strip = matches!(
             self.state.chat_view_mode,
             ChatViewMode::Workflows | ChatViewMode::PullRequests | ChatViewMode::Extensions
         ) || is_split_active
-            || self.state.new_session_draft.is_some()
-        {
+            || self.state.new_session_draft.is_some();
+        let col3_wrapped = if show_voice_strip {
             if let Some(strip) = self.render_voice_status_strip(true, cx) {
-                let col3_wrapped = div()
+                div()
                     .flex_1()
                     .min_w(px(0.0))
                     .h_full()
                     .flex()
                     .flex_col()
+                    .bg(surfaces.col3_bg)
                     .child(strip)
-                    .child(col3);
-                root = root
-                    .child(self.render_inbox(now_ms, cx))
-                    .child(col3_wrapped);
+                    .child(col3)
             } else {
-                root = root.child(self.render_inbox(now_ms, cx)).child(col3);
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .bg(surfaces.col3_bg)
+                    .child(col3)
             }
         } else {
-            root = root.child(self.render_inbox(now_ms, cx)).child(col3);
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .bg(surfaces.col3_bg)
+                .child(col3)
+        };
+        root = root.child(col3_wrapped);
+
+        // Project `…` popover sits above the columns but below modals/lightbox.
+        if let Some(popover) = self.sidebar_popover.clone() {
+            root = root.child(self.render_sidebar_popover(&popover, window, cx));
         }
 
         if let Some(modal) = self.render_active_modal(cx) {
@@ -20957,237 +19953,8 @@ mod tests {
     }
 
     #[test]
-    fn server_status_badge_model_formats_running_with_pin_and_open_modes() {
-        let with_pin = server_status_badge_model(&ServerRuntimeStatus::Running {
-            local_url: "http://localhost:7420".to_string(),
-            bind_addr: "0.0.0.0:7420".to_string(),
-            auth_enabled: true,
-        });
-        assert_eq!(
-            with_pin,
-            ServerStatusBadgeModel {
-                is_running: true,
-                primary_text: "http://localhost:7420".to_string(),
-                badge_text: "PIN".to_string(),
-            }
-        );
-
-        let open_mode = server_status_badge_model(&ServerRuntimeStatus::Running {
-            local_url: "http://127.0.0.1:8899".to_string(),
-            bind_addr: "127.0.0.1:8899".to_string(),
-            auth_enabled: false,
-        });
-        assert_eq!(
-            open_mode,
-            ServerStatusBadgeModel {
-                is_running: true,
-                primary_text: "http://127.0.0.1:8899".to_string(),
-                badge_text: "Mở".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn server_status_badge_model_truncates_multibyte_error_safely_and_handles_blank() {
-        let long_vn_error = "Không thể mở cổng 7420 vì địa chỉ đã được sử dụng\nbởi một tiến trình khác trên máy cục bộ";
-        let failed =
-            server_status_badge_model(&ServerRuntimeStatus::Failed(long_vn_error.to_string()));
-        assert!(!failed.is_running);
-        assert_eq!(failed.badge_text, "Lỗi");
-        assert!(failed.primary_text.starts_with("Server tắt · "));
-        assert!(failed.primary_text.ends_with('…'));
-        assert!(!failed.primary_text.contains('\n'));
-        assert!(!failed.primary_text.contains('\r'));
-        let detail = failed
-            .primary_text
-            .strip_prefix("Server tắt · ")
-            .expect("prefix present");
-        assert_eq!(detail.chars().count(), SERVER_ERROR_MAX_CHARS + 1);
-
-        for blank in ["", "   \n\t  "] {
-            let empty_failed =
-                server_status_badge_model(&ServerRuntimeStatus::Failed(blank.to_string()));
-            assert_eq!(
-                empty_failed,
-                ServerStatusBadgeModel {
-                    is_running: false,
-                    primary_text: "Server tắt".to_string(),
-                    badge_text: "Lỗi".to_string(),
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn server_footer_model_prefers_tailscale_lan_bonjour_local_regardless_of_order() {
-        let running_pin = ServerRuntimeStatus::Running {
-            local_url: "http://localhost:7420".to_string(),
-            bind_addr: "0.0.0.0:7420".to_string(),
-            auth_enabled: true,
-        };
-        let local = AccessEndpoint {
-            kind: AccessUrlKind::Local,
-            label: "Local".to_string(),
-            url: "http://localhost:7420".to_string(),
-        };
-        let bonjour = AccessEndpoint {
-            kind: AccessUrlKind::Bonjour,
-            label: "Bonjour".to_string(),
-            url: "http://macbook.local:7420".to_string(),
-        };
-        let lan = AccessEndpoint {
-            kind: AccessUrlKind::Lan,
-            label: "LAN".to_string(),
-            url: "http://192.168.1.20:7420".to_string(),
-        };
-        let tailscale = AccessEndpoint {
-            kind: AccessUrlKind::Tailscale,
-            label: "Tailscale".to_string(),
-            url: "http://100.64.0.9:7420".to_string(),
-        };
-        let tunnel = AccessEndpoint {
-            kind: AccessUrlKind::Tunnel,
-            label: "Tunnel (ngrok)".to_string(),
-            url: "https://demo.ngrok-free.app".to_string(),
-        };
-
-        // Tunnel wins over Tailscale when present.
-        let with_tunnel = server_footer_model(
-            &running_pin,
-            &[local.clone(), tailscale.clone(), tunnel],
-            false,
-        );
-        assert_eq!(
-            with_tunnel.primary_url.as_deref(),
-            Some("https://demo.ngrok-free.app")
-        );
-        assert_eq!(with_tunnel.primary_label, "Tunnel (ngrok)");
-        assert!(with_tunnel.has_multiple_urls);
-
-        // Reversed priority order: Tailscale still wins.
-        let all_urls = vec![
-            local.clone(),
-            bonjour.clone(),
-            lan.clone(),
-            tailscale.clone(),
-        ];
-        let model = server_footer_model(&running_pin, &all_urls, false);
-        assert_eq!(
-            model,
-            ServerFooterModel {
-                is_running: true,
-                primary_url: Some("http://100.64.0.9:7420".to_string()),
-                primary_label: "Tailscale".to_string(),
-                primary_text: "http://100.64.0.9:7420".to_string(),
-                badge_text: "PIN".to_string(),
-                keep_awake_enabled: false,
-                keep_awake_label: "Giữ thức: Tắt".to_string(),
-                has_multiple_urls: true,
-            }
-        );
-
-        // Without Tailscale: LAN wins over Bonjour and Local.
-        let lan_model =
-            server_footer_model(&running_pin, &[local.clone(), bonjour.clone(), lan], false);
-        assert_eq!(
-            lan_model.primary_url.as_deref(),
-            Some("http://192.168.1.20:7420")
-        );
-        assert_eq!(lan_model.primary_label, "LAN");
-        assert!(lan_model.has_multiple_urls);
-
-        // Without Tailscale & LAN: Bonjour wins over Local.
-        let bonjour_model = server_footer_model(&running_pin, &[local.clone(), bonjour], false);
-        assert_eq!(
-            bonjour_model.primary_url.as_deref(),
-            Some("http://macbook.local:7420")
-        );
-        assert_eq!(bonjour_model.primary_label, "Bonjour");
-        assert!(bonjour_model.has_multiple_urls);
-
-        // Single Local endpoint -> has_multiple_urls is false.
-        let single_local = server_footer_model(&running_pin, &[local], false);
-        assert_eq!(
-            single_local.primary_url.as_deref(),
-            Some("http://localhost:7420")
-        );
-        assert_eq!(single_local.primary_label, "Local");
-        assert!(!single_local.has_multiple_urls);
-
-        // Empty access_urls -> falls back to status.local_url.
-        let fallback = server_footer_model(&running_pin, &[], false);
-        assert_eq!(
-            fallback.primary_url.as_deref(),
-            Some("http://localhost:7420")
-        );
-        assert_eq!(fallback.primary_label, "Local");
-        assert_eq!(fallback.primary_text, "http://localhost:7420");
-        assert!(!fallback.has_multiple_urls);
-    }
-
-    #[test]
-    fn server_footer_model_formats_keep_awake_label_and_failed_state() {
-        let running_open = ServerRuntimeStatus::Running {
-            local_url: "http://127.0.0.1:8899".to_string(),
-            bind_addr: "127.0.0.1:8899".to_string(),
-            auth_enabled: false,
-        };
-        let awake_on = server_footer_model(&running_open, &[], true);
-        assert!(awake_on.is_running);
-        assert_eq!(awake_on.badge_text, "Mở");
-        assert!(awake_on.keep_awake_enabled);
-        assert_eq!(awake_on.keep_awake_label, "Giữ thức: Bật");
-
-        let awake_off = server_footer_model(&running_open, &[], false);
-        assert!(!awake_off.keep_awake_enabled);
-        assert_eq!(awake_off.keep_awake_label, "Giữ thức: Tắt");
-
-        let long_vn_error = "Không thể mở cổng 7420 vì địa chỉ đã được sử dụng\nbởi một tiến trình khác trên máy cục bộ";
-        let urls = vec![
-            AccessEndpoint {
-                kind: AccessUrlKind::Tailscale,
-                label: "Tailscale".to_string(),
-                url: "http://100.64.0.9:7420".to_string(),
-            },
-            AccessEndpoint {
-                kind: AccessUrlKind::Local,
-                label: "Local".to_string(),
-                url: "http://localhost:7420".to_string(),
-            },
-        ];
-        let failed = server_footer_model(
-            &ServerRuntimeStatus::Failed(long_vn_error.to_string()),
-            &urls,
-            true,
-        );
-        assert!(!failed.is_running);
-        assert_eq!(failed.primary_url, None);
-        assert_eq!(failed.primary_label, "");
-        assert!(failed.primary_text.starts_with("Server tắt · "));
-        assert!(failed.primary_text.ends_with('…'));
-        assert!(!failed.primary_text.contains('\n'));
-        assert_eq!(failed.badge_text, "Lỗi");
-        assert!(failed.keep_awake_enabled);
-        assert_eq!(failed.keep_awake_label, "Giữ thức: Bật");
-        assert!(!failed.has_multiple_urls);
-
-        let blank_failed = server_footer_model(
-            &ServerRuntimeStatus::Failed("   \t\n ".to_string()),
-            &[],
-            false,
-        );
-        assert_eq!(blank_failed.primary_text, "Server tắt");
-        assert_eq!(blank_failed.primary_url, None);
-        assert_eq!(blank_failed.badge_text, "Lỗi");
-        assert_eq!(blank_failed.keep_awake_label, "Giữ thức: Tắt");
-    }
-
-    #[test]
     fn auto_approve_label_helpers_format_all_scopes_and_inherited_badges() {
         use agent_desk_core::auto_approve::AutoApproveScope;
-
-        assert_eq!(global_auto_approve_label(true), "Tự duyệt: Bật");
-        assert_eq!(global_auto_approve_label(false), "Tự duyệt: Tắt");
 
         assert_eq!(
             project_auto_approve_label("agent-desk", true),
