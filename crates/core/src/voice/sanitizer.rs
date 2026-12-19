@@ -96,7 +96,9 @@ fn strip_leading_say_flag(rest: &str) -> Option<&str> {
             .next()
             .is_some_and(|ch| ch.is_ascii_alphabetic())
     {
-        let flag_end = rest.find(flag).map_or(0, |idx| idx.saturating_add(flag.len()));
+        let flag_end = rest
+            .find(flag)
+            .map_or(0, |idx| idx.saturating_add(flag.len()));
         let after_flag = rest[flag_end..].trim_start();
         if matches!(flag, "v" | "r" | "f" | "o" | "a")
             && let Some(space_idx) = after_flag.find(char::is_whitespace)
@@ -660,10 +662,7 @@ fn strip_line_prefix(line: &str) -> (bool, &str) {
     {
         return (true, line[1..].trim_start());
     }
-    let digit_bytes = line
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
+    let digit_bytes = line.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digit_bytes > 0 {
         let after_digits = &line[digit_bytes..];
         if (after_digits.starts_with(". ") || after_digits.starts_with(") "))
@@ -901,7 +900,11 @@ fn pack_within_limit(items: &[String], limit: usize, allow_word_split: bool) -> 
         if current.is_empty() {
             current.push_str(item);
         } else {
-            let next_len = current.chars().count().saturating_add(1).saturating_add(item_len);
+            let next_len = current
+                .chars()
+                .count()
+                .saturating_add(1)
+                .saturating_add(item_len);
             if next_len <= limit {
                 current.push(' ');
                 current.push_str(item);
@@ -955,7 +958,10 @@ mod tests {
     fn sanitize_truncates_at_sentence_boundary_with_optional_cue() {
         let text = "Câu một rất ngắn. Câu hai cũng dài hơn một chút để vượt giới hạn.";
         let with_cue = sanitize_for_speech(text, Some(25), VoiceLang::ViVn, true);
-        assert_eq!(with_cue, "Câu một rất ngắn. Chi tiết xem thêm trên màn hình.");
+        assert_eq!(
+            with_cue,
+            "Câu một rất ngắn. Chi tiết xem thêm trên màn hình."
+        );
         let no_cue = sanitize_for_speech(text, Some(25), VoiceLang::ViVn, false);
         assert_eq!(no_cue, "Câu một rất ngắn.");
     }

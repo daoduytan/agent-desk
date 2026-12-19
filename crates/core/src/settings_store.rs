@@ -344,8 +344,9 @@ impl SettingsStore {
         settings: &crate::voice::settings::VoiceSettings,
     ) -> Result<(), CoreError> {
         let normalized = settings.normalize();
-        let payload = serde_json::to_string(&normalized)
-            .map_err(|err| CoreError::Parse(format!("failed to serialize voice_settings: {err}")))?;
+        let payload = serde_json::to_string(&normalized).map_err(|err| {
+            CoreError::Parse(format!("failed to serialize voice_settings: {err}"))
+        })?;
         self.set_kv(SETTING_BUCKET, VOICE_SETTINGS_KEY, &payload)
     }
 
