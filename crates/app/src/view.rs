@@ -44,10 +44,13 @@ use agent_desk_core::models::{
     AgentType, ChatMessage, PromptAttachment, Session, SessionBranchOrigin, SessionGroup,
     SessionLabel, SessionLifecycleState, SessionStatus, SubagentInfo, WorkspaceSnapshot,
 };
-use agent_desk_core::network::{AccessEndpoint, AccessUrlKind};
+#[cfg(test)]
+use agent_desk_core::network::AccessUrlKind;
+use agent_desk_core::network::{AccessEndpoint, access_url_priority};
 use agent_desk_core::questions::{AskQuestionAnswer, split_recommended_option};
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::discover_installed_skills;
+use agent_desk_core::tunnel::TunnelState;
 use agent_desk_core::workflow::{
     MAX_FINISHED_WORKFLOW_RUNS_IN_STATE, StartRunInput, WorkflowError, WorkflowRunStatus,
 };
@@ -294,15 +297,6 @@ struct ServerFooterModel {
     keep_awake_enabled: bool,
     keep_awake_label: String,
     has_multiple_urls: bool,
-}
-
-fn access_url_priority(kind: AccessUrlKind) -> u8 {
-    match kind {
-        AccessUrlKind::Tailscale => 0,
-        AccessUrlKind::Lan => 1,
-        AccessUrlKind::Bonjour => 2,
-        AccessUrlKind::Local => 3,
-    }
 }
 
 fn server_footer_model(
@@ -1835,16 +1829,17 @@ pub struct AgentDeskView {
     pub(crate) state: WorkspaceState,
     acp: Arc<AgentRuntime>,
     pub(crate) server_handle: Option<Arc<EmbeddedServerHandle>>,
-    server_status: ServerRuntimeStatus,
+    pub(crate) server_status: ServerRuntimeStatus,
     keep_awake: Arc<KeepAwakeManager>,
     pub(crate) settings_store: Option<Arc<SettingsStore>>,
     auto_approve: Arc<AutoApproveManager>,
-    access_urls: Vec<AccessEndpoint>,
+    pub(crate) access_urls: Vec<AccessEndpoint>,
+    pub(crate) tunnel_state: TunnelState,
     pub(crate) keep_awake_enabled: bool,
     pub(crate) keep_awake_pending: bool,
     auto_approve_pending: bool,
     show_access_urls: bool,
-    copied_url: Option<String>,
+    pub(crate) copied_url: Option<String>,
     pub(crate) composer: Entity<ComposerView>,
     wizard_input: Entity<ComposerView>,
     spotlight_input: Entity<ComposerView>,
@@ -1871,6 +1866,10 @@ pub struct AgentDeskView {
     pub(crate) aut_prompt_input: Entity<ComposerView>,
     pub(crate) aut_input_title_input: Entity<ComposerView>,
     pub(crate) aut_input_desc_input: Entity<ComposerView>,
+    pub(crate) ra_pin_input: Entity<ComposerView>,
+    pub(crate) ra_name_input: Entity<ComposerView>,
+    pub(crate) ra_port_input: Entity<ComposerView>,
+    pub(crate) ra_roots_input: Entity<ComposerView>,
     active_wizard_perm_id: Option<String>,
     synced_wizard_target: Option<(String, usize)>,
     pub(crate) synced_wf_checkpoint_key: Option<(String, isize)>,
@@ -1897,6 +1896,7 @@ pub struct AgentDeskView {
     pub(crate) wf_templates_scroll: ScrollHandle,
     pub(crate) wf_modal_scroll: ScrollHandle,
     pub(crate) aut_schedules_scroll: ScrollHandle,
+    pub(crate) remote_access_scroll: ScrollHandle,
     inbox_list: ListState,
     chat_list: ListState,
     diff_list: ListState,
@@ -2238,8 +2238,64 @@ impl AgentDeskView {
             false,
             cx,
         );
+        let ra_pin_input = make_wf_modal_input("Nhập mã PIN / token truy cập...", true, cx);
+        let ra_name_input = make_wf_modal_input("VD: Mac mini Phòng làm việc...", true, cx);
+        let ra_port_input = make_wf_modal_input("VD: 7420...", true, cx);
+        let ra_roots_input = make_wf_modal_input(
+            "Mỗi dòng hoặc phân cách dấu phẩy (để trống = không giới hạn)...",
+            false,
+            cx,
+        );
 
         let wf_observe_subscriptions = vec![
+            cx.observe(&ra_pin_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::RemoteAccess {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.remote_access.pin_draft != text {
+                    this.state.remote_access.pin_draft = text;
+                    this.state.remote_access.error = None;
+                    this.state.remote_access.notice = None;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&ra_name_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::RemoteAccess {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.remote_access.name_draft != text {
+                    this.state.remote_access.name_draft = text;
+                    this.state.remote_access.error = None;
+                    this.state.remote_access.notice = None;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&ra_port_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::RemoteAccess {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.remote_access.port_draft != text {
+                    this.state.remote_access.port_draft = text;
+                    this.state.remote_access.error = None;
+                    this.state.remote_access.notice = None;
+                    cx.notify();
+                }
+            }),
+            cx.observe(&ra_roots_input, |this, input, cx| {
+                if this.state.active_modal != ActiveModal::RemoteAccess {
+                    return;
+                }
+                let text = input.read(cx).content().to_string();
+                if this.state.remote_access.roots_draft != text {
+                    this.state.remote_access.roots_draft = text;
+                    this.state.remote_access.error = None;
+                    this.state.remote_access.notice = None;
+                    cx.notify();
+                }
+            }),
             cx.observe(&wf_tpl_name_input, |this, input, cx| {
                 let text = input.read(cx).content().to_string();
                 this.handle_wf_tpl_name_changed(text, cx);
@@ -2403,6 +2459,10 @@ impl AgentDeskView {
             .as_ref()
             .map(|handle| handle.access_urls())
             .unwrap_or_default();
+        let tunnel_state = server_handle
+            .as_ref()
+            .map(|handle| handle.tunnel_state())
+            .unwrap_or(TunnelState::Stopped);
         let keep_awake_enabled = keep_awake.is_enabled();
 
         let mut view = Self {
@@ -2415,6 +2475,7 @@ impl AgentDeskView {
             settings_store,
             auto_approve,
             access_urls,
+            tunnel_state,
             keep_awake_enabled,
             keep_awake_pending: false,
             auto_approve_pending: false,
@@ -2446,6 +2507,10 @@ impl AgentDeskView {
             aut_prompt_input,
             aut_input_title_input,
             aut_input_desc_input,
+            ra_pin_input,
+            ra_name_input,
+            ra_port_input,
+            ra_roots_input,
             active_wizard_perm_id: None,
             synced_wizard_target: None,
             synced_wf_checkpoint_key: None,
@@ -2472,6 +2537,7 @@ impl AgentDeskView {
             wf_templates_scroll: ScrollHandle::new(),
             wf_modal_scroll: ScrollHandle::new(),
             aut_schedules_scroll: ScrollHandle::new(),
+            remote_access_scroll: ScrollHandle::new(),
             inbox_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             chat_list: ListState::new(0, ListAlignment::Bottom, px(320.0)),
             diff_list: ListState::new(0, ListAlignment::Top, px(240.0)),
@@ -2782,6 +2848,14 @@ impl AgentDeskView {
                 self.access_urls = urls;
                 cx.notify();
             }
+            ServerUiEvent::TunnelStateChanged(next_state) => {
+                self.tunnel_state = next_state;
+                cx.notify();
+            }
+            ServerUiEvent::ServerStatusUpdated(status) => {
+                self.server_status = status;
+                cx.notify();
+            }
             ServerUiEvent::AutoApproveChanged(cfg) => {
                 self.state.auto_approve = cfg;
                 cx.notify();
@@ -2823,7 +2897,7 @@ impl AgentDeskView {
         }
     }
 
-    fn copy_access_url(&mut self, url: String, cx: &mut Context<Self>) {
+    pub(crate) fn copy_access_url(&mut self, url: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
         self.copied_url = Some(url.clone());
         cx.notify();
@@ -3027,6 +3101,10 @@ impl AgentDeskView {
             self.aut_prompt_input.read(cx).focus_handle(),
             self.aut_input_title_input.read(cx).focus_handle(),
             self.aut_input_desc_input.read(cx).focus_handle(),
+            self.ra_pin_input.read(cx).focus_handle(),
+            self.ra_name_input.read(cx).focus_handle(),
+            self.ra_port_input.read(cx).focus_handle(),
+            self.ra_roots_input.read(cx).focus_handle(),
         ];
         if !modal_handles.contains(&&current) {
             self.modal_previous_focus = Some(current);
@@ -3263,6 +3341,10 @@ impl AgentDeskView {
         });
         self.clear_workflow_modal_inputs(cx);
         self.clear_automation_modal_inputs(cx);
+        self.state.remote_access.show_pin = false;
+        self.ra_pin_input.update(cx, |input, cx| {
+            input.restore_text(String::new(), cx);
+        });
         self.sync_composer_state(cx);
     }
 
@@ -3405,6 +3487,9 @@ impl AgentDeskView {
                     SpotlightActionKind::ToggleGlobalAutoApprove => {
                         let next = !self.state.auto_approve.global;
                         self.toggle_auto_approve(AutoApproveScope::Global, None, next, cx);
+                    }
+                    SpotlightActionKind::OpenRemoteAccess => {
+                        self.open_remote_access_modal(window, cx);
                     }
                 }
             }
@@ -8440,6 +8525,22 @@ impl AgentDeskView {
             );
         }
         row1_right = row1_right.child(badge);
+        if matches!(self.tunnel_state, TunnelState::Running { .. }) {
+            row1_right = row1_right.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(rgb_alpha(0x22c55e, 0x55))
+                    .bg(rgb_alpha(0x22c55e, 0x22))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0x4ade80))
+                    .child("Tunnel"),
+            );
+        }
 
         let row1 = div()
             .flex()
@@ -8616,7 +8717,27 @@ impl AgentDeskView {
             .justify_between()
             .gap(px(6.0))
             .child(keep_awake_btn)
-            .child(auto_approve_btn);
+            .child(auto_approve_btn)
+            .child(
+                div()
+                    .id("sidebar-open-remote-access")
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .px(px(7.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(rgb(0x3b82f6))
+                    .bg(rgb_alpha(0x2563eb, 0x22))
+                    .hover(|style| style.bg(rgb_alpha(0x2563eb, 0x35)))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0x93c5fd))
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.open_remote_access_modal(window, cx);
+                    }))
+                    .child("QR & Cài đặt"),
+            );
 
         if model.has_multiple_urls {
             let toggle_text = if self.show_access_urls {
@@ -16626,6 +16747,10 @@ impl AgentDeskView {
                 "automation-delete-confirm-backdrop",
                 self.render_automation_delete_confirm_modal(cx),
             ),
+            ActiveModal::RemoteAccess => (
+                "remote-access-backdrop",
+                self.render_remote_access_modal(cx),
+            ),
         };
 
         Some(
@@ -19485,6 +19610,24 @@ mod tests {
             label: "Tailscale".to_string(),
             url: "http://100.64.0.9:7420".to_string(),
         };
+        let tunnel = AccessEndpoint {
+            kind: AccessUrlKind::Tunnel,
+            label: "Tunnel (ngrok)".to_string(),
+            url: "https://demo.ngrok-free.app".to_string(),
+        };
+
+        // Tunnel wins over Tailscale when present.
+        let with_tunnel = server_footer_model(
+            &running_pin,
+            &[local.clone(), tailscale.clone(), tunnel],
+            false,
+        );
+        assert_eq!(
+            with_tunnel.primary_url.as_deref(),
+            Some("https://demo.ngrok-free.app")
+        );
+        assert_eq!(with_tunnel.primary_label, "Tunnel (ngrok)");
+        assert!(with_tunnel.has_multiple_urls);
 
         // Reversed priority order: Tailscale still wins.
         let all_urls = vec![

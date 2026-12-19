@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use crate::remote_access_state::RemoteAccessModalState;
 use agent_desk_core::acp::{AcpEvent, AcpUpdateKind, AgentModelInfo, PendingPermissionInfo};
 use agent_desk_core::agent_store::agent_type_from_session_id;
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveScope};
@@ -265,6 +266,7 @@ pub enum ActiveModal {
     WorkflowAttachEditor,
     AutomationJobEditor,
     AutomationDeleteConfirm,
+    RemoteAccess,
 }
 
 /// Fullscreen image lightbox state, rendered as an overlay independent of
@@ -293,6 +295,7 @@ pub enum SpotlightActionKind {
     ToggleSidebar,
     ToggleKeepAwake,
     ToggleGlobalAutoApprove,
+    OpenRemoteAccess,
 }
 
 /// Typed payload for each selectable row inside Spotlight.
@@ -597,6 +600,7 @@ pub struct WorkspaceState {
     pub group_form: GroupFormState,
     pub workflows: WorkflowUiState,
     pub automations: AutomationUiState,
+    pub remote_access: RemoteAccessModalState,
     pub metadata_error: Option<String>,
     pub metadata_pending: bool,
     synthetic_base_titles: HashMap<String, String>,
@@ -683,6 +687,7 @@ impl WorkspaceState {
             group_form: GroupFormState::default(),
             workflows: WorkflowUiState::default(),
             automations: AutomationUiState::default(),
+            remote_access: RemoteAccessModalState::default(),
             metadata_error: None,
             metadata_pending: false,
             synthetic_base_titles: HashMap::new(),
@@ -4710,7 +4715,7 @@ fn spotlight_quick_actions(
     sidebar_collapsed: bool,
     keep_awake: bool,
     global_auto_approve: bool,
-) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 5] {
+) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 6] {
     [
         (
             SpotlightActionKind::NewSession,
@@ -4761,6 +4766,14 @@ fn spotlight_quick_actions(
                 "Đang tắt · Cần duyệt thủ công".to_string()
             },
             &["bật/tắt tự duyệt toàn cục", "auto approve"],
+        ),
+        (
+            SpotlightActionKind::OpenRemoteAccess,
+            "Truy cập từ xa · QR & Server".to_string(),
+            "Quét mã QR, bật ngrok tunnel, chỉnh PIN/Port/Hooks".to_string(),
+            &[
+                "qr", "ngrok", "tunnel", "pin", "port", "hooks", "server", "remote",
+            ],
         ),
     ]
 }
@@ -9633,9 +9646,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(counts_by_section, vec![6, 6, 6, 5]);
+        assert_eq!(counts_by_section, vec![6, 6, 6, 6]);
 
-        // Ensure quick actions contain all 5 expected SpotlightActionKind variants.
+        // Ensure quick actions contain all 6 expected SpotlightActionKind variants.
         let action_kinds: Vec<SpotlightActionKind> = empty_rows
             .iter()
             .filter_map(|row| match row.as_item() {
@@ -9654,6 +9667,7 @@ mod tests {
                 SpotlightActionKind::ToggleSidebar,
                 SpotlightActionKind::ToggleKeepAwake,
                 SpotlightActionKind::ToggleGlobalAutoApprove,
+                SpotlightActionKind::OpenRemoteAccess,
             ]
         );
 
