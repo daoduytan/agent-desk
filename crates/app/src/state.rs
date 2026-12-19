@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::extensions_state::{ExtensionsTab, ExtensionsUiState, SkillModelHintState};
 use crate::gitforge_state::GitForgeUiState;
@@ -37,13 +38,22 @@ use agent_desk_server::is_external_permission_id;
 use crate::attachment_state::AttachmentUiState;
 use crate::automation_state::{AutomationUiState, automation_action_summary};
 use crate::quote_reply::{QuoteReplyState, QuotedSelection, quote_target_key_for_session};
+use crate::shell_layout::ShellLayout;
 use crate::shortcuts::{ShortcutOverrides, ShortcutsModalState};
+use crate::sidebar_view::ProjectAppearance;
 use crate::split_layout::{SplitScopeKey, SplitWorkspaceManager};
+use crate::theme::ThemeSelection;
 use crate::workflow_state::{WorkflowTab, WorkflowUiState, workflow_run_status_label};
 
 /// Default number of most recent messages displayed per session before pagination.
 pub const DEFAULT_VISIBLE_MESSAGES: usize = 30;
 const SYNTHETIC_TITLE_MAX_CHARS: usize = 80;
+
+/// Window (10 minutes) in which an idle session counts as "Recently finished",
+/// matching the Go `RECENTLY_FINISHED_WINDOW_MS`.
+pub const RECENTLY_FINISHED_WINDOW_MS: i64 = 10 * 60 * 1000;
+/// Tolerated clock skew (60s) for future `last_completed_at_ms` timestamps.
+pub const RECENTLY_FINISHED_CLOCK_SKEW_MS: i64 = 60 * 1000;
 
 /// Sidebar project row with its total matching session count.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +108,17 @@ pub enum ChatViewMode {
     Workflows,
     PullRequests,
     Extensions,
+}
+
+/// Top-nav status filter for the session list. `Running` and `RecentlyFinished`
+/// are mutually exclusive with each other (never both flags set at once).
+#[allow(dead_code)] // Consumed by the Sidebar nav render in Task 9.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionStatusFilter {
+    #[default]
+    All,
+    Running,
+    RecentlyFinished,
 }
 
 /// File scope filter for the session Git diff viewer.
@@ -580,6 +601,17 @@ pub struct WorkspaceState {
     pub selected_lifecycle: Option<SessionLifecycleState>,
     pub selected_label_id: Option<String>,
     pub only_active: bool,
+    /// "Recently finished" quick filter; mutually exclusive with `only_active`.
+    pub finished_only: bool,
+    /// Persisted theme selection (8 schemes × Dark/Light), loaded from `state.db`.
+    #[allow(dead_code)] // Consumed by the root render/theme wiring in Task 9.
+    pub theme: ThemeSelection,
+    /// Persisted 3-column shell layout (widths + collapsed sidebar sections).
+    #[allow(dead_code)] // Consumed by the root render/resize wiring in Task 9.
+    pub shell_layout: ShellLayout,
+    /// Per-project color/icon overrides for the Sidebar.
+    #[allow(dead_code)] // Consumed by the Sidebar render in Task 9.
+    pub project_appearance: ProjectAppearance,
     pub collapsed_parent_ids: HashSet<String>,
     pub selected_session_id: Option<String>,
     pub visible_message_limit: usize,
@@ -687,6 +719,10 @@ impl WorkspaceState {
             selected_lifecycle: None,
             selected_label_id: None,
             only_active: false,
+            finished_only: false,
+            theme: ThemeSelection::default(),
+            shell_layout: ShellLayout::default(),
+            project_appearance: ProjectAppearance::default(),
             collapsed_parent_ids: HashSet::new(),
             selected_session_id: None,
             visible_message_limit: DEFAULT_VISIBLE_MESSAGES,
@@ -1318,6 +1354,7 @@ impl WorkspaceState {
             || self.selected_lifecycle.is_some()
             || self.selected_label_id.is_some()
             || self.only_active
+            || self.finished_only
     }
 
     /// Returns all groups belonging to `project_name` (case-insensitively), sorted by name then ID.
@@ -1473,8 +1510,16 @@ impl WorkspaceState {
         !self.valid_parent_candidates_for(sid).is_empty()
     }
 
-    /// Returns sessions matching all active project, group, lifecycle, label, and status filters.
+    /// Returns sessions matching all active project, group, lifecycle, label, and status filters,
+    /// evaluated against the current wall-clock time.
     pub fn filtered_sessions(&self) -> Vec<&Session> {
+        self.filtered_sessions_at(now_epoch_ms())
+    }
+
+    /// [`filtered_sessions`] with an explicit `now_ms` so tests stay deterministic.
+    /// When `finished_only` is set it takes precedence over `only_active` (the two flags are
+    /// mutually exclusive) and still combines with the project/group/lifecycle/label filters.
+    pub fn filtered_sessions_at(&self, now_ms: i64) -> Vec<&Session> {
         let session_by_id: Option<HashMap<&str, &Session>> =
             self.selected_group_id.as_ref().map(|_| {
                 self.snapshot
@@ -1502,7 +1547,17 @@ impl WorkspaceState {
                 {
                     return false;
                 }
-                if self.only_active && !is_status_active(self.effective_session_status(session)) {
+                if self.finished_only {
+                    if !is_recently_finished_session(
+                        self.effective_session_status(session),
+                        session.last_completed_at_ms,
+                        now_ms,
+                    ) {
+                        return false;
+                    }
+                } else if self.only_active
+                    && !is_status_active(self.effective_session_status(session))
+                {
                     return false;
                 }
                 true
@@ -1905,6 +1960,7 @@ impl WorkspaceState {
             self.selected_lifecycle = None;
             self.selected_label_id = None;
             self.only_active = false;
+            self.finished_only = false;
         }
         self.select_session(session_id.to_string());
     }
@@ -1915,6 +1971,7 @@ impl WorkspaceState {
         self.selected_label_id = None;
         self.selected_lifecycle = None;
         self.only_active = false;
+        self.finished_only = false;
         self.select_project(Some(project_name.to_string()));
     }
 
@@ -1923,6 +1980,7 @@ impl WorkspaceState {
         self.selected_label_id = None;
         self.selected_lifecycle = None;
         self.only_active = false;
+        self.finished_only = false;
         let clean_project = project_name.trim();
         self.selected_project = (!clean_project.is_empty()).then(|| clean_project.to_string());
         self.selected_group_id = Some(group_id.trim().to_string()).filter(|id| !id.is_empty());
@@ -1935,6 +1993,7 @@ impl WorkspaceState {
         self.selected_group_id = None;
         self.selected_lifecycle = None;
         self.only_active = false;
+        self.finished_only = false;
         self.select_label(Some(label_id.to_string()));
     }
 
@@ -1959,9 +2018,74 @@ impl WorkspaceState {
     }
 
     /// Toggles the running/waiting-permission quick filter and reconciles selection.
+    /// Enabling it clears `finished_only` (the two status filters are mutually exclusive).
     pub fn toggle_only_active(&mut self) {
         self.only_active = !self.only_active;
+        if self.only_active {
+            self.finished_only = false;
+        }
         self.select_default_session();
+    }
+
+    /// Toggles the "Recently finished" quick filter and reconciles selection.
+    /// Enabling it clears `only_active` (the two status filters are mutually exclusive).
+    #[allow(dead_code)] // Consumed by the Sidebar nav in Task 9.
+    pub fn toggle_finished_only(&mut self) {
+        self.finished_only = !self.finished_only;
+        if self.finished_only {
+            self.only_active = false;
+        }
+        self.select_default_session();
+    }
+
+    /// Returns the active top-nav status filter derived from `only_active`/`finished_only`.
+    /// Invariant: the two flags are never both `true`, so this is unambiguous.
+    #[allow(dead_code)] // Consumed by the Sidebar nav + Inbox header in Task 9.
+    pub fn status_filter(&self) -> SessionStatusFilter {
+        if self.finished_only {
+            SessionStatusFilter::RecentlyFinished
+        } else if self.only_active {
+            SessionStatusFilter::Running
+        } else {
+            SessionStatusFilter::All
+        }
+    }
+
+    /// Sets the top-nav status filter, keeping `only_active`/`finished_only` mutually
+    /// exclusive, and reconciles the default session selection.
+    #[allow(dead_code)] // Consumed by the Sidebar nav in Task 9.
+    pub fn set_status_filter(&mut self, filter: SessionStatusFilter) {
+        self.only_active = matches!(filter, SessionStatusFilter::Running);
+        self.finished_only = matches!(filter, SessionStatusFilter::RecentlyFinished);
+        self.select_default_session();
+    }
+
+    /// Counts sessions whose *effective* status is active (`Running`/`WaitingPermission`),
+    /// matching the `only_active` branch of [`filtered_sessions`].
+    #[allow(dead_code)] // Consumed by the Sidebar "Running sessions" badge in Task 9.
+    pub fn running_session_count(&self) -> usize {
+        self.snapshot
+            .sessions
+            .iter()
+            .filter(|session| is_status_active(self.effective_session_status(session)))
+            .count()
+    }
+
+    /// Counts sessions matching the "Recently finished" rule at `now_ms`, using the same
+    /// effective-status classification as [`filtered_sessions_at`] so badge and list agree.
+    #[allow(dead_code)] // Consumed by the Sidebar "Recently finished" badge in Task 9.
+    pub fn recently_finished_count(&self, now_ms: i64) -> usize {
+        self.snapshot
+            .sessions
+            .iter()
+            .filter(|session| {
+                is_recently_finished_session(
+                    self.effective_session_status(session),
+                    session.last_completed_at_ms,
+                    now_ms,
+                )
+            })
+            .count()
     }
 
     /// Toggles sidebar visibility.
@@ -1976,6 +2100,7 @@ impl WorkspaceState {
         self.selected_lifecycle = None;
         self.selected_label_id = None;
         self.only_active = false;
+        self.finished_only = false;
         self.select_default_session();
     }
 
@@ -5156,6 +5281,34 @@ fn is_status_active(status: SessionStatus) -> bool {
         status,
         SessionStatus::Running | SessionStatus::WaitingPermission
     )
+}
+
+/// Returns `true` when a session with `effective_status` finished recently enough to appear
+/// under the "Recently finished" nav filter. Only `Idle` sessions qualify — an in-flight turn
+/// or pending permission promotes the effective status to Running/WaitingPermission, which
+/// keeps the two lists mutually exclusive. `last_completed_at_ms` may be up to
+/// `RECENTLY_FINISHED_CLOCK_SKEW_MS` in the future (clock skew between writers).
+pub fn is_recently_finished_session(
+    effective_status: SessionStatus,
+    last_completed_at_ms: Option<i64>,
+    now_ms: i64,
+) -> bool {
+    if effective_status != SessionStatus::Idle {
+        return false;
+    }
+    let Some(completed_at) = last_completed_at_ms else {
+        return false;
+    };
+    completed_at <= now_ms.saturating_add(RECENTLY_FINISHED_CLOCK_SKEW_MS)
+        && now_ms.saturating_sub(completed_at) < RECENTLY_FINISHED_WINDOW_MS
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 fn title_from_prompt(prompt: &str) -> String {
@@ -13221,5 +13374,249 @@ mod tests {
         });
         assert!(!state.selected_agent_by_session.contains_key("s-handoff"));
         assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+    }
+
+    fn make_idle_session(id: &str, completed_at_ms: Option<i64>) -> Session {
+        let mut sess = make_session(id);
+        sess.status = SessionStatus::Idle;
+        sess.last_completed_at_ms = completed_at_ms;
+        sess
+    }
+
+    fn streaming_turn_for_test() -> StreamingTurn {
+        StreamingTurn {
+            user_prompt: "hi".into(),
+            assistant_text: String::new(),
+            thinking_text: String::new(),
+            activity: String::new(),
+            started_at_ms: 1000,
+            attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn recently_finished_window_boundaries() {
+        let now = 1_700_000_000_000i64;
+        // Inside the 10-minute window (599_999ms ago) -> finished.
+        assert!(is_recently_finished_session(
+            SessionStatus::Idle,
+            Some(now - 599_999),
+            now
+        ));
+        // Exactly at the window edge (600_000ms ago) -> excluded.
+        assert!(!is_recently_finished_session(
+            SessionStatus::Idle,
+            Some(now - 600_000),
+            now
+        ));
+        // Future timestamps tolerated up to the 60s clock skew.
+        assert!(is_recently_finished_session(
+            SessionStatus::Idle,
+            Some(now + RECENTLY_FINISHED_CLOCK_SKEW_MS),
+            now
+        ));
+        assert!(!is_recently_finished_session(
+            SessionStatus::Idle,
+            Some(now + RECENTLY_FINISHED_CLOCK_SKEW_MS + 1),
+            now
+        ));
+        // Effective running/waiting statuses are never "recently finished".
+        assert!(!is_recently_finished_session(
+            SessionStatus::Running,
+            Some(now - 1_000),
+            now
+        ));
+        assert!(!is_recently_finished_session(
+            SessionStatus::WaitingPermission,
+            Some(now - 1_000),
+            now
+        ));
+        // Missing completion timestamp -> excluded.
+        assert!(!is_recently_finished_session(
+            SessionStatus::Idle,
+            None,
+            now
+        ));
+    }
+
+    #[test]
+    fn status_filter_flags_are_mutually_exclusive_and_roundtrip() {
+        let snapshot = WorkspaceSnapshot {
+            sessions: vec![make_idle_session("s1", Some(1_000))],
+            ..WorkspaceSnapshot::default()
+        };
+        let mut state = WorkspaceState::new(snapshot);
+        assert_eq!(state.status_filter(), SessionStatusFilter::All);
+        assert!(!state.only_active);
+        assert!(!state.finished_only);
+
+        state.set_status_filter(SessionStatusFilter::Running);
+        assert!(state.only_active);
+        assert!(!state.finished_only);
+        assert_eq!(state.status_filter(), SessionStatusFilter::Running);
+
+        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
+        assert!(!state.only_active);
+        assert!(state.finished_only);
+        assert_eq!(state.status_filter(), SessionStatusFilter::RecentlyFinished);
+
+        // Toggling Running on must clear finished_only.
+        state.toggle_only_active();
+        assert!(state.only_active);
+        assert!(!state.finished_only);
+        assert_eq!(state.status_filter(), SessionStatusFilter::Running);
+
+        // Toggling finished on must clear only_active; toggling off leaves both clear.
+        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
+        state.toggle_finished_only();
+        assert!(!state.finished_only);
+        assert!(!state.only_active);
+        state.toggle_finished_only();
+        assert!(state.finished_only);
+        assert!(!state.only_active);
+
+        state.set_status_filter(SessionStatusFilter::All);
+        assert!(!state.only_active);
+        assert!(!state.finished_only);
+        assert_eq!(state.status_filter(), SessionStatusFilter::All);
+    }
+
+    #[test]
+    fn recently_finished_and_running_are_mutually_exclusive_with_effective_status() {
+        let now = 1_700_000_000_000i64;
+        // Raw Idle session with an in-flight turn counts as Running, not finished.
+        let mut s_live = make_idle_session("s-live", Some(now - 5_000));
+        s_live.status = SessionStatus::Idle;
+        // Raw Idle session genuinely finished recently.
+        let s_done = make_idle_session("s-done", Some(now - 30_000));
+        // Raw Running session (no live overlay) stays Running.
+        let mut s_run = make_session("s-run");
+        s_run.status = SessionStatus::Running;
+        s_run.last_completed_at_ms = Some(now - 10_000);
+
+        let snapshot = WorkspaceSnapshot {
+            sessions: vec![s_live, s_done, s_run],
+            ..WorkspaceSnapshot::default()
+        };
+        let mut state = WorkspaceState::new(snapshot);
+        state
+            .streaming_turns
+            .insert("s-live".into(), streaming_turn_for_test());
+
+        assert_eq!(
+            state.effective_session_status(&state.snapshot.sessions[0]),
+            SessionStatus::Running
+        );
+        assert_eq!(state.running_session_count(), 2);
+        assert_eq!(state.recently_finished_count(now), 1);
+
+        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
+        let finished_ids: Vec<&str> = state
+            .filtered_sessions_at(now)
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(finished_ids, vec!["s-done"]);
+
+        state.set_status_filter(SessionStatusFilter::Running);
+        let running_ids: Vec<&str> = state
+            .filtered_sessions_at(now)
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(running_ids, vec!["s-live", "s-run"]);
+    }
+
+    #[test]
+    fn filtered_sessions_respects_recently_finished_and_other_filters() {
+        let now = 1_700_000_000_000i64;
+        let mut s_fin_a = make_idle_session("s-fin-a", Some(now - 1_000));
+        s_fin_a.project_name = "alpha".into();
+        s_fin_a.label_ids = vec!["l1".into()];
+        let mut s_fin_b = make_idle_session("s-fin-b", Some(now - 2_000));
+        s_fin_b.project_name = "beta".into();
+        let s_old = make_idle_session("s-old", Some(now - 700_000));
+        let s_no_ts = make_idle_session("s-no-ts", None);
+        let mut s_err = make_session("s-err");
+        s_err.status = SessionStatus::Error;
+        s_err.last_completed_at_ms = Some(now - 500);
+
+        let snapshot = WorkspaceSnapshot {
+            labels: vec![SessionLabel {
+                id: "l1".into(),
+                name: "Bug".into(),
+                color: "red".into(),
+            }],
+            sessions: vec![s_fin_a, s_fin_b, s_old, s_no_ts, s_err],
+            ..WorkspaceSnapshot::default()
+        };
+        let mut state = WorkspaceState::new(snapshot);
+
+        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
+        let ids: Vec<&str> = state
+            .filtered_sessions_at(now)
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["s-fin-a", "s-fin-b"]);
+
+        // finished_only combines with project/group/lifecycle/label filters.
+        state.select_project(Some("alpha".into()));
+        assert!(state.finished_only);
+        let ids: Vec<&str> = state
+            .filtered_sessions_at(now)
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["s-fin-a"]);
+
+        state.select_project(None);
+        state.select_label(Some("l1".into()));
+        let ids: Vec<&str> = state
+            .filtered_sessions_at(now)
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["s-fin-a"]);
+
+        // Clearing label keeps finished_only; clearing all filters removes it.
+        state.select_label(None);
+        assert!(state.finished_only);
+        state.clear_filters();
+        assert!(!state.finished_only);
+        assert_eq!(state.status_filter(), SessionStatusFilter::All);
+    }
+
+    #[test]
+    fn has_active_filters_and_clear_filters_cover_finished_only() {
+        let snapshot = WorkspaceSnapshot {
+            sessions: vec![make_idle_session("s1", Some(1_000))],
+            ..WorkspaceSnapshot::default()
+        };
+        let mut state = WorkspaceState::new(snapshot);
+        assert!(!state.has_active_filters());
+
+        state.toggle_finished_only();
+        assert!(state.finished_only);
+        assert!(state.has_active_filters());
+        assert_eq!(state.status_filter(), SessionStatusFilter::RecentlyFinished);
+
+        state.clear_filters();
+        assert!(!state.finished_only);
+        assert!(!state.only_active);
+        assert!(!state.has_active_filters());
+        assert_eq!(state.status_filter(), SessionStatusFilter::All);
+
+        // Spotlight selection paths that clear competing filters also clear finished_only.
+        state.toggle_finished_only();
+        state.select_project_from_spotlight("alpha");
+        assert!(!state.finished_only);
+        assert!(!state.only_active);
+
+        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
+        state.select_session_from_spotlight("s1");
+        // "s1" is visible under finished_only only if its ts is recent; with ts=1000 it is not,
+        // so the spotlight path clears competing filters including finished_only.
+        assert!(!state.finished_only);
     }
 }
