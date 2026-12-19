@@ -45,7 +45,10 @@ pub(crate) fn build_gitforge_router() -> Router<Arc<AppServerState>> {
             get(list_repo_branches_handler),
         )
         .route("/api/git/prs", get(list_prs_handler))
-        .route("/api/git/prs/{repo_id}/{number}", get(get_pr_detail_handler))
+        .route(
+            "/api/git/prs/{repo_id}/{number}",
+            get(get_pr_detail_handler),
+        )
         .route(
             "/api/git/prs/{repo_id}/{number}/diff",
             get(get_pr_file_diff_handler),
@@ -358,11 +361,10 @@ async fn list_repo_branches_handler(
     Query(query): Query<SearchQuery>,
 ) -> Result<axum::Json<Value>, GitApiError> {
     let mgr = require_git_forge(&state)?;
-    let branches =
-        tokio::task::spawn_blocking(move || mgr.list_repo_branches(&repo_id, &query.q))
-            .await
-            .map_err(|e| GitApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .map_err(|e| GitApiError::from_gitforge(e, None))?;
+    let branches = tokio::task::spawn_blocking(move || mgr.list_repo_branches(&repo_id, &query.q))
+        .await
+        .map_err(|e| GitApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| GitApiError::from_gitforge(e, None))?;
     Ok(axum::Json(json!({ "branches": branches })))
 }
 

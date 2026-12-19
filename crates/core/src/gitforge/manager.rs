@@ -391,15 +391,15 @@ impl GitForgeManager {
             ));
         }
 
-        let acc = self
-            .store
-            .get_account(clean_acc_id)?
-            .ok_or_else(|| GitForgeError::NotFound(format!("account '{clean_acc_id}' not found")))?;
+        let acc = self.store.get_account(clean_acc_id)?.ok_or_else(|| {
+            GitForgeError::NotFound(format!("account '{clean_acc_id}' not found"))
+        })?;
 
         let existing_repos = self.store.list_watched_repos()?;
-        if let Some(mut dup) = existing_repos.into_iter().find(|r| {
-            r.account_id == acc.id && r.full_name.eq_ignore_ascii_case(clean_name)
-        }) {
+        if let Some(mut dup) = existing_repos
+            .into_iter()
+            .find(|r| r.account_id == acc.id && r.full_name.eq_ignore_ascii_case(clean_name))
+        {
             dup.open_pr_count = lock_unpoisoned(&self.cache)
                 .open_prs
                 .get(&dup.id)
@@ -449,10 +449,9 @@ impl GitForgeManager {
         let clean_id = repo_id.trim();
         let mut updated = {
             let _persist = lock_unpoisoned(&self.persist_mu);
-            let mut repo = self
-                .store
-                .get_watched_repo(clean_id)?
-                .ok_or_else(|| GitForgeError::NotFound(format!("watched repo '{clean_id}' not found")))?;
+            let mut repo = self.store.get_watched_repo(clean_id)?.ok_or_else(|| {
+                GitForgeError::NotFound(format!("watched repo '{clean_id}' not found"))
+            })?;
             repo.notify_new_pr = notify_new_pr;
             self.store.upsert_watched_repo(repo)?
         };
@@ -519,7 +518,10 @@ impl GitForgeManager {
             if let Some(&until) = cache.backoff_until.get(&acc.id)
                 && Instant::now() < until
             {
-                let rem = until.saturating_duration_since(Instant::now()).as_secs().max(1);
+                let rem = until
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .max(1);
                 return Err(GitForgeError::RateLimited {
                     retry_after_secs: rem,
                     message: "upstream rate limit backoff active".to_string(),
@@ -548,7 +550,9 @@ impl GitForgeManager {
                             latest.last_error = scrubbed.to_string();
                             let _ = self.store.upsert_account(latest);
                         }
-                        lock_unpoisoned(&self.cache).auth_failed.insert(acc.id.clone());
+                        lock_unpoisoned(&self.cache)
+                            .auth_failed
+                            .insert(acc.id.clone());
                     }
                     self.notifier.on_state_changed();
                 } else if let Some(secs) = scrubbed.rate_limit_retry_after_secs() {
@@ -752,12 +756,7 @@ impl GitForgeManager {
     }
 
     /// Posts a general PR/MR discussion comment.
-    pub fn comment_pr(
-        &self,
-        repo_id: &str,
-        number: i64,
-        body: &str,
-    ) -> Result<(), GitForgeError> {
+    pub fn comment_pr(&self, repo_id: &str, number: i64, body: &str) -> Result<(), GitForgeError> {
         let (acc, repo) = self.resolve_account_and_repo(repo_id)?;
         match acc.provider {
             GitProvider::Github => self.github.post_comment(&acc, &repo, number, body),
@@ -892,12 +891,9 @@ impl GitForgeManager {
             .store
             .get_watched_repo(clean)?
             .ok_or_else(|| GitForgeError::NotFound(format!("watched repo '{clean}' not found")))?;
-        let acc = self
-            .store
-            .get_account(&repo.account_id)?
-            .ok_or_else(|| {
-                GitForgeError::NotFound(format!("account '{}' not found", repo.account_id))
-            })?;
+        let acc = self.store.get_account(&repo.account_id)?.ok_or_else(|| {
+            GitForgeError::NotFound(format!("account '{}' not found", repo.account_id))
+        })?;
         Ok((acc, repo))
     }
 
@@ -920,10 +916,9 @@ impl GitForgeManager {
         refresh: bool,
     ) -> Result<Vec<PullRequestSummary>, GitForgeError> {
         if let Some(clean_id) = repo_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let repo = self
-                .store
-                .get_watched_repo(clean_id)?
-                .ok_or_else(|| GitForgeError::NotFound(format!("watched repo '{clean_id}' not found")))?;
+            let repo = self.store.get_watched_repo(clean_id)?.ok_or_else(|| {
+                GitForgeError::NotFound(format!("watched repo '{clean_id}' not found"))
+            })?;
             if refresh {
                 let _ = self.poll_repo(&repo, true)?;
             }
@@ -956,10 +951,9 @@ impl GitForgeManager {
     ) -> Result<Vec<PullRequestSummary>, GitForgeError> {
         let single_repo = repo_id.map(str::trim).filter(|s| !s.is_empty());
         let repos = if let Some(rid) = single_repo {
-            let repo = self
-                .store
-                .get_watched_repo(rid)?
-                .ok_or_else(|| GitForgeError::NotFound(format!("watched repo '{rid}' not found")))?;
+            let repo = self.store.get_watched_repo(rid)?.ok_or_else(|| {
+                GitForgeError::NotFound(format!("watched repo '{rid}' not found"))
+            })?;
             vec![repo]
         } else {
             self.store.list_watched_repos()?
@@ -1107,16 +1101,13 @@ impl GitForgeManager {
         {
             let guard = lock_unpoisoned(&self.cache);
             for repo in &repos {
-                if state != "open" && !open_by_repo.contains_key(&repo.id)
+                if state != "open"
+                    && !open_by_repo.contains_key(&repo.id)
                     && let Some(cached) = guard.open_prs.get(&repo.id)
                 {
                     open_by_repo.insert(
                         repo.id.clone(),
-                        cached
-                            .iter()
-                            .cloned()
-                            .map(strip_nested_pr_fields)
-                            .collect(),
+                        cached.iter().cloned().map(strip_nested_pr_fields).collect(),
                     );
                 }
                 if state == "open"
@@ -1167,10 +1158,7 @@ impl GitForgeManager {
             let mut missing_nums: Vec<i64> = Vec::new();
             for &num in known_by_num.keys() {
                 let root = resolve_root_parent_number(num, &direct_parent);
-                if root > 0
-                    && !known_by_num.contains_key(&root)
-                    && !missing_nums.contains(&root)
-                {
+                if root > 0 && !known_by_num.contains_key(&root) && !missing_nums.contains(&root) {
                     missing_nums.push(root);
                 }
             }
@@ -1531,7 +1519,10 @@ mod tests {
     }
 
     impl GitForgeHttpTransport for MockTransport {
-        fn send(&self, request: GitForgeHttpRequest) -> Result<GitForgeHttpResponse, GitForgeError> {
+        fn send(
+            &self,
+            request: GitForgeHttpRequest,
+        ) -> Result<GitForgeHttpResponse, GitForgeError> {
             (self.handler)(&request)
         }
     }
@@ -1597,7 +1588,11 @@ mod tests {
         mgr.poll_all(true);
 
         let pushes = notifier.pushes.lock().unwrap().clone();
-        assert_eq!(pushes.len(), 2, "expected pushes for PR #2 (undrafted) and PR #3 (new)");
+        assert_eq!(
+            pushes.len(),
+            2,
+            "expected pushes for PR #2 (undrafted) and PR #3 (new)"
+        );
         assert!(pushes.iter().any(|p| p.url.ends_with("/2")));
         assert!(pushes.iter().any(|p| p.url.ends_with("/3")));
         assert_eq!(mgr.open_pr_count(), 3);

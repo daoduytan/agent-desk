@@ -14,9 +14,7 @@ use agent_desk_core::keepawake::{KeepAwakeManager, SleepInhibitor};
 use agent_desk_core::projectfs::GitCloneRunner;
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::workspace::WorkspacePaths;
-use agent_desk_server::{
-    ServerConfig, start_embedded_server_on_ephemeral_port_for_gitforge_test,
-};
+use agent_desk_server::{ServerConfig, start_embedded_server_on_ephemeral_port_for_gitforge_test};
 use serde_json::{Value, json};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -58,7 +56,11 @@ impl GitForgeHttpTransport for MockGitForgeTransport {
             body: body.as_bytes().to_vec(),
         };
 
-        if req.headers.iter().any(|(_, v)| v.contains("bad_secret_pat")) {
+        if req
+            .headers
+            .iter()
+            .any(|(_, v)| v.contains("bad_secret_pat"))
+        {
             return Ok(json_ok(
                 401,
                 r#"{"message":"Invalid token bad_secret_pat"}"#,
@@ -196,7 +198,11 @@ async fn post_json(
     (status, text)
 }
 
-async fn get_json(client: &reqwest::Client, url: String, token: &str) -> (reqwest::StatusCode, Value) {
+async fn get_json(
+    client: &reqwest::Client,
+    url: String,
+    token: &str,
+) -> (reqwest::StatusCode, Value) {
     let resp = client.get(url).bearer_auth(token).send().await.unwrap();
     let status = resp.status();
     let text = resp.text().await.unwrap();
@@ -454,7 +460,10 @@ async fn gitforge_rest_endpoints_and_saved_account_clone_work_end_to_end() {
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while !*clone_runner.saw_askpass.lock().unwrap() {
-        assert!(Instant::now() < deadline, "timed out waiting for clone runner");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for clone runner"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 

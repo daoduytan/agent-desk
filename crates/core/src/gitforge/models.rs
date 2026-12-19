@@ -799,7 +799,10 @@ pub fn parse_git_remote_repo(raw_remote: &str) -> Option<(String, String)> {
     if parts.len() < 2 {
         return None;
     }
-    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
         return None;
     }
     Some((host, parts.join("/")))
@@ -1000,10 +1003,7 @@ mod tests {
         );
         assert_eq!(
             parse_git_remote_repo("ssh://git@gitlab.com/group/subgroup/repo.git"),
-            Some((
-                "gitlab.com".to_string(),
-                "group/subgroup/repo".to_string()
-            ))
+            Some(("gitlab.com".to_string(), "group/subgroup/repo".to_string()))
         );
         assert_eq!(parse_git_remote_repo("file:///tmp/repo.git"), None);
         assert_eq!(parse_git_remote_repo("https://github.com/only-owner"), None);
