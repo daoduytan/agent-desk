@@ -44,6 +44,12 @@ fn ui_group(id: &ElementId) -> SharedString {
     SharedString::from(format!("ui-kit-{id}"))
 }
 
+/// Public group name used by `sidebar_row` so callers can attach matching
+/// `group_hover(...)` styles to trailing buttons (e.g. hover-reveal `⋯`).
+pub fn sidebar_row_group_name(id: &ElementId) -> SharedString {
+    ui_group(id)
+}
+
 /// Enables OpenType `tnum` (tabular numbers) on a text element.
 fn tabular_nums<T: Styled>(mut el: T) -> T {
     el.text_style()
@@ -584,5 +590,11 @@ mod tests {
             "tall menu bottom {} overflows",
             fy3 + 400.0
         );
+    }
+
+    #[test]
+    fn sidebar_row_group_name_matches_internal_ui_group() {
+        let id = ElementId::named_usize("sidebar-project", 3);
+        assert_eq!(sidebar_row_group_name(&id), ui_group(&id));
     }
 }

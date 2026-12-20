@@ -14,17 +14,19 @@ use agent_desk_core::models::{
 };
 use agent_desk_core::workflow::WorkflowRunStatus;
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, Entity, ExternalPaths, FontWeight, MouseButton,
-    ObjectFit, Rgba, SharedString, Stateful, Styled, div, img, list, prelude::*, px,
+    AnyElement, ClipboardItem, Context, Div, Entity, ExternalPaths, FontWeight, ListOffset,
+    MouseButton, MouseDownEvent, ObjectFit, Rgba, SharedString, Stateful, Styled, Window, div, img,
+    list, prelude::*, px, relative,
 };
 use serde_json::Value;
 
 use crate::icons::{IconName, agent_logo, icon};
 use crate::markdown::{MarkdownSelectionCtx, render_markdown, render_markdown_selectable};
 use crate::quote_reply::{quote_from_chat_message, quote_from_tool_output};
+use crate::shell_layout::{DIFF_SPLIT_DEFAULT_PCT, DiffSplitDrag, ShellLayout};
 use crate::state::{
     ActiveHeaderPopover, ChatRow, ChatViewMode, ComposerEligibility, NewSessionDraft,
-    StreamingTurn, format_relative_time,
+    StreamingTurn, format_relative_time, tool_group_summary_badges,
 };
 use crate::theme::{ThemeMode, ThemeTokens};
 use crate::view::{
@@ -36,6 +38,43 @@ use crate::view::{
 
 const THINKING_PREVIEW_MAX_CHARS: usize = 80;
 const TOOL_LABEL_MAX_CHARS: usize = 104;
+/// Distance in pixels from the bottom of the stream before showing the ScrollToBottom FAB.
+pub const SCROLL_TO_BOTTOM_THRESHOLD_PX: f32 = 120.0;
+
+/// Returns `true` when the chat stream is tall enough and scrolled up at least `threshold_px`.
+pub fn should_show_scroll_to_bottom(max_scroll_y: f32, scroll_y: f32, threshold_px: f32) -> bool {
+    if !max_scroll_y.is_finite() || !scroll_y.is_finite() || !threshold_px.is_finite() {
+        return false;
+    }
+    if max_scroll_y <= 24.0 {
+        return false;
+    }
+    let dist = (max_scroll_y - scroll_y.max(0.0)).max(0.0);
+    dist >= threshold_px
+}
+
+/// Returns expandable tool output or arguments for a step inside a collapsible `ToolGroup`.
+pub fn expandable_tool_output(msg: &ChatMessage, formatted_label: &str) -> Option<String> {
+    if msg.role.trim().eq_ignore_ascii_case("tool") {
+        let raw = msg.content.trim();
+        if !raw.is_empty() {
+            let norm_raw = collapse_one_line(raw);
+            let norm_label = collapse_one_line(formatted_label);
+            let tool_name = msg.tool_name.trim();
+            let redundant = norm_raw == norm_label
+                || (!tool_name.is_empty()
+                    && (norm_raw == format!("Tool: {tool_name}") || norm_raw == tool_name));
+            if !redundant {
+                return Some(raw.to_string());
+            }
+        }
+    }
+    let args = msg.tool_args.trim();
+    if !args.is_empty() {
+        return Some(args.to_string());
+    }
+    None
+}
 
 fn tinted(color: Rgba, alpha: f32) -> Rgba {
     Rgba { a: alpha, ..color }
@@ -415,7 +454,13 @@ fn themed_empty_card(msg: &'static str, p: &ThemeTokens) -> Div {
 }
 
 impl AgentDeskView {
-    pub(crate) fn render_chat(&self, now_ms: i64, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_chat(
+        &self,
+        now_ms: i64,
+        available_width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mode = self.state.theme.mode;
         let p = crate::theme::palette(self.state.theme.scheme, mode);
         let draft = self.state.new_session_draft.as_ref();
@@ -424,6 +469,20 @@ impl AgentDeskView {
         } else {
             self.state.active_session()
         };
+        let is_markdown_panel_open = draft.is_none()
+            && active_session.is_some_and(|s| self.markdown_panel.is_open_for_session(&s.id));
+        let is_diff_mode = draft.is_none()
+            && active_session.is_some()
+            && !is_markdown_panel_open
+            && self.state.chat_view_mode == ChatViewMode::Diff;
+        let has_right_split_target = is_diff_mode || is_markdown_panel_open;
+        let diff_split_widths = if has_right_split_target {
+            ShellLayout::diff_split_widths(available_width, self.state.shell_layout.diff_split_pct)
+        } else {
+            None
+        };
+        let is_diff_split = diff_split_widths.is_some();
+        let is_chat_visible = self.state.chat_view_mode == ChatViewMode::Chat || is_diff_split;
 
         let body: AnyElement =
             if let Some(draft) = draft {
@@ -444,8 +503,18 @@ impl AgentDeskView {
                     .p(px(16.0))
                     .child(themed_empty_card(empty_text, p))
                     .into_any_element()
-            } else if self.state.chat_view_mode == ChatViewMode::Diff {
-                self.render_diff_body(p, cx)
+            } else if is_markdown_panel_open && !is_diff_split {
+                self.render_markdown_panel(p, cx).into_any_element()
+            } else if is_diff_mode && !is_diff_split {
+                let sid = active_session.map(|s| s.id.as_str()).unwrap_or_default();
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(self.render_diff_split_header(sid, p, cx))
+                    .child(self.render_diff_body(p, cx))
+                    .into_any_element()
             } else if self.chat_rows.is_empty() {
                 let empty_msg = match &self.state.chat_view_mode {
                     ChatViewMode::Subagent { subagent_id, .. } => {
@@ -509,6 +578,115 @@ impl AgentDeskView {
                                         })
                                         .child(format!("Load older messages ({hidden_older})")),
                                 )
+                                .into_any_element()
+                        }
+                        ChatRow::BranchDivider => div()
+                            .w_full()
+                            .px(px(20.0))
+                            .pb(px(16.0))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(860.0))
+                                    .child(view.render_branch_divider_row(p, view_entity.clone())),
+                            )
+                            .into_any_element(),
+                        ChatRow::ToolGroup { message_indices } => {
+                            let group_messages = match &view.state.chat_view_mode {
+                                ChatViewMode::Subagent { subagent_id, .. } => view
+                                    .state
+                                    .subagent_messages
+                                    .get(subagent_id)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]),
+                                ChatViewMode::Chat
+                                | ChatViewMode::Diff
+                                | ChatViewMode::Workflows
+                                | ChatViewMode::PullRequests
+                                | ChatViewMode::Extensions => view
+                                    .state
+                                    .selected_session_id
+                                    .as_deref()
+                                    .and_then(|sid| view.state.messages_by_session.get(sid))
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]),
+                            };
+                            let md_chips = crate::markdown_panel_state::extract_markdown_tool_files(
+                                group_messages,
+                                message_indices,
+                            );
+                            let chip_target = view
+                                .state
+                                .active_session()
+                                .filter(|s| !s.workspace_path.trim().is_empty())
+                                .map(|s| (s.id.clone(), s.workspace_path.clone()));
+                            let mut wrap = div()
+                                .w_full()
+                                .max_w(px(860.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(view.render_tool_group_row(
+                                    ix,
+                                    message_indices,
+                                    p,
+                                    view_entity.clone(),
+                                ));
+                            if !md_chips.is_empty()
+                                && let Some((sid, ws)) = chip_target
+                            {
+                                let hover_bg = p.bg_hover;
+                                let mut chip_row = div().w_full().flex().flex_wrap().gap(px(6.0));
+                                for (chip_ix, chip) in md_chips.into_iter().enumerate() {
+                                    let open_entity = view_entity.clone();
+                                    let s = sid.clone();
+                                    let w = ws.clone();
+                                    let rel = chip.path;
+                                    let label = format!("{} · {}", chip.name, chip.action.label());
+                                    chip_row = chip_row.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "md-tool-chip-{ix}-{chip_ix}"
+                                            )))
+                                            .px(px(8.0))
+                                            .py(px(3.5))
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .border_color(p.border_hairline)
+                                            .bg(p.bg_raised)
+                                            .hover(move |st| st.bg(hover_bg))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_secondary)
+                                            .on_click(move |_event, _window, cx| {
+                                                let s_c = s.clone();
+                                                let w_c = w.clone();
+                                                let r_c = rel.clone();
+                                                open_entity.update(cx, |this, cx| {
+                                                    this.handle_open_markdown_panel(
+                                                        s_c, w_c, r_c, cx,
+                                                    );
+                                                });
+                                            })
+                                            .child(icon(IconName::Book, p.accent_primary, px(12.0)))
+                                            .child(label),
+                                    );
+                                }
+                                wrap = wrap.child(chip_row);
+                            }
+                            div()
+                                .w_full()
+                                .px(px(20.0))
+                                .pb(px(12.0))
+                                .flex()
+                                .justify_center()
+                                .child(wrap)
                                 .into_any_element()
                         }
                         ChatRow::Message { message_index } => {
@@ -595,7 +773,8 @@ impl AgentDeskView {
         }
 
         if draft.is_none()
-            && self.state.chat_view_mode == ChatViewMode::Chat
+            && is_chat_visible
+            && self.chat_rows.is_empty()
             && let Some(origin) = active_session.and_then(|sess| sess.branch_origin.as_ref())
         {
             let source_sid = origin.source_session_id.trim().to_string();
@@ -666,7 +845,7 @@ impl AgentDeskView {
         }
 
         if draft.is_none()
-            && self.state.chat_view_mode == ChatViewMode::Chat
+            && is_chat_visible
             && let Some(sess) = active_session
             && let Some(wf_strip) = self.render_chat_workflow_strip(&sess.id, cx)
         {
@@ -674,7 +853,7 @@ impl AgentDeskView {
         }
 
         if draft.is_none()
-            && self.state.chat_view_mode == ChatViewMode::Chat
+            && is_chat_visible
             && let Some(sess) = active_session
             && let Some(subagents_card) = self.render_subagents_card(sess, p, cx)
         {
@@ -682,15 +861,62 @@ impl AgentDeskView {
         }
 
         let mut body_container = div()
+            .id("chat-body-container")
             .relative()
             .flex_1()
             .min_h(px(0.0))
             .flex()
             .flex_col()
+            .on_scroll_wheel(cx.listener(|this, _event, _window, cx| {
+                if this.chat_selection.is_some() {
+                    this.clear_chat_text_selection(cx);
+                }
+            }))
             .child(body);
 
+        let show_stream_overlays =
+            draft.is_none() && active_session.is_some() && (!is_diff_mode || is_diff_split);
+        if show_stream_overlays && !self.chat_rows.is_empty() {
+            let max_scroll_y = f32::from(self.chat_list.max_offset_for_scrollbar().height);
+            let scroll_y = -f32::from(self.chat_list.scroll_px_offset_for_scrollbar().y);
+            if should_show_scroll_to_bottom(max_scroll_y, scroll_y, SCROLL_TO_BOTTOM_THRESHOLD_PX) {
+                let hover_bg = p.bg_hover;
+                body_container = body_container.child(
+                    div()
+                        .id("chat-scroll-to-bottom-btn")
+                        .absolute()
+                        .bottom(px(14.0))
+                        .left(relative(0.5))
+                        .ml(px(-17.0))
+                        .w(px(34.0))
+                        .h(px(34.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .bg(p.bg_card)
+                        .shadow_md()
+                        .hover(move |style| style.bg(hover_bg))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.chat_list.scroll_to(ListOffset {
+                                item_ix: this.chat_rows.len(),
+                                offset_in_item: px(0.0),
+                            });
+                            cx.notify();
+                        }))
+                        .child(icon(IconName::ChevronDown, p.text_primary, px(16.0))),
+                );
+            }
+        }
+
         if draft.is_none()
-            && self.state.chat_view_mode == ChatViewMode::Chat
+            && is_chat_visible
             && let Some(sess) = active_session
             && let Some(messages) = self.state.messages_by_session.get(&sess.id)
         {
@@ -708,7 +934,7 @@ impl AgentDeskView {
         }
 
         if draft.is_none()
-            && self.state.chat_view_mode == ChatViewMode::Chat
+            && is_chat_visible
             && let Some(sess) = active_session
             && let Some(wf_run) = self.state.active_workflow_for_session(&sess.id)
             && wf_run.status == WorkflowRunStatus::WaitingCheckpoint
@@ -727,7 +953,7 @@ impl AgentDeskView {
             );
         }
 
-        if matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. }) {
+        let chat_col = if matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. }) {
             col.child(self.render_subagent_readonly_footer(p, cx))
         } else {
             if let Some(queue_strip) = self.render_composer_queue_strip(cx) {
@@ -749,7 +975,7 @@ impl AgentDeskView {
                 col = col.child(notice);
             }
 
-            col = col.child(self.render_composer_bar(cx));
+            col = col.child(self.render_composer_bar(window, cx));
             if draft.is_none()
                 && let Some(sess) = active_session
             {
@@ -758,7 +984,509 @@ impl AgentDeskView {
             col.on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
                 this.handle_external_file_drop(paths.paths(), cx);
             }))
+        };
+
+        if let Some((_left_w, right_w)) = diff_split_widths
+            && let Some(sess) = active_session
+        {
+            let sid = sess.id.as_str();
+            let resizer = crate::ui_kit::column_resize_handle(
+                "chat-diff-split-resizer",
+                self.diff_split_drag.is_some(),
+                p,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    if event.click_count >= 2 {
+                        this.state.shell_layout.diff_split_pct = DIFF_SPLIT_DEFAULT_PCT;
+                        this.diff_split_drag = None;
+                        this.persist_shell_layout();
+                        cx.notify();
+                    } else {
+                        this.diff_split_drag = Some(DiffSplitDrag {
+                            start_x: f32::from(event.position.x),
+                            start_pct: this.state.shell_layout.diff_split_pct,
+                            container_width: available_width,
+                        });
+                        cx.notify();
+                    }
+                }),
+            );
+            let mut right_pane = div()
+                .w(px(right_w))
+                .flex_shrink_0()
+                .h_full()
+                .min_h(px(0.0))
+                .border_l_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_session_detail)
+                .text_color(p.text_primary)
+                .flex()
+                .flex_col();
+            if is_markdown_panel_open {
+                right_pane = right_pane.child(self.render_markdown_panel(p, cx));
+            } else {
+                right_pane = right_pane
+                    .child(self.render_diff_split_header(sid, p, cx))
+                    .child(self.render_diff_body(p, cx));
+            }
+
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .flex()
+                .flex_row()
+                .bg(p.bg_session_detail)
+                .text_color(p.text_primary)
+                .child(chat_col)
+                .child(resizer)
+                .child(right_pane)
+        } else {
+            chat_col
         }
+    }
+
+    fn render_diff_split_header(
+        &self,
+        session_id: &str,
+        p: &'static ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let file_count = self
+            .state
+            .diff_by_session
+            .get(session_id)
+            .and_then(|d| d.summary.as_ref())
+            .map(|s| s.files.len())
+            .unwrap_or(0);
+        let refresh_sid = session_id.to_string();
+        div()
+            .h(px(44.0))
+            .flex_shrink_0()
+            .px(px(12.0))
+            .border_b_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_session_detail)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .min_w(px(0.0))
+                    .child(icon(IconName::FileDiff, p.accent_primary, px(14.0)))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("Git Diff"),
+                    )
+                    .when(file_count > 0, |el| {
+                        el.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(p.bg_raised)
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .font_family("Menlo")
+                                .text_size(px(10.5))
+                                .text_color(p.text_secondary)
+                                .child(file_count.to_string()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink_0()
+                    .child(
+                        crate::ui_kit::icon_button(
+                            "diff-split-refresh-btn",
+                            IconName::RefreshCw,
+                            px(26.0),
+                            px(13.5),
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.request_diff_summary_load(refresh_sid.clone(), true, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        crate::ui_kit::icon_button(
+                            "diff-split-close-btn",
+                            IconName::X,
+                            px(26.0),
+                            px(13.5),
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
+                            },
+                        )),
+                    ),
+            )
+    }
+
+    fn render_branch_divider_row(&self, p: &'static ThemeTokens, view_entity: Entity<Self>) -> Div {
+        let origin = self
+            .state
+            .active_session()
+            .and_then(|s| s.branch_origin.as_ref());
+        let resolved_title = origin
+            .map(|o| {
+                let t = o.source_session_title.trim();
+                if t.is_empty() {
+                    "Original session".to_string()
+                } else {
+                    t.to_string()
+                }
+            })
+            .unwrap_or_else(|| "Original session".to_string());
+        let source_sid = origin
+            .map(|o| o.source_session_id.trim().to_string())
+            .unwrap_or_default();
+        let source_exists = !source_sid.is_empty()
+            && self
+                .state
+                .snapshot
+                .sessions
+                .iter()
+                .any(|sess| sess.id == source_sid);
+
+        let mut pill = div()
+            .max_w(px(460.0))
+            .px(px(10.0))
+            .py(px(3.0))
+            .rounded_full()
+            .border_1()
+            .border_color(tinted(p.diff_renamed_ink, 0.35))
+            .bg(tinted(p.diff_renamed_ink, 0.10))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .text_size(px(11.0))
+            .text_color(p.diff_renamed_ink)
+            .child(icon(IconName::GitBranch, p.diff_renamed_ink, px(12.0)).flex_shrink_0())
+            .child("Branched from");
+
+        if source_exists {
+            let hover_bg = tinted(p.diff_renamed_ink, 0.20);
+            pill = pill.child(
+                div()
+                    .id("chat-branch-divider-source-btn")
+                    .min_w(px(0.0))
+                    .truncate()
+                    .px(px(4.0))
+                    .rounded(px(4.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .on_click(move |_event, _window, cx| {
+                        let target_sid = source_sid.clone();
+                        view_entity.update(cx, |this, cx| {
+                            this.update_selection_and_notify(cx, move |state| {
+                                state.select_session_from_spotlight(&target_sid);
+                            });
+                        });
+                    })
+                    .child(resolved_title),
+            );
+        } else {
+            pill = pill.child(
+                div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(resolved_title),
+            );
+        }
+
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(div().flex_1().h(px(1.0)).bg(p.border_hairline))
+            .child(pill)
+            .child(div().flex_1().h(px(1.0)).bg(p.border_hairline))
+    }
+
+    fn render_tool_group_row(
+        &self,
+        row_ix: usize,
+        message_indices: &[usize],
+        p: &'static ThemeTokens,
+        view_entity: Entity<Self>,
+    ) -> Stateful<Div> {
+        let messages = match &self.state.chat_view_mode {
+            ChatViewMode::Subagent { subagent_id, .. } => self
+                .state
+                .subagent_messages
+                .get(subagent_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            ChatViewMode::Chat
+            | ChatViewMode::Diff
+            | ChatViewMode::Workflows
+            | ChatViewMode::PullRequests
+            | ChatViewMode::Extensions => self
+                .state
+                .selected_session_id
+                .as_deref()
+                .and_then(|sid| self.state.messages_by_session.get(sid))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        };
+        let first_msg = message_indices.first().and_then(|&i| messages.get(i));
+        let group_key = first_msg
+            .map(|m| {
+                if !m.id.trim().is_empty() {
+                    m.id.clone()
+                } else {
+                    format!("step-{}", m.step_index)
+                }
+            })
+            .unwrap_or_else(|| format!("row-{row_ix}"));
+        let expanded = self.state.is_tool_group_expanded(&group_key);
+        let step_count = message_indices.len();
+        let badges = tool_group_summary_badges(messages, message_indices);
+        let hover_bg = p.bg_hover;
+
+        let mut badges_row = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+        for (name, count) in badges {
+            let label = if count > 1 {
+                format!("{name} ×{count}")
+            } else {
+                name
+            };
+            badges_row = badges_row.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(4.0))
+                    .bg(p.bg_raised)
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .font_family("Menlo")
+                    .text_size(px(10.5))
+                    .text_color(p.text_muted)
+                    .child(label),
+            );
+        }
+
+        let toggle_key = group_key.clone();
+        let toggle_entity = view_entity.clone();
+        let header = div()
+            .id(SharedString::from(format!(
+                "tool-group-toggle-{row_ix}-{group_key}"
+            )))
+            .w_full()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(7.0))
+            .hover(move |s| s.bg(hover_bg))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .on_click(move |_event, _window, cx| {
+                let key = toggle_key.clone();
+                toggle_entity.update(cx, |this, cx| {
+                    this.handle_toggle_tool_group(row_ix, &key, cx);
+                });
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon(
+                        if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        },
+                        p.text_muted,
+                        px(13.0),
+                    ))
+                    .child(icon(IconName::Terminal, p.link_ink, px(13.0)))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child(format!(
+                                "Ran {step_count} tool {}",
+                                if step_count == 1 { "step" } else { "steps" }
+                            )),
+                    ),
+            )
+            .child(badges_row);
+
+        let mut card = div()
+            .id(SharedString::from(format!(
+                "tool-group-{row_ix}-{group_key}"
+            )))
+            .w_full()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .child(header);
+
+        if expanded {
+            let mut list_box = div()
+                .w_full()
+                .border_t_1()
+                .border_color(p.border_hairline)
+                .px(px(10.0))
+                .py(px(6.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
+            for (step_pos, &msg_idx) in message_indices.iter().enumerate() {
+                let Some(msg) = messages.get(msg_idx) else {
+                    continue;
+                };
+                let full_label =
+                    format_tool_step_label(&msg.tool_name, &msg.tool_args, &msg.content);
+                let short_label = truncate_with_ellipsis(&full_label, 96);
+                let output = expandable_tool_output(msg, &full_label);
+                let step_key = if !msg.id.trim().is_empty() {
+                    msg.id.clone()
+                } else {
+                    format!("{group_key}-step-{step_pos}")
+                };
+                let step_expanded = output.is_some() && self.state.is_tool_expanded(&step_key);
+                let step_quote = quote_from_tool_output(msg, &msg.session_id);
+
+                let mut step_right = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
+                if let Some(quote) = step_quote {
+                    let quote_entity = view_entity.clone();
+                    step_right = step_right.child(
+                        themed_action_chip(
+                            SharedString::from(format!("tg-quote-{row_ix}-{step_pos}")),
+                            "Quote",
+                            None,
+                            p,
+                        )
+                        .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_event, window, cx| {
+                            cx.stop_propagation();
+                            let q = quote.clone();
+                            quote_entity.update(cx, |this, cx| {
+                                this.handle_set_quote_reply(q, window, cx);
+                            });
+                        }),
+                    );
+                }
+                if output.is_some() {
+                    step_right = step_right.child(icon(
+                        if step_expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        },
+                        p.text_muted,
+                        px(12.0),
+                    ));
+                }
+
+                let mut step_row = div()
+                    .id(SharedString::from(format!(
+                        "tg-step-{row_ix}-{step_pos}-{step_key}"
+                    )))
+                    .w_full()
+                    .px(px(7.0))
+                    .py(px(4.5))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .font_family("Menlo")
+                            .text_size(px(11.0))
+                            .text_color(p.text_secondary)
+                            .child(short_label),
+                    )
+                    .child(step_right);
+
+                if output.is_some() {
+                    let step_entity = view_entity.clone();
+                    let key_cb = step_key.clone();
+                    step_row = step_row
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor_pointer()
+                        .on_click(move |_event, _window, cx| {
+                            let k = key_cb.clone();
+                            step_entity.update(cx, |this, cx| {
+                                this.handle_toggle_tool(row_ix, &k, cx);
+                            });
+                        });
+                }
+
+                let mut step_wrap = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(step_row);
+                if step_expanded && let Some(out_text) = output {
+                    step_wrap = step_wrap.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "tg-out-{row_ix}-{step_pos}-{step_key}"
+                            )))
+                            .w_full()
+                            .max_h(px(260.0))
+                            .overflow_x_scroll()
+                            .overflow_y_scroll()
+                            .p(px(8.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_deep)
+                            .font_family("Menlo")
+                            .text_size(px(11.0))
+                            .line_height(px(16.0))
+                            .text_color(p.text_primary)
+                            .child(out_text),
+                    );
+                }
+                list_box = list_box.child(step_wrap);
+            }
+            card = card.child(list_box);
+        }
+
+        card
     }
 
     fn render_chat_toc_rail(
@@ -868,19 +1596,22 @@ impl AgentDeskView {
             .diff_by_session
             .get(&sess.id)
             .and_then(|st| st.summary.as_ref());
-        let branch_label = diff_summary
+        let (branch_label, is_git_branch) = if let Some(branch) = diff_summary
             .filter(|s| s.is_git_repo && !s.branch.trim().is_empty())
             .map(|s| s.branch.trim().to_string())
-            .or_else(|| {
-                let ws = sess.workspace_path.trim();
-                (!ws.is_empty()).then(|| {
-                    Path::new(ws)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(ws)
-                        .to_string()
-                })
+        {
+            (Some(branch), true)
+        } else {
+            let ws = sess.workspace_path.trim();
+            let folder = (!ws.is_empty()).then(|| {
+                Path::new(ws)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(ws)
+                    .to_string()
             });
+            (folder, false)
+        };
 
         let bar_hover = p.bg_raised;
         let sep = || {
@@ -933,7 +1664,18 @@ impl AgentDeskView {
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.handle_set_chat_view_mode(ChatViewMode::Diff, cx);
                     }))
-                    .child(icon(IconName::GitBranch, p.text_muted, px(12.0)).flex_shrink_0())
+                    .child(
+                        icon(
+                            if is_git_branch {
+                                IconName::GitBranch
+                            } else {
+                                IconName::Folder
+                            },
+                            p.text_muted,
+                            px(12.0),
+                        )
+                        .flex_shrink_0(),
+                    )
                     .child(div().min_w(px(0.0)).truncate().child(branch)),
             );
             if !sess.workspace_path.trim().is_empty() {
@@ -1629,7 +2371,7 @@ impl AgentDeskView {
         draft: Option<&NewSessionDraft>,
         active_session: Option<&Session>,
         p: &'static ThemeTokens,
-        _mode: ThemeMode,
+        mode: ThemeMode,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut header_left = div()
@@ -1905,41 +2647,49 @@ impl AgentDeskView {
                     .font_weight(FontWeight::SEMIBOLD);
                 if submitting {
                     save_btn = save_btn
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .bg(p.bg_raised)
-                        .text_color(p.text_muted)
-                        .child("Saving...");
+                        .child(icon(IconName::Check, p.text_muted, px(14.0)));
                 } else {
                     let save_hover = p.btn_primary_hover;
                     save_btn = save_btn
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .bg(p.btn_primary_bg)
                         .hover(move |style| style.bg(save_hover))
                         .cursor_pointer()
-                        .text_color(p.btn_primary_ink)
                         .on_click(cx.listener(|this, _event, window, cx| {
                             let next_title = this.rename_input.read(cx).content().to_string();
                             this.submit_inline_rename(next_title, window, cx);
                         }))
-                        .child("Save");
+                        .child(icon(IconName::Check, p.btn_primary_ink, px(14.0)));
                 }
                 let cancel_hover = p.bg_hover;
                 let cancel_btn = div()
                     .id("chat-rename-cancel-btn")
                     .flex_shrink_0()
-                    .px(px(8.0))
-                    .py(px(4.0))
+                    .w(px(26.0))
+                    .h(px(26.0))
                     .rounded(px(6.0))
                     .border_1()
                     .border_color(p.border_hairline)
                     .bg(p.bg_raised)
                     .hover(move |style| style.bg(cancel_hover))
                     .cursor_pointer()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text_secondary)
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.cancel_inline_rename(window, cx);
                     }))
-                    .child("Cancel");
+                    .child(icon(IconName::X, p.text_secondary, px(14.0)));
                 row = row.child(save_btn).child(cancel_btn);
                 row
             } else {
@@ -1980,6 +2730,55 @@ impl AgentDeskView {
                             .child(icon(IconName::Pencil, p.text_muted, px(13.0))),
                     )
             };
+
+            let parent_sid = sess.parent_session_id.trim();
+            if !parent_sid.is_empty() {
+                let parent_title = self
+                    .state
+                    .snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == parent_sid)
+                    .map(|s| {
+                        let t = s.title.trim();
+                        if t.is_empty() {
+                            s.id.clone()
+                        } else {
+                            t.to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| parent_sid.to_string());
+                let target_parent = parent_sid.to_string();
+                let hover_bg = p.bg_hover;
+                header_left = header_left.child(
+                    div().w_full().flex().items_center().child(
+                        div()
+                            .id("chat-header-parent-breadcrumb")
+                            .max_w(px(360.0))
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(5.0))
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
+                            .text_color(p.text_muted)
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                let pid = target_parent.clone();
+                                this.update_selection_and_notify(cx, move |state| {
+                                    state.select_session(pid);
+                                });
+                            }))
+                            .child(
+                                icon(IconName::GitBranch, p.accent_primary, px(12.0))
+                                    .flex_shrink_0(),
+                            )
+                            .child(div().min_w(px(0.0)).truncate().child(parent_title)),
+                    ),
+                );
+            }
 
             header_left = header_left.child(title_row);
         } else {
@@ -2155,34 +2954,85 @@ impl AgentDeskView {
 
             let labels_open = self.state.active_header_popover == ActiveHeaderPopover::Labels;
             let mut seen_labels = HashSet::new();
-            let assigned_label_count = sess
+            let assigned_labels: Vec<_> = sess
                 .label_ids
                 .iter()
                 .filter(|id| seen_labels.insert(id.as_str()))
-                .filter(|id| self.labels_by_id.contains_key(id.as_str()))
-                .count();
+                .filter_map(|id| self.labels_by_id.get(id.as_str()))
+                .collect();
+            let assigned_label_count = assigned_labels.len();
+            let mut inline_labels_wrap = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+            for (l_idx, label) in assigned_labels.iter().take(3).enumerate() {
+                let tok = crate::theme::label_color_tokens(&label.color, mode);
+                inline_labels_wrap = inline_labels_wrap.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "chat-header-label-chip-{l_idx}"
+                        )))
+                        .max_w(px(96.0))
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(tok.border)
+                        .bg(tok.bg)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tok.ink)
+                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
+                            this.header_popover_anchor = Some(event.position());
+                            this.state
+                                .toggle_header_popover(ActiveHeaderPopover::Labels);
+                            cx.notify();
+                        }))
+                        .child(crate::ui_kit::status_dot(tok.dot, px(5.0)))
+                        .child(div().min_w(px(0.0)).truncate().child(label.name.clone())),
+                );
+            }
+            if assigned_label_count > 3 {
+                inline_labels_wrap = inline_labels_wrap.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.5))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_raised)
+                        .text_size(px(10.5))
+                        .text_color(p.text_muted)
+                        .child(format!("+{}", assigned_label_count.saturating_sub(3))),
+                );
+            }
             let labels_btn_text = if assigned_label_count == 0 {
                 "Labels".to_string()
             } else {
-                format!("Labels ({assigned_label_count})")
+                "+".to_string()
             };
             let labels_btn = themed_meta_pill(
                 "chat-header-labels-btn",
                 labels_btn_text,
-                Some(IconName::Tag),
+                (assigned_label_count == 0).then_some(IconName::Tag),
                 labels_open,
                 None,
                 p,
             )
-            .child(icon(IconName::ChevronDown, p.text_muted, px(11.0)))
+            .when(assigned_label_count == 0, |el| {
+                el.child(icon(IconName::ChevronDown, p.text_muted, px(11.0)))
+            })
             .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
                 this.header_popover_anchor = Some(event.position());
                 this.state
                     .toggle_header_popover(ActiveHeaderPopover::Labels);
                 cx.notify();
             }));
+            if assigned_label_count > 0 {
+                header_right = header_right.child(inline_labels_wrap);
+            }
 
-            let is_diff_mode = self.state.chat_view_mode == ChatViewMode::Diff;
             let menu_open = self.state.active_header_popover == ActiveHeaderPopover::SessionMenu;
             let actions_menu_btn = crate::ui_kit::icon_button(
                 "chat-header-actions-menu-btn",
@@ -2199,26 +3049,9 @@ impl AgentDeskView {
                 cx.notify();
             }));
 
-            header_right = header_right.child(lifecycle_btn).child(labels_btn);
-
-            if is_diff_mode {
-                let refresh_session_id = sess.id.clone();
-                header_right = header_right.child(
-                    crate::ui_kit::icon_button(
-                        "diff-refresh-btn",
-                        IconName::RefreshCw,
-                        px(28.0),
-                        px(14.0),
-                        false,
-                        p,
-                    )
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.request_diff_summary_load(refresh_session_id.clone(), true, cx);
-                    })),
-                );
-            }
-
             header_right = header_right
+                .child(lifecycle_btn)
+                .child(labels_btn)
                 .child(actions_menu_btn)
                 .child(self.render_split_header_controls(&sess.id, cx));
         } else {
@@ -2375,7 +3208,16 @@ impl AgentDeskView {
             0
         };
 
-        let mut actions_row = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+        let msg_group = SharedString::from(format!("chat-msg-{row_ix}"));
+        let copy_key = format!("msg-{row_ix}-{}", msg.id);
+        let is_copied = self.copied_feedback_key.as_deref() == Some(copy_key.as_str());
+        let mut actions_row = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0()
+            .opacity(if is_copied { 1.0 } else { 0.45 })
+            .group_hover(msg_group.clone(), |s| s.opacity(1.0));
         if !rel_time.is_empty() {
             actions_row = actions_row.child(
                 div()
@@ -2387,18 +3229,44 @@ impl AgentDeskView {
         }
         if !msg.content.trim().is_empty() {
             let copy_text = msg.content.clone();
-            actions_row = actions_row.child(
+            let copy_key_cb = copy_key.clone();
+            let copy_entity = view_entity.clone();
+            let copy_btn = if is_copied {
+                div()
+                    .id(SharedString::from(format!(
+                        "msg-copy-btn-{row_ix}-{}",
+                        msg.id
+                    )))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(p.status_positive_border)
+                    .bg(p.status_positive_surface)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(p.status_positive_ink)
+                    .child(icon(IconName::Check, p.status_positive_ink, px(11.5)))
+                    .child("Copied")
+            } else {
                 themed_action_chip(
                     SharedString::from(format!("msg-copy-btn-{row_ix}-{}", msg.id)),
                     "Copy",
                     Some(IconName::Copy),
                     p,
                 )
-                .on_click(move |_event, _window, cx| {
-                    cx.stop_propagation();
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                }),
-            );
+            };
+            actions_row = actions_row.child(copy_btn.on_click(move |_event, _window, cx| {
+                cx.stop_propagation();
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                let key = copy_key_cb.clone();
+                copy_entity.update(cx, |this, cx| {
+                    this.trigger_copied_feedback(key, cx);
+                });
+            }));
         }
         if let Some(quote) = quote_from_chat_message(msg, &source_session_id) {
             let quote_entity = view_entity.clone();
@@ -2417,7 +3285,7 @@ impl AgentDeskView {
                 }),
             );
         }
-        if can_branch_workspace && snapshot_count > 0 {
+        if !is_user && !is_system && can_branch_workspace && snapshot_count > 0 {
             let branch_sid = source_session_id.clone();
             let branch_step = msg.step_index;
             let branch_preview = branch_preview_snippet(msg);
@@ -2598,6 +3466,7 @@ impl AgentDeskView {
 
         if is_user {
             div()
+                .group(msg_group)
                 .w_full()
                 .flex()
                 .flex_col()
@@ -2607,6 +3476,7 @@ impl AgentDeskView {
                 .child(actions_row)
         } else {
             div()
+                .group(msg_group)
                 .w_full()
                 .flex()
                 .flex_col()
@@ -2644,25 +3514,30 @@ impl AgentDeskView {
             .rounded(px(7.0))
             .border_1()
             .border_color(p.border_hairline)
-            .bg(p.bg_card)
-            .hover(move |style| style.bg(hover_bg))
-            .cursor_pointer()
+            .bg(p.bg_deep)
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .on_click(move |_event, _window, cx| {
-                let id = msg_id.clone();
-                view_entity.update(cx, |this, cx| {
-                    this.handle_toggle_thinking(row_ix, &id, cx);
-                });
-            })
             .child(
                 div()
+                    .id(SharedString::from(format!(
+                        "think-toggle-{row_ix}-{}",
+                        msg.id
+                    )))
                     .w_full()
                     .min_w(px(0.0))
+                    .rounded(px(5.0))
+                    .hover(move |style| style.bg(hover_bg))
+                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .on_click(move |_event, _window, cx| {
+                        let id = msg_id.clone();
+                        view_entity.update(cx, |this, cx| {
+                            this.handle_toggle_thinking(row_ix, &id, cx);
+                        });
+                    })
                     .child(icon(
                         if expanded {
                             IconName::ChevronDown
@@ -2753,23 +3628,28 @@ impl AgentDeskView {
             .border_1()
             .border_color(p.border_hairline)
             .bg(p.bg_card)
-            .hover(move |style| style.bg(hover_bg))
-            .cursor_pointer()
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .on_click(move |_event, _window, cx| {
-                let id = msg_id.clone();
-                view_entity.update(cx, |this, cx| {
-                    this.handle_toggle_tool(row_ix, &id, cx);
-                });
-            })
             .child(
                 div()
+                    .id(SharedString::from(format!(
+                        "tool-toggle-{row_ix}-{}",
+                        msg.id
+                    )))
+                    .rounded(px(5.0))
+                    .hover(move |style| style.bg(hover_bg))
+                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
+                    .on_click(move |_event, _window, cx| {
+                        let id = msg_id.clone();
+                        view_entity.update(cx, |this, cx| {
+                            this.handle_toggle_tool(row_ix, &id, cx);
+                        });
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -3190,5 +4070,37 @@ mod tests {
         assert!(entries[0].preview.contains("[code]"));
         assert_eq!(entries[1].row_ix, 3);
         assert_eq!(entries[1].preview, "Follow up inline question");
+    }
+
+    #[test]
+    fn should_show_scroll_to_bottom_respects_threshold_and_short_streams() {
+        assert!(!should_show_scroll_to_bottom(0.0, 0.0, 120.0));
+        assert!(!should_show_scroll_to_bottom(24.0, 0.0, 120.0));
+        assert!(!should_show_scroll_to_bottom(500.0, 500.0, 120.0));
+        assert!(!should_show_scroll_to_bottom(500.0, 400.0, 120.0));
+        assert!(should_show_scroll_to_bottom(500.0, 380.0, 120.0));
+        assert!(should_show_scroll_to_bottom(500.0, 0.0, 120.0));
+
+        let redundant = ChatMessage {
+            role: "tool".into(),
+            tool_name: "read_file".into(),
+            content: "Tool: read_file".into(),
+            tool_args: r#"{"Path":"a.rs"}"#.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            expandable_tool_output(&redundant, "read_file: a.rs").as_deref(),
+            Some(r#"{"Path":"a.rs"}"#)
+        );
+        let with_out = ChatMessage {
+            role: "tool".into(),
+            tool_name: "run_command".into(),
+            content: "ok\nline2".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            expandable_tool_output(&with_out, "run_command: echo ok").as_deref(),
+            Some("ok\nline2")
+        );
     }
 }

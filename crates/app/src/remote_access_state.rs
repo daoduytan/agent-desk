@@ -7,30 +7,134 @@ use agent_desk_core::settings_store::{RemoteServerSettings, parse_roots_list};
 use agent_desk_core::tunnel::TunnelState;
 use agent_desk_server::LiveServerSettings;
 
+use crate::icons::IconName;
+
+/// Sidebar navigation group inside the unified Settings modal (mirrors Go `SettingsScreen`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsNavGroup {
+    Workspace,
+    Experience,
+    Integrations,
+}
+
+impl SettingsNavGroup {
+    pub const ALL: [Self; 3] = [Self::Workspace, Self::Experience, Self::Integrations];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Workspace => "WORKSPACE",
+            Self::Experience => "ALERTS & INPUT",
+            Self::Integrations => "INTEGRATIONS",
+        }
+    }
+
+    pub fn tabs(self) -> &'static [SettingsTab] {
+        match self {
+            Self::Workspace => &[SettingsTab::General, SettingsTab::Agents],
+            Self::Experience => &[SettingsTab::Notifications, SettingsTab::Voice],
+            Self::Integrations => &[
+                SettingsTab::Git,
+                SettingsTab::Shortcuts,
+                SettingsTab::RemoteAccess,
+                SettingsTab::Server,
+            ],
+        }
+    }
+}
+
 /// Tab inside the unified Settings modal.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SettingsTab {
     #[default]
-    Appearance,
+    General,
+    Agents,
+    Notifications,
+    Voice,
+    Git,
+    Shortcuts,
     RemoteAccess,
     Server,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 3] = [Self::Appearance, Self::RemoteAccess, Self::Server];
+    #[cfg(test)]
+    pub const ALL: [Self; 8] = [
+        Self::General,
+        Self::Agents,
+        Self::Notifications,
+        Self::Voice,
+        Self::Git,
+        Self::Shortcuts,
+        Self::RemoteAccess,
+        Self::Server,
+    ];
 
-    /// English pill label shown in the Settings modal tab bar.
+    /// Short label shown in the Settings sidebar navigation.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Appearance => "Appearance & General",
+            Self::General => "General",
+            Self::Agents => "Coding Agents",
+            Self::Notifications => "Notifications",
+            Self::Voice => "Voice",
+            Self::Git => "Git Integration",
+            Self::Shortcuts => "Keyboard Shortcuts",
             Self::RemoteAccess => "Remote Access & QR",
             Self::Server => "Server & Hooks",
+        }
+    }
+
+    /// Heading shown in the active Settings pane header.
+    pub fn title(self) -> &'static str {
+        self.label()
+    }
+
+    /// Subtitle shown below the active Settings pane heading.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::General => {
+                "Appearance, command approvals, workspace defaults, and host system controls."
+            }
+            Self::Agents => {
+                "Integrated coding agents, embedded logos, and discovered model catalogs."
+            }
+            Self::Notifications => {
+                "Lock-screen Web Push readiness for approvals, completions, and errors."
+            }
+            Self::Voice => {
+                "Spoken responses (macOS say), voice selection, and saved speech input preferences."
+            }
+            Self::Git => {
+                "Connect GitHub or GitLab accounts and track pull requests across repositories."
+            }
+            Self::Shortcuts => {
+                "Customize global key bindings for navigation, chat, and workspace panes."
+            }
+            Self::RemoteAccess => {
+                "Pair your phone via QR code, copy LAN/Tailscale links, and manage ngrok HTTPS tunnel."
+            }
+            Self::Server => {
+                "Access PIN, machine identity, listen port, allowed roots, and Antigravity hooks."
+            }
+        }
+    }
+
+    /// Lucide icon displayed next to the tab label in the sidebar navigation.
+    pub fn icon(self) -> IconName {
+        match self {
+            Self::General => IconName::Sliders,
+            Self::Agents => IconName::Terminal,
+            Self::Notifications => IconName::Bell,
+            Self::Voice => IconName::Mic,
+            Self::Git => IconName::GitPullRequest,
+            Self::Shortcuts => IconName::Command,
+            Self::RemoteAccess => IconName::Smartphone,
+            Self::Server => IconName::Server,
         }
     }
 }
 
 /// Pure UI state for the Settings modal (remote access QR, ngrok tunnel,
-/// live server settings, Antigravity hooks, appearance placeholders).
+/// live server settings, Antigravity hooks, inline section toggles).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteAccessModalState {
     pub active_tab: SettingsTab,
@@ -42,6 +146,8 @@ pub struct RemoteAccessModalState {
     pub port_draft: String,
     pub roots_draft: String,
     pub auto_start_tunnel_draft: bool,
+    pub editing_workspace_dir: bool,
+    pub show_add_git_account: bool,
     pub saving: bool,
     pub tunnel_busy: bool,
     pub hooks_busy: bool,
@@ -54,7 +160,7 @@ pub struct RemoteAccessModalState {
 impl Default for RemoteAccessModalState {
     fn default() -> Self {
         Self {
-            active_tab: SettingsTab::Appearance,
+            active_tab: SettingsTab::General,
             selected_kind: None,
             embed_token_in_qr: true,
             show_pin: false,
@@ -63,6 +169,8 @@ impl Default for RemoteAccessModalState {
             port_draft: "7420".to_string(),
             roots_draft: String::new(),
             auto_start_tunnel_draft: false,
+            editing_workspace_dir: false,
+            show_add_git_account: false,
             saving: false,
             tunnel_busy: false,
             hooks_busy: false,
@@ -319,23 +427,66 @@ mod tests {
     }
 
     #[test]
-    fn settings_tab_defaults_and_labels_cover_three_tabs() {
-        assert_eq!(SettingsTab::default(), SettingsTab::Appearance);
+    fn settings_tab_defaults_and_groups_match_go_settings_screen() {
+        assert_eq!(SettingsTab::default(), SettingsTab::General);
+        assert_eq!(
+            SettingsNavGroup::ALL,
+            [
+                SettingsNavGroup::Workspace,
+                SettingsNavGroup::Experience,
+                SettingsNavGroup::Integrations,
+            ]
+        );
+        assert_eq!(SettingsNavGroup::Workspace.label(), "WORKSPACE");
+        assert_eq!(SettingsNavGroup::Experience.label(), "ALERTS & INPUT");
+        assert_eq!(SettingsNavGroup::Integrations.label(), "INTEGRATIONS");
         assert_eq!(
             SettingsTab::ALL,
             [
-                SettingsTab::Appearance,
+                SettingsTab::General,
+                SettingsTab::Agents,
+                SettingsTab::Notifications,
+                SettingsTab::Voice,
+                SettingsTab::Git,
+                SettingsTab::Shortcuts,
                 SettingsTab::RemoteAccess,
                 SettingsTab::Server,
             ]
         );
-        assert_eq!(SettingsTab::Appearance.label(), "Appearance & General");
+        assert_eq!(SettingsTab::General.label(), "General");
+        assert_eq!(SettingsTab::Agents.label(), "Coding Agents");
+        assert_eq!(SettingsTab::Notifications.label(), "Notifications");
+        assert_eq!(SettingsTab::Voice.label(), "Voice");
+        assert_eq!(SettingsTab::Git.label(), "Git Integration");
+        assert_eq!(SettingsTab::Shortcuts.label(), "Keyboard Shortcuts");
         assert_eq!(SettingsTab::RemoteAccess.label(), "Remote Access & QR");
         assert_eq!(SettingsTab::Server.label(), "Server & Hooks");
+
         assert_eq!(
-            RemoteAccessModalState::default().active_tab,
-            SettingsTab::Appearance
+            SettingsNavGroup::Workspace.tabs(),
+            &[SettingsTab::General, SettingsTab::Agents]
         );
+        assert_eq!(
+            SettingsNavGroup::Experience.tabs(),
+            &[SettingsTab::Notifications, SettingsTab::Voice]
+        );
+        assert_eq!(
+            SettingsNavGroup::Integrations.tabs(),
+            &[
+                SettingsTab::Git,
+                SettingsTab::Shortcuts,
+                SettingsTab::RemoteAccess,
+                SettingsTab::Server,
+            ]
+        );
+        for tab in SettingsTab::ALL {
+            assert!(!tab.title().is_empty());
+            assert!(!tab.description().is_empty());
+        }
+        let state = RemoteAccessModalState::default();
+        assert_eq!(state.active_tab, SettingsTab::General);
+        assert!(!state.editing_workspace_dir);
+        assert!(!state.show_add_git_account);
     }
 
     #[test]

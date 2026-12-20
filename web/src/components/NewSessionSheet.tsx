@@ -20,6 +20,7 @@ import {
   hasTransferFiles,
   type ComposerAttachmentItem,
 } from "../lib/attachments";
+import { CodingAgentIcon } from "./CodingAgentIcon";
 import {
   agentDisplayName,
   buildCreateSessionAgentFields,
@@ -486,7 +487,8 @@ export function NewSessionSheet({
                       }
                     }}
                   >
-                    {label}
+                    <CodingAgentIcon agentType={id} size={13} />
+                    <span>{label}</span>
                   </button>
                 ))}
               </div>

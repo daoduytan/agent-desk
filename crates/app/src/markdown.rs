@@ -6,7 +6,9 @@
 //! [`gpui::StyledText::with_highlights`]. Unclosed fences and delimiters during
 //! live streaming degrade gracefully without panicking.
 
+use std::collections::HashSet;
 use std::ops::Range;
+use std::process::{Command, Stdio};
 
 use gpui::{
     AnyElement, ClipboardItem, CursorStyle, Div, Entity, FontStyle, FontWeight, HighlightStyle,
@@ -980,6 +982,108 @@ fn wrap_selectable_text(
         .into_any_element()
 }
 
+fn is_safe_http_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+fn open_external_url_safe(raw: &str) {
+    let trimmed = raw.trim();
+    if !is_safe_http_url(trimmed) {
+        return;
+    }
+    let _ = Command::new("open")
+        .arg(trimmed)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn plain_inline_text(nodes: &[InlineNode], out: &mut String) {
+    for node in nodes {
+        match node {
+            InlineNode::Text(s) | InlineNode::Code(s) => out.push_str(s),
+            InlineNode::Bold(c)
+            | InlineNode::Italic(c)
+            | InlineNode::Strike(c)
+            | InlineNode::Link { label: c, .. } => plain_inline_text(c, out),
+        }
+    }
+}
+
+/// Extracts unique safe `http://` / `https://` links from parsed inline nodes.
+pub fn extract_safe_http_links(nodes: &[InlineNode]) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    fn visit(nodes: &[InlineNode], seen: &mut HashSet<String>, out: &mut Vec<(String, String)>) {
+        for node in nodes {
+            match node {
+                InlineNode::Link { label, url } => {
+                    let clean_url = url.trim();
+                    if is_safe_http_url(clean_url) && seen.insert(clean_url.to_string()) {
+                        let mut label_text = String::new();
+                        plain_inline_text(label, &mut label_text);
+                        let display = if label_text.trim().is_empty() {
+                            clean_url.to_string()
+                        } else {
+                            label_text.trim().to_string()
+                        };
+                        out.push((display, clean_url.to_string()));
+                    }
+                    visit(label, seen, out);
+                }
+                InlineNode::Bold(c) | InlineNode::Italic(c) | InlineNode::Strike(c) => {
+                    visit(c, seen, out);
+                }
+                InlineNode::Text(_) | InlineNode::Code(_) => {}
+            }
+        }
+    }
+    visit(nodes, &mut seen, &mut out);
+    out
+}
+
+fn render_link_chips(nodes: &[InlineNode], id: &str, p: &ThemeTokens) -> Option<Div> {
+    let links = extract_safe_http_links(nodes);
+    if links.is_empty() {
+        return None;
+    }
+    let hover_bg = p.bg_hover;
+    let mut row = div().flex().flex_wrap().items_center().gap(px(5.0));
+    for (idx, (label, url)) in links.into_iter().enumerate() {
+        let open_url = url.clone();
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("{id}-link-{idx}")))
+                .max_w(px(260.0))
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_raised)
+                .hover(move |s| s.bg(hover_bg))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(11.0))
+                .text_color(p.link_ink)
+                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_event, _window, cx| {
+                    cx.stop_propagation();
+                    open_external_url_safe(&open_url);
+                })
+                .child(icon(IconName::ExternalLink, p.link_ink, px(11.0)).flex_shrink_0())
+                .child(div().min_w(px(0.0)).truncate().child(label)),
+        );
+    }
+    Some(row)
+}
+
 fn styled_inlines(
     nodes: &[InlineNode],
     block_id: &str,
@@ -1037,7 +1141,7 @@ fn render_block(
                 3 => (14.5, FontWeight::SEMIBOLD, 2.0),
                 _ => (13.5, FontWeight::SEMIBOLD, 1.0),
             };
-            div()
+            let heading = div()
                 .w_full()
                 .min_w(px(0.0))
                 .pt(px(pt_px))
@@ -1045,10 +1149,37 @@ fn render_block(
                 .line_height(px(size_px + 7.0))
                 .font_weight(weight)
                 .text_color(text_color)
-                .child(styled_inlines(inlines, id, p, text_color, sel_ctx))
-                .into_any_element()
+                .child(styled_inlines(inlines, id, p, text_color, sel_ctx));
+            if let Some(chips) = render_link_chips(inlines, id, p) {
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(heading)
+                    .child(chips)
+                    .into_any_element()
+            } else {
+                heading.into_any_element()
+            }
         }
-        MarkdownBlock::Paragraph(inlines) => styled_inlines(inlines, id, p, text_color, sel_ctx),
+        MarkdownBlock::Paragraph(inlines) => {
+            let body = styled_inlines(inlines, id, p, text_color, sel_ctx);
+            if let Some(chips) = render_link_chips(inlines, id, p) {
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(body)
+                    .child(chips)
+                    .into_any_element()
+            } else {
+                body
+            }
+        }
         MarkdownBlock::HorizontalRule => div()
             .w_full()
             .h(px(1.0))
@@ -1127,13 +1258,25 @@ fn render_block(
                         .items_start()
                         .gap(px(8.0))
                         .child(marker)
-                        .child(div().flex_1().min_w(px(0.0)).child(styled_inlines(
-                            &item.inlines,
-                            &item_id,
-                            p,
-                            text_color,
-                            sel_ctx,
-                        ))),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(styled_inlines(
+                                    &item.inlines,
+                                    &item_id,
+                                    p,
+                                    text_color,
+                                    sel_ctx,
+                                ))
+                                .when_some(
+                                    render_link_chips(&item.inlines, &item_id, p),
+                                    |el, c| el.child(c),
+                                ),
+                        ),
                 );
             }
             list_col.into_any_element()
@@ -1160,13 +1303,25 @@ fn render_block(
                                 .text_color(p.text_muted)
                                 .child(format!("{num}.")),
                         )
-                        .child(div().flex_1().min_w(px(0.0)).child(styled_inlines(
-                            &item.inlines,
-                            &item_id,
-                            p,
-                            text_color,
-                            sel_ctx,
-                        ))),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(styled_inlines(
+                                    &item.inlines,
+                                    &item_id,
+                                    p,
+                                    text_color,
+                                    sel_ctx,
+                                ))
+                                .when_some(
+                                    render_link_chips(&item.inlines, &item_id, p),
+                                    |el, c| el.child(c),
+                                ),
+                        ),
                 );
             }
             list_col.into_any_element()
@@ -1196,7 +1351,7 @@ fn render_block(
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(p.border_hairline)
-                .bg(p.bg_card)
+                .bg(p.bg_deep)
                 .overflow_hidden()
                 .flex()
                 .flex_col()
@@ -1244,9 +1399,10 @@ fn render_block(
                 )
                 .child(
                     div()
+                        .id(SharedString::from(format!("{id}-code-scroll")))
                         .w_full()
                         .min_w(px(0.0))
-                        .overflow_x_hidden()
+                        .overflow_x_scroll()
                         .px(px(12.0))
                         .py(px(10.0))
                         .font_family("Menlo")
@@ -1264,6 +1420,7 @@ fn render_block(
                 .into_any_element()
         }
         MarkdownBlock::Table { headers, rows } => {
+            let col_count = headers.len();
             let mut table = div()
                 .w_full()
                 .min_w(px(0.0))
@@ -1286,9 +1443,12 @@ fn render_block(
                 header_row = header_row.child(
                     div()
                         .flex_1()
-                        .min_w(px(0.0))
+                        .min_w(px(88.0))
                         .px(px(10.0))
                         .py(px(6.0))
+                        .when(c_idx.saturating_add(1) < col_count, |el| {
+                            el.border_r_1().border_color(p.border_hairline)
+                        })
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_primary)
@@ -1305,6 +1465,7 @@ fn render_block(
 
             for (row_idx, row) in rows.iter().enumerate() {
                 let is_last = row_idx.saturating_add(1) == rows.len();
+                let row_len = row.len().max(col_count);
                 let mut tr = div()
                     .w_full()
                     .min_w(px(0.0))
@@ -1325,9 +1486,12 @@ fn render_block(
                     tr = tr.child(
                         div()
                             .flex_1()
-                            .min_w(px(0.0))
+                            .min_w(px(88.0))
                             .px(px(10.0))
                             .py(px(6.0))
+                            .when(col_idx.saturating_add(1) < row_len, |el| {
+                                el.border_r_1().border_color(p.border_hairline)
+                            })
                             .text_size(px(12.0))
                             .text_color(text_color)
                             .child(styled_inlines(
@@ -1341,7 +1505,13 @@ fn render_block(
                 }
                 table = table.child(tr);
             }
-            table.into_any_element()
+            div()
+                .id(SharedString::from(format!("{id}-table-scroll")))
+                .w_full()
+                .min_w(px(0.0))
+                .overflow_x_scroll()
+                .child(table)
+                .into_any_element()
         }
     }
 }
@@ -1519,6 +1689,22 @@ mod tests {
                 InlineNode::Text("Run ".into()),
                 InlineNode::Code("**not_bold**".into()),
                 InlineNode::Text(" now".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_safe_http_links_filters_and_dedupes() {
+        let nodes = parse_inline(
+            "See **[Docs](https://example.com/docs)** and [dup](https://example.com/docs), \
+             [http](http://localhost:7420), [js](javascript:alert(1)), \
+             [file](file:///etc/passwd), and [rel](/local/path).",
+        );
+        assert_eq!(
+            extract_safe_http_links(&nodes),
+            vec![
+                ("Docs".to_string(), "https://example.com/docs".to_string()),
+                ("http".to_string(), "http://localhost:7420".to_string()),
             ]
         );
     }

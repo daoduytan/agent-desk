@@ -29,6 +29,7 @@ import {
   isLikelySecretKey,
   syncStateLabel,
 } from "../lib/extensions";
+import { CodingAgentIcon } from "./CodingAgentIcon";
 import type {
   AgentType,
   CustomSubagent,
@@ -176,7 +177,10 @@ function ModelBindingFields({
         <div className="ext-per-agent-grid">
           {ALL_EXTENSION_AGENTS.map((agent) => (
             <label key={agent} className="ext-field">
-              <span>{extensionAgentLabel(agent)}</span>
+              <span className="agent-label-inline">
+                <CodingAgentIcon agentType={agent} size={13} />
+                <span>{extensionAgentLabel(agent)}</span>
+              </span>
               <input
                 type="text"
                 className="text-input"

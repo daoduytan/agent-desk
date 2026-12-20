@@ -117,8 +117,8 @@ fn message_quote_author(msg: &ChatMessage, from_tool: bool) -> String {
         };
     }
     match msg.role.trim().to_ascii_lowercase().as_str() {
-        "user" => "Bạn".to_string(),
-        "system" => "Hệ thống".to_string(),
+        "user" => "You".to_string(),
+        "system" => "System".to_string(),
         _ => msg
             .agent_type
             .as_ref()
@@ -350,7 +350,7 @@ mod tests {
     fn quote_extractors_handle_user_assistant_system_and_tool_messages() {
         let user = sample_msg("user", "Xin chào", "", "");
         let qu = quote_from_chat_message(&user, "s1").expect("user quote");
-        assert_eq!(qu.author.as_deref(), Some("Bạn"));
+        assert_eq!(qu.author.as_deref(), Some("You"));
         assert_eq!(qu.source_session_id.as_deref(), Some("s1"));
         assert_eq!(qu.source_message_id.as_deref(), Some("m1"));
 
@@ -360,7 +360,7 @@ mod tests {
 
         let system = sample_msg("system", "Thông báo", "", "");
         let qs = quote_from_chat_message(&system, "s1").expect("system quote");
-        assert_eq!(qs.author.as_deref(), Some("Hệ thống"));
+        assert_eq!(qs.author.as_deref(), Some("System"));
 
         let tool_only = sample_msg("assistant", "  ", "run_command", r#"{"cmd":"cargo test"}"#);
         let qt = quote_from_chat_message(&tool_only, "s1").expect("tool fallback quote");
@@ -393,7 +393,7 @@ mod tests {
         let mut st = QuoteReplyState::default();
         let q = QuotedSelection {
             text: "Đoạn gốc".to_string(),
-            author: Some("Bạn".to_string()),
+            author: Some("You".to_string()),
             source_session_id: Some("s1".to_string()),
             source_message_id: Some("m1".to_string()),
         };

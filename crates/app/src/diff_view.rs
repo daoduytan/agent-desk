@@ -591,6 +591,45 @@ impl AgentDeskView {
                 );
         }
         if file.status != DiffFileStatus::Deleted
+            && crate::markdown_panel_state::is_markdown_path(path)
+            && let Some(sess) = self.state.active_session()
+            && !sess.workspace_path.trim().is_empty()
+        {
+            let sid = sess.id.clone();
+            let ws_c = sess.workspace_path.clone();
+            let rel_c = path.to_string();
+            let view_ent = view_entity.clone();
+            let hover_bg = p.bg_hover;
+            right = right.child(
+                div()
+                    .id(SharedString::from(format!("diff-file-view-md-{ix}")))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(p.text_secondary)
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        let s = sid.clone();
+                        let w = ws_c.clone();
+                        let r = rel_c.clone();
+                        view_ent.update(cx, |this, cx| {
+                            this.handle_open_markdown_panel(s, w, r, cx);
+                        });
+                    })
+                    .child(icon(IconName::Book, p.accent_primary, px(11.0)))
+                    .child("View"),
+            );
+        }
+        if file.status != DiffFileStatus::Deleted
             && !self.state.editors.editors.is_empty()
             && let Some(ws) = self
                 .state

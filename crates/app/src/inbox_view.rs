@@ -5,7 +5,6 @@
 
 use std::collections::HashSet;
 
-use agent_desk_core::auto_approve::{AutoApproveScope, normalize_project_key};
 use agent_desk_core::models::{Session, SessionLabel, SessionLifecycleState, SessionStatus};
 use gpui::{
     AnyElement, Context, Div, ElementId, Entity, FontWeight, MouseButton, MouseDownEvent, Pixels,
@@ -27,12 +26,9 @@ use crate::sidebar_view::{
 };
 use crate::split_layout::SplitDirection;
 use crate::state::{InboxRow, SessionStatusFilter, format_relative_time};
-use crate::theme::{self, ContentSurfaces, ThemeTokens, label_color_tokens};
+use crate::theme::{self, ContentSurfaces, ThemeMode, ThemeTokens, label_color_tokens};
 use crate::ui_kit;
-use crate::view::{
-    AgentDeskView, inbox_active_subagents_summary, inbox_status_badge_meta,
-    project_auto_approve_label,
-};
+use crate::view::{AgentDeskView, inbox_active_subagents_summary, inbox_status_badge_meta};
 use crate::workflow_state::WorkflowTab;
 
 #[allow(dead_code)]
@@ -50,6 +46,7 @@ fn tinted(color: Rgba, alpha: f32) -> Rgba {
 pub(crate) fn session_card_palette(
     status: SessionStatus,
     is_selected: bool,
+    mode: ThemeMode,
     p: &ThemeTokens,
 ) -> (Rgba, Rgba, Rgba) {
     if is_selected {
@@ -64,9 +61,10 @@ pub(crate) fn session_card_palette(
                 p.status_negative_border,
                 tinted(p.status_negative, 0.22),
             ),
-            SessionStatus::Running | SessionStatus::Idle => {
-                (p.bg_raised, p.border_strong, p.bg_raised)
-            }
+            SessionStatus::Running | SessionStatus::Idle => match mode {
+                ThemeMode::Light => (p.bg_card, p.border_strong, p.bg_card),
+                ThemeMode::Dark => (p.bg_raised, p.border_strong, p.bg_raised),
+            },
         };
     }
     match status {
@@ -123,9 +121,10 @@ fn render_themed_label_chip(label: &SessionLabel, mode: theme::ThemeMode) -> Div
     let tok = label_color_tokens(&label.color, mode);
     div()
         .flex_shrink_0()
-        .px(px(6.0))
-        .py(px(1.5))
-        .rounded_full()
+        .max_w(px(96.0))
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(px(6.0))
         .border_1()
         .border_color(tok.border)
         .bg(tok.bg)
@@ -136,7 +135,22 @@ fn render_themed_label_chip(label: &SessionLabel, mode: theme::ThemeMode) -> Div
         .font_weight(FontWeight::MEDIUM)
         .text_color(tok.ink)
         .child(ui_kit::status_dot(tok.dot, px(5.0)))
-        .child(label.name.clone())
+        .child(div().min_w(px(0.0)).truncate().child(label.name.clone()))
+}
+
+fn render_label_overflow_chip(extra: usize, p: &ThemeTokens) -> Div {
+    div()
+        .flex_shrink_0()
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(p.border_hairline)
+        .bg(p.bg_raised)
+        .text_size(px(10.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(p.text_muted)
+        .child(format!("+{extra}"))
 }
 
 fn lifecycle_ink(key: LifecycleColor, p: &ThemeTokens) -> Rgba {
@@ -243,7 +257,6 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) -> Div {
         let header = self.render_inbox_header(now_ms, p, surfaces, cx);
-        let project_subbar = self.render_inbox_project_auto_approve_bar(p, surfaces, cx);
         let needs_approval = self.render_inbox_needs_approval(p, surfaces, cx);
 
         let body: AnyElement = if self.inbox_rows.is_empty() {
@@ -445,9 +458,6 @@ impl AgentDeskView {
         }
 
         col = col.child(header);
-        if let Some(subbar) = project_subbar {
-            col = col.child(subbar);
-        }
         if let Some(approval) = needs_approval {
             col = col.child(approval);
         }
@@ -723,105 +733,6 @@ impl AgentDeskView {
         Some(row)
     }
 
-    fn render_inbox_project_auto_approve_bar(
-        &self,
-        p: &ThemeTokens,
-        surfaces: &ContentSurfaces,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let proj = self
-            .state
-            .selected_project
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?;
-        let proj_key = normalize_project_key(proj);
-        let proj_enabled = self
-            .state
-            .auto_approve
-            .projects
-            .iter()
-            .any(|(k, &v)| v && normalize_project_key(k) == proj_key);
-        let target_proj = proj.to_string();
-        let pill_label = if self.auto_approve_pending {
-            "Saving...".to_string()
-        } else {
-            project_auto_approve_label(proj, proj_enabled)
-        };
-        let (pill_bg, pill_border, pill_ink) = if self.auto_approve_pending {
-            (p.bg_raised, p.border_hairline, p.text_muted)
-        } else if proj_enabled {
-            (
-                p.status_positive_surface,
-                p.status_positive_border,
-                p.status_positive_ink,
-            )
-        } else {
-            (p.bg_raised, p.border_hairline, p.text_secondary)
-        };
-
-        let pill = div()
-            .id("inbox-project-auto-approve-toggle")
-            .flex_shrink_0()
-            .px(px(8.0))
-            .py(px(2.5))
-            .rounded_full()
-            .border_1()
-            .border_color(pill_border)
-            .bg(pill_bg)
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .text_size(px(11.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(pill_ink)
-            .when(!self.auto_approve_pending, |el| {
-                el.cursor_pointer()
-                    .hover(|s| {
-                        s.bg(if proj_enabled {
-                            p.status_positive_hover
-                        } else {
-                            p.bg_hover
-                        })
-                    })
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.toggle_auto_approve(
-                            AutoApproveScope::Project,
-                            Some(target_proj.clone()),
-                            !proj_enabled,
-                            cx,
-                        );
-                    }))
-            })
-            .child(icon(IconName::ShieldCheck, pill_ink, px(12.0)))
-            .child(pill_label);
-
-        Some(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .px(px(10.0))
-                .py(px(6.0))
-                .border_b_1()
-                .border_color(surfaces.col2_border)
-                .bg(tinted(p.bg_card, 0.55))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(11.0))
-                        .text_color(p.text_muted)
-                        .child("Project Auto-Approve"),
-                )
-                .child(pill),
-        )
-    }
-
     fn render_inbox_needs_approval(
         &self,
         p: &ThemeTokens,
@@ -832,7 +743,7 @@ impl AgentDeskView {
         if items.is_empty() {
             return None;
         }
-        let mut section = div()
+        let section = div()
             .w_full()
             .flex_shrink_0()
             .px(px(10.0))
@@ -878,6 +789,16 @@ impl AgentDeskView {
                     ),
             );
 
+        let mut items_scroll = div()
+            .id("inbox-needs-approval-scroll")
+            .w_full()
+            .max_h(px(220.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(6.0));
+
         for (idx, item) in items.into_iter().enumerate() {
             let (tag, title, subtitle) = match &item {
                 InboxApprovalItem::WorkflowCheckpoint {
@@ -889,7 +810,7 @@ impl AgentDeskView {
                     title, subtitle, ..
                 } => ("Permission", title.clone(), subtitle.clone()),
             };
-            section = section.child(
+            items_scroll = items_scroll.child(
                 div()
                     .id(ElementId::named_usize("inbox-approval-item", idx))
                     .w_full()
@@ -948,7 +869,7 @@ impl AgentDeskView {
             );
         }
 
-        Some(section)
+        Some(section.child(items_scroll))
     }
 
     /// Renders the root-overlay Inbox Filter Popover.
@@ -1669,6 +1590,17 @@ impl AgentDeskView {
     ) -> Stateful<Div> {
         let is_selected = self.state.new_session_draft.is_none()
             && self.state.selected_session_id.as_deref() == Some(sess.id.as_str());
+        let is_menu_open = self
+            .session_context_menu
+            .as_ref()
+            .is_some_and(|m| m.session_id == sess.id);
+        let is_split_open = !is_selected
+            && self
+                .state
+                .split_workspace
+                .layout_for_scope(&self.state.active_split_scope())
+                .is_some_and(|l| l.is_split() && l.contains_session(&sess.id));
+        let card_group = SharedString::from(format!("inbox-card-{section_prefix}-{idx}"));
         let effective_status = self.state.effective_session_status(sess);
         let waiting_subagents = self.state.effective_waiting_subagents(sess);
         let is_unread = effective_status == SessionStatus::Idle
@@ -1689,13 +1621,19 @@ impl AgentDeskView {
                     )
                 }
             } else {
-                let (bg, border, hover) = session_card_palette(effective_status, is_selected, p);
+                let (bg, border, hover) =
+                    session_card_palette(effective_status, is_selected, self.state.theme.mode, p);
                 // Full-width editorial list items sit flush on the inbox surface at rest.
-                let flat_bg = if !is_selected
+                let flat_bg = if is_split_open {
+                    tinted(p.accent_primary, 0.08)
+                } else if is_menu_open && !is_selected {
+                    p.bg_session_hover
+                } else if !is_selected
                     && matches!(
                         effective_status,
                         SessionStatus::Idle | SessionStatus::Running
-                    ) {
+                    )
+                {
                     gpui::Rgba { a: 0.0, ..bg }
                 } else {
                     bg
@@ -1709,6 +1647,8 @@ impl AgentDeskView {
                 _ if is_unread => p.status_positive,
                 _ => p.accent_primary,
             })
+        } else if is_split_open {
+            Some(tinted(p.accent_primary, 0.55))
         } else {
             None
         };
@@ -1752,7 +1692,15 @@ impl AgentDeskView {
                 } else {
                     FontWeight::MEDIUM
                 })
-                .text_color(p.text_primary)
+                .text_color(if sess.lifecycle_state == SessionLifecycleState::Dropped {
+                    p.text_muted
+                } else {
+                    p.text_primary
+                })
+                .when(
+                    sess.lifecycle_state == SessionLifecycleState::Dropped,
+                    |el| el.line_through(),
+                )
                 .child(title),
         );
 
@@ -1767,6 +1715,8 @@ impl AgentDeskView {
             .w(px(22.0))
             .h(px(20.0))
             .rounded(px(5.0))
+            .opacity(if is_menu_open { 1.0 } else { 0.0 })
+            .group_hover(card_group.clone(), |s| s.opacity(1.0))
             .hover(|s| s.bg(tinted(p.text_primary, 0.10)))
             .cursor_pointer()
             .flex()
@@ -1920,6 +1870,7 @@ impl AgentDeskView {
         if let Some(grp) = (!sess.group_id.trim().is_empty())
             .then(|| self.groups_by_id.get(sess.group_id.trim()))
             .flatten()
+            .filter(|grp| self.state.selected_group_id.as_deref() != Some(grp.id.as_str()))
         {
             meta_left = meta_left.child(
                 div()
@@ -1946,14 +1897,20 @@ impl AgentDeskView {
         }
 
         let mut seen_labels = HashSet::new();
-        for label in sess
+        let resolved_labels: Vec<&SessionLabel> = sess
             .label_ids
             .iter()
             .filter(|id| seen_labels.insert(id.as_str()))
             .filter_map(|id| self.labels_by_id.get(id.as_str()))
-            .take(3)
-        {
+            .collect();
+        for label in resolved_labels.iter().take(3) {
             meta_left = meta_left.child(render_themed_label_chip(label, mode));
+        }
+        if resolved_labels.len() > 3 {
+            meta_left = meta_left.child(render_label_overflow_chip(
+                resolved_labels.len().saturating_sub(3),
+                p,
+            ));
         }
 
         let mut meta_trailing = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
@@ -1997,6 +1954,26 @@ impl AgentDeskView {
             } else {
                 IconName::ChevronDown
             };
+            let collapsed_child_dot = if children_collapsed {
+                let children = self.state.child_sessions_of(&sess.id);
+                if children.iter().any(|c| {
+                    self.state.effective_session_status(c) == SessionStatus::WaitingPermission
+                }) {
+                    Some(p.accent_amber)
+                } else if children
+                    .iter()
+                    .any(|c| self.state.effective_session_status(c) == SessionStatus::Running)
+                    || children
+                        .iter()
+                        .any(|c| self.state.is_session_unread_completed(&c.id))
+                {
+                    Some(p.status_positive)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             meta_trailing = meta_trailing.child(
                 div()
                     .id(SharedString::from(format!(
@@ -2004,9 +1981,9 @@ impl AgentDeskView {
                         sess.id
                     )))
                     .flex_shrink_0()
-                    .px(px(5.0))
+                    .px(px(6.0))
                     .py(px(1.5))
-                    .rounded(px(5.0))
+                    .rounded_full()
                     .border_1()
                     .border_color(p.border_hairline)
                     .bg(p.bg_raised)
@@ -2014,7 +1991,7 @@ impl AgentDeskView {
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
+                    .gap(px(3.0))
                     .text_size(px(10.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text_secondary)
@@ -2030,8 +2007,11 @@ impl AgentDeskView {
                             });
                         });
                     })
+                    .when_some(collapsed_child_dot, |el, dot_color| {
+                        el.child(ui_kit::status_dot(dot_color, px(6.0)))
+                    })
                     .child(icon(chevron_icon, p.text_muted, px(11.0)))
-                    .child(child_count.to_string()),
+                    .child(format!("{child_count} sub")),
             );
         }
 
@@ -2054,6 +2034,7 @@ impl AgentDeskView {
                 "session-{section_prefix}-{idx}-{}",
                 sess.id
             )))
+            .group(card_group)
             .relative()
             .overflow_hidden()
             .w_full()
@@ -2117,7 +2098,7 @@ impl AgentDeskView {
                             .min_w(px(0.0))
                             .truncate()
                             .text_size(px(11.5))
-                            .text_color(p.text_secondary)
+                            .text_color(p.status_positive_ink)
                             .child(activity_text.to_string()),
                     ),
             );
@@ -2180,6 +2161,17 @@ impl AgentDeskView {
         let is_branch = sess.branch_origin.is_some();
         let is_selected = self.state.new_session_draft.is_none()
             && self.state.selected_session_id.as_deref() == Some(sess.id.as_str());
+        let is_menu_open = self
+            .session_context_menu
+            .as_ref()
+            .is_some_and(|m| m.session_id == sess.id);
+        let is_split_open = !is_selected
+            && self
+                .state
+                .split_workspace
+                .layout_for_scope(&self.state.active_split_scope())
+                .is_some_and(|l| l.is_split() && l.contains_session(&sess.id));
+        let card_group = SharedString::from(format!("inbox-sub-{section_prefix}-{idx}"));
         let effective_status = self.state.effective_session_status(sess);
         let waiting_subagents = self.state.effective_waiting_subagents(sess);
         let is_unread = effective_status == SessionStatus::Idle
@@ -2200,25 +2192,37 @@ impl AgentDeskView {
                     )
                 }
             } else {
-                let (bg, border, hover) = session_card_palette(effective_status, is_selected, p);
+                let (bg, border, hover) =
+                    session_card_palette(effective_status, is_selected, self.state.theme.mode, p);
                 // Full-width editorial list items sit flush on the inbox surface at rest.
-                let flat_bg = if !is_selected
+                let flat_bg = if is_split_open {
+                    tinted(p.accent_primary, 0.08)
+                } else if is_menu_open && !is_selected {
+                    p.bg_session_hover
+                } else if !is_selected
                     && matches!(
                         effective_status,
                         SessionStatus::Idle | SessionStatus::Running
-                    ) {
+                    )
+                {
                     gpui::Rgba { a: 0.0, ..bg }
                 } else {
                     bg
                 };
                 (flat_bg, border, hover)
             };
-        let accent_bar_color = is_selected.then_some(match effective_status {
-            SessionStatus::WaitingPermission => p.accent_amber_ink,
-            SessionStatus::Error => p.status_negative_ink,
-            _ if is_unread => p.status_positive,
-            _ => p.accent_primary,
-        });
+        let accent_bar_color = if is_selected {
+            Some(match effective_status {
+                SessionStatus::WaitingPermission => p.accent_amber_ink,
+                SessionStatus::Error => p.status_negative_ink,
+                _ if is_unread => p.status_positive,
+                _ => p.accent_primary,
+            })
+        } else if is_split_open {
+            Some(tinted(p.accent_primary, 0.55))
+        } else {
+            None
+        };
         let title = if sess.title.trim().is_empty() {
             sess.id.clone()
         } else {
@@ -2265,7 +2269,15 @@ impl AgentDeskView {
                 } else {
                     FontWeight::MEDIUM
                 })
-                .text_color(p.text_primary)
+                .text_color(if sess.lifecycle_state == SessionLifecycleState::Dropped {
+                    p.text_muted
+                } else {
+                    p.text_primary
+                })
+                .when(
+                    sess.lifecycle_state == SessionLifecycleState::Dropped,
+                    |el| el.line_through(),
+                )
                 .child(title),
         );
 
@@ -2280,6 +2292,8 @@ impl AgentDeskView {
             .w(px(20.0))
             .h(px(18.0))
             .rounded(px(4.0))
+            .opacity(if is_menu_open { 1.0 } else { 0.0 })
+            .group_hover(card_group.clone(), |s| s.opacity(1.0))
             .hover(|s| s.bg(tinted(p.text_primary, 0.10)))
             .cursor_pointer()
             .flex()
@@ -2358,14 +2372,20 @@ impl AgentDeskView {
         }
 
         let mut seen_labels = HashSet::new();
-        for label in sess
+        let resolved_labels: Vec<&SessionLabel> = sess
             .label_ids
             .iter()
             .filter(|id| seen_labels.insert(id.as_str()))
             .filter_map(|id| self.labels_by_id.get(id.as_str()))
-            .take(2)
-        {
+            .collect();
+        for label in resolved_labels.iter().take(2) {
             meta_left = meta_left.child(render_themed_label_chip(label, mode));
+        }
+        if resolved_labels.len() > 2 {
+            meta_left = meta_left.child(render_label_overflow_chip(
+                resolved_labels.len().saturating_sub(2),
+                p,
+            ));
         }
 
         let mut meta_trailing = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
@@ -2406,11 +2426,28 @@ impl AgentDeskView {
         let ctx_sid = sess.id.clone();
         let ctx_entity = view_entity;
 
-        let card = div()
+        let activity_text = if effective_status == SessionStatus::Running {
+            sess.activity.trim()
+        } else {
+            ""
+        };
+        let summary_text = if activity_text.is_empty() {
+            let cleaned = strip_markdown_summary(&sess.summary);
+            if !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case(sess.title.trim()) {
+                Some(cleaned)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut card = div()
             .id(SharedString::from(format!(
                 "sub-session-{section_prefix}-{idx}-{}",
                 sess.id
             )))
+            .group(card_group)
             .relative()
             .overflow_hidden()
             .w_full()
@@ -2481,17 +2518,48 @@ impl AgentDeskView {
                     .w_full()
                     .child(top_left)
                     .child(top_trailing),
-            )
-            .child(
+            );
+
+        if !activity_text.is_empty() {
+            card = card.child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(5.0))
-                    .w_full()
-                    .child(meta_left)
-                    .child(meta_trailing),
+                    .gap(px(6.0))
+                    .min_w(px(0.0))
+                    .child(ui_kit::status_dot(p.status_positive, px(5.5)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(p.status_positive_ink)
+                            .child(activity_text.to_string()),
+                    ),
             );
+        } else if let Some(summary) = summary_text {
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .child(summary),
+            );
+        }
+
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(5.0))
+                .w_full()
+                .child(meta_left)
+                .child(meta_trailing),
+        );
 
         div().w_full().child(card)
     }
@@ -2549,17 +2617,26 @@ mod tests {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let p = palette(ColorSchemeId::Default, mode);
             let (idle_bg, idle_border, idle_hover) =
-                session_card_palette(SessionStatus::Idle, false, p);
-            let (sel_bg, sel_border, _) = session_card_palette(SessionStatus::Idle, true, p);
+                session_card_palette(SessionStatus::Idle, false, mode, p);
+            let (sel_bg, sel_border, _) = session_card_palette(SessionStatus::Idle, true, mode, p);
             let (wait_bg, wait_border, _) =
-                session_card_palette(SessionStatus::WaitingPermission, false, p);
-            let (err_bg, err_border, _) = session_card_palette(SessionStatus::Error, false, p);
-            let (_, run_border, _) = session_card_palette(SessionStatus::Running, false, p);
+                session_card_palette(SessionStatus::WaitingPermission, false, mode, p);
+            let (err_bg, err_border, _) =
+                session_card_palette(SessionStatus::Error, false, mode, p);
+            let (_, run_border, _) = session_card_palette(SessionStatus::Running, false, mode, p);
 
             assert_ne!(idle_bg, idle_hover, "{mode:?} idle hover must differ");
             assert_eq!(sel_border, p.border_strong, "{mode:?} selected border");
-            assert_eq!(sel_bg, p.bg_raised, "{mode:?} selected bg");
-            assert_ne!(sel_bg, idle_bg, "{mode:?} selected bg must differ");
+            if mode == ThemeMode::Light {
+                assert_eq!(sel_bg, p.bg_card, "Light selected bg should use bg_card");
+                assert_ne!(
+                    sel_bg, p.bg_session_list,
+                    "Light selected bg must contrast against inbox surface"
+                );
+            } else {
+                assert_eq!(sel_bg, p.bg_raised, "Dark selected bg should use bg_raised");
+                assert_ne!(sel_bg, idle_bg, "Dark selected bg must differ");
+            }
             assert_eq!(wait_bg, p.accent_amber_surface);
             assert_eq!(wait_border, p.accent_amber_border);
             assert_eq!(err_bg, p.status_negative_surface);
