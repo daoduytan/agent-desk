@@ -76,7 +76,7 @@ fn app_menus() -> Vec<Menu> {
         items: vec![
             MenuItem::action("Reload Workspace", ReloadWorkspace),
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
-            MenuItem::action("Tìm kiếm nhanh (Spotlight)", ToggleSpotlight),
+            MenuItem::action("Quick Search (Spotlight)", ToggleSpotlight),
             MenuItem::separator(),
             MenuItem::action("Close Window", CloseWindow),
             MenuItem::action("Quit Agent Desk", Quit),
@@ -541,10 +541,7 @@ mod tests {
         let expected = [
             Some(("Reload Workspace", ReloadWorkspace::name_for_type())),
             Some(("Toggle Sidebar", ToggleSidebar::name_for_type())),
-            Some((
-                "Tìm kiếm nhanh (Spotlight)",
-                ToggleSpotlight::name_for_type(),
-            )),
+            Some(("Quick Search (Spotlight)", ToggleSpotlight::name_for_type())),
             None,
             Some(("Close Window", CloseWindow::name_for_type())),
             Some(("Quit Agent Desk", Quit::name_for_type())),

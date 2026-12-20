@@ -671,6 +671,7 @@ impl AgentDeskView {
     }
 
     pub(crate) fn render_extensions_view(&self, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let ext = &self.state.extensions;
         let sub_count = ext
             .snapshot
@@ -690,7 +691,7 @@ impl AgentDeskView {
                 .px(px(16.0))
                 .py(px(12.0))
                 .border_b_1()
-                .border_color(rgb(0x27272a))
+                .border_color(p.border_hairline)
                 .flex()
                 .items_center()
                 .justify_between()
@@ -704,10 +705,10 @@ impl AgentDeskView {
                             div()
                                 .text_base()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xf4f4f5))
+                                .text_color(p.text_primary)
                                 .child("Extensions"),
                         )
-                        .child(div().text_xs().text_color(rgb(0xa1a1aa)).child(
+                        .child(div().text_xs().text_color(p.text_muted).child(
                             "Quản lý Custom Subagents, Skills, Model Bindings & MCP Servers",
                         )),
                 )
@@ -723,12 +724,12 @@ impl AgentDeskView {
                                 .py(px(5.0))
                                 .rounded(px(6.0))
                                 .border_1()
-                                .border_color(rgb(0x3f3f46))
-                                .bg(rgb(0x18181b))
-                                .hover(|s| s.bg(rgb(0x27272a)))
+                                .border_color(p.border_strong)
+                                .bg(p.bg_raised)
+                                .hover(|s| s.bg(p.bg_hover))
                                 .cursor_pointer()
                                 .text_xs()
-                                .text_color(rgb(0xe4e4e7))
+                                .text_color(p.text_secondary)
                                 .on_click(cx.listener(|this, _e, _w, cx| {
                                     this.load_extensions_snapshot(true, cx);
                                 }))
@@ -745,12 +746,12 @@ impl AgentDeskView {
                                 .py(px(5.0))
                                 .rounded(px(6.0))
                                 .border_1()
-                                .border_color(rgb(0x3f3f46))
-                                .bg(rgb(0x18181b))
-                                .hover(|s| s.bg(rgb(0x27272a)))
+                                .border_color(p.border_strong)
+                                .bg(p.bg_raised)
+                                .hover(|s| s.bg(p.bg_hover))
                                 .cursor_pointer()
                                 .text_xs()
-                                .text_color(rgb(0xa1a1aa))
+                                .text_color(p.text_muted)
                                 .on_click(cx.listener(|this, _e, _w, cx| {
                                     this.state.set_chat_view_mode(ChatViewMode::Chat);
                                     cx.notify();
@@ -764,7 +765,7 @@ impl AgentDeskView {
             .px(px(16.0))
             .py(px(8.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
+            .border_color(p.border_hairline)
             .flex()
             .items_center()
             .justify_between()
@@ -787,11 +788,15 @@ impl AgentDeskView {
                     .py(px(5.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(if active { rgb(0x3b82f6) } else { rgb(0x27272a) })
-                    .bg(if active {
-                        rgb_alpha(0x2563eb, 0x33)
+                    .border_color(if active {
+                        p.focus_ring
                     } else {
-                        rgb(0x18181b)
+                        p.border_hairline
+                    })
+                    .bg(if active {
+                        crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
+                    } else {
+                        p.bg_raised
                     })
                     .cursor_pointer()
                     .text_xs()
@@ -800,7 +805,11 @@ impl AgentDeskView {
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(if active { rgb(0xbfdbfe) } else { rgb(0xa1a1aa) })
+                    .text_color(if active {
+                        crate::theme::status_ink_for_hex(0xbfdbfe, p)
+                    } else {
+                        p.text_muted
+                    })
                     .on_click(cx.listener(move |this, _e, _w, cx| {
                         this.state.extensions.active_tab = t;
                         cx.notify();
@@ -818,12 +827,12 @@ impl AgentDeskView {
                         .px(px(10.0))
                         .py(px(5.0))
                         .rounded(px(6.0))
-                        .bg(rgb(0x2563eb))
-                        .hover(|s| s.bg(rgb(0x1d4ed8)))
+                        .bg(p.btn_primary_bg)
+                        .hover(|s| s.bg(p.btn_primary_hover))
                         .cursor_pointer()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xffffff))
+                        .text_color(p.btn_primary_ink)
                         .on_click(cx.listener(|this, _e, _w, cx| {
                             let ws = this.ext_fallback_workspace();
                             this.state.extensions.open_create_subagent(&ws);
@@ -840,12 +849,12 @@ impl AgentDeskView {
                         .px(px(10.0))
                         .py(px(5.0))
                         .rounded(px(6.0))
-                        .bg(rgb(0x2563eb))
-                        .hover(|s| s.bg(rgb(0x1d4ed8)))
+                        .bg(p.btn_primary_bg)
+                        .hover(|s| s.bg(p.btn_primary_hover))
                         .cursor_pointer()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xffffff))
+                        .text_color(p.btn_primary_ink)
                         .on_click(cx.listener(|this, _e, _w, cx| {
                             let ws = this.ext_fallback_workspace();
                             this.state.extensions.open_create_skill(&ws);
@@ -864,12 +873,12 @@ impl AgentDeskView {
                             .py(px(5.0))
                             .rounded(px(6.0))
                             .border_1()
-                            .border_color(rgb(0x3f3f46))
-                            .bg(rgb(0x18181b))
-                            .hover(|s| s.bg(rgb(0x27272a)))
+                            .border_color(p.border_strong)
+                            .bg(p.bg_raised)
+                            .hover(|s| s.bg(p.bg_hover))
                             .cursor_pointer()
                             .text_xs()
-                            .text_color(rgb(0xe4e4e7))
+                            .text_color(p.text_secondary)
                             .on_click(cx.listener(|this, _e, _w, cx| {
                                 let ws = this.ext_fallback_workspace();
                                 this.state.extensions.open_mcp_import_json(&ws);
@@ -884,12 +893,12 @@ impl AgentDeskView {
                             .px(px(10.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
-                            .bg(rgb(0x2563eb))
-                            .hover(|s| s.bg(rgb(0x1d4ed8)))
+                            .bg(p.btn_primary_bg)
+                            .hover(|s| s.bg(p.btn_primary_hover))
                             .cursor_pointer()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
+                            .text_color(p.btn_primary_ink)
                             .on_click(cx.listener(|this, _e, _w, cx| {
                                 let ws = this.ext_fallback_workspace();
                                 this.state.extensions.open_create_mcp(&ws);
@@ -907,7 +916,7 @@ impl AgentDeskView {
             .px(px(16.0))
             .py(px(8.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
+            .border_color(p.border_hairline)
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -916,8 +925,8 @@ impl AgentDeskView {
                     .w(px(220.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x18181b))
+                    .border_color(p.border_strong)
+                    .bg(p.bg_raised)
                     .child(self.ext_search_input.clone()),
             );
 
@@ -943,15 +952,23 @@ impl AgentDeskView {
                     .py(px(4.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(if active { rgb(0x3b82f6) } else { rgb(0x27272a) })
-                    .bg(if active {
-                        rgb_alpha(0x2563eb, 0x26)
+                    .border_color(if active {
+                        p.focus_ring
                     } else {
-                        rgb(0x18181b)
+                        p.border_hairline
+                    })
+                    .bg(if active {
+                        crate::theme::status_tint_for_hex(0x2563eb, 0.149, p)
+                    } else {
+                        p.bg_raised
                     })
                     .cursor_pointer()
                     .text_xs()
-                    .text_color(if active { rgb(0xbfdbfe) } else { rgb(0xa1a1aa) })
+                    .text_color(if active {
+                        crate::theme::status_ink_for_hex(0xbfdbfe, p)
+                    } else {
+                        p.text_muted
+                    })
                     .on_click(cx.listener(move |this, _e, _w, cx| {
                         this.state.extensions.scope_filter = filter.clone();
                         cx.notify();
@@ -977,10 +994,10 @@ impl AgentDeskView {
                     .py(px(8.0))
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(rgb_alpha(0xef4444, 0x55))
-                    .bg(rgb_alpha(0xef4444, 0x16))
+                    .border_color(crate::theme::status_tint_for_hex(0xef4444, 0.333, p))
+                    .bg(crate::theme::status_tint_for_hex(0xef4444, 0.086, p))
                     .text_xs()
-                    .text_color(rgb(0xfca5a5))
+                    .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
                     .child(err.clone()),
             );
         }
@@ -991,10 +1008,10 @@ impl AgentDeskView {
                     .py(px(8.0))
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(rgb_alpha(0x22c55e, 0x44))
-                    .bg(rgb_alpha(0x22c55e, 0x14))
+                    .border_color(crate::theme::status_tint_for_hex(0x22c55e, 0.267, p))
+                    .bg(crate::theme::status_tint_for_hex(0x22c55e, 0.078, p))
                     .text_xs()
-                    .text_color(rgb(0x86efac))
+                    .text_color(crate::theme::status_ink_for_hex(0x86efac, p))
                     .child(notice.clone()),
             );
         }
@@ -1010,7 +1027,7 @@ impl AgentDeskView {
             .flex_1()
             .h_full()
             .min_w(px(0.0))
-            .bg(rgb(0x09090b))
+            .bg(p.bg_session_detail)
             .flex()
             .flex_col()
             .child(header)
@@ -1031,6 +1048,7 @@ impl AgentDeskView {
         on_force: Option<(String, Option<AgentType>, bool)>,
         cx: &mut Context<Self>,
     ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let (color, label) = sync_badge_color(entry.state);
         let mut badge = div()
             .px(px(7.0))
@@ -1054,9 +1072,9 @@ impl AgentDeskView {
                     .px(px(5.0))
                     .py(px(1.0))
                     .rounded(px(4.0))
-                    .bg(rgb_alpha(0xf59e0b, 0x33))
+                    .bg(crate::theme::status_tint_for_hex(0xf59e0b, 0.200, p))
                     .cursor_pointer()
-                    .text_color(rgb(0xfde68a))
+                    .text_color(crate::theme::status_ink_for_hex(0xfde68a, p))
                     .on_click(cx.listener(move |this, _e, _w, cx| {
                         let Some(mgr) = this.server_handle.as_ref().and_then(|h| h.extensions())
                         else {
@@ -1097,6 +1115,7 @@ impl AgentDeskView {
         mut container: Stateful<Div>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let items: Vec<CustomSubagent> = self
             .state
             .extensions
@@ -1108,7 +1127,7 @@ impl AgentDeskView {
             container = container.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x71717a))
+                    .text_color(p.text_muted)
                     .child("Chưa có custom subagent nào."),
             );
         }
@@ -1121,8 +1140,8 @@ impl AgentDeskView {
                     .p(px(12.0))
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(rgb(0x27272a))
-                    .bg(rgb(0x18181b))
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
@@ -1142,13 +1161,15 @@ impl AgentDeskView {
                                             .font_family("Menlo")
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0x93c5fd))
+                                            .text_color(crate::theme::status_ink_for_hex(
+                                                0x93c5fd, p,
+                                            ))
                                             .child(format!("@{}", sub.handle)),
                                     )
                                     .child(
                                         div()
                                             .text_sm()
-                                            .text_color(rgb(0xe4e4e7))
+                                            .text_color(p.text_secondary)
                                             .child(sub.name.clone()),
                                     )
                                     .child(
@@ -1156,9 +1177,9 @@ impl AgentDeskView {
                                             .px(px(6.0))
                                             .py(px(1.0))
                                             .rounded(px(4.0))
-                                            .bg(rgb(0x27272a))
+                                            .bg(p.bg_hover)
                                             .text_size(px(10.0))
-                                            .text_color(rgb(0xa1a1aa))
+                                            .text_color(p.text_muted)
                                             .child(sub.scope.as_str()),
                                     ),
                             )
@@ -1177,10 +1198,10 @@ impl AgentDeskView {
                                             .py(px(3.0))
                                             .rounded(px(5.0))
                                             .border_1()
-                                            .border_color(rgb(0x3f3f46))
+                                            .border_color(p.border_strong)
                                             .cursor_pointer()
                                             .text_xs()
-                                            .text_color(rgb(0xe4e4e7))
+                                            .text_color(p.text_secondary)
                                             .on_click(cx.listener(move |this, _e, _w, cx| {
                                                 this.state.extensions.open_edit_subagent(&sub_edit);
                                                 this.sync_ext_modal_inputs(cx);
@@ -1198,10 +1219,14 @@ impl AgentDeskView {
                                             .py(px(3.0))
                                             .rounded(px(5.0))
                                             .border_1()
-                                            .border_color(rgb_alpha(0xef4444, 0x44))
+                                            .border_color(crate::theme::status_tint_for_hex(
+                                                0xef4444, 0.267, p,
+                                            ))
                                             .cursor_pointer()
                                             .text_xs()
-                                            .text_color(rgb(0xfca5a5))
+                                            .text_color(crate::theme::status_ink_for_hex(
+                                                0xfca5a5, p,
+                                            ))
                                             .on_click(cx.listener(move |this, _e, _w, cx| {
                                                 let Some(mgr) = this
                                                     .server_handle
@@ -1236,7 +1261,7 @@ impl AgentDeskView {
                                     ),
                             ),
                     )
-                    .child(div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
+                    .child(div().text_xs().text_color(p.text_muted).child(format!(
                         "Model: {}{}",
                         format_model_binding_label(&sub.model_binding),
                         if sub.permission_mode == "read_only" {
@@ -1285,7 +1310,7 @@ impl AgentDeskView {
                     .pt(px(8.0))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .child(format!("Phát hiện bên ngoài ({})", externals.len())),
             );
             for ext in externals {
@@ -1297,8 +1322,8 @@ impl AgentDeskView {
                         .p(px(10.0))
                         .rounded(px(8.0))
                         .border_1()
-                        .border_color(rgb(0x3f3f46))
-                        .bg(rgb(0x141417))
+                        .border_color(p.border_strong)
+                        .bg(p.bg_raised)
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1311,7 +1336,7 @@ impl AgentDeskView {
                                     div()
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xe4e4e7))
+                                        .text_color(p.text_secondary)
                                         .child(format!(
                                             "@{} · {}",
                                             ext.handle,
@@ -1322,7 +1347,7 @@ impl AgentDeskView {
                                     div()
                                         .font_family("Menlo")
                                         .text_size(px(10.0))
-                                        .text_color(rgb(0x71717a))
+                                        .text_color(p.text_muted)
                                         .child(ext.source_path.clone()),
                                 ),
                         )
@@ -1332,10 +1357,10 @@ impl AgentDeskView {
                                 .px(px(10.0))
                                 .py(px(4.0))
                                 .rounded(px(6.0))
-                                .bg(rgb(0x2563eb))
+                                .bg(p.btn_primary_bg)
                                 .cursor_pointer()
                                 .text_xs()
-                                .text_color(rgb(0xffffff))
+                                .text_color(p.btn_primary_ink)
                                 .on_click(cx.listener(move |this, _e, _w, cx| {
                                     let Some(mgr) =
                                         this.server_handle.as_ref().and_then(|h| h.extensions())
@@ -1381,6 +1406,7 @@ impl AgentDeskView {
         mut container: Stateful<Div>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let items: Vec<ExtensionSkillRecord> = self
             .state
             .extensions
@@ -1392,7 +1418,7 @@ impl AgentDeskView {
             return container.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x71717a))
+                    .text_color(p.text_muted)
                     .child("Chưa có skill phù hợp."),
             );
         }
@@ -1413,10 +1439,10 @@ impl AgentDeskView {
                         .py(px(3.0))
                         .rounded(px(5.0))
                         .border_1()
-                        .border_color(rgb(0x3f3f46))
+                        .border_color(p.border_strong)
                         .cursor_pointer()
                         .text_xs()
-                        .text_color(rgb(0xe4e4e7))
+                        .text_color(p.text_secondary)
                         .on_click(cx.listener(move |this, _e, _w, cx| {
                             this.open_ext_edit_skill(sk_edit.clone(), cx);
                         }))
@@ -1430,10 +1456,10 @@ impl AgentDeskView {
                     .py(px(3.0))
                     .rounded(px(5.0))
                     .border_1()
-                    .border_color(rgb(0x3f3f46))
+                    .border_color(p.border_strong)
                     .cursor_pointer()
                     .text_xs()
-                    .text_color(rgb(0x93c5fd))
+                    .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
                     .on_click(cx.listener(move |this, _e, _w, cx| {
                         this.state.extensions.open_skill_overlay(&sk_ov);
                         this.sync_ext_modal_inputs(cx);
@@ -1449,10 +1475,10 @@ impl AgentDeskView {
                         .py(px(3.0))
                         .rounded(px(5.0))
                         .border_1()
-                        .border_color(rgb(0x3f3f46))
+                        .border_color(p.border_strong)
                         .cursor_pointer()
                         .text_xs()
-                        .text_color(rgb(0xd4d4d8))
+                        .text_color(p.text_secondary)
                         .on_click(cx.listener(move |this, _e, _w, cx| {
                             let ws = this.ext_fallback_workspace();
                             this.state.extensions.open_duplicate_skill(&sk_dup, &ws);
@@ -1470,10 +1496,10 @@ impl AgentDeskView {
                         .py(px(3.0))
                         .rounded(px(5.0))
                         .border_1()
-                        .border_color(rgb_alpha(0xef4444, 0x44))
+                        .border_color(crate::theme::status_tint_for_hex(0xef4444, 0.267, p))
                         .cursor_pointer()
                         .text_xs()
-                        .text_color(rgb(0xfca5a5))
+                        .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
                         .on_click(cx.listener(move |this, _e, _w, cx| {
                             let Some(mgr) =
                                 this.server_handle.as_ref().and_then(|h| h.extensions())
@@ -1507,8 +1533,8 @@ impl AgentDeskView {
                 .p(px(12.0))
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(rgb(0x27272a))
-                .bg(rgb(0x18181b))
+                .border_color(p.border_hairline)
+                .bg(p.bg_raised)
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
@@ -1528,7 +1554,7 @@ impl AgentDeskView {
                                         .font_family("Menlo")
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0x93c5fd))
+                                        .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
                                         .child(format!("/{}", sk.slug)),
                                 )
                                 .child(
@@ -1536,15 +1562,15 @@ impl AgentDeskView {
                                         .px(px(6.0))
                                         .py(px(1.0))
                                         .rounded(px(4.0))
-                                        .bg(rgb(0x27272a))
+                                        .bg(p.bg_hover)
                                         .text_size(px(10.0))
-                                        .text_color(rgb(0xa1a1aa))
+                                        .text_color(p.text_muted)
                                         .child(format!("{:?}", sk.origin).to_lowercase()),
                                 ),
                         )
                         .child(actions),
                 )
-                .child(div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
+                .child(div().text_xs().text_color(p.text_muted).child(format!(
                     "{} · Model: {}",
                     sk.description,
                     format_model_binding_label(&sk.model_binding)
@@ -1564,16 +1590,16 @@ impl AgentDeskView {
                                 .rounded(px(999.0))
                                 .border_1()
                                 .border_color(if sk.sync_targets.antigravity {
-                                    rgb_alpha(0x22c55e, 0x55)
+                                    crate::theme::status_tint_for_hex(0x22c55e, 0.333, p)
                                 } else {
-                                    rgb(0x3f3f46)
+                                    p.border_strong
                                 })
                                 .cursor_pointer()
                                 .text_size(px(11.0))
                                 .text_color(if sk.sync_targets.antigravity {
-                                    rgb(0x86efac)
+                                    crate::theme::status_ink_for_hex(0x86efac, p)
                                 } else {
-                                    rgb(0xa1a1aa)
+                                    p.text_muted
                                 })
                                 .on_click(cx.listener(move |this, _e, _w, cx| {
                                     this.toggle_ext_skill_symlink(
@@ -1599,16 +1625,16 @@ impl AgentDeskView {
                                 .rounded(px(999.0))
                                 .border_1()
                                 .border_color(if sk.sync_targets.opencode {
-                                    rgb_alpha(0x22c55e, 0x55)
+                                    crate::theme::status_tint_for_hex(0x22c55e, 0.333, p)
                                 } else {
-                                    rgb(0x3f3f46)
+                                    p.border_strong
                                 })
                                 .cursor_pointer()
                                 .text_size(px(11.0))
                                 .text_color(if sk.sync_targets.opencode {
-                                    rgb(0x86efac)
+                                    crate::theme::status_ink_for_hex(0x86efac, p)
                                 } else {
-                                    rgb(0xa1a1aa)
+                                    p.text_muted
                                 })
                                 .on_click(cx.listener(move |this, _e, _w, cx| {
                                     this.toggle_ext_skill_symlink(
@@ -1639,6 +1665,7 @@ impl AgentDeskView {
         mut container: Stateful<Div>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let items: Vec<_> = self
             .state
             .extensions
@@ -1650,7 +1677,7 @@ impl AgentDeskView {
             container = container.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x71717a))
+                    .text_color(p.text_muted)
                     .child("Chưa có MCP server nào."),
             );
         }
@@ -1676,8 +1703,8 @@ impl AgentDeskView {
                 .p(px(12.0))
                 .rounded(px(8.0))
                 .border_1()
-                .border_color(rgb(0x27272a))
-                .bg(rgb(0x18181b))
+                .border_color(p.border_hairline)
+                .bg(p.bg_raised)
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
@@ -1696,7 +1723,7 @@ impl AgentDeskView {
                                     div()
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xf4f4f5))
+                                        .text_color(p.text_primary)
                                         .child(srv.name.clone()),
                                 )
                                 .child(
@@ -1704,9 +1731,9 @@ impl AgentDeskView {
                                         .px(px(6.0))
                                         .py(px(1.0))
                                         .rounded(px(4.0))
-                                        .bg(rgb(0x27272a))
+                                        .bg(p.bg_hover)
                                         .text_size(px(10.0))
-                                        .text_color(rgb(0xa1a1aa))
+                                        .text_color(p.text_muted)
                                         .child(format!("{:?}", srv.transport).to_lowercase()),
                                 )
                                 .child(
@@ -1714,9 +1741,9 @@ impl AgentDeskView {
                                         .px(px(6.0))
                                         .py(px(1.0))
                                         .rounded(px(4.0))
-                                        .bg(rgb(0x27272a))
+                                        .bg(p.bg_hover)
                                         .text_size(px(10.0))
-                                        .text_color(rgb(0xa1a1aa))
+                                        .text_color(p.text_muted)
                                         .child(srv.scope.as_str()),
                                 ),
                         )
@@ -1732,10 +1759,10 @@ impl AgentDeskView {
                                         .py(px(3.0))
                                         .rounded(px(5.0))
                                         .border_1()
-                                        .border_color(rgb(0x3b82f6))
+                                        .border_color(p.focus_ring)
                                         .cursor_pointer()
                                         .text_xs()
-                                        .text_color(rgb(0x93c5fd))
+                                        .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
                                         .on_click(cx.listener(move |this, _e, _w, cx| {
                                             this.test_ext_mcp_server(srv_test_id.clone(), cx);
                                         }))
@@ -1752,10 +1779,10 @@ impl AgentDeskView {
                                         .py(px(3.0))
                                         .rounded(px(5.0))
                                         .border_1()
-                                        .border_color(rgb(0x3f3f46))
+                                        .border_color(p.border_strong)
                                         .cursor_pointer()
                                         .text_xs()
-                                        .text_color(rgb(0xe4e4e7))
+                                        .text_color(p.text_secondary)
                                         .on_click(cx.listener(move |this, _e, _w, cx| {
                                             this.state.extensions.open_edit_mcp(&srv_edit);
                                             this.sync_ext_modal_inputs(cx);
@@ -1770,10 +1797,12 @@ impl AgentDeskView {
                                         .py(px(3.0))
                                         .rounded(px(5.0))
                                         .border_1()
-                                        .border_color(rgb_alpha(0xef4444, 0x44))
+                                        .border_color(crate::theme::status_tint_for_hex(
+                                            0xef4444, 0.267, p,
+                                        ))
                                         .cursor_pointer()
                                         .text_xs()
-                                        .text_color(rgb(0xfca5a5))
+                                        .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
                                         .on_click(cx.listener(move |this, _e, _w, cx| {
                                             let Some(mgr) = this
                                                 .server_handle
@@ -1810,7 +1839,7 @@ impl AgentDeskView {
                     div()
                         .font_family("Menlo")
                         .text_size(px(11.0))
-                        .text_color(rgb(0xa1a1aa))
+                        .text_color(p.text_muted)
                         .child(endpoint_text),
                 )
                 .child(
@@ -1857,7 +1886,7 @@ impl AgentDeskView {
                     .pt(px(8.0))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .child(format!("MCP phát hiện bên ngoài ({})", externals.len())),
             );
             for ext in externals {
@@ -1870,8 +1899,8 @@ impl AgentDeskView {
                         .p(px(10.0))
                         .rounded(px(8.0))
                         .border_1()
-                        .border_color(rgb(0x3f3f46))
-                        .bg(rgb(0x141417))
+                        .border_color(p.border_strong)
+                        .bg(p.bg_raised)
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1884,7 +1913,7 @@ impl AgentDeskView {
                                     div()
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xe4e4e7))
+                                        .text_color(p.text_secondary)
                                         .child(format!(
                                             "{} · {}",
                                             ext.name,
@@ -1895,7 +1924,7 @@ impl AgentDeskView {
                                     div()
                                         .font_family("Menlo")
                                         .text_size(px(10.0))
-                                        .text_color(rgb(0x71717a))
+                                        .text_color(p.text_muted)
                                         .child(ext.source_path.clone()),
                                 ),
                         )
@@ -1905,10 +1934,10 @@ impl AgentDeskView {
                                 .px(px(10.0))
                                 .py(px(4.0))
                                 .rounded(px(6.0))
-                                .bg(rgb(0x2563eb))
+                                .bg(p.btn_primary_bg)
                                 .cursor_pointer()
                                 .text_xs()
-                                .text_color(rgb(0xffffff))
+                                .text_color(p.btn_primary_ink)
                                 .on_click(cx.listener(move |this, _e, _w, cx| {
                                     let Some(mgr) =
                                         this.server_handle.as_ref().and_then(|h| h.extensions())
@@ -1950,6 +1979,7 @@ impl AgentDeskView {
     }
 
     fn render_ext_modal(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let ext = &self.state.extensions;
         if ext.active_modal == ExtensionsModalKind::None {
             return None;
@@ -1960,14 +1990,14 @@ impl AgentDeskView {
                 .w_full()
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(0x3f3f46))
-                .bg(rgb(0x09090b))
+                .border_color(p.border_strong)
+                .bg(p.bg_session_detail)
                 .child(entity.clone())
         };
         let label = |text: &'static str| {
             div()
                 .text_size(px(11.0))
-                .text_color(rgb(0xa1a1aa))
+                .text_color(p.text_muted)
                 .child(text)
         };
 
@@ -2001,13 +2031,13 @@ impl AgentDeskView {
                                     .rounded(px(6.0))
                                     .border_1()
                                     .border_color(if d.permission_mode == "read_only" {
-                                        rgb(0xf59e0b)
+                                        p.accent_amber_border
                                     } else {
-                                        rgb(0x3f3f46)
+                                        p.border_strong
                                     })
                                     .cursor_pointer()
                                     .text_xs()
-                                    .text_color(rgb(0xe4e4e7))
+                                    .text_color(p.text_secondary)
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         let cur = &mut this
                                             .state
@@ -2033,11 +2063,11 @@ impl AgentDeskView {
                                     .px(px(12.0))
                                     .py(px(5.0))
                                     .rounded(px(6.0))
-                                    .bg(rgb(0x2563eb))
+                                    .bg(p.btn_primary_bg)
                                     .cursor_pointer()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xffffff))
+                                    .text_color(p.btn_primary_ink)
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.save_ext_subagent(cx);
                                     }))
@@ -2076,11 +2106,11 @@ impl AgentDeskView {
                             .px(px(12.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
-                            .bg(rgb(0x2563eb))
+                            .bg(p.btn_primary_bg)
                             .cursor_pointer()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
+                            .text_color(p.btn_primary_ink)
                             .on_click(cx.listener(|this, _e, _w, cx| {
                                 this.save_ext_skill(cx);
                             }))
@@ -2114,11 +2144,11 @@ impl AgentDeskView {
                             .px(px(12.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
-                            .bg(rgb(0x2563eb))
+                            .bg(p.btn_primary_bg)
                             .cursor_pointer()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
+                            .text_color(p.btn_primary_ink)
                             .on_click(cx.listener(|this, _e, _w, cx| {
                                 this.save_ext_skill_overlay(cx);
                             }))
@@ -2139,11 +2169,11 @@ impl AgentDeskView {
                             .px(px(12.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
-                            .bg(rgb(0x2563eb))
+                            .bg(p.btn_primary_bg)
                             .cursor_pointer()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
+                            .text_color(p.btn_primary_ink)
                             .on_click(cx.listener(|this, _e, _w, cx| {
                                 this.submit_ext_duplicate_skill(cx);
                             }))
@@ -2171,13 +2201,13 @@ impl AgentDeskView {
                                     .rounded(px(6.0))
                                     .border_1()
                                     .border_color(if d.transport == MCPTransport::Stdio {
-                                        rgb(0x3b82f6)
+                                        p.focus_ring
                                     } else {
-                                        rgb(0x3f3f46)
+                                        p.border_strong
                                     })
                                     .cursor_pointer()
                                     .text_xs()
-                                    .text_color(rgb(0xe4e4e7))
+                                    .text_color(p.text_secondary)
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.state.extensions.mcp_draft.transport =
                                             MCPTransport::Stdio;
@@ -2193,13 +2223,13 @@ impl AgentDeskView {
                                     .rounded(px(6.0))
                                     .border_1()
                                     .border_color(if d.transport == MCPTransport::Http {
-                                        rgb(0x3b82f6)
+                                        p.focus_ring
                                     } else {
-                                        rgb(0x3f3f46)
+                                        p.border_strong
                                     })
                                     .cursor_pointer()
                                     .text_xs()
-                                    .text_color(rgb(0xe4e4e7))
+                                    .text_color(p.text_secondary)
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.state.extensions.mcp_draft.transport =
                                             MCPTransport::Http;
@@ -2239,10 +2269,10 @@ impl AgentDeskView {
                                     .px(px(10.0))
                                     .py(px(6.0))
                                     .rounded(px(6.0))
-                                    .bg(rgb(0x27272a))
+                                    .bg(p.bg_hover)
                                     .cursor_pointer()
                                     .text_xs()
-                                    .text_color(rgb(0xe4e4e7))
+                                    .text_color(p.text_secondary)
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.state.extensions.add_mcp_kv_row();
                                         this.ext_kv_key_input
@@ -2263,7 +2293,7 @@ impl AgentDeskView {
                     let mut list = div().flex().flex_col().gap(px(3.0));
                     for r in rows {
                         list =
-                            list.child(div().text_size(px(11.0)).text_color(rgb(0xa1a1aa)).child(
+                            list.child(div().text_size(px(11.0)).text_color(p.text_muted).child(
                                 format!(
                                     "{} = {}",
                                     r.key,
@@ -2291,10 +2321,10 @@ impl AgentDeskView {
                                     .py(px(5.0))
                                     .rounded(px(6.0))
                                     .border_1()
-                                    .border_color(rgb(0x3b82f6))
+                                    .border_color(p.focus_ring)
                                     .cursor_pointer()
                                     .text_xs()
-                                    .text_color(rgb(0x93c5fd))
+                                    .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.test_ext_mcp_draft(cx);
                                     }))
@@ -2310,11 +2340,11 @@ impl AgentDeskView {
                                     .px(px(12.0))
                                     .py(px(5.0))
                                     .rounded(px(6.0))
-                                    .bg(rgb(0x2563eb))
+                                    .bg(p.btn_primary_bg)
                                     .cursor_pointer()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xffffff))
+                                    .text_color(p.btn_primary_ink)
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.save_ext_mcp(cx);
                                     }))
@@ -2353,10 +2383,10 @@ impl AgentDeskView {
                                     .py(px(5.0))
                                     .rounded(px(6.0))
                                     .border_1()
-                                    .border_color(rgb(0x3f3f46))
+                                    .border_color(p.border_strong)
                                     .cursor_pointer()
                                     .text_xs()
-                                    .text_color(rgb(0xe4e4e7))
+                                    .text_color(p.text_secondary)
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.submit_ext_import_json(true, cx);
                                     }))
@@ -2368,23 +2398,23 @@ impl AgentDeskView {
                                     .px(px(12.0))
                                     .py(px(5.0))
                                     .rounded(px(6.0))
-                                    .bg(rgb(0x2563eb))
+                                    .bg(p.btn_primary_bg)
                                     .cursor_pointer()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xffffff))
+                                    .text_color(p.btn_primary_ink)
                                     .on_click(cx.listener(|this, _e, _w, cx| {
                                         this.submit_ext_import_json(false, cx);
                                     }))
                                     .child("Nhập vào hệ thống"),
                             ),
                     );
-                for p in &ext.mcp_import_draft.preview {
+                for srv in &ext.mcp_import_draft.preview {
                     b = b.child(
                         div()
                             .text_xs()
-                            .text_color(rgb(0xa1a1aa))
-                            .child(format!("• {} ({:?})", p.name, p.transport)),
+                            .text_color(p.text_muted)
+                            .child(format!("• {} ({:?})", srv.name, srv.transport)),
                     );
                 }
                 ("Nhập MCP từ JSON / JSONC", b)
@@ -2400,7 +2430,7 @@ impl AgentDeskView {
                 .left(px(0.0))
                 .w_full()
                 .h_full()
-                .bg(rgb_alpha(0x000000, 0xaa))
+                .bg(crate::theme::status_tint_for_hex(0x000000, 0.667, p))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2411,8 +2441,8 @@ impl AgentDeskView {
                         .max_h(px(620.0))
                         .rounded(px(10.0))
                         .border_1()
-                        .border_color(rgb(0x3f3f46))
-                        .bg(rgb(0x18181b))
+                        .border_color(p.border_strong)
+                        .bg(p.bg_raised)
                         .flex()
                         .flex_col()
                         .child(
@@ -2420,7 +2450,7 @@ impl AgentDeskView {
                                 .px(px(14.0))
                                 .py(px(10.0))
                                 .border_b_1()
-                                .border_color(rgb(0x27272a))
+                                .border_color(p.border_hairline)
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -2428,7 +2458,7 @@ impl AgentDeskView {
                                     div()
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xf4f4f5))
+                                        .text_color(p.text_primary)
                                         .child(title_text),
                                 )
                                 .child(
@@ -2439,7 +2469,7 @@ impl AgentDeskView {
                                         .rounded(px(4.0))
                                         .cursor_pointer()
                                         .text_xs()
-                                        .text_color(rgb(0xa1a1aa))
+                                        .text_color(p.text_muted)
                                         .on_click(cx.listener(|this, _e, _w, cx| {
                                             this.state.extensions.close_modal();
                                             cx.notify();
@@ -2461,6 +2491,7 @@ impl AgentDeskView {
     }
 
     pub(crate) fn render_ext_composer_pills(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let mut col = div().flex().flex_col().gap(px(4.0));
         let mut has_any = false;
 
@@ -2478,13 +2509,13 @@ impl AgentDeskView {
                     .py(px(4.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb_alpha(0x3b82f6, 0x55))
-                    .bg(rgb_alpha(0x3b82f6, 0x16))
+                    .border_color(crate::theme::status_tint_for_hex(0x3b82f6, 0.333, p))
+                    .bg(crate::theme::status_tint_for_hex(0x3b82f6, 0.086, p))
                     .flex()
                     .items_center()
                     .justify_between()
                     .text_xs()
-                    .text_color(rgb(0xbfdbfe))
+                    .text_color(crate::theme::status_ink_for_hex(0xbfdbfe, p))
                     .child(format!(
                         "Model từ /{}: {}{}",
                         hint.skill_name,
@@ -2497,7 +2528,7 @@ impl AgentDeskView {
                             .px(px(6.0))
                             .py(px(1.0))
                             .rounded(px(4.0))
-                            .bg(rgb_alpha(0x3b82f6, 0x33))
+                            .bg(crate::theme::status_tint_for_hex(0x3b82f6, 0.200, p))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _e, _w, cx| {
                                 if let Some(prev) = this.state.skill_model_hint.take() {
@@ -2548,13 +2579,13 @@ impl AgentDeskView {
                         .py(px(4.0))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(rgb_alpha(0xa855f7, 0x55))
-                        .bg(rgb_alpha(0xa855f7, 0x16))
+                        .border_color(crate::theme::status_tint_for_hex(0xa855f7, 0.333, p))
+                        .bg(crate::theme::status_tint_for_hex(0xa855f7, 0.086, p))
                         .flex()
                         .items_center()
                         .justify_between()
                         .text_xs()
-                        .text_color(rgb(0xe9d5ff))
+                        .text_color(crate::theme::status_ink_for_hex(0xe9d5ff, p))
                         .child(format!("Chuyển tới @{} · {}{}", m.handle, m.name, ro_tag))
                         .child(
                             div()
@@ -2562,7 +2593,7 @@ impl AgentDeskView {
                                 .px(px(6.0))
                                 .py(px(1.0))
                                 .rounded(px(4.0))
-                                .bg(rgb_alpha(0xa855f7, 0x33))
+                                .bg(crate::theme::status_tint_for_hex(0xa855f7, 0.200, p))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _e, _w, cx| {
                                     this.state.dismissed_subagent_mention_prompt =

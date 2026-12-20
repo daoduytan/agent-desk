@@ -9,7 +9,6 @@ use agent_desk_core::models::{AgentType, ChatMessage, SessionStatus};
 use gpui::{
     AnyElement, App, Context, CursorStyle, Div, FontWeight, Keystroke, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, SharedString, Stateful, Window, div, prelude::*, px, relative,
-    rgb,
 };
 
 use crate::attachment_state::{ComposerAttachmentItem, can_submit_composer};
@@ -26,7 +25,7 @@ use crate::shortcuts::{
 use crate::split_layout::{SplitDirection, SplitLayoutNode, SplitLeafTarget, SplitWorkspaceLayout};
 use crate::state::{ActiveModal, ChatViewMode, format_relative_time};
 use crate::view::{
-    AgentDeskView, header_button, is_subagent_active, now_epoch_ms, rgb_alpha, role_display_name,
+    AgentDeskView, header_button, is_subagent_active, now_epoch_ms, role_display_name,
     status_badge_meta, subagent_display_name, subagent_status_badge_meta,
 };
 
@@ -385,6 +384,7 @@ impl AgentDeskView {
     }
 
     pub(crate) fn render_shortcuts_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let modal_state = &self.state.shortcuts_modal;
         let effective = resolve_effective_bindings(&self.state.shortcut_overrides);
         let override_count = self.state.shortcut_overrides.len();
@@ -393,6 +393,7 @@ impl AgentDeskView {
             "shortcuts-tab-help",
             "Bảng phím tắt",
             modal_state.tab == ShortcutsModalTab::Help,
+            p,
         )
         .on_click(cx.listener(|this, _event, _window, cx| {
             this.state.shortcuts_modal.set_tab(ShortcutsModalTab::Help);
@@ -402,6 +403,7 @@ impl AgentDeskView {
             "shortcuts-tab-customize",
             "Tùy chỉnh",
             modal_state.tab == ShortcutsModalTab::Customize,
+            p,
         )
         .on_click(cx.listener(|this, _event, _window, cx| {
             this.state
@@ -415,7 +417,7 @@ impl AgentDeskView {
             .px(px(16.0))
             .py(px(12.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
+            .border_color(p.border_hairline)
             .flex()
             .items_center()
             .justify_between()
@@ -429,14 +431,14 @@ impl AgentDeskView {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf4f4f5))
+                            .text_color(p.text_primary)
                             .child("Phím tắt Desktop"),
                     )
                     .child(help_tab)
                     .child(customize_tab),
             )
             .child(
-                header_button("shortcuts-modal-close-btn", "Đóng", false).on_click(cx.listener(
+                header_button("shortcuts-modal-close-btn", "Đóng", false, p).on_click(cx.listener(
                     |this, _event, window, cx| {
                         this.close_active_modal(window, cx);
                     },
@@ -453,10 +455,10 @@ impl AgentDeskView {
                     .py(px(7.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb(0x27272a))
-                    .bg(rgb(0x111113))
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_card)
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .child("Mẹo: Nhấn Esc khi đang ở ô soạn prompt để thoát focus và dùng các phím tắt đơn."),
             );
 
@@ -475,11 +477,11 @@ impl AgentDeskView {
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .border_1()
-                            .border_color(rgb(0x3f3f46))
-                            .bg(rgb(0x18181b))
+                            .border_color(p.border_strong)
+                            .bg(p.bg_raised)
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf4f4f5))
+                            .text_color(p.text_primary)
                             .child(label)
                     } else {
                         div()
@@ -487,9 +489,9 @@ impl AgentDeskView {
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .border_1()
-                            .border_color(rgb(0x27272a))
+                            .border_color(p.border_hairline)
                             .text_xs()
-                            .text_color(rgb(0x71717a))
+                            .text_color(p.text_muted)
                             .child("Chưa gán")
                     };
                     rows = rows.child(
@@ -499,8 +501,8 @@ impl AgentDeskView {
                             .py(px(7.0))
                             .rounded(px(6.0))
                             .border_1()
-                            .border_color(rgb(0x27272a))
-                            .bg(rgb(0x141417))
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -516,13 +518,13 @@ impl AgentDeskView {
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(0xf4f4f5))
+                                            .text_color(p.text_primary)
                                             .child(def.label),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.0))
-                                            .text_color(rgb(0x71717a))
+                                            .text_color(p.text_muted)
                                             .child(def.description),
                                     ),
                             )
@@ -540,7 +542,7 @@ impl AgentDeskView {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xa1a1aa))
+                                .text_color(p.text_muted)
                                 .child(category.label_vi()),
                         )
                         .child(rows),
@@ -558,17 +560,17 @@ impl AgentDeskView {
                 .font_weight(FontWeight::MEDIUM);
             if override_count == 0 {
                 reset_all_btn = reset_all_btn
-                    .border_color(rgb(0x27272a))
-                    .bg(rgb(0x141417))
-                    .text_color(rgb(0x52525b))
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .text_color(p.text_muted)
                     .child("Khôi phục mặc định");
             } else {
                 reset_all_btn = reset_all_btn
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x18181b))
-                    .hover(|s| s.bg(rgb(0x27272a)))
+                    .border_color(p.border_strong)
+                    .bg(p.bg_raised)
+                    .hover(|s| s.bg(p.bg_hover))
                     .cursor_pointer()
-                    .text_color(rgb(0xe4e4e7))
+                    .text_color(p.text_secondary)
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.state
                             .shortcuts_modal
@@ -591,7 +593,7 @@ impl AgentDeskView {
                             .flex_1()
                             .min_w(px(0.0))
                             .text_xs()
-                            .text_color(rgb(0xa1a1aa))
+                            .text_color(p.text_muted)
                             .child("Nhấn vào ô phím để ghi tổ hợp mới. Nhấn Backspace khi đang ghi để bỏ gán, hoặc Esc để hủy."),
                     )
                     .child(reset_all_btn),
@@ -609,8 +611,8 @@ impl AgentDeskView {
                         .py(px(8.0))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(rgb(0x92400e))
-                        .bg(rgb(0x271c0c))
+                        .border_color(p.accent_amber_border)
+                        .bg(p.accent_amber_surface)
                         .flex()
                         .items_center()
                         .justify_between()
@@ -620,7 +622,7 @@ impl AgentDeskView {
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .text_xs()
-                                .text_color(rgb(0xfcd34d))
+                                .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
                                 .child(format!(
                                     "Phím {key_text} đang được gán cho \"{conflict_label}\". Chuyển sang \"{target_label}\"?"
                                 )),
@@ -637,12 +639,12 @@ impl AgentDeskView {
                                         .px(px(8.0))
                                         .py(px(3.0))
                                         .rounded(px(4.0))
-                                        .bg(rgb(0xd97706))
-                                        .hover(|s| s.bg(rgb(0xb45309)))
+                                        .bg(p.accent_amber)
+                                        .hover(|s| s.bg(p.accent_amber))
                                         .cursor_pointer()
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xffffff))
+                                        .text_color(p.btn_primary_ink)
                                         .on_click(cx.listener(|this, _event, _window, cx| {
                                             if this
                                                 .state
@@ -656,7 +658,7 @@ impl AgentDeskView {
                                         .child("Gán lại"),
                                 )
                                 .child(
-                                    header_button("shortcuts-conflict-cancel-btn", "Hủy", false)
+                                    header_button("shortcuts-conflict-cancel-btn", "Hủy", false, p)
                                         .on_click(cx.listener(|this, _event, _window, cx| {
                                             this.state.shortcuts_modal.cancel_conflict();
                                             cx.notify();
@@ -689,20 +691,20 @@ impl AgentDeskView {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xf4f4f5))
+                                .text_color(p.text_primary)
                                 .child(def.label),
                         )
                         .child(
                             div()
                                 .text_size(px(11.0))
-                                .text_color(rgb(0x71717a))
+                                .text_color(p.text_muted)
                                 .child(def.description),
                         );
                     if sys_warn {
                         info = info.child(
                             div()
                                 .text_size(px(11.0))
-                                .text_color(rgb(0xfbbf24))
+                                .text_color(crate::theme::status_ink_for_hex(0xfbbf24, p))
                                 .child("Cảnh báo: Tổ hợp này trùng phím hệ thống macOS."),
                         );
                     }
@@ -715,27 +717,27 @@ impl AgentDeskView {
                         .rounded(px(5.0))
                         .border_1()
                         .border_color(if is_recording {
-                            rgb(0x3b82f6)
+                            p.focus_ring
                         } else {
-                            rgb(0x3f3f46)
+                            p.border_strong
                         })
                         .bg(if is_recording {
-                            rgb_alpha(0x2563eb, 0x33)
+                            crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
                         } else {
-                            rgb(0x18181b)
+                            p.bg_raised
                         })
-                        .hover(|s| s.bg(rgb(0x27272a)))
+                        .hover(|s| s.bg(p.bg_hover))
                         .cursor_pointer()
                         .flex()
                         .justify_center()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if is_recording {
-                            rgb(0xbfdbfe)
+                            crate::theme::status_ink_for_hex(0xbfdbfe, p)
                         } else if display.is_some() {
-                            rgb(0xf4f4f5)
+                            p.text_primary
                         } else {
-                            rgb(0x71717a)
+                            p.text_muted
                         })
                         .on_click(cx.listener(move |this, _event, window, cx| {
                             this.state.shortcuts_modal.start_recording(action_id);
@@ -757,11 +759,11 @@ impl AgentDeskView {
                         .text_xs();
                     if is_modified {
                         reset_btn = reset_btn
-                            .border_color(rgb(0x3f3f46))
-                            .bg(rgb(0x18181b))
-                            .hover(|s| s.bg(rgb(0x27272a)))
+                            .border_color(p.border_strong)
+                            .bg(p.bg_raised)
+                            .hover(|s| s.bg(p.bg_hover))
                             .cursor_pointer()
-                            .text_color(rgb(0xd4d4d8))
+                            .text_color(p.text_secondary)
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 this.state
                                     .shortcuts_modal
@@ -772,9 +774,9 @@ impl AgentDeskView {
                             .child("↺");
                     } else {
                         reset_btn = reset_btn
-                            .border_color(rgb(0x27272a))
-                            .bg(rgb(0x141417))
-                            .text_color(rgb(0x52525b))
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
+                            .text_color(p.text_muted)
                             .child("↺");
                     }
 
@@ -785,8 +787,8 @@ impl AgentDeskView {
                             .py(px(7.0))
                             .rounded(px(6.0))
                             .border_1()
-                            .border_color(rgb(0x27272a))
-                            .bg(rgb(0x141417))
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -814,7 +816,7 @@ impl AgentDeskView {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xa1a1aa))
+                                .text_color(p.text_muted)
                                 .child(category.label_vi()),
                         )
                         .child(rows),
@@ -827,14 +829,14 @@ impl AgentDeskView {
             .px(px(16.0))
             .py(px(10.0))
             .border_t_1()
-            .border_color(rgb(0x27272a))
+            .border_color(p.border_hairline)
             .flex()
             .items_center()
             .justify_between()
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x71717a))
+                    .text_color(p.text_muted)
                     .child("Esc để đóng · Tự động lưu vào state.db"),
             )
             .when(modal_state.tab == ShortcutsModalTab::Help, |el| {
@@ -844,12 +846,12 @@ impl AgentDeskView {
                         .px(px(10.0))
                         .py(px(4.0))
                         .rounded(px(5.0))
-                        .bg(rgb(0x2563eb))
-                        .hover(|s| s.bg(rgb(0x1d4ed8)))
+                        .bg(p.btn_primary_bg)
+                        .hover(|s| s.bg(p.btn_primary_hover))
                         .cursor_pointer()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xffffff))
+                        .text_color(p.btn_primary_ink)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.state
                                 .shortcuts_modal
@@ -866,8 +868,8 @@ impl AgentDeskView {
             .max_h(px(620.0))
             .rounded(px(12.0))
             .border_1()
-            .border_color(rgb(0x3f3f46))
-            .bg(rgb(0x0d0d10))
+            .border_color(p.border_strong)
+            .bg(p.bg_card)
             .flex()
             .flex_col()
             .overflow_hidden()
