@@ -149,6 +149,7 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) {
         self.capture_previous_focus(window, cx);
+        self.tools_dropdown_open = false;
         self.state.remote_access.active_tab = tab;
         self.state.remote_access.error = None;
         self.state.remote_access.notice = None;
