@@ -625,6 +625,7 @@ impl AgentDeskView {
                         view.gf_account_base_url_input.update(cx, |input, cx| {
                             input.restore_text(String::new(), cx);
                         });
+                        view.state.remote_access.show_add_git_account = false;
                         view.state.gitforge.modal_notice = Some(format!(
                             "Đã kết nối {} (@{}).",
                             acc.provider.display_name(),
@@ -1656,10 +1657,12 @@ impl AgentDeskView {
                     .px(px(12.0))
                     .py(px(5.0))
                     .rounded(px(6.0))
+                    .border_1()
+                    .border_color(crate::theme::status_tint_for_hex(0x7c3aed, 0.45, p))
                     .bg(crate::theme::status_tint_for_hex(0x7c3aed, 0.16, p))
                     .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.btn_primary_ink)
+                    .text_color(crate::theme::status_ink_for_hex(0xc4b5fd, p))
                     .cursor_pointer()
                     .child("Cherry-pick")
                     .on_click(cx.listener(move |this, _e, window, cx| {
@@ -2017,7 +2020,11 @@ impl AgentDeskView {
                                 p.bg_hover
                             })
                             .text_size(px(11.0))
-                            .text_color(p.btn_primary_ink)
+                            .text_color(if mode == GitForgeReviewMode::Comment {
+                                p.btn_primary_ink
+                            } else {
+                                p.text_secondary
+                            })
                             .cursor_pointer()
                             .child("Bình luận")
                             .on_click(cx.listener(|this, _e, _w, cx| {
@@ -2037,7 +2044,11 @@ impl AgentDeskView {
                                 p.bg_hover
                             })
                             .text_size(px(11.0))
-                            .text_color(p.btn_primary_ink)
+                            .text_color(if mode == GitForgeReviewMode::RequestChanges {
+                                p.btn_primary_ink
+                            } else {
+                                p.text_secondary
+                            })
                             .cursor_pointer()
                             .child("Yêu cầu chỉnh sửa")
                             .on_click(cx.listener(|this, _e, _w, cx| {
@@ -2228,23 +2239,27 @@ impl AgentDeskView {
                                 div()
                                     .px(px(6.0))
                                     .py(px(2.0))
-                                    .bg(p.bg_raised)
+                                    .bg(p.diff_hunk_bg)
+                                    .font_family("Menlo")
                                     .text_size(px(11.0))
-                                    .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
+                                    .text_color(p.diff_hunk_ink)
                                     .child(hunk.header.clone()),
                             );
                             for line in &hunk.lines {
-                                let (bg_hex, fg_hex, prefix) = match line.line_type {
-                                    DiffLineType::Add => (0x052e16, 0x86efac, "+"),
-                                    DiffLineType::Del => (0x450a0a, 0xfca5a5, "-"),
-                                    DiffLineType::Context => (0x09090b, 0xd4d4d8, " "),
+                                let (bg, fg, prefix) = match line.line_type {
+                                    DiffLineType::Add => (p.diff_add_bg, p.diff_add_ink, "+"),
+                                    DiffLineType::Del => (p.diff_del_bg, p.diff_del_ink, "-"),
+                                    DiffLineType::Context => {
+                                        (p.bg_session_detail, p.text_secondary, " ")
+                                    }
                                 };
                                 body = body.child(
                                     div()
                                         .px(px(6.0))
-                                        .bg(rgb(bg_hex))
+                                        .bg(bg)
+                                        .font_family("Menlo")
                                         .text_size(px(11.0))
-                                        .text_color(rgb(fg_hex))
+                                        .text_color(fg)
                                         .child(format!("{prefix}{}", line.content)),
                                 );
                             }
@@ -2326,7 +2341,11 @@ impl AgentDeskView {
                                 p.bg_hover
                             })
                             .text_size(px(12.0))
-                            .text_color(p.btn_primary_ink)
+                            .text_color(if is_accounts_tab {
+                                p.btn_primary_ink
+                            } else {
+                                p.text_secondary
+                            })
                             .cursor_pointer()
                             .child(format!("Tài khoản PAT ({})", gf.accounts.len()))
                             .on_click(cx.listener(|this, _e, _w, cx| {
@@ -2346,7 +2365,11 @@ impl AgentDeskView {
                                 p.bg_hover
                             })
                             .text_size(px(12.0))
-                            .text_color(p.btn_primary_ink)
+                            .text_color(if !is_accounts_tab {
+                                p.btn_primary_ink
+                            } else {
+                                p.text_secondary
+                            })
                             .cursor_pointer()
                             .child(format!("Repo theo dõi ({})", gf.watched_repos.len()))
                             .on_click(cx.listener(|this, _e, _w, cx| {
@@ -2415,7 +2438,11 @@ impl AgentDeskView {
                                         p.bg_hover
                                     })
                                     .text_size(px(12.0))
-                                    .text_color(p.btn_primary_ink)
+                                    .text_color(if gf.new_account_provider == GitProvider::Github {
+                                        p.btn_primary_ink
+                                    } else {
+                                        p.text_secondary
+                                    })
                                     .cursor_pointer()
                                     .child("GitHub")
                                     .on_click(cx.listener(|this, _e, _w, cx| {
@@ -2431,12 +2458,16 @@ impl AgentDeskView {
                                     .py(px(4.0))
                                     .rounded(px(5.0))
                                     .bg(if gf.new_account_provider == GitProvider::Gitlab {
-                                        crate::theme::status_tint_for_hex(0xea580c, 0.16, p)
+                                        p.btn_primary_bg
                                     } else {
                                         p.bg_hover
                                     })
                                     .text_size(px(12.0))
-                                    .text_color(p.btn_primary_ink)
+                                    .text_color(if gf.new_account_provider == GitProvider::Gitlab {
+                                        p.btn_primary_ink
+                                    } else {
+                                        p.text_secondary
+                                    })
                                     .cursor_pointer()
                                     .child("GitLab")
                                     .on_click(cx.listener(|this, _e, _w, cx| {
@@ -2565,7 +2596,11 @@ impl AgentDeskView {
                             .rounded(px(5.0))
                             .bg(if active { p.btn_primary_bg } else { p.bg_hover })
                             .text_size(px(11.0))
-                            .text_color(p.btn_primary_ink)
+                            .text_color(if active {
+                                p.btn_primary_ink
+                            } else {
+                                p.text_secondary
+                            })
                             .cursor_pointer()
                             .child(format!("{} · {}", acc.provider.display_name(), acc.label))
                             .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -2783,7 +2818,11 @@ impl AgentDeskView {
                     .rounded(px(5.0))
                     .bg(if active { p.btn_primary_bg } else { p.bg_hover })
                     .text_size(px(12.0))
-                    .text_color(p.btn_primary_ink)
+                    .text_color(if active {
+                        p.btn_primary_ink
+                    } else {
+                        p.text_secondary
+                    })
                     .cursor_pointer()
                     .child(method.clone())
                     .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -3099,9 +3138,11 @@ impl AgentDeskView {
                             .px(px(12.0))
                             .py(px(6.0))
                             .rounded(px(6.0))
+                            .border_1()
+                            .border_color(crate::theme::status_tint_for_hex(0x7c3aed, 0.45, p))
                             .bg(crate::theme::status_tint_for_hex(0x7c3aed, 0.16, p))
                             .text_size(px(12.0))
-                            .text_color(p.btn_primary_ink)
+                            .text_color(crate::theme::status_ink_for_hex(0xc4b5fd, p))
                             .cursor_pointer()
                             .child(if dialog.busy {
                                 "Đang xử lý..."

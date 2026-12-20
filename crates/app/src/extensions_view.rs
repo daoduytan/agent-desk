@@ -6,13 +6,19 @@ use agent_desk_core::extensions::{
     SkillOverlayInput, SkillUpdateInput, SubagentInput,
 };
 use agent_desk_core::models::AgentType;
-use gpui::{Context, Div, FontWeight, SharedString, Stateful, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, Rgba, SharedString, Stateful, div, prelude::*, px, rgb};
 
 use crate::extensions_state::{
-    ExtensionsModalKind, ExtensionsScopeFilter, ExtensionsTab, format_model_binding_label,
+    ExtensionsModalKind, ExtensionsScopeFilter, ExtensionsTab, PendingExtensionDelete,
+    format_model_binding_label,
 };
 use crate::state::ChatViewMode;
+use crate::theme::ThemeTokens;
 use crate::view::{AgentDeskView, rgb_alpha};
+
+fn ext_tinted(color: Rgba, alpha: f32) -> Rgba {
+    Rgba { a: alpha, ..color }
+}
 
 fn all_agents() -> [AgentType; 6] {
     [
@@ -812,6 +818,7 @@ impl AgentDeskView {
                     })
                     .on_click(cx.listener(move |this, _e, _w, cx| {
                         this.state.extensions.active_tab = t;
+                        this.state.extensions.pending_delete = None;
                         cx.notify();
                     }))
                     .child(label),
@@ -1022,7 +1029,7 @@ impl AgentDeskView {
             ExtensionsTab::Mcp => content = self.render_ext_mcp(content, cx),
         }
 
-        let mut root = div()
+        div()
             .relative()
             .flex_1()
             .h_full()
@@ -1033,12 +1040,7 @@ impl AgentDeskView {
             .child(header)
             .child(tabs_row)
             .child(toolbar)
-            .child(content);
-
-        if let Some(modal) = self.render_ext_modal(cx) {
-            root = root.child(modal);
-        }
-        root
+            .child(content)
     }
 
     fn render_sync_badge(
@@ -1209,56 +1211,124 @@ impl AgentDeskView {
                                             }))
                                             .child("Sửa"),
                                     )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "ext-sub-del-{}",
-                                                sub.id
-                                            )))
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(5.0))
-                                            .border_1()
-                                            .border_color(crate::theme::status_tint_for_hex(
-                                                0xef4444, 0.267, p,
-                                            ))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(crate::theme::status_ink_for_hex(
-                                                0xfca5a5, p,
-                                            ))
-                                            .on_click(cx.listener(move |this, _e, _w, cx| {
-                                                let Some(mgr) = this
-                                                    .server_handle
-                                                    .as_ref()
-                                                    .and_then(|h| h.extensions())
-                                                else {
-                                                    return;
-                                                };
-                                                let id_bg = sub_del_id.clone();
-                                                cx.spawn(async move |this, cx| {
-                                                    let res = cx
-                                                        .background_executor()
-                                                        .spawn(async move {
-                                                            mgr.delete_subagent(&id_bg)
-                                                        })
-                                                        .await;
-                                                    let _ = this.update(cx, |view, cx| {
-                                                        if let Err(err) = res {
-                                                            view.state.extensions.error =
-                                                                Some(err.to_string());
-                                                        } else {
-                                                            view.load_extensions_snapshot(
-                                                                false, cx,
-                                                            );
-                                                        }
-                                                        cx.notify();
-                                                    });
-                                                })
-                                                .detach();
-                                            }))
-                                            .child("Xóa"),
-                                    ),
+                                    .child({
+                                        let is_pending_del = self.state.extensions.pending_delete
+                                            == Some(PendingExtensionDelete::Subagent(
+                                                sub_del_id.clone(),
+                                            ));
+                                        if is_pending_del {
+                                            let confirm_id = sub_del_id.clone();
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "ext-sub-del-confirm-{}",
+                                                            sub.id
+                                                        )))
+                                                        .px(px(8.0))
+                                                        .py(px(3.0))
+                                                        .rounded(px(5.0))
+                                                        .bg(p.status_negative)
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(p.btn_primary_ink)
+                                                        .on_click(cx.listener(
+                                                            move |this, _e, _w, cx| {
+                                                                this.state
+                                                                    .extensions
+                                                                    .pending_delete = None;
+                                                                let Some(mgr) = this
+                                                                    .server_handle
+                                                                    .as_ref()
+                                                                    .and_then(|h| h.extensions())
+                                                                else {
+                                                                    return;
+                                                                };
+                                                                let id_bg = confirm_id.clone();
+                                                                cx.spawn(async move |this, cx| {
+                                                                    let res = cx
+                                                                        .background_executor()
+                                                                        .spawn(async move {
+                                                                            mgr.delete_subagent(
+                                                                                &id_bg,
+                                                                            )
+                                                                        })
+                                                                        .await;
+                                                                    let _ =
+                                                                        this.update(cx, |view, cx| {
+                                                                            if let Err(err) = res {
+                                                                                view.state
+                                                                                    .extensions
+                                                                                    .error = Some(
+                                                                                    err.to_string(),
+                                                                                );
+                                                                            } else {
+                                                                                view.load_extensions_snapshot(false, cx);
+                                                                            }
+                                                                            cx.notify();
+                                                                        });
+                                                                })
+                                                                .detach();
+                                                            },
+                                                        ))
+                                                        .child("Xác nhận xóa"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "ext-sub-del-cancel-{}",
+                                                            sub.id
+                                                        )))
+                                                        .px(px(6.0))
+                                                        .py(px(3.0))
+                                                        .rounded(px(5.0))
+                                                        .border_1()
+                                                        .border_color(p.border_strong)
+                                                        .cursor_pointer()
+                                                        .text_xs()
+                                                        .text_color(p.text_secondary)
+                                                        .on_click(cx.listener(
+                                                            |this, _e, _w, cx| {
+                                                                this.state
+                                                                    .extensions
+                                                                    .pending_delete = None;
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child("Hủy"),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            let arm_id = sub_del_id.clone();
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "ext-sub-del-{}",
+                                                    sub.id
+                                                )))
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .border_1()
+                                                .border_color(p.status_negative_border)
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .text_color(p.status_negative_ink)
+                                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                                    this.state.extensions.pending_delete = Some(
+                                                        PendingExtensionDelete::Subagent(
+                                                            arm_id.clone(),
+                                                        ),
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child("Xóa")
+                                                .into_any_element()
+                                        }
+                                    }),
                             ),
                     )
                     .child(div().text_xs().text_color(p.text_muted).child(format!(
@@ -1489,43 +1559,87 @@ impl AgentDeskView {
                 );
             }
             if sk.editable && !sk.path.is_empty() {
-                actions = actions.child(
-                    div()
-                        .id(("ext-sk-del", idx))
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .border_1()
-                        .border_color(crate::theme::status_tint_for_hex(0xef4444, 0.267, p))
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
-                        .on_click(cx.listener(move |this, _e, _w, cx| {
-                            let Some(mgr) =
-                                this.server_handle.as_ref().and_then(|h| h.extensions())
-                            else {
-                                return;
-                            };
-                            let p = sk_del_path.clone();
-                            cx.spawn(async move |this, cx| {
-                                let res = cx
-                                    .background_executor()
-                                    .spawn(async move { mgr.delete_skill(&p) })
-                                    .await;
-                                let _ = this.update(cx, |view, cx| {
-                                    if let Err(err) = res {
-                                        view.state.extensions.error = Some(err.to_string());
-                                    } else {
-                                        view.load_extensions_snapshot(false, cx);
-                                        view.request_skills_discovery(cx);
-                                    }
+                let is_pending_del = self.state.extensions.pending_delete
+                    == Some(PendingExtensionDelete::Skill(sk_del_path.clone()));
+                if is_pending_del {
+                    let confirm_path = sk_del_path.clone();
+                    actions = actions
+                        .child(
+                            div()
+                                .id(("ext-sk-del-confirm", idx))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(p.status_negative)
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.btn_primary_ink)
+                                .on_click(cx.listener(move |this, _e, _w, cx| {
+                                    this.state.extensions.pending_delete = None;
+                                    let Some(mgr) =
+                                        this.server_handle.as_ref().and_then(|h| h.extensions())
+                                    else {
+                                        return;
+                                    };
+                                    let path_bg = confirm_path.clone();
+                                    cx.spawn(async move |this, cx| {
+                                        let res = cx
+                                            .background_executor()
+                                            .spawn(async move { mgr.delete_skill(&path_bg) })
+                                            .await;
+                                        let _ = this.update(cx, |view, cx| {
+                                            if let Err(err) = res {
+                                                view.state.extensions.error = Some(err.to_string());
+                                            } else {
+                                                view.load_extensions_snapshot(false, cx);
+                                                view.request_skills_discovery(cx);
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
+                                    .detach();
+                                }))
+                                .child("Xác nhận xóa"),
+                        )
+                        .child(
+                            div()
+                                .id(("ext-sk-del-cancel", idx))
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(p.border_strong)
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .on_click(cx.listener(|this, _e, _w, cx| {
+                                    this.state.extensions.pending_delete = None;
                                     cx.notify();
-                                });
-                            })
-                            .detach();
-                        }))
-                        .child("Xóa"),
-                );
+                                }))
+                                .child("Hủy"),
+                        );
+                } else {
+                    let arm_path = sk_del_path.clone();
+                    actions = actions.child(
+                        div()
+                            .id(("ext-sk-del", idx))
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(p.status_negative_border)
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(p.status_negative_ink)
+                            .on_click(cx.listener(move |this, _e, _w, cx| {
+                                this.state.extensions.pending_delete =
+                                    Some(PendingExtensionDelete::Skill(arm_path.clone()));
+                                cx.notify();
+                            }))
+                            .child("Xóa"),
+                    );
+                }
             }
 
             let mut card = div()
@@ -1790,49 +1904,117 @@ impl AgentDeskView {
                                         }))
                                         .child("Sửa"),
                                 )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("ext-mcp-del-{}", srv.id)))
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(5.0))
-                                        .border_1()
-                                        .border_color(crate::theme::status_tint_for_hex(
-                                            0xef4444, 0.267, p,
-                                        ))
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
-                                        .on_click(cx.listener(move |this, _e, _w, cx| {
-                                            let Some(mgr) = this
-                                                .server_handle
-                                                .as_ref()
-                                                .and_then(|h| h.extensions())
-                                            else {
-                                                return;
-                                            };
-                                            let id_bg = srv_del_id.clone();
-                                            cx.spawn(async move |this, cx| {
-                                                let res =
-                                                    cx.background_executor()
-                                                        .spawn(async move {
-                                                            mgr.delete_mcp_server(&id_bg)
-                                                        })
-                                                        .await;
-                                                let _ = this.update(cx, |view, cx| {
-                                                    if let Err(err) = res {
-                                                        view.state.extensions.error =
-                                                            Some(err.to_string());
-                                                    } else {
-                                                        view.load_extensions_snapshot(false, cx);
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .detach();
-                                        }))
-                                        .child("Xóa"),
-                                ),
+                                .child({
+                                    let is_pending_del = self.state.extensions.pending_delete
+                                        == Some(PendingExtensionDelete::Mcp(srv_del_id.clone()));
+                                    if is_pending_del {
+                                        let confirm_id = srv_del_id.clone();
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "ext-mcp-del-confirm-{}",
+                                                        srv.id
+                                                    )))
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(p.status_negative)
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.btn_primary_ink)
+                                                    .on_click(cx.listener(
+                                                        move |this, _e, _w, cx| {
+                                                            this.state.extensions.pending_delete =
+                                                                None;
+                                                            let Some(mgr) = this
+                                                                .server_handle
+                                                                .as_ref()
+                                                                .and_then(|h| h.extensions())
+                                                            else {
+                                                                return;
+                                                            };
+                                                            let id_bg = confirm_id.clone();
+                                                            cx.spawn(async move |this, cx| {
+                                                                let res = cx
+                                                                    .background_executor()
+                                                                    .spawn(async move {
+                                                                        mgr.delete_mcp_server(
+                                                                            &id_bg,
+                                                                        )
+                                                                    })
+                                                                    .await;
+                                                                let _ = this.update(
+                                                                    cx,
+                                                                    |view, cx| {
+                                                                        if let Err(err) = res {
+                                                                            view.state
+                                                                                .extensions
+                                                                                .error = Some(
+                                                                                err.to_string(),
+                                                                            );
+                                                                        } else {
+                                                                            view.load_extensions_snapshot(false, cx);
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                );
+                                                            })
+                                                            .detach();
+                                                        },
+                                                    ))
+                                                    .child("Xác nhận xóa"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "ext-mcp-del-cancel-{}",
+                                                        srv.id
+                                                    )))
+                                                    .px(px(6.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(5.0))
+                                                    .border_1()
+                                                    .border_color(p.border_strong)
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .text_color(p.text_secondary)
+                                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                                        this.state.extensions.pending_delete = None;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Hủy"),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        let arm_id = srv_del_id.clone();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "ext-mcp-del-{}",
+                                                srv.id
+                                            )))
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(p.status_negative_border)
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(p.status_negative_ink)
+                                            .on_click(cx.listener(move |this, _e, _w, cx| {
+                                                this.state.extensions.pending_delete = Some(
+                                                    PendingExtensionDelete::Mcp(arm_id.clone()),
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child("Xóa")
+                                            .into_any_element()
+                                    }
+                                }),
                         ),
                 )
                 .child(
@@ -1868,7 +2050,7 @@ impl AgentDeskView {
                 );
 
             if expanded && let Some(probe) = live_probe {
-                card = card.child(render_probe_result_panel(&probe));
+                card = card.child(render_probe_result_panel(&probe, p));
             }
             container = container.child(card);
         }
@@ -1978,7 +2160,7 @@ impl AgentDeskView {
         container
     }
 
-    fn render_ext_modal(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(crate) fn render_ext_modal(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let ext = &self.state.extensions;
         if ext.active_modal == ExtensionsModalKind::None {
@@ -2074,7 +2256,7 @@ impl AgentDeskView {
                                     .child("Lưu Subagent"),
                             ),
                     );
-                b = b.child(render_sync_target_toggles(d.sync_targets, "sub", cx));
+                b = b.child(render_sync_target_toggles(d.sync_targets, "sub", p, cx));
                 (
                     if d.editing_id.is_some() {
                         "Sửa Custom Subagent"
@@ -2097,7 +2279,12 @@ impl AgentDeskView {
                     .child(input_box(&self.ext_desc_input))
                     .child(label("Nội dung SKILL.md"))
                     .child(input_box(&self.ext_body_input))
-                    .child(render_model_binding_mode_row(&d.model_binding, "skill", cx))
+                    .child(render_model_binding_mode_row(
+                        &d.model_binding,
+                        "skill",
+                        p,
+                        cx,
+                    ))
                     .child(label("Model ID (khi chọn Cố định)"))
                     .child(input_box(&self.ext_skills_input))
                     .child(
@@ -2134,6 +2321,7 @@ impl AgentDeskView {
                     .child(render_model_binding_mode_row(
                         &d.model_binding,
                         "overlay",
+                        p,
                         cx,
                     ))
                     .child(label("Model ID (khi chọn Cố định)"))
@@ -2308,7 +2496,7 @@ impl AgentDeskView {
                     b = b.child(list);
                 }
                 b = b
-                    .child(render_sync_target_toggles(d.sync_targets, "mcp", cx))
+                    .child(render_sync_target_toggles(d.sync_targets, "mcp", p, cx))
                     .child(
                         div()
                             .flex()
@@ -2352,7 +2540,7 @@ impl AgentDeskView {
                             ),
                     );
                 if let Some(res) = &ext.draft_test_result {
-                    b = b.child(render_probe_result_panel(res));
+                    b = b.child(render_probe_result_panel(res, p));
                 }
                 (
                     if d.editing_id.is_some() {
@@ -2425,6 +2613,7 @@ impl AgentDeskView {
         let _ = title_text;
         Some(
             div()
+                .id("ext-modal-backdrop")
                 .absolute()
                 .top(px(0.0))
                 .left(px(0.0))
@@ -2435,8 +2624,19 @@ impl AgentDeskView {
                 .items_center()
                 .justify_center()
                 .p(px(24.0))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.state.extensions.close_modal();
+                    cx.notify();
+                }))
                 .child(
                     div()
+                        .id("ext-modal-card")
+                        .on_mouse_down(gpui::MouseButton::Left, |_event, _window, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(|_event, _window, cx| {
+                            cx.stop_propagation();
+                        })
                         .w(px(560.0))
                         .max_h(px(620.0))
                         .rounded(px(10.0))
@@ -2517,7 +2717,7 @@ impl AgentDeskView {
                     .text_xs()
                     .text_color(crate::theme::status_ink_for_hex(0xbfdbfe, p))
                     .child(format!(
-                        "Model từ /{}: {}{}",
+                        "Model from /{}: {}{}",
                         hint.skill_name,
                         hint.applied_agent.display_name(),
                         model_text
@@ -2534,12 +2734,26 @@ impl AgentDeskView {
                                 if let Some(prev) = this.state.skill_model_hint.take() {
                                     if this.state.new_session_draft.is_some() {
                                         this.state.set_draft_agent_type(prev.prev_agent);
+                                    } else if let Some(sid) = this.state.selected_session_id.clone()
+                                    {
+                                        if this
+                                            .state
+                                            .active_session()
+                                            .is_some_and(|s| s.agent_type == prev.prev_agent)
+                                        {
+                                            this.state.selected_agent_by_session.remove(&sid);
+                                        } else {
+                                            this.state
+                                                .selected_agent_by_session
+                                                .insert(sid, prev.prev_agent);
+                                        }
                                     }
                                     this.state.set_model_for_active(prev.prev_model);
+                                    this.sync_composer_state(cx);
                                     cx.notify();
                                 }
                             }))
-                            .child("Hoàn tác"),
+                            .child("Undo"),
                     ),
             );
         }
@@ -2586,7 +2800,7 @@ impl AgentDeskView {
                         .justify_between()
                         .text_xs()
                         .text_color(crate::theme::status_ink_for_hex(0xe9d5ff, p))
-                        .child(format!("Chuyển tới @{} · {}{}", m.handle, m.name, ro_tag))
+                        .child(format!("Routing to @{} · {}{}", m.handle, m.name, ro_tag))
                         .child(
                             div()
                                 .id("ext-subagent-mention-dismiss")
@@ -2600,7 +2814,7 @@ impl AgentDeskView {
                                         Some(dismiss_text.clone());
                                     cx.notify();
                                 }))
-                                .child("Gửi dạng text thường"),
+                                .child("Send as plain text"),
                         ),
                 );
             }
@@ -2623,13 +2837,7 @@ impl AgentDeskView {
         else {
             return;
         };
-        let current_agent = self
-            .state
-            .new_session_draft
-            .as_ref()
-            .map(|d| d.agent_type.clone())
-            .or_else(|| self.state.active_session().map(|s| s.agent_type.clone()))
-            .unwrap_or(AgentType::Antigravity);
+        let current_agent = self.state.active_composer_agent_type();
         let current_model = self.state.effective_model_for_active();
         if let Some(hint) = self.state.extensions.resolve_skill_model_hint(
             &skill,
@@ -2755,6 +2963,7 @@ impl AgentDeskView {
 fn render_sync_target_toggles(
     targets: ExtensionSyncTargets,
     prefix: &'static str,
+    p: &ThemeTokens,
     cx: &mut Context<AgentDeskView>,
 ) -> Div {
     let mut row = div().flex().flex_wrap().gap(px(6.0));
@@ -2775,21 +2984,21 @@ fn render_sync_target_toggles(
                 .rounded(px(6.0))
                 .border_1()
                 .border_color(if enabled {
-                    rgb(0x3b82f6)
+                    p.accent_primary
                 } else {
-                    rgb(0x3f3f46)
+                    p.border_strong
                 })
                 .bg(if enabled {
-                    rgb_alpha(0x2563eb, 0x26)
+                    ext_tinted(p.accent_primary, 0.15)
                 } else {
-                    rgb(0x09090b)
+                    p.bg_raised
                 })
                 .cursor_pointer()
                 .text_xs()
                 .text_color(if enabled {
-                    rgb(0xbfdbfe)
+                    p.text_primary
                 } else {
-                    rgb(0xa1a1aa)
+                    p.text_secondary
                 })
                 .on_click(cx.listener(move |this, _e, _w, cx| {
                     let t = match prefix {
@@ -2814,6 +3023,7 @@ fn render_sync_target_toggles(
 fn render_model_binding_mode_row(
     binding: &ExtensionModelBinding,
     prefix: &'static str,
+    p: &ThemeTokens,
     cx: &mut Context<AgentDeskView>,
 ) -> Div {
     let mut row = div().flex().flex_wrap().gap(px(6.0));
@@ -2830,10 +3040,23 @@ fn render_model_binding_mode_row(
                 .py(px(3.0))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(if active { rgb(0x3b82f6) } else { rgb(0x3f3f46) })
+                .border_color(if active {
+                    p.accent_primary
+                } else {
+                    p.border_strong
+                })
+                .bg(if active {
+                    ext_tinted(p.accent_primary, 0.15)
+                } else {
+                    p.bg_raised
+                })
                 .cursor_pointer()
                 .text_xs()
-                .text_color(if active { rgb(0xbfdbfe) } else { rgb(0xa1a1aa) })
+                .text_color(if active {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                })
                 .on_click(cx.listener(move |this, _e, _w, cx| {
                     let b = match prefix {
                         "skill" => &mut this.state.extensions.skill_draft.model_binding,
@@ -2863,10 +3086,23 @@ fn render_model_binding_mode_row(
                     .py(px(2.0))
                     .rounded(px(4.0))
                     .border_1()
-                    .border_color(if active { rgb(0x22c55e) } else { rgb(0x27272a) })
+                    .border_color(if active {
+                        p.status_positive_border
+                    } else {
+                        p.border_hairline
+                    })
+                    .bg(if active {
+                        p.status_positive_surface
+                    } else {
+                        p.bg_raised
+                    })
                     .cursor_pointer()
                     .text_size(px(11.0))
-                    .text_color(if active { rgb(0x86efac) } else { rgb(0xa1a1aa) })
+                    .text_color(if active {
+                        p.status_positive_ink
+                    } else {
+                        p.text_secondary
+                    })
                     .on_click(cx.listener(move |this, _e, _w, cx| {
                         let b = match prefix {
                             "skill" => &mut this.state.extensions.skill_draft.model_binding,
@@ -2885,15 +3121,27 @@ fn render_model_binding_mode_row(
     row
 }
 
-fn render_probe_result_panel(res: &MCPTestResult) -> Div {
-    let color = if res.ok { 0x22c55e } else { 0xef4444 };
+fn render_probe_result_panel(res: &MCPTestResult, p: &ThemeTokens) -> Div {
+    let (border, bg, ink) = if res.ok {
+        (
+            p.status_positive_border,
+            p.status_positive_surface,
+            p.status_positive_ink,
+        )
+    } else {
+        (
+            p.status_negative_border,
+            p.status_negative_surface,
+            p.status_negative_ink,
+        )
+    };
     let mut panel = div()
         .w_full()
         .p(px(10.0))
         .rounded(px(6.0))
         .border_1()
-        .border_color(rgb_alpha(color, 0x55))
-        .bg(rgb_alpha(color, 0x10))
+        .border_color(border)
+        .bg(bg)
         .flex()
         .flex_col()
         .gap(px(4.0))
@@ -2903,7 +3151,7 @@ fn render_probe_result_panel(res: &MCPTestResult) -> Div {
                 .justify_between()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(color))
+                .text_color(ink)
                 .child(if res.ok {
                     "Kết nối thành công"
                 } else {
@@ -2915,7 +3163,7 @@ fn render_probe_result_panel(res: &MCPTestResult) -> Div {
         panel = panel.child(
             div()
                 .text_size(px(11.0))
-                .text_color(rgb(0xa1a1aa))
+                .text_color(p.text_muted)
                 .child(format!(
                     "Server: {} {}",
                     res.server_name, res.server_version
@@ -2926,7 +3174,7 @@ fn render_probe_result_panel(res: &MCPTestResult) -> Div {
         panel = panel.child(
             div()
                 .text_size(px(11.0))
-                .text_color(rgb(0xfca5a5))
+                .text_color(p.status_negative_ink)
                 .child(res.error.clone()),
         );
     }
@@ -2935,7 +3183,7 @@ fn render_probe_result_panel(res: &MCPTestResult) -> Div {
             div()
                 .font_family("Menlo")
                 .text_size(px(11.0))
-                .text_color(rgb(0xe4e4e7))
+                .text_color(p.text_primary)
                 .child(if tool.summary.is_empty() {
                     format!("• {}", tool.name)
                 } else {
@@ -2948,7 +3196,7 @@ fn render_probe_result_panel(res: &MCPTestResult) -> Div {
             div()
                 .font_family("Menlo")
                 .text_size(px(10.0))
-                .text_color(rgb(0xa1a1aa))
+                .text_color(p.text_muted)
                 .child(res.stderr.clone()),
         );
     }

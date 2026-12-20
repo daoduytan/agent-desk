@@ -30,6 +30,14 @@ pub const WINDOW_MIN_HEIGHT: f32 = 560.0;
 pub const TITLEBAR_BAND_HEIGHT: f32 = 38.0;
 /// Reserved width for macOS traffic lights when the Sidebar is collapsed.
 pub const TRAFFIC_LIGHT_RESERVED_WIDTH: f32 = 84.0;
+/// Default right-split percentage for the Git Diff panel next to Chat.
+pub const DIFF_SPLIT_DEFAULT_PCT: f32 = 46.0;
+/// Minimum right-split percentage for the Git Diff panel.
+pub const DIFF_SPLIT_MIN_PCT: f32 = 28.0;
+/// Maximum right-split percentage for the Git Diff panel.
+pub const DIFF_SPLIT_MAX_PCT: f32 = 72.0;
+/// Minimum container width required to show Chat and Git Diff side by side.
+pub const DIFF_SPLIT_MIN_CONTAINER_WIDTH: f32 = 760.0;
 
 pub const SHELL_LAYOUT_SETTING_BUCKET: &str = "setting";
 pub const SHELL_LAYOUT_SETTING_KEY: &str = "desktop_shell_layout_v1";
@@ -54,11 +62,13 @@ impl SidebarSection {
     }
 }
 
-/// Persisted shell layout: column widths + collapsed sidebar sections.
+/// Persisted shell layout: column widths, sidebar visibility, diff split ratio, and collapsed sidebar sections.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShellLayout {
     pub sidebar_width: f32,
     pub inbox_width: f32,
+    pub sidebar_collapsed: bool,
+    pub diff_split_pct: f32,
     /// `false` = section expanded. Indexed by `SidebarSection::index`.
     pub collapsed_sections: [bool; 3],
 }
@@ -68,9 +78,33 @@ impl Default for ShellLayout {
         Self {
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             inbox_width: INBOX_DEFAULT_WIDTH,
+            sidebar_collapsed: false,
+            diff_split_pct: DIFF_SPLIT_DEFAULT_PCT,
             collapsed_sections: [false; 3],
         }
     }
+}
+
+/// In-progress drag adjusting the horizontal split between Chat and the right Git Diff pane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiffSplitDrag {
+    pub start_x: f32,
+    pub start_pct: f32,
+    pub container_width: f32,
+}
+
+/// Computes the clamped right Diff split percentage while dragging the center handle.
+/// Dragging the handle left (`current_x < start_x`) widens the right Diff pane.
+pub fn compute_diff_split_drag_pct(drag: DiffSplitDrag, current_x: f32) -> f32 {
+    if !current_x.is_finite() || !drag.start_x.is_finite() || !drag.container_width.is_finite() {
+        return ShellLayout::clamp_diff_split_pct(drag.start_pct);
+    }
+    let usable = (drag.container_width - HANDLE_WIDTH).max(0.0);
+    if usable <= 1.0 {
+        return ShellLayout::clamp_diff_split_pct(drag.start_pct);
+    }
+    let delta_pct = ((drag.start_x - current_x) / usable) * 100.0;
+    ShellLayout::clamp_diff_split_pct(drag.start_pct + delta_pct)
 }
 
 /// Which column a resize drag is adjusting.
@@ -107,6 +141,28 @@ impl ShellLayout {
         width.clamp(INBOX_MIN_WIDTH, INBOX_MAX_WIDTH)
     }
 
+    /// Clamps the right-side Git Diff split percentage into `[DIFF_SPLIT_MIN_PCT, DIFF_SPLIT_MAX_PCT]`;
+    /// non-finite values fall back to `DIFF_SPLIT_DEFAULT_PCT`.
+    pub fn clamp_diff_split_pct(pct: f32) -> f32 {
+        if !pct.is_finite() {
+            return DIFF_SPLIT_DEFAULT_PCT;
+        }
+        pct.clamp(DIFF_SPLIT_MIN_PCT, DIFF_SPLIT_MAX_PCT)
+    }
+
+    /// Returns `(chat_left_w, diff_right_w)` when `container_w` is wide enough
+    /// to show Chat and Git Diff side by side, or `None` on narrow panes.
+    pub fn diff_split_widths(container_w: f32, diff_pct: f32) -> Option<(f32, f32)> {
+        if !container_w.is_finite() || container_w < DIFF_SPLIT_MIN_CONTAINER_WIDTH {
+            return None;
+        }
+        let usable = (container_w - HANDLE_WIDTH).max(0.0);
+        let pct = Self::clamp_diff_split_pct(diff_pct);
+        let diff_w = usable * (pct / 100.0);
+        let chat_w = (usable - diff_w).max(0.0);
+        Some((chat_w, diff_w))
+    }
+
     /// Effective `(sidebar_w, inbox_w, chat_w)` for an expanded Sidebar.
     /// Preferred widths are clamped first; if the chat column would drop
     /// below `MIN_CHAT_WIDTH`, the Inbox shrinks toward `INBOX_MIN_WIDTH`
@@ -136,11 +192,18 @@ impl ShellLayout {
     }
 
     /// Effective widths when the whole Sidebar is collapsed: no Sidebar
-    /// column, one 6px gutter between Inbox and Chat.
+    /// column, one 6px gutter between Inbox and Chat. Shrinks the Inbox
+    /// toward `INBOX_MIN_WIDTH` if needed to protect `MIN_CHAT_WIDTH`.
     pub fn effective_widths_collapsed(&self, window_w: f32) -> (f32, f32, f32) {
         let w = sanitize_window_width(window_w);
-        let inbox_w = Self::clamp_inbox_width(self.inbox_width);
-        let chat_w = (w - inbox_w - HANDLE_WIDTH).max(0.0);
+        let mut inbox_w = Self::clamp_inbox_width(self.inbox_width);
+        let mut chat_w = (w - inbox_w - HANDLE_WIDTH).max(0.0);
+        if chat_w < MIN_CHAT_WIDTH {
+            let reducible = (inbox_w - INBOX_MIN_WIDTH).max(0.0);
+            let take = (MIN_CHAT_WIDTH - chat_w).min(reducible);
+            inbox_w -= take;
+            chat_w = (w - inbox_w - HANDLE_WIDTH).max(0.0);
+        }
         (0.0, inbox_w, chat_w)
     }
 
@@ -231,6 +294,8 @@ struct ShellLayoutPayload {
     schema: u32,
     sidebar_width: f32,
     inbox_width: f32,
+    sidebar_collapsed: bool,
+    diff_split_pct: f32,
     collapsed_sections: CollapsedSectionsJson,
 }
 
@@ -242,6 +307,10 @@ struct ShellLayoutPayloadIn {
     #[serde(default = "default_inbox_width_json")]
     inbox_width: f32,
     #[serde(default)]
+    sidebar_collapsed: bool,
+    #[serde(default = "default_diff_split_pct_json")]
+    diff_split_pct: f32,
+    #[serde(default)]
     collapsed_sections: Option<CollapsedSectionsIn>,
 }
 
@@ -251,6 +320,10 @@ fn default_sidebar_width_json() -> f32 {
 
 fn default_inbox_width_json() -> f32 {
     INBOX_DEFAULT_WIDTH
+}
+
+fn default_diff_split_pct_json() -> f32 {
+    DIFF_SPLIT_DEFAULT_PCT
 }
 
 fn sanitize_width(width: f32, clamp: fn(f32) -> f32, default: f32) -> f32 {
@@ -309,6 +382,8 @@ pub fn load_shell_layout(store: Option<&SettingsStore>) -> ShellLayout {
             ShellLayout::clamp_inbox_width,
             INBOX_DEFAULT_WIDTH,
         ),
+        sidebar_collapsed: payload.sidebar_collapsed,
+        diff_split_pct: ShellLayout::clamp_diff_split_pct(payload.diff_split_pct),
         collapsed_sections: collapsed_from_input(payload.collapsed_sections),
     }
 }
@@ -327,6 +402,8 @@ pub fn save_shell_layout(
         schema: SHELL_LAYOUT_SCHEMA,
         sidebar_width: ShellLayout::clamp_sidebar_width(layout.sidebar_width),
         inbox_width: ShellLayout::clamp_inbox_width(layout.inbox_width),
+        sidebar_collapsed: layout.sidebar_collapsed,
+        diff_split_pct: ShellLayout::clamp_diff_split_pct(layout.diff_split_pct),
         collapsed_sections: CollapsedSectionsJson {
             projects,
             status,
@@ -440,6 +517,20 @@ mod tests {
         assert_eq!(column3_width(&layout, 1000.0, true), 646.0);
         // 1000 - 272 - 348 - 12 = 368 (>= MIN_CHAT_WIDTH, no shrink).
         assert_eq!(column3_width(&layout, 1000.0, false), 368.0);
+
+        // Collapsed Sidebar still protects MIN_CHAT_WIDTH by shrinking Inbox.
+        let wide_inbox = ShellLayout {
+            inbox_width: INBOX_MAX_WIDTH,
+            ..Default::default()
+        };
+        let (sb, ib, chat) = wide_inbox.effective_widths_collapsed(880.0);
+        assert_eq!(sb, 0.0);
+        assert!(
+            chat >= MIN_CHAT_WIDTH,
+            "expected chat >= {MIN_CHAT_WIDTH}, got {chat}"
+        );
+        assert_eq!(ib + HANDLE_WIDTH + chat, 880.0);
+        assert!(ib >= INBOX_MIN_WIDTH);
     }
 
     #[test]
@@ -482,6 +573,8 @@ mod tests {
         let mut layout = ShellLayout {
             sidebar_width: 400.0,
             inbox_width: 500.0,
+            sidebar_collapsed: false,
+            diff_split_pct: DIFF_SPLIT_DEFAULT_PCT,
             collapsed_sections: [true, true, true],
         };
         layout.reset_width(ResizeColumn::Sidebar);
@@ -505,6 +598,8 @@ mod tests {
         let layout = ShellLayout {
             sidebar_width: 300.0,
             inbox_width: 400.0,
+            sidebar_collapsed: false,
+            diff_split_pct: DIFF_SPLIT_DEFAULT_PCT,
             collapsed_sections: [true, false, true],
         };
         save_shell_layout(Some(&store), &layout).expect("save layout");
@@ -613,5 +708,61 @@ mod tests {
         assert_eq!(loaded.collapsed_sections, [false, false, true]);
         assert!(loaded.is_section_collapsed(SidebarSection::Labels));
         assert!(!loaded.is_section_collapsed(SidebarSection::Projects));
+    }
+
+    #[test]
+    fn sidebar_collapsed_persists_and_defaults_false_for_legacy_json() {
+        let dir = TempDir::new("sidebar-collapsed");
+        let store = SettingsStore::open(dir.path().join("state.db")).expect("open store");
+
+        // Legacy payload omitting `sidebar_collapsed` defaults to false.
+        store
+            .set_kv(
+                SHELL_LAYOUT_SETTING_BUCKET,
+                SHELL_LAYOUT_SETTING_KEY,
+                r#"{"schema":1,"sidebar_width":280.0,"inbox_width":360.0}"#,
+            )
+            .expect("write legacy");
+        let legacy = load_shell_layout(Some(&store));
+        assert!(!legacy.sidebar_collapsed);
+
+        let collapsed = ShellLayout {
+            sidebar_collapsed: true,
+            ..legacy
+        };
+        save_shell_layout(Some(&store), &collapsed).expect("save collapsed");
+        let loaded = load_shell_layout(Some(&store));
+        assert!(loaded.sidebar_collapsed);
+        assert_eq!(loaded.sidebar_width, 280.0);
+        assert_eq!(loaded.inbox_width, 360.0);
+    }
+
+    #[test]
+    fn diff_split_pct_clamps_persists_and_splits_above_breakpoint() {
+        assert_eq!(DIFF_SPLIT_DEFAULT_PCT, 46.0);
+        assert_eq!(ShellLayout::clamp_diff_split_pct(f32::NAN), 46.0);
+        assert_eq!(ShellLayout::clamp_diff_split_pct(10.0), 28.0);
+        assert_eq!(ShellLayout::clamp_diff_split_pct(90.0), 72.0);
+        assert_eq!(ShellLayout::diff_split_widths(759.0, 46.0), None);
+        let (left, right) = ShellLayout::diff_split_widths(1000.0, 46.0).expect("splits");
+        assert!((left + right + HANDLE_WIDTH - 1000.0).abs() < 0.01);
+
+        let dir = TempDir::new("diff-split-pct");
+        let store = SettingsStore::open(dir.path().join("state.db")).expect("open store");
+        store
+            .set_kv(
+                SHELL_LAYOUT_SETTING_BUCKET,
+                SHELL_LAYOUT_SETTING_KEY,
+                r#"{"schema":1,"sidebar_width":280.0,"inbox_width":360.0}"#,
+            )
+            .expect("write legacy");
+        assert_eq!(load_shell_layout(Some(&store)).diff_split_pct, 46.0);
+
+        let updated = ShellLayout {
+            diff_split_pct: 55.0,
+            ..ShellLayout::default()
+        };
+        save_shell_layout(Some(&store), &updated).expect("save diff pct");
+        assert_eq!(load_shell_layout(Some(&store)).diff_split_pct, 55.0);
     }
 }

@@ -9,36 +9,72 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use agent_desk_core::auto_approve::AutoApproveScope;
-use agent_desk_core::metadata::resolve_root_session_id;
 use agent_desk_core::models::{
-    AgentType, ChatMessage, PromptAttachment, Session, SessionLabel, SessionStatus, SubagentInfo,
+    AgentType, ChatMessage, PromptAttachment, Session, SessionStatus, SubagentInfo,
 };
 use agent_desk_core::workflow::WorkflowRunStatus;
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, Entity, ExternalPaths, FontWeight, MouseButton,
-    ObjectFit, Rgba, SharedString, Stateful, Styled, div, img, list, prelude::*, px,
+    AnyElement, ClipboardItem, Context, Div, Entity, ExternalPaths, FontWeight, ListOffset,
+    MouseButton, MouseDownEvent, ObjectFit, Rgba, SharedString, Stateful, Styled, Window, div, img,
+    list, prelude::*, px, relative,
 };
 use serde_json::Value;
 
-use crate::icons::{IconName, icon};
-use crate::markdown::render_markdown;
-use crate::project_manager_state::ProjectManagerState;
+use crate::icons::{IconName, agent_logo, icon};
+use crate::markdown::{MarkdownSelectionCtx, render_markdown, render_markdown_selectable};
 use crate::quote_reply::{quote_from_chat_message, quote_from_tool_output};
+use crate::shell_layout::{DIFF_SPLIT_DEFAULT_PCT, DiffSplitDrag, ShellLayout};
 use crate::state::{
     ActiveHeaderPopover, ChatRow, ChatViewMode, ComposerEligibility, NewSessionDraft,
-    StreamingTurn, format_relative_time,
+    StreamingTurn, format_relative_time, tool_group_summary_badges,
 };
-use crate::theme::{ThemeMode, ThemeTokens, label_color_tokens};
+use crate::theme::{ThemeMode, ThemeTokens};
 use crate::view::{
     AgentDeskView, attachment_display_name, branch_origin_banner_text, branch_preview_snippet,
     chat_empty_state_text, find_session_workspace_path, is_subagent_active, lifecycle_label,
-    new_session_header_subtitle, role_display_name, session_auto_approve_badge, session_subtitle,
-    status_badge_meta, subagent_display_name, subagent_status_badge_meta, truncate_chars,
+    new_session_header_subtitle, role_display_name, status_badge_meta, subagent_display_name,
+    subagent_status_badge_meta, truncate_chars,
 };
 
 const THINKING_PREVIEW_MAX_CHARS: usize = 80;
 const TOOL_LABEL_MAX_CHARS: usize = 104;
+/// Distance in pixels from the bottom of the stream before showing the ScrollToBottom FAB.
+pub const SCROLL_TO_BOTTOM_THRESHOLD_PX: f32 = 120.0;
+
+/// Returns `true` when the chat stream is tall enough and scrolled up at least `threshold_px`.
+pub fn should_show_scroll_to_bottom(max_scroll_y: f32, scroll_y: f32, threshold_px: f32) -> bool {
+    if !max_scroll_y.is_finite() || !scroll_y.is_finite() || !threshold_px.is_finite() {
+        return false;
+    }
+    if max_scroll_y <= 24.0 {
+        return false;
+    }
+    let dist = (max_scroll_y - scroll_y.max(0.0)).max(0.0);
+    dist >= threshold_px
+}
+
+/// Returns expandable tool output or arguments for a step inside a collapsible `ToolGroup`.
+pub fn expandable_tool_output(msg: &ChatMessage, formatted_label: &str) -> Option<String> {
+    if msg.role.trim().eq_ignore_ascii_case("tool") {
+        let raw = msg.content.trim();
+        if !raw.is_empty() {
+            let norm_raw = collapse_one_line(raw);
+            let norm_label = collapse_one_line(formatted_label);
+            let tool_name = msg.tool_name.trim();
+            let redundant = norm_raw == norm_label
+                || (!tool_name.is_empty()
+                    && (norm_raw == format!("Tool: {tool_name}") || norm_raw == tool_name));
+            if !redundant {
+                return Some(raw.to_string());
+            }
+        }
+    }
+    let args = msg.tool_args.trim();
+    if !args.is_empty() {
+        return Some(args.to_string());
+    }
+    None
+}
 
 fn tinted(color: Rgba, alpha: f32) -> Rgba {
     Rgba { a: alpha, ..color }
@@ -54,6 +90,82 @@ fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
     }
     let prefix: String = text.chars().take(max_chars).collect();
     format!("{prefix}...")
+}
+
+/// One bookmark tick on the right-edge user-message Table of Contents rail
+/// (matching Go `ChatTableOfContents.tsx`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TocEntry {
+    pub row_ix: usize,
+    pub preview: String,
+}
+
+fn format_toc_preview(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut in_fence = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            if in_fence {
+                cleaned.push_str(" [code] ");
+            }
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let stripped = trimmed
+            .trim_start_matches('#')
+            .trim_start_matches('>')
+            .trim_start_matches(['-', '*', '+'])
+            .trim();
+        if !stripped.is_empty() {
+            if !cleaned.is_empty() {
+                cleaned.push(' ');
+            }
+            cleaned.push_str(stripped);
+        }
+    }
+    let normalized = collapse_one_line(&cleaned.replace('`', ""));
+    if normalized.is_empty() {
+        "Message".to_string()
+    } else {
+        truncate_with_ellipsis(&normalized, 84)
+    }
+}
+
+/// Builds ordered bookmark entries for user messages currently present in `chat_rows`.
+pub fn build_chat_toc_entries(chat_rows: &[ChatRow], messages: &[ChatMessage]) -> Vec<TocEntry> {
+    let mut out = Vec::new();
+    for (row_ix, row) in chat_rows.iter().enumerate() {
+        let ChatRow::Message { message_index } = row else {
+            continue;
+        };
+        let Some(msg) = messages.get(*message_index) else {
+            continue;
+        };
+        if !msg.role.trim().eq_ignore_ascii_case("user") {
+            continue;
+        }
+        let trimmed = msg.content.trim();
+        let entry_text = if !trimmed.is_empty() {
+            format_toc_preview(trimmed)
+        } else if !msg.attachments.is_empty() {
+            if msg.attachments.len() == 1 {
+                format!("Attachment: {}", msg.attachments[0].name)
+            } else {
+                format!("{} attachments", msg.attachments.len())
+            }
+        } else {
+            continue;
+        };
+        out.push(TocEntry {
+            row_ix,
+            preview: entry_text,
+        });
+    }
+    out
 }
 
 /// Smart one-line tool step label ported from
@@ -301,9 +413,6 @@ fn themed_action_chip(
         .px(px(6.0))
         .py(px(2.0))
         .rounded(px(5.0))
-        .border_1()
-        .border_color(p.border_hairline)
-        .bg(p.bg_raised)
         .hover(move |style| style.bg(hover_bg))
         .cursor_pointer()
         .flex()
@@ -311,31 +420,11 @@ fn themed_action_chip(
         .gap(px(4.0))
         .text_size(px(11.0))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(p.text_secondary);
+        .text_color(p.text_muted);
     if let Some(icon_name) = leading_icon {
-        el = el.child(icon(icon_name, p.text_muted, px(11.0)));
+        el = el.child(icon(icon_name, p.text_muted, px(12.0)));
     }
     el.child(label)
-}
-
-fn themed_label_chip(label: &SessionLabel, mode: ThemeMode) -> Div {
-    let tok = label_color_tokens(&label.color, mode);
-    div()
-        .flex_shrink_0()
-        .px(px(7.0))
-        .py(px(2.0))
-        .rounded(px(999.0))
-        .border_1()
-        .border_color(tok.border)
-        .bg(tok.bg)
-        .flex()
-        .items_center()
-        .gap(px(5.0))
-        .text_size(px(11.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(tok.ink)
-        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(tok.dot))
-        .child(label.name.clone())
 }
 
 fn themed_empty_card(msg: &'static str, p: &ThemeTokens) -> Div {
@@ -365,7 +454,13 @@ fn themed_empty_card(msg: &'static str, p: &ThemeTokens) -> Div {
 }
 
 impl AgentDeskView {
-    pub(crate) fn render_chat(&self, now_ms: i64, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_chat(
+        &self,
+        now_ms: i64,
+        available_width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mode = self.state.theme.mode;
         let p = crate::theme::palette(self.state.theme.scheme, mode);
         let draft = self.state.new_session_draft.as_ref();
@@ -374,147 +469,291 @@ impl AgentDeskView {
         } else {
             self.state.active_session()
         };
-
-        let body: AnyElement = if let Some(draft) = draft {
-            self.render_draft_empty_state(draft)
-                .flex_1()
-                .min_h(px(0.0))
-                .bg(p.bg_session_detail)
-                .into_any_element()
-        } else if active_session.is_none() {
-            let empty_text = if self.state.snapshot.sessions.is_empty() {
-                "No sessions available in this workspace yet."
-            } else {
-                "Select a session from the inbox to view its conversation."
-            };
-            div()
-                .flex_1()
-                .min_h(px(0.0))
-                .p(px(16.0))
-                .child(themed_empty_card(empty_text, p))
-                .into_any_element()
-        } else if self.state.chat_view_mode == ChatViewMode::Diff {
-            self.render_diff_body(p, cx)
-        } else if self.chat_rows.is_empty() {
-            let empty_msg = match &self.state.chat_view_mode {
-                ChatViewMode::Subagent { subagent_id, .. } => {
-                    if self.state.subagent_loading.as_deref() == Some(subagent_id.as_str()) {
-                        "Loading subagent progress..."
-                    } else if self.state.subagent_error.is_some() {
-                        "Failed to load subagent history."
-                    } else {
-                        "No messages recorded for this subagent yet."
-                    }
-                }
-                ChatViewMode::Chat
-                | ChatViewMode::Diff
-                | ChatViewMode::Workflows
-                | ChatViewMode::PullRequests
-                | ChatViewMode::Extensions => {
-                    chat_empty_state_text(self.state.load_error.as_deref())
-                }
-            };
-            div()
-                .flex_1()
-                .min_h(px(0.0))
-                .p(px(16.0))
-                .child(themed_empty_card(empty_msg, p))
-                .into_any_element()
+        let is_markdown_panel_open = draft.is_none()
+            && active_session.is_some_and(|s| self.markdown_panel.is_open_for_session(&s.id));
+        let is_diff_mode = draft.is_none()
+            && active_session.is_some()
+            && !is_markdown_panel_open
+            && self.state.chat_view_mode == ChatViewMode::Diff;
+        let has_right_split_target = is_diff_mode || is_markdown_panel_open;
+        let diff_split_widths = if has_right_split_target {
+            ShellLayout::diff_split_widths(available_width, self.state.shell_layout.diff_split_pct)
         } else {
-            let view_entity = cx.entity().clone();
-            list(self.chat_list.clone(), move |ix, _window, cx| {
-                let view = view_entity.read(cx);
-                let Some(row) = view.chat_rows.get(ix) else {
-                    return div().into_any_element();
+            None
+        };
+        let is_diff_split = diff_split_widths.is_some();
+        let is_chat_visible = self.state.chat_view_mode == ChatViewMode::Chat || is_diff_split;
+
+        let body: AnyElement =
+            if let Some(draft) = draft {
+                self.render_draft_empty_state(draft)
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .bg(p.bg_session_detail)
+                    .into_any_element()
+            } else if active_session.is_none() {
+                let empty_text = if self.state.snapshot.sessions.is_empty() {
+                    "No sessions available in this workspace yet."
+                } else {
+                    "Select a session from the inbox to view its conversation."
                 };
-                match row {
-                    ChatRow::LoadMore { hidden_older } => {
-                        let entity = view_entity.clone();
-                        let hover_bg = p.bg_hover;
-                        div()
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .p(px(16.0))
+                    .child(themed_empty_card(empty_text, p))
+                    .into_any_element()
+            } else if is_markdown_panel_open && !is_diff_split {
+                self.render_markdown_panel(p, cx).into_any_element()
+            } else if is_diff_mode && !is_diff_split {
+                let sid = active_session.map(|s| s.id.as_str()).unwrap_or_default();
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(self.render_diff_split_header(sid, p, cx))
+                    .child(self.render_diff_body(p, cx))
+                    .into_any_element()
+            } else if self.chat_rows.is_empty() {
+                let empty_msg = match &self.state.chat_view_mode {
+                    ChatViewMode::Subagent { subagent_id, .. } => {
+                        if self.state.subagent_loading.as_deref() == Some(subagent_id.as_str()) {
+                            "Loading subagent progress..."
+                        } else if self.state.subagent_error.is_some() {
+                            "Failed to load subagent history."
+                        } else {
+                            "No messages recorded for this subagent yet."
+                        }
+                    }
+                    ChatViewMode::Chat
+                    | ChatViewMode::Diff
+                    | ChatViewMode::Workflows
+                    | ChatViewMode::PullRequests
+                    | ChatViewMode::Extensions => {
+                        chat_empty_state_text(self.state.load_error.as_deref())
+                    }
+                };
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .p(px(16.0))
+                    .child(themed_empty_card(empty_msg, p))
+                    .into_any_element()
+            } else {
+                let view_entity = cx.entity().clone();
+                list(self.chat_list.clone(), move |ix, _window, cx| {
+                    let view = view_entity.read(cx);
+                    let Some(row) = view.chat_rows.get(ix) else {
+                        return div().into_any_element();
+                    };
+                    match row {
+                        ChatRow::LoadMore { hidden_older } => {
+                            let entity = view_entity.clone();
+                            let hover_bg = p.bg_hover;
+                            div()
+                                .w_full()
+                                .px(px(20.0))
+                                .pb(px(12.0))
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .id("load-more-messages-btn")
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(8.0))
+                                        .border_1()
+                                        .border_color(p.border_hairline)
+                                        .bg(p.bg_card)
+                                        .hover(move |style| style.bg(hover_bg))
+                                        .cursor_pointer()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_secondary)
+                                        .on_click(move |_event, _window, cx| {
+                                            entity.update(cx, |this, cx| {
+                                                this.handle_load_more_messages(cx);
+                                            });
+                                        })
+                                        .child(format!("Load older messages ({hidden_older})")),
+                                )
+                                .into_any_element()
+                        }
+                        ChatRow::BranchDivider => div()
                             .w_full()
-                            .pb(px(12.0))
+                            .px(px(20.0))
+                            .pb(px(16.0))
                             .flex()
                             .justify_center()
                             .child(
                                 div()
-                                    .id("load-more-messages-btn")
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(8.0))
-                                    .border_1()
-                                    .border_color(p.border_hairline)
-                                    .bg(p.bg_card)
-                                    .hover(move |style| style.bg(hover_bg))
-                                    .cursor_pointer()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_secondary)
-                                    .on_click(move |_event, _window, cx| {
-                                        entity.update(cx, |this, cx| {
-                                            this.handle_load_more_messages(cx);
-                                        });
-                                    })
-                                    .child(format!("Load older messages ({hidden_older})")),
+                                    .w_full()
+                                    .max_w(px(860.0))
+                                    .child(view.render_branch_divider_row(p, view_entity.clone())),
                             )
-                            .into_any_element()
-                    }
-                    ChatRow::Message { message_index } => {
-                        let msg = match &view.state.chat_view_mode {
-                            ChatViewMode::Subagent { subagent_id, .. } => view
+                            .into_any_element(),
+                        ChatRow::ToolGroup { message_indices } => {
+                            let group_messages = match &view.state.chat_view_mode {
+                                ChatViewMode::Subagent { subagent_id, .. } => view
+                                    .state
+                                    .subagent_messages
+                                    .get(subagent_id)
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]),
+                                ChatViewMode::Chat
+                                | ChatViewMode::Diff
+                                | ChatViewMode::Workflows
+                                | ChatViewMode::PullRequests
+                                | ChatViewMode::Extensions => view
+                                    .state
+                                    .selected_session_id
+                                    .as_deref()
+                                    .and_then(|sid| view.state.messages_by_session.get(sid))
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]),
+                            };
+                            let md_chips = crate::markdown_panel_state::extract_markdown_tool_files(
+                                group_messages,
+                                message_indices,
+                            );
+                            let chip_target = view
                                 .state
-                                .subagent_messages
-                                .get(subagent_id)
-                                .and_then(|msgs| msgs.get(*message_index)),
-                            ChatViewMode::Chat
-                            | ChatViewMode::Diff
-                            | ChatViewMode::Workflows
-                            | ChatViewMode::PullRequests
-                            | ChatViewMode::Extensions => view
-                                .state
-                                .selected_session_id
-                                .as_deref()
-                                .and_then(|session_id| {
-                                    view.state
-                                        .messages_by_session
-                                        .get(session_id)
-                                        .and_then(|msgs| msgs.get(*message_index))
-                                }),
-                        };
-                        let Some(msg) = msg else {
-                            return div().into_any_element();
-                        };
-                        div()
-                            .w_full()
-                            .pb(px(14.0))
-                            .child(view.render_message_item(
-                                ix,
-                                msg,
-                                now_ms,
-                                p,
-                                view_entity.clone(),
-                            ))
-                            .into_any_element()
+                                .active_session()
+                                .filter(|s| !s.workspace_path.trim().is_empty())
+                                .map(|s| (s.id.clone(), s.workspace_path.clone()));
+                            let mut wrap = div()
+                                .w_full()
+                                .max_w(px(860.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(view.render_tool_group_row(
+                                    ix,
+                                    message_indices,
+                                    p,
+                                    view_entity.clone(),
+                                ));
+                            if !md_chips.is_empty()
+                                && let Some((sid, ws)) = chip_target
+                            {
+                                let hover_bg = p.bg_hover;
+                                let mut chip_row = div().w_full().flex().flex_wrap().gap(px(6.0));
+                                for (chip_ix, chip) in md_chips.into_iter().enumerate() {
+                                    let open_entity = view_entity.clone();
+                                    let s = sid.clone();
+                                    let w = ws.clone();
+                                    let rel = chip.path;
+                                    let label = format!("{} · {}", chip.name, chip.action.label());
+                                    chip_row = chip_row.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "md-tool-chip-{ix}-{chip_ix}"
+                                            )))
+                                            .px(px(8.0))
+                                            .py(px(3.5))
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .border_color(p.border_hairline)
+                                            .bg(p.bg_raised)
+                                            .hover(move |st| st.bg(hover_bg))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_secondary)
+                                            .on_click(move |_event, _window, cx| {
+                                                let s_c = s.clone();
+                                                let w_c = w.clone();
+                                                let r_c = rel.clone();
+                                                open_entity.update(cx, |this, cx| {
+                                                    this.handle_open_markdown_panel(
+                                                        s_c, w_c, r_c, cx,
+                                                    );
+                                                });
+                                            })
+                                            .child(icon(IconName::Book, p.accent_primary, px(12.0)))
+                                            .child(label),
+                                    );
+                                }
+                                wrap = wrap.child(chip_row);
+                            }
+                            div()
+                                .w_full()
+                                .px(px(20.0))
+                                .pb(px(12.0))
+                                .flex()
+                                .justify_center()
+                                .child(wrap)
+                                .into_any_element()
+                        }
+                        ChatRow::Message { message_index } => {
+                            let msg = match &view.state.chat_view_mode {
+                                ChatViewMode::Subagent { subagent_id, .. } => view
+                                    .state
+                                    .subagent_messages
+                                    .get(subagent_id)
+                                    .and_then(|msgs| msgs.get(*message_index)),
+                                ChatViewMode::Chat
+                                | ChatViewMode::Diff
+                                | ChatViewMode::Workflows
+                                | ChatViewMode::PullRequests
+                                | ChatViewMode::Extensions => {
+                                    view.state.selected_session_id.as_deref().and_then(
+                                        |session_id| {
+                                            view.state
+                                                .messages_by_session
+                                                .get(session_id)
+                                                .and_then(|msgs| msgs.get(*message_index))
+                                        },
+                                    )
+                                }
+                            };
+                            let Some(msg) = msg else {
+                                return div().into_any_element();
+                            };
+                            div()
+                                .w_full()
+                                .px(px(20.0))
+                                .pb(px(18.0))
+                                .flex()
+                                .justify_center()
+                                .child(div().w_full().max_w(px(860.0)).child(
+                                    view.render_message_item(
+                                        ix,
+                                        msg,
+                                        now_ms,
+                                        p,
+                                        view_entity.clone(),
+                                    ),
+                                ))
+                                .into_any_element()
+                        }
+                        ChatRow::StreamingTurn => {
+                            let Some(turn) = view.state.active_streaming_turn() else {
+                                return div().into_any_element();
+                            };
+                            div()
+                                .w_full()
+                                .px(px(20.0))
+                                .pb(px(18.0))
+                                .flex()
+                                .justify_center()
+                                .child(div().w_full().max_w(px(860.0)).child(
+                                    view.render_streaming_turn(turn, now_ms, p, &view_entity),
+                                ))
+                                .into_any_element()
+                        }
                     }
-                    ChatRow::StreamingTurn => {
-                        let Some(turn) = view.state.active_streaming_turn() else {
-                            return div().into_any_element();
-                        };
-                        div()
-                            .w_full()
-                            .pb(px(14.0))
-                            .child(view.render_streaming_turn(turn, now_ms, p, &view_entity))
-                            .into_any_element()
-                    }
-                }
-            })
-            .flex_1()
-            .min_h(px(0.0))
-            .size_full()
-            .px(px(20.0))
-            .py(px(16.0))
-            .into_any_element()
-        };
+                })
+                .flex_1()
+                .min_h(px(0.0))
+                .size_full()
+                .py(px(16.0))
+                .into_any_element()
+            };
 
         let mut col = div()
             .flex_1()
@@ -534,7 +773,8 @@ impl AgentDeskView {
         }
 
         if draft.is_none()
-            && self.state.chat_view_mode == ChatViewMode::Chat
+            && is_chat_visible
+            && self.chat_rows.is_empty()
             && let Some(origin) = active_session.and_then(|sess| sess.branch_origin.as_ref())
         {
             let source_sid = origin.source_session_id.trim().to_string();
@@ -605,7 +845,7 @@ impl AgentDeskView {
         }
 
         if draft.is_none()
-            && self.state.chat_view_mode == ChatViewMode::Chat
+            && is_chat_visible
             && let Some(sess) = active_session
             && let Some(wf_strip) = self.render_chat_workflow_strip(&sess.id, cx)
         {
@@ -613,7 +853,7 @@ impl AgentDeskView {
         }
 
         if draft.is_none()
-            && self.state.chat_view_mode == ChatViewMode::Chat
+            && is_chat_visible
             && let Some(sess) = active_session
             && let Some(subagents_card) = self.render_subagents_card(sess, p, cx)
         {
@@ -621,24 +861,70 @@ impl AgentDeskView {
         }
 
         let mut body_container = div()
+            .id("chat-body-container")
             .relative()
             .flex_1()
             .min_h(px(0.0))
             .flex()
             .flex_col()
+            .on_scroll_wheel(cx.listener(|this, _event, _window, cx| {
+                if this.chat_selection.is_some() {
+                    this.clear_chat_text_selection(cx);
+                }
+            }))
             .child(body);
+
+        let show_stream_overlays =
+            draft.is_none() && active_session.is_some() && (!is_diff_mode || is_diff_split);
+        if show_stream_overlays && !self.chat_rows.is_empty() {
+            let max_scroll_y = f32::from(self.chat_list.max_offset_for_scrollbar().height);
+            let scroll_y = -f32::from(self.chat_list.scroll_px_offset_for_scrollbar().y);
+            if should_show_scroll_to_bottom(max_scroll_y, scroll_y, SCROLL_TO_BOTTOM_THRESHOLD_PX) {
+                let hover_bg = p.bg_hover;
+                body_container = body_container.child(
+                    div()
+                        .id("chat-scroll-to-bottom-btn")
+                        .absolute()
+                        .bottom(px(14.0))
+                        .left(relative(0.5))
+                        .ml(px(-17.0))
+                        .w(px(34.0))
+                        .h(px(34.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .bg(p.bg_card)
+                        .shadow_md()
+                        .hover(move |style| style.bg(hover_bg))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.chat_list.scroll_to(ListOffset {
+                                item_ix: this.chat_rows.len(),
+                                offset_in_item: px(0.0),
+                            });
+                            cx.notify();
+                        }))
+                        .child(icon(IconName::ChevronDown, p.text_primary, px(16.0))),
+                );
+            }
+        }
+
         if draft.is_none()
-            && !matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. })
+            && is_chat_visible
             && let Some(sess) = active_session
-            && let Some(popover) = self.render_header_popover(sess, cx)
+            && let Some(messages) = self.state.messages_by_session.get(&sess.id)
         {
-            body_container = body_container.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .text_color(p.text_primary)
-                    .child(popover),
-            );
+            let toc_entries = build_chat_toc_entries(&self.chat_rows, messages);
+            if toc_entries.len() >= 2 {
+                body_container =
+                    body_container.child(self.render_chat_toc_rail(toc_entries, p, cx));
+            }
         }
 
         col = col.child(body_container);
@@ -648,7 +934,7 @@ impl AgentDeskView {
         }
 
         if draft.is_none()
-            && self.state.chat_view_mode == ChatViewMode::Chat
+            && is_chat_visible
             && let Some(sess) = active_session
             && let Some(wf_run) = self.state.active_workflow_for_session(&sess.id)
             && wf_run.status == WorkflowRunStatus::WaitingCheckpoint
@@ -667,7 +953,7 @@ impl AgentDeskView {
             );
         }
 
-        if matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. }) {
+        let chat_col = if matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. }) {
             col.child(self.render_subagent_readonly_footer(p, cx))
         } else {
             if let Some(queue_strip) = self.render_composer_queue_strip(cx) {
@@ -689,12 +975,886 @@ impl AgentDeskView {
                 col = col.child(notice);
             }
 
-            col.child(self.render_composer_bar(cx)).on_drop(cx.listener(
-                |this, paths: &ExternalPaths, _window, cx| {
-                    this.handle_external_file_drop(paths.paths(), cx);
-                },
-            ))
+            col = col.child(self.render_composer_bar(window, cx));
+            if draft.is_none()
+                && let Some(sess) = active_session
+            {
+                col = col.child(self.render_chat_bottom_bar(sess, p, cx));
+            }
+            col.on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.handle_external_file_drop(paths.paths(), cx);
+            }))
+        };
+
+        if let Some((_left_w, right_w)) = diff_split_widths
+            && let Some(sess) = active_session
+        {
+            let sid = sess.id.as_str();
+            let resizer = crate::ui_kit::column_resize_handle(
+                "chat-diff-split-resizer",
+                self.diff_split_drag.is_some(),
+                p,
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    if event.click_count >= 2 {
+                        this.state.shell_layout.diff_split_pct = DIFF_SPLIT_DEFAULT_PCT;
+                        this.diff_split_drag = None;
+                        this.persist_shell_layout();
+                        cx.notify();
+                    } else {
+                        this.diff_split_drag = Some(DiffSplitDrag {
+                            start_x: f32::from(event.position.x),
+                            start_pct: this.state.shell_layout.diff_split_pct,
+                            container_width: available_width,
+                        });
+                        cx.notify();
+                    }
+                }),
+            );
+            let mut right_pane = div()
+                .w(px(right_w))
+                .flex_shrink_0()
+                .h_full()
+                .min_h(px(0.0))
+                .border_l_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_session_detail)
+                .text_color(p.text_primary)
+                .flex()
+                .flex_col();
+            if is_markdown_panel_open {
+                right_pane = right_pane.child(self.render_markdown_panel(p, cx));
+            } else {
+                right_pane = right_pane
+                    .child(self.render_diff_split_header(sid, p, cx))
+                    .child(self.render_diff_body(p, cx));
+            }
+
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .flex()
+                .flex_row()
+                .bg(p.bg_session_detail)
+                .text_color(p.text_primary)
+                .child(chat_col)
+                .child(resizer)
+                .child(right_pane)
+        } else {
+            chat_col
         }
+    }
+
+    fn render_diff_split_header(
+        &self,
+        session_id: &str,
+        p: &'static ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let file_count = self
+            .state
+            .diff_by_session
+            .get(session_id)
+            .and_then(|d| d.summary.as_ref())
+            .map(|s| s.files.len())
+            .unwrap_or(0);
+        let refresh_sid = session_id.to_string();
+        div()
+            .h(px(44.0))
+            .flex_shrink_0()
+            .px(px(12.0))
+            .border_b_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_session_detail)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .min_w(px(0.0))
+                    .child(icon(IconName::FileDiff, p.accent_primary, px(14.0)))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("Git Diff"),
+                    )
+                    .when(file_count > 0, |el| {
+                        el.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(p.bg_raised)
+                                .border_1()
+                                .border_color(p.border_hairline)
+                                .font_family("Menlo")
+                                .text_size(px(10.5))
+                                .text_color(p.text_secondary)
+                                .child(file_count.to_string()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink_0()
+                    .child(
+                        crate::ui_kit::icon_button(
+                            "diff-split-refresh-btn",
+                            IconName::RefreshCw,
+                            px(26.0),
+                            px(13.5),
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.request_diff_summary_load(refresh_sid.clone(), true, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        crate::ui_kit::icon_button(
+                            "diff-split-close-btn",
+                            IconName::X,
+                            px(26.0),
+                            px(13.5),
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
+                            },
+                        )),
+                    ),
+            )
+    }
+
+    fn render_branch_divider_row(&self, p: &'static ThemeTokens, view_entity: Entity<Self>) -> Div {
+        let origin = self
+            .state
+            .active_session()
+            .and_then(|s| s.branch_origin.as_ref());
+        let resolved_title = origin
+            .map(|o| {
+                let t = o.source_session_title.trim();
+                if t.is_empty() {
+                    "Original session".to_string()
+                } else {
+                    t.to_string()
+                }
+            })
+            .unwrap_or_else(|| "Original session".to_string());
+        let source_sid = origin
+            .map(|o| o.source_session_id.trim().to_string())
+            .unwrap_or_default();
+        let source_exists = !source_sid.is_empty()
+            && self
+                .state
+                .snapshot
+                .sessions
+                .iter()
+                .any(|sess| sess.id == source_sid);
+
+        let mut pill = div()
+            .max_w(px(460.0))
+            .px(px(10.0))
+            .py(px(3.0))
+            .rounded_full()
+            .border_1()
+            .border_color(tinted(p.diff_renamed_ink, 0.35))
+            .bg(tinted(p.diff_renamed_ink, 0.10))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .text_size(px(11.0))
+            .text_color(p.diff_renamed_ink)
+            .child(icon(IconName::GitBranch, p.diff_renamed_ink, px(12.0)).flex_shrink_0())
+            .child("Branched from");
+
+        if source_exists {
+            let hover_bg = tinted(p.diff_renamed_ink, 0.20);
+            pill = pill.child(
+                div()
+                    .id("chat-branch-divider-source-btn")
+                    .min_w(px(0.0))
+                    .truncate()
+                    .px(px(4.0))
+                    .rounded(px(4.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .on_click(move |_event, _window, cx| {
+                        let target_sid = source_sid.clone();
+                        view_entity.update(cx, |this, cx| {
+                            this.update_selection_and_notify(cx, move |state| {
+                                state.select_session_from_spotlight(&target_sid);
+                            });
+                        });
+                    })
+                    .child(resolved_title),
+            );
+        } else {
+            pill = pill.child(
+                div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(resolved_title),
+            );
+        }
+
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(div().flex_1().h(px(1.0)).bg(p.border_hairline))
+            .child(pill)
+            .child(div().flex_1().h(px(1.0)).bg(p.border_hairline))
+    }
+
+    fn render_tool_group_row(
+        &self,
+        row_ix: usize,
+        message_indices: &[usize],
+        p: &'static ThemeTokens,
+        view_entity: Entity<Self>,
+    ) -> Stateful<Div> {
+        let messages = match &self.state.chat_view_mode {
+            ChatViewMode::Subagent { subagent_id, .. } => self
+                .state
+                .subagent_messages
+                .get(subagent_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            ChatViewMode::Chat
+            | ChatViewMode::Diff
+            | ChatViewMode::Workflows
+            | ChatViewMode::PullRequests
+            | ChatViewMode::Extensions => self
+                .state
+                .selected_session_id
+                .as_deref()
+                .and_then(|sid| self.state.messages_by_session.get(sid))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        };
+        let first_msg = message_indices.first().and_then(|&i| messages.get(i));
+        let group_key = first_msg
+            .map(|m| {
+                if !m.id.trim().is_empty() {
+                    m.id.clone()
+                } else {
+                    format!("step-{}", m.step_index)
+                }
+            })
+            .unwrap_or_else(|| format!("row-{row_ix}"));
+        let expanded = self.state.is_tool_group_expanded(&group_key);
+        let step_count = message_indices.len();
+        let badges = tool_group_summary_badges(messages, message_indices);
+        let hover_bg = p.bg_hover;
+
+        let mut badges_row = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+        for (name, count) in badges {
+            let label = if count > 1 {
+                format!("{name} ×{count}")
+            } else {
+                name
+            };
+            badges_row = badges_row.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(4.0))
+                    .bg(p.bg_raised)
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .font_family("Menlo")
+                    .text_size(px(10.5))
+                    .text_color(p.text_muted)
+                    .child(label),
+            );
+        }
+
+        let toggle_key = group_key.clone();
+        let toggle_entity = view_entity.clone();
+        let header = div()
+            .id(SharedString::from(format!(
+                "tool-group-toggle-{row_ix}-{group_key}"
+            )))
+            .w_full()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(7.0))
+            .hover(move |s| s.bg(hover_bg))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .on_click(move |_event, _window, cx| {
+                let key = toggle_key.clone();
+                toggle_entity.update(cx, |this, cx| {
+                    this.handle_toggle_tool_group(row_ix, &key, cx);
+                });
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon(
+                        if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        },
+                        p.text_muted,
+                        px(13.0),
+                    ))
+                    .child(icon(IconName::Terminal, p.link_ink, px(13.0)))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child(format!(
+                                "Ran {step_count} tool {}",
+                                if step_count == 1 { "step" } else { "steps" }
+                            )),
+                    ),
+            )
+            .child(badges_row);
+
+        let mut card = div()
+            .id(SharedString::from(format!(
+                "tool-group-{row_ix}-{group_key}"
+            )))
+            .w_full()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .child(header);
+
+        if expanded {
+            let mut list_box = div()
+                .w_full()
+                .border_t_1()
+                .border_color(p.border_hairline)
+                .px(px(10.0))
+                .py(px(6.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
+            for (step_pos, &msg_idx) in message_indices.iter().enumerate() {
+                let Some(msg) = messages.get(msg_idx) else {
+                    continue;
+                };
+                let full_label =
+                    format_tool_step_label(&msg.tool_name, &msg.tool_args, &msg.content);
+                let short_label = truncate_with_ellipsis(&full_label, 96);
+                let output = expandable_tool_output(msg, &full_label);
+                let step_key = if !msg.id.trim().is_empty() {
+                    msg.id.clone()
+                } else {
+                    format!("{group_key}-step-{step_pos}")
+                };
+                let step_expanded = output.is_some() && self.state.is_tool_expanded(&step_key);
+                let step_quote = quote_from_tool_output(msg, &msg.session_id);
+
+                let mut step_right = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
+                if let Some(quote) = step_quote {
+                    let quote_entity = view_entity.clone();
+                    step_right = step_right.child(
+                        themed_action_chip(
+                            SharedString::from(format!("tg-quote-{row_ix}-{step_pos}")),
+                            "Quote",
+                            None,
+                            p,
+                        )
+                        .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_event, window, cx| {
+                            cx.stop_propagation();
+                            let q = quote.clone();
+                            quote_entity.update(cx, |this, cx| {
+                                this.handle_set_quote_reply(q, window, cx);
+                            });
+                        }),
+                    );
+                }
+                if output.is_some() {
+                    step_right = step_right.child(icon(
+                        if step_expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        },
+                        p.text_muted,
+                        px(12.0),
+                    ));
+                }
+
+                let mut step_row = div()
+                    .id(SharedString::from(format!(
+                        "tg-step-{row_ix}-{step_pos}-{step_key}"
+                    )))
+                    .w_full()
+                    .px(px(7.0))
+                    .py(px(4.5))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .font_family("Menlo")
+                            .text_size(px(11.0))
+                            .text_color(p.text_secondary)
+                            .child(short_label),
+                    )
+                    .child(step_right);
+
+                if output.is_some() {
+                    let step_entity = view_entity.clone();
+                    let key_cb = step_key.clone();
+                    step_row = step_row
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor_pointer()
+                        .on_click(move |_event, _window, cx| {
+                            let k = key_cb.clone();
+                            step_entity.update(cx, |this, cx| {
+                                this.handle_toggle_tool(row_ix, &k, cx);
+                            });
+                        });
+                }
+
+                let mut step_wrap = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(step_row);
+                if step_expanded && let Some(out_text) = output {
+                    step_wrap = step_wrap.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "tg-out-{row_ix}-{step_pos}-{step_key}"
+                            )))
+                            .w_full()
+                            .max_h(px(260.0))
+                            .overflow_x_scroll()
+                            .overflow_y_scroll()
+                            .p(px(8.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_deep)
+                            .font_family("Menlo")
+                            .text_size(px(11.0))
+                            .line_height(px(16.0))
+                            .text_color(p.text_primary)
+                            .child(out_text),
+                    );
+                }
+                list_box = list_box.child(step_wrap);
+            }
+            card = card.child(list_box);
+        }
+
+        card
+    }
+
+    fn render_chat_toc_rail(
+        &self,
+        entries: Vec<TocEntry>,
+        p: &'static ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let hovered = self.toc_hovered_index;
+        let last_idx = entries.len().saturating_sub(1);
+        let mut ticks = div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(5.0))
+            .py(px(8.0))
+            .px(px(6.0));
+
+        let mut hovered_preview: Option<String> = None;
+        for (idx, entry) in entries.iter().enumerate() {
+            let is_hovered = hovered == Some(idx);
+            let is_latest = idx == last_idx && hovered.is_none();
+            if is_hovered {
+                hovered_preview = Some(entry.preview.clone());
+            }
+            let tick_w = if is_hovered {
+                px(18.0)
+            } else if is_latest {
+                px(14.0)
+            } else {
+                px(10.0)
+            };
+            let tick_color = if is_hovered {
+                p.accent_primary
+            } else if is_latest {
+                p.text_secondary
+            } else {
+                tinted(p.text_muted, 0.55)
+            };
+            let row_ix = entry.row_ix;
+            ticks = ticks.child(
+                div()
+                    .id(SharedString::from(format!("chat-toc-tick-{idx}")))
+                    .w(px(22.0))
+                    .h(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .cursor_pointer()
+                    .on_hover(cx.listener(move |this, is_over: &bool, _window, cx| {
+                        if *is_over {
+                            if this.toc_hovered_index != Some(idx) {
+                                this.toc_hovered_index = Some(idx);
+                                cx.notify();
+                            }
+                        } else if this.toc_hovered_index == Some(idx) {
+                            this.toc_hovered_index = None;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.chat_list.scroll_to_reveal_item(row_ix);
+                        cx.notify();
+                    }))
+                    .child(div().w(tick_w).h(px(2.5)).rounded_full().bg(tick_color)),
+            );
+        }
+
+        let mut rail = div()
+            .absolute()
+            .right(px(4.0))
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(6.0));
+
+        if let Some(preview) = hovered_preview {
+            rail = rail.child(
+                div()
+                    .max_w(px(260.0))
+                    .px(px(9.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(p.menu_border)
+                    .bg(p.menu_bg)
+                    .text_size(px(11.5))
+                    .text_color(p.text_primary)
+                    .truncate()
+                    .child(preview),
+            );
+        }
+
+        rail.child(ticks)
+    }
+
+    fn render_chat_bottom_bar(
+        &self,
+        sess: &Session,
+        p: &'static ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let diff_summary = self
+            .state
+            .diff_by_session
+            .get(&sess.id)
+            .and_then(|st| st.summary.as_ref());
+        let (branch_label, is_git_branch) = if let Some(branch) = diff_summary
+            .filter(|s| s.is_git_repo && !s.branch.trim().is_empty())
+            .map(|s| s.branch.trim().to_string())
+        {
+            (Some(branch), true)
+        } else {
+            let ws = sess.workspace_path.trim();
+            let folder = (!ws.is_empty()).then(|| {
+                Path::new(ws)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(ws)
+                    .to_string()
+            });
+            (folder, false)
+        };
+
+        let bar_hover = p.bg_raised;
+        let sep = || {
+            div()
+                .w(px(1.0))
+                .h_full()
+                .flex_shrink_0()
+                .bg(p.border_hairline)
+        };
+        let flat_btn = |id: &'static str, text_color: Rgba| {
+            div()
+                .id(id)
+                .h_full()
+                .px(px(10.0))
+                .flex_shrink_0()
+                .hover(move |s| s.bg(bar_hover).text_color(p.text_primary))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(text_color)
+        };
+
+        let mut left = div()
+            .flex()
+            .items_center()
+            .h_full()
+            .min_w(px(0.0))
+            .overflow_hidden();
+
+        if let Some(branch) = branch_label {
+            let sid_refresh = sess.id.clone();
+            left = left.child(
+                div()
+                    .id("bottom-bar-branch-chip")
+                    .h_full()
+                    .min_w(px(0.0))
+                    .px(px(10.0))
+                    .hover(move |s| s.bg(bar_hover).text_color(p.text_primary))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .font_family("Menlo")
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_set_chat_view_mode(ChatViewMode::Diff, cx);
+                    }))
+                    .child(
+                        icon(
+                            if is_git_branch {
+                                IconName::GitBranch
+                            } else {
+                                IconName::Folder
+                            },
+                            p.text_muted,
+                            px(12.0),
+                        )
+                        .flex_shrink_0(),
+                    )
+                    .child(div().min_w(px(0.0)).truncate().child(branch)),
+            );
+            if !sess.workspace_path.trim().is_empty() {
+                left = left.child(
+                    div()
+                        .id("bottom-bar-git-refresh")
+                        .h_full()
+                        .w(px(28.0))
+                        .flex_shrink_0()
+                        .hover(move |s| s.bg(bar_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.request_diff_summary_load(sid_refresh.clone(), true, cx);
+                        }))
+                        .child(icon(IconName::RefreshCw, p.text_muted, px(11.5))),
+                );
+            }
+        }
+
+        if let Some(summary) = diff_summary.filter(|s| s.is_git_repo && s.total_files > 0) {
+            left = left.child(sep()).child(
+                flat_btn("bottom-bar-diff-count", p.text_secondary)
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_set_chat_view_mode(ChatViewMode::Diff, cx);
+                    }))
+                    .child(format!(
+                        "{} {}",
+                        summary.total_files,
+                        if summary.total_files == 1 {
+                            "file"
+                        } else {
+                            "files"
+                        }
+                    ))
+                    .when(summary.total_additions > 0, |el| {
+                        el.child(
+                            div()
+                                .text_color(p.diff_add_ink)
+                                .child(format!("+{}", summary.total_additions)),
+                        )
+                    })
+                    .when(summary.total_deletions > 0, |el| {
+                        el.child(
+                            div()
+                                .text_color(p.diff_del_ink)
+                                .child(format!("-{}", summary.total_deletions)),
+                        )
+                    }),
+            );
+        }
+
+        // Right side trailing controls styled flush like Go `.chat-git-bar`.
+        let session_direct = self
+            .state
+            .auto_approve
+            .sessions
+            .iter()
+            .any(|(k, &v)| v && k.trim() == sess.id.trim());
+        let session_project =
+            (!sess.project_name.trim().is_empty()).then_some(sess.project_name.as_str());
+        let auto_source = self
+            .state
+            .effective_auto_approve_source(&sess.id, session_project);
+        let inherited_on = !session_direct && auto_source.is_some();
+        let aa_label = if self.auto_approve_pending {
+            "Updating..."
+        } else {
+            crate::view::session_auto_approve_badge(session_direct, auto_source)
+        };
+        let aa_color = if self.auto_approve_pending {
+            p.text_muted
+        } else if session_direct || inherited_on {
+            p.status_positive_ink
+        } else {
+            p.text_secondary
+        };
+        let aa_sid = sess.id.clone();
+
+        let mut right = div().flex().items_center().h_full().flex_shrink_0();
+
+        if !sess.workspace_path.trim().is_empty() {
+            let ws_ed = sess.workspace_path.clone();
+            let ws_fd = sess.workspace_path.clone();
+            if !self.state.editors.editors.is_empty() {
+                right = right.child(sep()).child(
+                    flat_btn("bottom-bar-open-editor", p.text_secondary)
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.handle_open_project_in_editor(ws_ed.clone(), None, cx);
+                        }))
+                        .child(icon(IconName::ExternalLink, p.text_muted, px(12.0)))
+                        .child("Editor"),
+                );
+            }
+            right = right.child(sep()).child(
+                flat_btn("bottom-bar-open-finder", p.text_secondary)
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_open_folder(ws_fd.clone(), cx);
+                    }))
+                    .child(icon(IconName::FolderOpen, p.text_muted, px(12.0)))
+                    .child("Finder"),
+            );
+        }
+
+        let is_diff_mode = self.state.chat_view_mode == ChatViewMode::Diff;
+        let diff_color = if is_diff_mode {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        right = right
+            .child(sep())
+            .child(
+                flat_btn("bottom-bar-auto-approve-toggle", aa_color)
+                    .when(inherited_on && !session_direct, |el| el.opacity(0.85))
+                    .when(!self.auto_approve_pending, |el| {
+                        el.on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.toggle_auto_approve(
+                                agent_desk_core::auto_approve::AutoApproveScope::Session,
+                                Some(aa_sid.clone()),
+                                !session_direct,
+                                cx,
+                            );
+                        }))
+                    })
+                    .child(icon(
+                        IconName::ShieldCheck,
+                        if session_direct || inherited_on {
+                            p.status_positive_ink
+                        } else {
+                            p.text_muted
+                        },
+                        px(12.0),
+                    ))
+                    .child(aa_label),
+            )
+            .child(sep())
+            .child(
+                flat_btn("bottom-bar-diff-toggle", diff_color)
+                    .when(is_diff_mode, |el| el.bg(p.bg_raised))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        let next = if this.state.chat_view_mode == ChatViewMode::Diff {
+                            ChatViewMode::Chat
+                        } else {
+                            ChatViewMode::Diff
+                        };
+                        this.handle_set_chat_view_mode(next, cx);
+                    }))
+                    .child(icon(
+                        if is_diff_mode {
+                            IconName::MessageSquare
+                        } else {
+                            IconName::FileDiff
+                        },
+                        if is_diff_mode {
+                            p.accent_primary
+                        } else {
+                            p.text_muted
+                        },
+                        px(12.0),
+                    ))
+                    .child(if is_diff_mode { "Chat" } else { "Diff" }),
+            );
+
+        div()
+            .id("chat-bottom-bar")
+            .w_full()
+            .h(px(28.0))
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(left)
+            .child(right)
     }
 
     fn render_subagent_readonly_footer(
@@ -1260,9 +2420,9 @@ impl AgentDeskView {
                     };
                     div()
                         .id(element_id)
-                        .px(px(10.0))
+                        .px(px(9.0))
                         .py(px(4.0))
-                        .rounded(px(6.0))
+                        .rounded(px(7.0))
                         .border_1()
                         .border_color(if active {
                             p.accent_primary
@@ -1275,6 +2435,9 @@ impl AgentDeskView {
                             p.bg_raised
                         })
                         .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
                         .text_size(px(12.0))
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
@@ -1286,6 +2449,15 @@ impl AgentDeskView {
                         } else {
                             p.text_secondary
                         })
+                        .child(agent_logo(
+                            &agent,
+                            if active {
+                                p.text_primary
+                            } else {
+                                p.text_secondary
+                            },
+                            px(14.0),
+                        ))
                         .child(label)
                         .on_click(move |_event, _window, cx| {
                             entity.update(cx, |this, cx| {
@@ -1444,15 +2616,6 @@ impl AgentDeskView {
             } else {
                 sess.title.clone()
             };
-            let subtitle = {
-                let base = session_subtitle(sess);
-                let ws = sess.workspace_path.trim();
-                if ws.is_empty() {
-                    base
-                } else {
-                    format!("{base} · {ws}")
-                }
-            };
             let active_rename = self
                 .state
                 .inline_rename
@@ -1484,41 +2647,49 @@ impl AgentDeskView {
                     .font_weight(FontWeight::SEMIBOLD);
                 if submitting {
                     save_btn = save_btn
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .bg(p.bg_raised)
-                        .text_color(p.text_muted)
-                        .child("Saving...");
+                        .child(icon(IconName::Check, p.text_muted, px(14.0)));
                 } else {
                     let save_hover = p.btn_primary_hover;
                     save_btn = save_btn
+                        .w(px(26.0))
+                        .h(px(26.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .bg(p.btn_primary_bg)
                         .hover(move |style| style.bg(save_hover))
                         .cursor_pointer()
-                        .text_color(p.btn_primary_ink)
                         .on_click(cx.listener(|this, _event, window, cx| {
                             let next_title = this.rename_input.read(cx).content().to_string();
                             this.submit_inline_rename(next_title, window, cx);
                         }))
-                        .child("Save");
+                        .child(icon(IconName::Check, p.btn_primary_ink, px(14.0)));
                 }
                 let cancel_hover = p.bg_hover;
                 let cancel_btn = div()
                     .id("chat-rename-cancel-btn")
                     .flex_shrink_0()
-                    .px(px(8.0))
-                    .py(px(4.0))
+                    .w(px(26.0))
+                    .h(px(26.0))
                     .rounded(px(6.0))
                     .border_1()
                     .border_color(p.border_hairline)
                     .bg(p.bg_raised)
                     .hover(move |style| style.bg(cancel_hover))
                     .cursor_pointer()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text_secondary)
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.cancel_inline_rename(window, cx);
                     }))
-                    .child("Cancel");
+                    .child(icon(IconName::X, p.text_secondary, px(14.0)));
                 row = row.child(save_btn).child(cancel_btn);
                 row
             } else {
@@ -1529,6 +2700,9 @@ impl AgentDeskView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .when(sess.pinned_at_ms.is_some(), |el| {
+                        el.child(icon(IconName::Pin, p.accent_amber_ink, px(13.0)).flex_shrink_0())
+                    })
                     .child(
                         div()
                             .min_w(px(0.0))
@@ -1557,13 +2731,56 @@ impl AgentDeskView {
                     )
             };
 
-            header_left = header_left.child(title_row).child(
-                div()
-                    .truncate()
-                    .text_size(px(11.5))
-                    .text_color(p.text_muted)
-                    .child(subtitle),
-            );
+            let parent_sid = sess.parent_session_id.trim();
+            if !parent_sid.is_empty() {
+                let parent_title = self
+                    .state
+                    .snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == parent_sid)
+                    .map(|s| {
+                        let t = s.title.trim();
+                        if t.is_empty() {
+                            s.id.clone()
+                        } else {
+                            t.to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| parent_sid.to_string());
+                let target_parent = parent_sid.to_string();
+                let hover_bg = p.bg_hover;
+                header_left = header_left.child(
+                    div().w_full().flex().items_center().child(
+                        div()
+                            .id("chat-header-parent-breadcrumb")
+                            .max_w(px(360.0))
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded(px(5.0))
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
+                            .text_color(p.text_muted)
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                let pid = target_parent.clone();
+                                this.update_selection_and_notify(cx, move |state| {
+                                    state.select_session(pid);
+                                });
+                            }))
+                            .child(
+                                icon(IconName::GitBranch, p.accent_primary, px(12.0))
+                                    .flex_shrink_0(),
+                            )
+                            .child(div().min_w(px(0.0)).truncate().child(parent_title)),
+                    ),
+                );
+            }
+
+            header_left = header_left.child(title_row);
         } else {
             header_left = header_left.child(
                 div()
@@ -1702,22 +2919,10 @@ impl AgentDeskView {
             let effective_status = self.state.effective_session_status(sess);
             let (status_text, status_hex) = status_badge_meta(&effective_status);
             let (status_ink, status_bg, status_border) = status_pill_colors(status_hex, p);
-            header_right = header_right
-                .child(
+            if effective_status != SessionStatus::Idle {
+                header_right = header_right.child(
                     div()
                         .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
-                        .bg(p.bg_raised)
-                        .border_1()
-                        .border_color(p.border_hairline)
-                        .text_size(px(11.0))
-                        .text_color(p.text_secondary)
-                        .child(sess.agent_type.display_name().to_string()),
-                )
-                .child(
-                    div()
-                        .px(px(8.0))
                         .py(px(2.0))
                         .rounded(px(999.0))
                         .border_1()
@@ -1728,265 +2933,127 @@ impl AgentDeskView {
                         .text_color(status_ink)
                         .child(status_text),
                 );
+            }
 
-            let session_direct = self
-                .state
-                .auto_approve
-                .sessions
-                .iter()
-                .any(|(k, &v)| v && k.trim() == sess.id.trim());
-            let session_project =
-                (!sess.project_name.trim().is_empty()).then_some(sess.project_name.as_str());
-            let auto_source = self
-                .state
-                .effective_auto_approve_source(&sess.id, session_project);
-            let inherited_on = !session_direct && auto_source.is_some();
-            let aa_label = if self.auto_approve_pending {
-                "Updating..."
-            } else {
-                session_auto_approve_badge(session_direct, auto_source)
-            };
-            let aa_accent = if self.auto_approve_pending {
-                None
-            } else if session_direct {
-                Some(p.status_positive_ink)
-            } else if inherited_on {
-                Some(p.accent_amber_ink)
-            } else {
-                None
-            };
-            let toggle_session_id = sess.id.clone();
-            let session_aa_pill = themed_meta_pill(
-                "chat-session-auto-approve-toggle",
-                aa_label,
-                Some(IconName::ShieldCheck),
-                session_direct || inherited_on,
-                aa_accent,
+            let lifecycle_open = self.state.active_header_popover == ActiveHeaderPopover::Lifecycle;
+            let lifecycle_btn = themed_meta_pill(
+                "chat-header-lifecycle-btn",
+                lifecycle_label(sess.lifecycle_state),
+                None,
+                lifecycle_open,
+                None,
                 p,
             )
-            .when(!self.auto_approve_pending, |pill| {
-                pill.on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.toggle_auto_approve(
-                        AutoApproveScope::Session,
-                        Some(toggle_session_id.clone()),
-                        !session_direct,
-                        cx,
-                    );
-                }))
-            });
-            header_right = header_right.child(session_aa_pill);
+            .child(icon(IconName::ChevronDown, p.text_muted, px(11.0)))
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
+                this.header_popover_anchor = Some(event.position());
+                this.state
+                    .toggle_header_popover(ActiveHeaderPopover::Lifecycle);
+                cx.notify();
+            }));
 
-            if self.state.chat_view_mode == ChatViewMode::Chat {
-                header_right = header_right.child(
-                    themed_header_button(
-                        "toggle-all-thinking-btn",
-                        "Thinking",
-                        Some(IconName::Eye),
-                        self.state.show_all_thinking,
-                        p,
-                    )
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.handle_toggle_all_thinking(cx);
-                    })),
+            let labels_open = self.state.active_header_popover == ActiveHeaderPopover::Labels;
+            let mut seen_labels = HashSet::new();
+            let assigned_labels: Vec<_> = sess
+                .label_ids
+                .iter()
+                .filter(|id| seen_labels.insert(id.as_str()))
+                .filter_map(|id| self.labels_by_id.get(id.as_str()))
+                .collect();
+            let assigned_label_count = assigned_labels.len();
+            let mut inline_labels_wrap = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+            for (l_idx, label) in assigned_labels.iter().take(3).enumerate() {
+                let tok = crate::theme::label_color_tokens(&label.color, mode);
+                inline_labels_wrap = inline_labels_wrap.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "chat-header-label-chip-{l_idx}"
+                        )))
+                        .max_w(px(96.0))
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(tok.border)
+                        .bg(tok.bg)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tok.ink)
+                        .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
+                            this.header_popover_anchor = Some(event.position());
+                            this.state
+                                .toggle_header_popover(ActiveHeaderPopover::Labels);
+                            cx.notify();
+                        }))
+                        .child(crate::ui_kit::status_dot(tok.dot, px(5.0)))
+                        .child(div().min_w(px(0.0)).truncate().child(label.name.clone())),
                 );
             }
-
-            let is_chat_mode = self.state.chat_view_mode == ChatViewMode::Chat;
-            let is_diff_mode = self.state.chat_view_mode == ChatViewMode::Diff;
-            let diff_count = self.state.active_diff_file_count().filter(|&n| n > 0);
-            let seg_hover = p.bg_hover;
-            let active_hover = p.btn_primary_hover;
-
-            let chat_tab = div()
-                .id("mode-toggle-chat-btn")
-                .px(px(9.0))
-                .py(px(3.0))
-                .rounded(px(5.0))
-                .bg(if is_chat_mode {
-                    p.btn_primary_bg
-                } else {
-                    p.bg_card
-                })
-                .hover(move |style| {
-                    style.bg(if is_chat_mode {
-                        active_hover
-                    } else {
-                        seg_hover
-                    })
-                })
-                .cursor_pointer()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if is_chat_mode {
-                    p.btn_primary_ink
-                } else {
-                    p.text_secondary
-                })
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
-                }))
-                .child("Chat");
-
-            let mut diff_tab = div()
-                .id("mode-toggle-diff-btn")
-                .px(px(9.0))
-                .py(px(3.0))
-                .rounded(px(5.0))
-                .bg(if is_diff_mode {
-                    p.btn_primary_bg
-                } else {
-                    p.bg_card
-                })
-                .hover(move |style| {
-                    style.bg(if is_diff_mode {
-                        active_hover
-                    } else {
-                        seg_hover
-                    })
-                })
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if is_diff_mode {
-                    p.btn_primary_ink
-                } else {
-                    p.text_secondary
-                })
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.handle_set_chat_view_mode(ChatViewMode::Diff, cx);
-                }))
-                .child(icon(
-                    IconName::FileDiff,
-                    if is_diff_mode {
-                        p.btn_primary_ink
-                    } else {
-                        p.text_muted
-                    },
-                    px(12.0),
-                ))
-                .child("Diff");
-
-            if let Some(count) = diff_count {
-                diff_tab = diff_tab.child(
+            if assigned_label_count > 3 {
+                inline_labels_wrap = inline_labels_wrap.child(
                     div()
                         .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(999.0))
-                        .bg(if is_diff_mode {
-                            tinted(p.btn_primary_ink, 0.22)
-                        } else {
-                            p.bg_raised
-                        })
+                        .py(px(1.5))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_raised)
                         .text_size(px(10.5))
-                        .text_color(if is_diff_mode {
-                            p.btn_primary_ink
-                        } else {
-                            p.text_secondary
-                        })
-                        .child(count.to_string()),
+                        .text_color(p.text_muted)
+                        .child(format!("+{}", assigned_label_count.saturating_sub(3))),
                 );
             }
-
-            let mode_segment = div()
-                .flex()
-                .items_center()
-                .gap(px(2.0))
-                .p(px(2.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(p.border_hairline)
-                .bg(p.bg_card)
-                .child(chat_tab)
-                .child(diff_tab);
-
-            header_right = header_right.child(mode_segment);
-            if !sess.workspace_path.trim().is_empty() {
-                let ws_for_ed = sess.workspace_path.clone();
-                let ws_for_fd = sess.workspace_path.clone();
-                if !self.state.editors.editors.is_empty() {
-                    let default_ed_name =
-                        ProjectManagerState::resolve_default_editor(&self.state.editors)
-                            .map(|e| e.name.as_str())
-                            .unwrap_or("Editor");
-                    header_right = header_right.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .child(
-                                themed_header_button(
-                                    "chat-open-editor-btn",
-                                    default_ed_name.to_string(),
-                                    Some(IconName::ExternalLink),
-                                    false,
-                                    p,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _event, _window, cx| {
-                                        this.handle_open_project_in_editor(
-                                            ws_for_ed.clone(),
-                                            None,
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            )
-                            .when(self.state.editors.editors.len() > 1, |el| {
-                                let picker_open = self.state.active_header_popover
-                                    == ActiveHeaderPopover::EditorPicker;
-                                el.child(
-                                    themed_header_button(
-                                        "chat-open-editor-picker-btn",
-                                        "",
-                                        Some(IconName::ChevronDown),
-                                        picker_open,
-                                        p,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _event, _window, cx| {
-                                            this.state.toggle_header_popover(
-                                                ActiveHeaderPopover::EditorPicker,
-                                            );
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            }),
-                    );
-                }
-                header_right = header_right.child(
-                    themed_header_button(
-                        "chat-open-finder-btn",
-                        "Finder",
-                        Some(IconName::FolderOpen),
-                        false,
-                        p,
-                    )
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.handle_open_folder(ws_for_fd.clone(), cx);
-                    })),
-                );
+            let labels_btn_text = if assigned_label_count == 0 {
+                "Labels".to_string()
+            } else {
+                "+".to_string()
+            };
+            let labels_btn = themed_meta_pill(
+                "chat-header-labels-btn",
+                labels_btn_text,
+                (assigned_label_count == 0).then_some(IconName::Tag),
+                labels_open,
+                None,
+                p,
+            )
+            .when(assigned_label_count == 0, |el| {
+                el.child(icon(IconName::ChevronDown, p.text_muted, px(11.0)))
+            })
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
+                this.header_popover_anchor = Some(event.position());
+                this.state
+                    .toggle_header_popover(ActiveHeaderPopover::Labels);
+                cx.notify();
+            }));
+            if assigned_label_count > 0 {
+                header_right = header_right.child(inline_labels_wrap);
             }
-            header_right = header_right.child(self.render_split_header_controls(&sess.id, cx));
 
-            if is_diff_mode {
-                let refresh_session_id = sess.id.clone();
-                header_right = header_right.child(
-                    themed_header_button(
-                        "diff-refresh-btn",
-                        "Refresh",
-                        Some(IconName::RefreshCw),
-                        false,
-                        p,
-                    )
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.request_diff_summary_load(refresh_session_id.clone(), true, cx);
-                    })),
-                );
-            }
+            let menu_open = self.state.active_header_popover == ActiveHeaderPopover::SessionMenu;
+            let actions_menu_btn = crate::ui_kit::icon_button(
+                "chat-header-actions-menu-btn",
+                IconName::MoreHorizontal,
+                px(28.0),
+                px(16.0),
+                menu_open,
+                p,
+            )
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
+                this.header_popover_anchor = Some(event.position());
+                this.state
+                    .toggle_header_popover(ActiveHeaderPopover::SessionMenu);
+                cx.notify();
+            }));
+
+            header_right = header_right
+                .child(lifecycle_btn)
+                .child(labels_btn)
+                .child(actions_menu_btn)
+                .child(self.render_split_header_controls(&sess.id, cx));
         } else {
             header_right = header_right.child(
                 themed_header_button(
@@ -2011,340 +3078,16 @@ impl AgentDeskView {
             .justify_between()
             .gap(px(12.0))
             .child(header_left)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .child(self.render_voice_header_controls("chat-header", cx)),
-                    )
-                    .child(header_right),
-            );
+            .child(header_right);
 
-        let mut header_wrap = div()
+        div()
             .flex_shrink_0()
             .border_b_1()
             .border_color(p.border_hairline)
             .bg(p.bg_session_detail)
             .flex()
             .flex_col()
-            .child(top_bar);
-
-        if draft.is_none()
-            && !matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. })
-            && let Some(sess) = active_session
-        {
-            let is_pinned = sess.pinned_at_ms.is_some();
-            let pin_sid = sess.id.clone();
-            let existing_pin = sess.pinned_at_ms;
-            let pin_btn = themed_meta_pill(
-                "chat-header-pin-btn",
-                if is_pinned { "Unpin" } else { "Pin" },
-                Some(IconName::Pin),
-                is_pinned,
-                is_pinned.then_some(p.accent_amber_ink),
-                p,
-            )
-            .on_click(cx.listener(move |this, _event, window, cx| {
-                this.mutate_session_pin(
-                    pin_sid.clone(),
-                    !is_pinned,
-                    existing_pin,
-                    false,
-                    window,
-                    cx,
-                );
-            }));
-
-            let lifecycle_open = self.state.active_header_popover == ActiveHeaderPopover::Lifecycle;
-            let lifecycle_btn = themed_meta_pill(
-                "chat-header-lifecycle-btn",
-                lifecycle_label(sess.lifecycle_state),
-                None,
-                lifecycle_open,
-                None,
-                p,
-            )
-            .child(icon(IconName::ChevronDown, p.text_muted, px(11.0)))
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.state
-                    .toggle_header_popover(ActiveHeaderPopover::Lifecycle);
-                cx.notify();
-            }));
-
-            let labels_open = self.state.active_header_popover == ActiveHeaderPopover::Labels;
-            let mut seen_labels = HashSet::new();
-            let assigned_labels: Vec<&SessionLabel> = sess
-                .label_ids
-                .iter()
-                .filter(|id| seen_labels.insert(id.as_str()))
-                .filter_map(|id| self.labels_by_id.get(id.as_str()))
-                .collect();
-            let labels_btn_text = if assigned_labels.is_empty() {
-                "Labels".to_string()
-            } else {
-                format!("Labels ({})", assigned_labels.len())
-            };
-            let labels_btn = themed_meta_pill(
-                "chat-header-labels-btn",
-                labels_btn_text,
-                Some(IconName::Tag),
-                labels_open,
-                None,
-                p,
-            )
-            .child(icon(IconName::ChevronDown, p.text_muted, px(11.0)))
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.state
-                    .toggle_header_popover(ActiveHeaderPopover::Labels);
-                cx.notify();
-            }));
-
-            let is_child = !sess.parent_session_id.trim().is_empty();
-            let mut left_meta = div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .child(pin_btn)
-                .child(lifecycle_btn)
-                .child(labels_btn);
-
-            if !is_child {
-                let group_open = self.state.active_header_popover == ActiveHeaderPopover::Group;
-                let assigned_group = (!sess.group_id.trim().is_empty())
-                    .then(|| self.groups_by_id.get(sess.group_id.trim()))
-                    .flatten();
-                let group_btn_text = match assigned_group {
-                    Some(grp) => format!("Group: {}", truncate_chars(&grp.name, 20)),
-                    None => "Group".to_string(),
-                };
-                let group_btn = themed_meta_pill(
-                    "chat-header-group-btn",
-                    group_btn_text,
-                    Some(IconName::Layers),
-                    group_open || assigned_group.is_some(),
-                    (group_open || assigned_group.is_some()).then_some(p.diff_renamed_ink),
-                    p,
-                )
-                .child(icon(IconName::ChevronDown, p.text_muted, px(11.0)))
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.state.toggle_header_popover(ActiveHeaderPopover::Group);
-                    cx.notify();
-                }));
-                left_meta = left_meta.child(group_btn);
-            }
-
-            let can_create_sub = sess.agent_type == AgentType::Antigravity
-                && (!sess.workspace_path.trim().is_empty()
-                    || resolve_root_session_id(&self.state.snapshot.sessions, &sess.id)
-                        .and_then(|rid| {
-                            self.state
-                                .snapshot
-                                .sessions
-                                .iter()
-                                .find(|candidate| candidate.id == rid)
-                        })
-                        .is_some_and(|root| !root.workspace_path.trim().is_empty()));
-            if can_create_sub {
-                let sub_sid = sess.id.clone();
-                left_meta = left_meta.child(
-                    themed_meta_pill(
-                        "chat-header-sub-session-btn",
-                        "Sub-session",
-                        Some(IconName::Plus),
-                        false,
-                        None,
-                        p,
-                    )
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.handle_begin_sub_session_draft(sub_sid.clone(), window, cx);
-                    })),
-                );
-            }
-
-            if is_child {
-                let parent_id = sess.parent_session_id.trim().to_string();
-                let parent_title = self
-                    .state
-                    .snapshot
-                    .sessions
-                    .iter()
-                    .find(|candidate| candidate.id == parent_id)
-                    .map(|parent| {
-                        if parent.title.trim().is_empty() {
-                            parent.id.clone()
-                        } else {
-                            parent.title.clone()
-                        }
-                    })
-                    .unwrap_or_else(|| parent_id.clone());
-                let jump_pid = parent_id.clone();
-                let detach_cid = sess.id.clone();
-                left_meta = left_meta
-                    .child(
-                        themed_meta_pill(
-                            "chat-header-parent-jump-btn",
-                            format!("Parent: {}", truncate_chars(&parent_title, 20)),
-                            Some(IconName::ArrowLeft),
-                            true,
-                            Some(p.link_ink),
-                            p,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _event, _window, cx| {
-                                let target_pid = jump_pid.clone();
-                                this.update_selection_and_notify(cx, move |state| {
-                                    state.select_session_from_spotlight(&target_pid);
-                                });
-                            },
-                        )),
-                    )
-                    .child(
-                        themed_meta_pill(
-                            "chat-header-detach-parent-btn",
-                            "Detach",
-                            None,
-                            false,
-                            None,
-                            p,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _event, window, cx| {
-                                this.mutate_session_parent(
-                                    detach_cid.clone(),
-                                    None,
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )),
-                    );
-            } else if self.state.can_attach_parent(&sess.id) {
-                let attach_sid = sess.id.clone();
-                left_meta = left_meta.child(
-                    themed_meta_pill(
-                        "chat-header-attach-parent-btn",
-                        "Attach parent",
-                        Some(IconName::Link),
-                        false,
-                        None,
-                        p,
-                    )
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.open_attach_parent_modal(attach_sid.clone(), window, cx);
-                    })),
-                );
-            } else {
-                let child_count = self.state.child_sessions_of(&sess.id).len();
-                if child_count > 0 {
-                    let noun = if child_count == 1 {
-                        "sub-session"
-                    } else {
-                        "sub-sessions"
-                    };
-                    left_meta = left_meta.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(999.0))
-                            .border_1()
-                            .border_color(p.border_hairline)
-                            .bg(p.bg_raised)
-                            .text_size(px(11.0))
-                            .text_color(p.text_muted)
-                            .child(format!("{child_count} {noun}")),
-                    );
-                }
-            }
-
-            for label in assigned_labels {
-                left_meta = left_meta.child(themed_label_chip(label, mode));
-            }
-
-            let move_sid = sess.id.clone();
-            let delete_sid = sess.id.clone();
-            let hover_bg = p.bg_hover;
-            let del_hover = tinted(p.status_negative, 0.24);
-            let right_meta = div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .id("chat-header-move-project-btn")
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(p.border_hairline)
-                        .bg(p.bg_raised)
-                        .hover(move |style| style.bg(hover_bg))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text_secondary)
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.open_move_project_modal(move_sid.clone(), window, cx);
-                        }))
-                        .child(icon(IconName::Folder, p.text_muted, px(12.0)))
-                        .child("Move"),
-                )
-                .child(
-                    div()
-                        .id("chat-header-delete-session-btn")
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(p.status_negative_border)
-                        .bg(p.status_negative_surface)
-                        .hover(move |style| style.bg(del_hover))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.status_negative_ink)
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.open_delete_session_modal(delete_sid.clone(), window, cx);
-                        }))
-                        .child(icon(IconName::Trash, p.status_negative_ink, px(12.0)))
-                        .child("Delete"),
-                );
-
-            header_wrap = header_wrap.child(
-                div()
-                    .w_full()
-                    .px(px(16.0))
-                    .py(px(6.0))
-                    .border_t_1()
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_card)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(left_meta)
-                    .child(right_meta),
-            );
-        }
-
-        header_wrap
+            .child(top_bar)
     }
 
     fn render_message_item(
@@ -2465,11 +3208,20 @@ impl AgentDeskView {
             0
         };
 
-        let mut meta_right = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
+        let msg_group = SharedString::from(format!("chat-msg-{row_ix}"));
+        let copy_key = format!("msg-{row_ix}-{}", msg.id);
+        let is_copied = self.copied_feedback_key.as_deref() == Some(copy_key.as_str());
+        let mut actions_row = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0()
+            .opacity(if is_copied { 1.0 } else { 0.45 })
+            .group_hover(msg_group.clone(), |s| s.opacity(1.0));
         if !rel_time.is_empty() {
-            meta_right = meta_right.child(
+            actions_row = actions_row.child(
                 div()
-                    .pr(px(3.0))
+                    .pr(px(4.0))
                     .text_size(px(11.0))
                     .text_color(p.text_muted)
                     .child(rel_time),
@@ -2477,22 +3229,48 @@ impl AgentDeskView {
         }
         if !msg.content.trim().is_empty() {
             let copy_text = msg.content.clone();
-            meta_right = meta_right.child(
+            let copy_key_cb = copy_key.clone();
+            let copy_entity = view_entity.clone();
+            let copy_btn = if is_copied {
+                div()
+                    .id(SharedString::from(format!(
+                        "msg-copy-btn-{row_ix}-{}",
+                        msg.id
+                    )))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(p.status_positive_border)
+                    .bg(p.status_positive_surface)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(p.status_positive_ink)
+                    .child(icon(IconName::Check, p.status_positive_ink, px(11.5)))
+                    .child("Copied")
+            } else {
                 themed_action_chip(
                     SharedString::from(format!("msg-copy-btn-{row_ix}-{}", msg.id)),
                     "Copy",
                     Some(IconName::Copy),
                     p,
                 )
-                .on_click(move |_event, _window, cx| {
-                    cx.stop_propagation();
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                }),
-            );
+            };
+            actions_row = actions_row.child(copy_btn.on_click(move |_event, _window, cx| {
+                cx.stop_propagation();
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                let key = copy_key_cb.clone();
+                copy_entity.update(cx, |this, cx| {
+                    this.trigger_copied_feedback(key, cx);
+                });
+            }));
         }
         if let Some(quote) = quote_from_chat_message(msg, &source_session_id) {
             let quote_entity = view_entity.clone();
-            meta_right = meta_right.child(
+            actions_row = actions_row.child(
                 themed_action_chip(
                     SharedString::from(format!("msg-quote-btn-{row_ix}-{}", msg.id)),
                     "Quote",
@@ -2507,12 +3285,12 @@ impl AgentDeskView {
                 }),
             );
         }
-        if can_branch_workspace && snapshot_count > 0 {
+        if !is_user && !is_system && can_branch_workspace && snapshot_count > 0 {
             let branch_sid = source_session_id.clone();
             let branch_step = msg.step_index;
             let branch_preview = branch_preview_snippet(msg);
             let branch_entity = view_entity.clone();
-            meta_right = meta_right.child(
+            actions_row = actions_row.child(
                 themed_action_chip(
                     SharedString::from(format!("msg-branch-btn-{row_ix}-{}", msg.id)),
                     "Branch",
@@ -2535,50 +3313,73 @@ impl AgentDeskView {
                 }),
             );
         }
-        if self.state.voice.can_speak_message(msg) {
+
+        let speak_control = if self.state.voice.can_speak_message(msg) {
             let msg_key = if msg.id.trim().is_empty() {
                 format!("{row_ix}-{}", msg.step_index)
             } else {
                 msg.id.clone()
             };
-            meta_right = meta_right.child(div().flex_shrink_0().child(
-                self.render_message_speak_button(
-                    row_ix,
-                    msg_key,
-                    msg.content.clone(),
-                    view_entity.clone(),
-                ),
-            ));
-        }
+            Some(
+                div()
+                    .flex_shrink_0()
+                    .child(self.render_message_speak_button(
+                        row_ix,
+                        msg_key,
+                        msg.content.clone(),
+                        view_entity.clone(),
+                    )),
+            )
+        } else {
+            None
+        };
 
+        // Go-style header row for assistant/system only (user bubble omits header inside bubble).
         let meta_row = div()
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.0))
             .w_full()
-            .child(meta_left)
-            .child(meta_right);
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(if is_subagent_task_card {
+                                p.diff_renamed_ink
+                            } else if is_system {
+                                p.text_muted
+                            } else {
+                                p.accent_primary
+                            }),
+                    )
+                    .child(meta_left),
+            )
+            .when_some(speak_control, |el, ctrl| el.child(ctrl));
 
-        // User message: right-aligned bubble. Assistant: open reading layout.
+        // User message: clean right-aligned rounded bubble; actions sit quietly below.
         let mut container = if is_user {
             div()
-                .w_full()
-                .max_w(px(720.0))
+                .max_w(px(640.0))
                 .px(px(14.0))
-                .py(px(11.0))
-                .rounded(px(12.0))
+                .py(px(10.0))
+                .rounded(px(14.0))
                 .border_1()
                 .border_color(p.msg_user_border)
                 .bg(p.msg_user_bg)
                 .flex()
                 .flex_col()
-                .gap(px(7.0))
-                .child(meta_row)
+                .gap(px(6.0))
         } else if is_subagent_task_card {
             div()
                 .w_full()
-                .max_w(px(860.0))
                 .px(px(14.0))
                 .py(px(11.0))
                 .rounded(px(10.0))
@@ -2592,7 +3393,6 @@ impl AgentDeskView {
         } else if is_system {
             div()
                 .w_full()
-                .max_w(px(860.0))
                 .px(px(12.0))
                 .py(px(9.0))
                 .rounded(px(8.0))
@@ -2606,12 +3406,10 @@ impl AgentDeskView {
         } else {
             div()
                 .w_full()
-                .max_w(px(860.0))
-                .px(px(4.0))
-                .py(px(4.0))
+                .py(px(2.0))
                 .flex()
                 .flex_col()
-                .gap(px(7.0))
+                .gap(px(8.0))
                 .child(meta_row)
         };
 
@@ -2638,11 +3436,27 @@ impl AgentDeskView {
             } else {
                 p.text_primary
             };
-            container = container.child(render_markdown(
+            let sel_author = if is_user {
+                "You".to_string()
+            } else {
+                role_display_name(&msg.role).to_string()
+            };
+            let sel_bg = tinted(p.accent_primary, 0.28);
+            let sel_ctx = MarkdownSelectionCtx {
+                selection: self.chat_selection.as_ref(),
+                selection_bg: sel_bg,
+                registry: &self.text_layouts,
+                view_entity: &view_entity,
+                session_id: &source_session_id,
+                message_id: &msg.id,
+                author: &sel_author,
+            };
+            container = container.child(render_markdown_selectable(
                 &msg.content,
                 &format!("msg-{row_ix}-{}", msg.id),
                 p,
                 body_color,
+                Some(&sel_ctx),
             ));
         }
 
@@ -2650,11 +3464,27 @@ impl AgentDeskView {
             container = container.child(self.render_message_tool(row_ix, msg, p, view_entity));
         }
 
-        div()
-            .w_full()
-            .flex()
-            .when(is_user, |el| el.justify_end())
-            .child(container)
+        if is_user {
+            div()
+                .group(msg_group)
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(4.0))
+                .child(container)
+                .child(actions_row)
+        } else {
+            div()
+                .group(msg_group)
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(4.0))
+                .child(container)
+                .child(actions_row)
+        }
     }
 
     fn render_message_thinking(
@@ -2684,25 +3514,30 @@ impl AgentDeskView {
             .rounded(px(7.0))
             .border_1()
             .border_color(p.border_hairline)
-            .bg(p.bg_card)
-            .hover(move |style| style.bg(hover_bg))
-            .cursor_pointer()
+            .bg(p.bg_deep)
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .on_click(move |_event, _window, cx| {
-                let id = msg_id.clone();
-                view_entity.update(cx, |this, cx| {
-                    this.handle_toggle_thinking(row_ix, &id, cx);
-                });
-            })
             .child(
                 div()
+                    .id(SharedString::from(format!(
+                        "think-toggle-{row_ix}-{}",
+                        msg.id
+                    )))
                     .w_full()
                     .min_w(px(0.0))
+                    .rounded(px(5.0))
+                    .hover(move |style| style.bg(hover_bg))
+                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .on_click(move |_event, _window, cx| {
+                        let id = msg_id.clone();
+                        view_entity.update(cx, |this, cx| {
+                            this.handle_toggle_thinking(row_ix, &id, cx);
+                        });
+                    })
                     .child(icon(
                         if expanded {
                             IconName::ChevronDown
@@ -2793,23 +3628,28 @@ impl AgentDeskView {
             .border_1()
             .border_color(p.border_hairline)
             .bg(p.bg_card)
-            .hover(move |style| style.bg(hover_bg))
-            .cursor_pointer()
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .on_click(move |_event, _window, cx| {
-                let id = msg_id.clone();
-                view_entity.update(cx, |this, cx| {
-                    this.handle_toggle_tool(row_ix, &id, cx);
-                });
-            })
             .child(
                 div()
+                    .id(SharedString::from(format!(
+                        "tool-toggle-{row_ix}-{}",
+                        msg.id
+                    )))
+                    .rounded(px(5.0))
+                    .hover(move |style| style.bg(hover_bg))
+                    .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
+                    .on_click(move |_event, _window, cx| {
+                        let id = msg_id.clone();
+                        view_entity.update(cx, |this, cx| {
+                            this.handle_toggle_tool(row_ix, &id, cx);
+                        });
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -2893,44 +3733,35 @@ impl AgentDeskView {
             ));
         }
 
-        let user_bubble = div().w_full().flex().justify_end().child(
-            div()
-                .w_full()
-                .max_w(px(720.0))
-                .px(px(14.0))
-                .py(px(11.0))
-                .rounded(px(12.0))
-                .border_1()
-                .border_color(p.msg_user_border)
-                .bg(p.msg_user_bg)
-                .flex()
-                .flex_col()
-                .gap(px(7.0))
-                .child(
+        let user_bubble = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .max_w(px(640.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(14.0))
+                    .border_1()
+                    .border_color(p.msg_user_border)
+                    .bg(p.msg_user_bg)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(user_prompt_area),
+            )
+            .when(!rel_time.is_empty(), |el| {
+                el.child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .w_full()
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.msg_user_ink)
-                                .child("You"),
-                        )
-                        .when(!rel_time.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(p.text_muted)
-                                    .child(rel_time),
-                            )
-                        }),
+                        .pr(px(4.0))
+                        .text_size(px(11.0))
+                        .text_color(p.text_muted)
+                        .child(rel_time),
                 )
-                .child(user_prompt_area),
-        );
+            });
 
         let mut assistant_meta = div()
             .flex()
@@ -3024,11 +3855,23 @@ impl AgentDeskView {
         }
 
         if !turn.assistant_text.is_empty() {
-            assistant_area = assistant_area.child(render_markdown(
+            let sid = self.state.selected_session_id.as_deref().unwrap_or("");
+            let sel_bg = tinted(p.accent_primary, 0.28);
+            let sel_ctx = MarkdownSelectionCtx {
+                selection: self.chat_selection.as_ref(),
+                selection_bg: sel_bg,
+                registry: &self.text_layouts,
+                view_entity,
+                session_id: sid,
+                message_id: "streaming",
+                author: "Assistant",
+            };
+            assistant_area = assistant_area.child(render_markdown_selectable(
                 &turn.assistant_text,
                 "stream-assistant",
                 p,
                 p.text_primary,
+                Some(&sel_ctx),
             ));
         } else if turn.thinking_text.trim().is_empty() {
             assistant_area = assistant_area.child(
@@ -3190,5 +4033,74 @@ mod tests {
             "first line"
         );
         assert_eq!(format_tool_step_label("", "", "   "), "Tool step");
+    }
+
+    #[test]
+    fn build_chat_toc_entries_filters_user_messages_and_cleans_markdown() {
+        let msgs = vec![
+            ChatMessage {
+                id: "m1".into(),
+                role: "user".into(),
+                content: "# First question\n```rust\nfn main() {}\n```".into(),
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "m2".into(),
+                role: "assistant".into(),
+                content: "Some answer".into(),
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "m3".into(),
+                role: "user".into(),
+                content: "Follow up `inline` question".into(),
+                ..Default::default()
+            },
+        ];
+        let rows = vec![
+            ChatRow::LoadMore { hidden_older: 2 },
+            ChatRow::Message { message_index: 0 },
+            ChatRow::Message { message_index: 1 },
+            ChatRow::Message { message_index: 2 },
+        ];
+        let entries = build_chat_toc_entries(&rows, &msgs);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].row_ix, 1);
+        assert!(entries[0].preview.contains("First question"));
+        assert!(entries[0].preview.contains("[code]"));
+        assert_eq!(entries[1].row_ix, 3);
+        assert_eq!(entries[1].preview, "Follow up inline question");
+    }
+
+    #[test]
+    fn should_show_scroll_to_bottom_respects_threshold_and_short_streams() {
+        assert!(!should_show_scroll_to_bottom(0.0, 0.0, 120.0));
+        assert!(!should_show_scroll_to_bottom(24.0, 0.0, 120.0));
+        assert!(!should_show_scroll_to_bottom(500.0, 500.0, 120.0));
+        assert!(!should_show_scroll_to_bottom(500.0, 400.0, 120.0));
+        assert!(should_show_scroll_to_bottom(500.0, 380.0, 120.0));
+        assert!(should_show_scroll_to_bottom(500.0, 0.0, 120.0));
+
+        let redundant = ChatMessage {
+            role: "tool".into(),
+            tool_name: "read_file".into(),
+            content: "Tool: read_file".into(),
+            tool_args: r#"{"Path":"a.rs"}"#.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            expandable_tool_output(&redundant, "read_file: a.rs").as_deref(),
+            Some(r#"{"Path":"a.rs"}"#)
+        );
+        let with_out = ChatMessage {
+            role: "tool".into(),
+            tool_name: "run_command".into(),
+            content: "ok\nline2".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            expandable_tool_output(&with_out, "run_command: echo ok").as_deref(),
+            Some("ok\nline2")
+        );
     }
 }

@@ -34,8 +34,11 @@ import {
   type SubagentInfo,
 } from "../types";
 import { CollapsibleBlock } from "./CollapsibleBlock";
+import { MarkdownContent } from "./MarkdownContent";
 import { PermissionCard } from "./PermissionCard";
 import { QuestionWizardCard } from "./QuestionWizardCard";
+import { ToolGroup } from "./ToolGroup";
+import { buildChatStreamItems } from "../lib/chatStream";
 import { VoiceStatusStrip } from "./VoiceStatusStrip";
 import { useVoiceRuntime } from "../lib/useVoiceRuntime";
 import { dispatchVoiceTranscript } from "../lib/voiceDispatch";
@@ -600,12 +603,19 @@ export function SubagentDetail({
             </p>
           </div>
         ) : (
-          messages.map((msg, idx) => {
+          buildChatStreamItems(messages).map((streamItem) => {
+            if (streamItem.type === "tool_group") {
+              return <ToolGroup key={streamItem.key} steps={streamItem.steps} />;
+            }
+            if (streamItem.type === "branch_divider") {
+              return null;
+            }
+            const msg = streamItem.message;
             const roleLower = msg.role.trim().toLowerCase();
             const isSystem = roleLower === "system";
             const isUser = roleLower === "user";
             const prettyToolArgs = formatJsonPretty(msg.toolArgs);
-            const key = msg.id || `${msg.stepIndex}-${idx}`;
+            const key = streamItem.key;
 
             if (isSystem) {
               return (
@@ -631,7 +641,9 @@ export function SubagentDetail({
                     )}
                   </div>
                   {msg.content.trim().length > 0 && (
-                    <div className="subagent-task-body">{msg.content}</div>
+                    <div className="subagent-task-body">
+                      <MarkdownContent content={msg.content} />
+                    </div>
                   )}
                 </div>
               );
@@ -667,7 +679,12 @@ export function SubagentDetail({
                     />
                   )}
 
-                  {msg.content.trim().length > 0 && <div>{msg.content}</div>}
+                  {msg.content.trim().length > 0 &&
+                    (isUser ? (
+                      <div>{msg.content}</div>
+                    ) : (
+                      <MarkdownContent content={msg.content} />
+                    ))}
 
                   {msg.attachments.length > 0 && (
                     <div

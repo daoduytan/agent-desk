@@ -424,6 +424,12 @@ impl SplitWorkspaceLayout {
         find_leaf_by_target_ref(&self.root, target)
     }
 
+    pub fn contains_session(&self, session_id: &str) -> bool {
+        self.list_leaves().iter().any(|leaf| {
+            matches!(&leaf.target, SplitLeafTarget::Session { session_id: sid } if sid == session_id)
+        })
+    }
+
     pub fn find_subagent_leaf_by_parent(&self, parent_session_id: &str) -> Option<&SplitLeafNode> {
         find_subagent_by_parent_ref(&self.root, parent_session_id)
     }
@@ -1165,5 +1171,41 @@ mod tests {
         } else {
             panic!("expected split root");
         }
+    }
+
+    #[test]
+    fn contains_session_checks_all_leaf_targets() {
+        let mut layout = SplitWorkspaceLayout::create_single_pane(SplitLeafTarget::Session {
+            session_id: "s1".to_string(),
+        });
+        assert!(layout.contains_session("s1"));
+        assert!(!layout.contains_session("s2"));
+
+        let root_id = layout.focused_pane_id.clone();
+        layout
+            .split_pane(
+                &root_id,
+                SplitDirection::Column,
+                SplitLeafTarget::Session {
+                    session_id: "s2".to_string(),
+                },
+            )
+            .expect("split s2");
+        assert!(layout.contains_session("s1"));
+        assert!(layout.contains_session("s2"));
+        assert!(!layout.contains_session("s3"));
+
+        let p2 = layout.focused_pane_id.clone();
+        layout
+            .split_pane(
+                &p2,
+                SplitDirection::Row,
+                SplitLeafTarget::Subagent {
+                    parent_session_id: "s1".to_string(),
+                    subagent_id: "sub1".to_string(),
+                },
+            )
+            .expect("split subagent");
+        assert!(!layout.contains_session("sub1"));
     }
 }

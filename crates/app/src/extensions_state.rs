@@ -43,6 +43,14 @@ pub enum ExtensionsModalKind {
     McpImportJson,
 }
 
+/// Target item awaiting two-step inline delete confirmation in Extensions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingExtensionDelete {
+    Subagent(String),
+    Skill(String),
+    Mcp(String),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SubagentDraft {
     pub editing_id: Option<String>,
@@ -173,6 +181,7 @@ pub struct ExtensionsUiState {
     pub notice: Option<String>,
 
     pub active_modal: ExtensionsModalKind,
+    pub pending_delete: Option<PendingExtensionDelete>,
     pub subagent_draft: SubagentDraft,
     pub skill_draft: SkillDraft,
     pub skill_overlay_draft: SkillOverlayDraft,
@@ -188,17 +197,6 @@ pub struct ExtensionsUiState {
 }
 
 impl ExtensionsUiState {
-    pub fn total_badge_count(&self) -> usize {
-        if let Some(snap) = &self.snapshot {
-            snap.subagents.len().saturating_add(snap.mcp_servers.len())
-        } else {
-            self.summary
-                .subagents
-                .len()
-                .saturating_add(self.summary.mcp_count)
-        }
-    }
-
     pub fn apply_snapshot(&mut self, snap: ExtensionsSnapshot) {
         self.summary.subagents = snap.subagents.clone();
         self.summary.mcp_count = snap.mcp_servers.len();
@@ -499,6 +497,7 @@ impl ExtensionsUiState {
 
     pub fn close_modal(&mut self) {
         self.active_modal = ExtensionsModalKind::None;
+        self.pending_delete = None;
         self.draft_test_result = None;
     }
 
@@ -720,7 +719,6 @@ mod tests {
             external_mcp_servers: Vec::new(),
         });
 
-        assert_eq!(st.total_badge_count(), 3);
         st.scope_filter = ExtensionsScopeFilter::Project("/ws/alpha".to_string());
         assert_eq!(st.filtered_subagents().len(), 1);
         assert_eq!(st.filtered_subagents()[0].handle, "db");
@@ -795,5 +793,30 @@ mod tests {
         assert_eq!(mention.body, "check main.rs");
         assert_eq!(mention.resolved_agent, Some(AgentType::Codex));
         assert!(mention.hidden_context.contains("Inspect diffs"));
+    }
+
+    #[test]
+    fn pending_delete_clears_on_close_modal_and_tracks_targets() {
+        let mut st = ExtensionsUiState::default();
+        assert_eq!(st.pending_delete, None);
+
+        st.pending_delete = Some(PendingExtensionDelete::Subagent("sub_1".into()));
+        assert_eq!(
+            st.pending_delete,
+            Some(PendingExtensionDelete::Subagent("sub_1".into()))
+        );
+        st.close_modal();
+        assert_eq!(st.pending_delete, None);
+
+        st.pending_delete = Some(PendingExtensionDelete::Skill("/tmp/skill".into()));
+        assert_eq!(
+            st.pending_delete,
+            Some(PendingExtensionDelete::Skill("/tmp/skill".into()))
+        );
+        st.pending_delete = Some(PendingExtensionDelete::Mcp("mcp_1".into()));
+        assert_eq!(
+            st.pending_delete,
+            Some(PendingExtensionDelete::Mcp("mcp_1".into()))
+        );
     }
 }

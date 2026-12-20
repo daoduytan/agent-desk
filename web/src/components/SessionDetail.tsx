@@ -130,13 +130,19 @@ import {
   type WorkflowTemplate,
 } from "../types";
 import { AttachmentStrip } from "./AttachmentStrip";
+import { BranchDivider } from "./BranchDivider";
+import { CodingAgentIcon } from "./CodingAgentIcon";
 import { CollapsibleBlock } from "./CollapsibleBlock";
 import { DiffPanel } from "./DiffPanel";
 import { FileMentionPicker } from "./FileMentionPicker";
 import { ImageLightboxModal } from "./ImageLightboxModal";
 import { LabelColorPicker } from "./LabelColorPicker";
+import { MarkdownContent } from "./MarkdownContent";
 import { PermissionCard } from "./PermissionCard";
 import { QuestionWizardCard } from "./QuestionWizardCard";
+import { ScrollToBottomButton } from "./ScrollToBottomButton";
+import { ToolGroup } from "./ToolGroup";
+import { buildChatStreamItems } from "../lib/chatStream";
 import {
   WorkflowAttachBar,
   WorkflowAttachTrigger,
@@ -581,6 +587,7 @@ export function SessionDetail({
   const [branchError, setBranchError] = useState<string | null>(null);
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const branchTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composerFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -2314,7 +2321,7 @@ export function SessionDetail({
             </div>
           )}
 
-          {session.branchOrigin && (
+          {session.branchOrigin && messages.length === 0 && (
             <div
               className="branch-origin-banner"
               role="region"
@@ -2353,7 +2360,8 @@ export function SessionDetail({
             onStopSubagent={(subId) => void handleQuickStopSubagent(subId)}
           />
 
-          <div className="chat-scroll">
+          <div className="chat-scroll-wrap">
+          <div className="chat-scroll" ref={chatScrollRef}>
             {hasMore && nextBeforeStep !== null && (
               <div className="load-more-wrap">
                 <button
@@ -2379,10 +2387,30 @@ export function SessionDetail({
                 </p>
               </div>
             ) : (
-              messages.map((msg, idx) => {
+              buildChatStreamItems(messages, {
+                hasBranchOrigin: Boolean(session.branchOrigin),
+                hasMoreMessages: hasMore,
+              }).map((streamItem) => {
+                if (streamItem.type === "branch_divider") {
+                  return (
+                    <BranchDivider
+                      key={streamItem.key}
+                      sourceTitle={session.branchOrigin?.sourceSessionTitle}
+                      onOpenSource={
+                        branchSourceSession
+                          ? () => onSelectSession(branchSourceSession.id)
+                          : undefined
+                      }
+                    />
+                  );
+                }
+                if (streamItem.type === "tool_group") {
+                  return <ToolGroup key={streamItem.key} steps={streamItem.steps} />;
+                }
+                const msg = streamItem.message;
                 const isUser = msg.role === "user";
                 const prettyToolArgs = formatJsonPretty(msg.toolArgs);
-                const key = msg.id || `${msg.stepIndex}-${idx}`;
+                const key = streamItem.key;
 
                 return (
                   <div
@@ -2410,9 +2438,12 @@ export function SessionDetail({
                         />
                       )}
 
-                      {msg.content.trim().length > 0 && (
-                        <div>{msg.content}</div>
-                      )}
+                      {msg.content.trim().length > 0 &&
+                        (isUser ? (
+                          <div>{msg.content}</div>
+                        ) : (
+                          <MarkdownContent content={msg.content} />
+                        ))}
 
                       <MessageAttachments
                         attachments={msg.attachments}
@@ -2430,7 +2461,8 @@ export function SessionDetail({
                         (session.isMultiAgent ||
                           msg.agentType !== session.agentType) && (
                           <span className="msg-agent-badge">
-                            {agentDisplayName(msg.agentType)}
+                            <CodingAgentIcon agentType={msg.agentType} size={12} />
+                            <span>{agentDisplayName(msg.agentType)}</span>
                           </span>
                         )}
                       {!isUser && msg.model && <span>{msg.model}</span>}
@@ -2513,7 +2545,7 @@ export function SessionDetail({
                     )}
 
                     {streamingTurn.assistantText.trim().length > 0 && (
-                      <div>{streamingTurn.assistantText}</div>
+                      <MarkdownContent content={streamingTurn.assistantText} />
                     )}
                   </div>
                 </div>
@@ -2593,6 +2625,11 @@ export function SessionDetail({
               )}
 
             <div ref={chatEndRef} />
+          </div>
+          <ScrollToBottomButton
+            targetRef={chatScrollRef}
+            watchKey={`${session.id}:${messages.length}:${streamingTurn?.assistantText.length ?? 0}`}
+          />
           </div>
 
           <VoiceStatusStrip embedded />
