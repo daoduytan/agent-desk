@@ -1992,6 +1992,7 @@ impl WorkspaceState {
     }
 
     /// Sets or clears the Inbox coding-agent filter and resets pagination.
+    #[allow(dead_code)]
     pub fn set_agent_filter(&mut self, agent: Option<AgentType>) {
         self.selected_agent = agent;
         self.reset_visible_recent_count();

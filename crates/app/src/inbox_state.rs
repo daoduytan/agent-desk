@@ -17,6 +17,7 @@ pub const DEFAULT_VISIBLE_RECENT_THREADS: usize = 20;
 pub const VISIBLE_RECENT_STEP: usize = 20;
 
 /// Integrated coding agents shown in the Inbox Filter Popover, in Go display order.
+#[allow(dead_code)]
 pub const INTEGRATED_AGENT_FILTER_ORDER: [AgentType; 6] = [
     AgentType::Antigravity,
     AgentType::OpenCode,
@@ -65,6 +66,7 @@ pub struct InboxHeaderModel {
 
 /// Active filter pill shown in the strip under the Inbox header.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum ActiveFilterPill {
     Status(SessionStatusFilter),
     Project(String),
@@ -211,6 +213,7 @@ pub fn build_inbox_header_model(state: &WorkspaceState, now_ms: i64) -> InboxHea
 }
 
 /// Lists the active filter pills displayed under the Inbox header.
+#[allow(dead_code)]
 pub fn active_filter_pills(state: &WorkspaceState) -> Vec<ActiveFilterPill> {
     let mut pills = Vec::new();
     let status_filter = state.status_filter();
@@ -257,11 +260,13 @@ pub fn active_filter_pills(state: &WorkspaceState) -> Vec<ActiveFilterPill> {
 }
 
 /// Returns the number of active filters for the Inbox filter button badge.
+#[allow(dead_code)]
 pub fn active_filter_count(state: &WorkspaceState) -> usize {
     active_filter_pills(state).len()
 }
 
 /// Formats the filter badge counter, capping at `"99+"`.
+#[allow(dead_code)]
 pub fn format_badge_count(count: usize) -> String {
     if count > 99 {
         "99+".to_string()

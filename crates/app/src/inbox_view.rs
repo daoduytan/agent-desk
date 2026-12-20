@@ -13,13 +13,13 @@ use gpui::{
     size,
 };
 
-use crate::icons::{IconName, icon};
+use crate::icons::{IconName, agent_logo, icon};
 use crate::inbox_state::{
     ActiveFilterPill, INTEGRATED_AGENT_FILTER_ORDER, InboxApprovalItem, InboxHeaderLeading,
     SessionContextMenuState, SessionMenuAction, SessionMenuItem, SessionMenuSource,
     active_filter_count, active_filter_pills, build_inbox_header_model,
-    build_session_context_menu_items, collect_needs_approval_items, format_badge_count,
-    session_menu_height_px, strip_markdown_summary,
+    build_session_context_menu_items, collect_needs_approval_items, session_menu_height_px,
+    strip_markdown_summary,
 };
 use crate::shell_layout::{TITLEBAR_BAND_HEIGHT, TRAFFIC_LIGHT_RESERVED_WIDTH};
 use crate::sidebar_view::{
@@ -35,6 +35,7 @@ use crate::view::{
 };
 use crate::workflow_state::WorkflowTab;
 
+#[allow(dead_code)]
 const FILTER_POPOVER_WIDTH_PX: f32 = 304.0;
 const FILTER_POPOVER_MAX_HEIGHT_PX: f32 = 460.0;
 const SESSION_MENU_WIDTH_PX: f32 = 228.0;
@@ -81,16 +82,6 @@ pub(crate) fn session_card_palette(
         ),
         SessionStatus::Running => (p.bg_card, p.status_positive_border, p.bg_session_hover),
         SessionStatus::Idle => (p.bg_card, p.border_hairline, p.bg_session_hover),
-    }
-}
-
-fn agent_compact_icon(agent: &agent_desk_core::models::AgentType) -> IconName {
-    use agent_desk_core::models::AgentType;
-    match agent {
-        AgentType::Antigravity => IconName::Zap,
-        AgentType::Cline | AgentType::Codex | AgentType::OpenCode => IconName::Terminal,
-        AgentType::Cursor | AgentType::Devin => IconName::Bot,
-        _ => IconName::Code,
     }
 }
 
@@ -173,6 +164,7 @@ fn empty_state_copy(has_sessions: bool, has_filters: bool) -> (&'static str, &'s
     }
 }
 
+#[allow(dead_code)]
 fn filter_popover_estimate_height(project_count: usize, label_count: usize) -> f32 {
     let base = 240.0 + (project_count as f32 * 28.0).min(140.0);
     let label_extra = if label_count == 0 {
@@ -184,6 +176,7 @@ fn filter_popover_estimate_height(project_count: usize, label_count: usize) -> f
 }
 
 impl AgentDeskView {
+    #[allow(dead_code)]
     pub(crate) fn toggle_inbox_filter_popover(
         &mut self,
         anchor: Point<Pixels>,
@@ -250,7 +243,6 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) -> Div {
         let header = self.render_inbox_header(now_ms, p, surfaces, cx);
-        let active_pills = self.render_inbox_active_filters(p, surfaces, cx);
         let project_subbar = self.render_inbox_project_auto_approve_bar(p, surfaces, cx);
         let needs_approval = self.render_inbox_needs_approval(p, surfaces, cx);
 
@@ -453,9 +445,6 @@ impl AgentDeskView {
         }
 
         col = col.child(header);
-        if let Some(pills) = active_pills {
-            col = col.child(pills);
-        }
         if let Some(subbar) = project_subbar {
             col = col.child(subbar);
         }
@@ -473,7 +462,6 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) -> Div {
         let header_model = build_inbox_header_model(&self.state, now_ms);
-        let filter_count = active_filter_count(&self.state);
         let collapsed = self.state.sidebar_collapsed;
 
         let sidebar_btn = ui_kit::icon_button(
@@ -537,48 +525,6 @@ impl AgentDeskView {
                 .child(header_model.title),
         );
 
-        let filter_active = filter_count > 0 || self.inbox_filter_open;
-        let filter_btn = div()
-            .id("inbox-filter-toggle-btn")
-            .h(px(28.0))
-            .px(px(if filter_count > 0 { 7.0 } else { 6.0 }))
-            .rounded(px(7.0))
-            .bg(if filter_active {
-                tinted(p.text_primary, 0.10)
-            } else {
-                tinted(p.text_primary, 0.0)
-            })
-            .hover(|s| s.bg(tinted(p.text_primary, 0.08)))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
-                this.toggle_inbox_filter_popover(event.position(), cx);
-            }))
-            .child(icon(
-                IconName::Sliders,
-                if filter_active {
-                    p.text_primary
-                } else {
-                    p.text_muted
-                },
-                px(15.0),
-            ))
-            .when(filter_count > 0, |el| {
-                el.child(
-                    div()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded_full()
-                        .bg(tinted(p.accent_primary, 0.22))
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.accent_primary)
-                        .child(format_badge_count(filter_count)),
-                )
-            });
-
         let new_btn = ui_kit::icon_button(
             "inbox-new-session-btn",
             IconName::Plus,
@@ -617,11 +563,11 @@ impl AgentDeskView {
                     .items_center()
                     .gap(px(4.0))
                     .flex_shrink_0()
-                    .child(filter_btn)
                     .child(new_btn),
             )
     }
 
+    #[allow(dead_code)]
     fn render_inbox_active_filters(
         &self,
         p: &ThemeTokens,
@@ -1006,6 +952,7 @@ impl AgentDeskView {
     }
 
     /// Renders the root-overlay Inbox Filter Popover.
+    #[allow(dead_code)]
     pub(crate) fn render_inbox_filter_popover(
         &self,
         now_ms: i64,
@@ -1891,19 +1838,13 @@ impl AgentDeskView {
             .items_center()
             .gap(px(5.0));
 
-        // Bare agent icon matching Go `<CodingAgentIcon size="xs" bare />`.
+        // Real coding agent logo matching Go `<CodingAgentIcon size="xs" bare />`.
         meta_left = meta_left.child(
             div()
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(3.0))
-                .text_color(p.text_muted)
-                .child(icon(
-                    agent_compact_icon(&sess.agent_type),
-                    p.text_muted,
-                    px(12.5),
-                )),
+                .child(agent_logo(&sess.agent_type, p.text_secondary, px(13.0))),
         );
 
         if sess.pinned_at_ms.is_some() {
@@ -2379,11 +2320,13 @@ impl AgentDeskView {
             .flex()
             .items_center()
             .gap(px(4.0))
-            .child(div().flex_shrink_0().flex().items_center().child(icon(
-                agent_compact_icon(&sess.agent_type),
-                p.text_muted,
-                px(11.5),
-            )));
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(agent_logo(&sess.agent_type, p.text_secondary, px(12.0))),
+            );
 
         if sess.pinned_at_ms.is_some() {
             let unpin_sid = sess.id.clone();

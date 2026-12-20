@@ -19,7 +19,7 @@ use gpui::{
 };
 use serde_json::Value;
 
-use crate::icons::{IconName, icon};
+use crate::icons::{IconName, agent_logo, icon};
 use crate::markdown::{MarkdownSelectionCtx, render_markdown, render_markdown_selectable};
 use crate::quote_reply::{quote_from_chat_message, quote_from_tool_output};
 use crate::state::{
@@ -711,79 +711,83 @@ impl AgentDeskView {
                 })
             });
 
+        let bar_hover = p.bg_raised;
+        let sep = || {
+            div()
+                .w(px(1.0))
+                .h_full()
+                .flex_shrink_0()
+                .bg(p.border_hairline)
+        };
+        let flat_btn = |id: &'static str, text_color: Rgba| {
+            div()
+                .id(id)
+                .h_full()
+                .px(px(10.0))
+                .flex_shrink_0()
+                .hover(move |s| s.bg(bar_hover).text_color(p.text_primary))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(text_color)
+        };
+
         let mut left = div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .h_full()
             .min_w(px(0.0))
             .overflow_hidden();
 
         if let Some(branch) = branch_label {
             let sid_refresh = sess.id.clone();
-            let hover_bg = p.bg_hover;
-            left = left
-                .child(
-                    div()
-                        .id("bottom-bar-branch-chip")
-                        .min_w(px(0.0))
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
-                        .hover(move |s| s.bg(hover_bg))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text_secondary)
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.handle_set_chat_view_mode(ChatViewMode::Diff, cx);
-                        }))
-                        .child(icon(IconName::GitBranch, p.text_muted, px(12.0)).flex_shrink_0())
-                        .child(div().min_w(px(0.0)).truncate().child(branch)),
-                )
-                .when(!sess.workspace_path.trim().is_empty(), |el| {
-                    el.child(
-                        div()
-                            .id("bottom-bar-git-refresh")
-                            .flex_shrink_0()
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .rounded(px(4.0))
-                            .hover(move |s| s.bg(hover_bg))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                this.request_diff_summary_load(sid_refresh.clone(), true, cx);
-                            }))
-                            .child(icon(IconName::RefreshCw, p.text_muted, px(11.5))),
-                    )
-                });
-        }
-
-        if let Some(summary) = diff_summary.filter(|s| s.is_git_repo && s.total_files > 0) {
-            let hover_bg = p.bg_hover;
             left = left.child(
                 div()
-                    .id("bottom-bar-diff-count")
-                    .flex_shrink_0()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(999.0))
-                    .border_1()
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_raised)
-                    .hover(move |s| s.bg(hover_bg))
+                    .id("bottom-bar-branch-chip")
+                    .h_full()
+                    .min_w(px(0.0))
+                    .px(px(10.0))
+                    .hover(move |s| s.bg(bar_hover).text_color(p.text_primary))
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(10.5))
+                    .gap(px(5.0))
+                    .font_family("Menlo")
+                    .text_size(px(11.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text_secondary)
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_set_chat_view_mode(ChatViewMode::Diff, cx);
+                    }))
+                    .child(icon(IconName::GitBranch, p.text_muted, px(12.0)).flex_shrink_0())
+                    .child(div().min_w(px(0.0)).truncate().child(branch)),
+            );
+            if !sess.workspace_path.trim().is_empty() {
+                left = left.child(
+                    div()
+                        .id("bottom-bar-git-refresh")
+                        .h_full()
+                        .w(px(28.0))
+                        .flex_shrink_0()
+                        .hover(move |s| s.bg(bar_hover))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.request_diff_summary_load(sid_refresh.clone(), true, cx);
+                        }))
+                        .child(icon(IconName::RefreshCw, p.text_muted, px(11.5))),
+                );
+            }
+        }
+
+        if let Some(summary) = diff_summary.filter(|s| s.is_git_repo && s.total_files > 0) {
+            left = left.child(sep()).child(
+                flat_btn("bottom-bar-diff-count", p.text_secondary)
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.handle_set_chat_view_mode(ChatViewMode::Diff, cx);
                     }))
@@ -813,7 +817,7 @@ impl AgentDeskView {
             );
         }
 
-        // Right side trailing controls matching Go SessionGitStatusBar.
+        // Right side trailing controls styled flush like Go `.chat-git-bar`.
         let session_direct = self
             .state
             .auto_approve
@@ -831,113 +835,100 @@ impl AgentDeskView {
         } else {
             crate::view::session_auto_approve_badge(session_direct, auto_source)
         };
-        let aa_accent = if self.auto_approve_pending {
-            None
-        } else if session_direct {
-            Some(p.status_positive_ink)
-        } else if inherited_on {
-            Some(p.accent_amber_ink)
+        let aa_color = if self.auto_approve_pending {
+            p.text_muted
+        } else if session_direct || inherited_on {
+            p.status_positive_ink
         } else {
-            None
+            p.text_secondary
         };
         let aa_sid = sess.id.clone();
 
-        let mut right = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+        let mut right = div().flex().items_center().h_full().flex_shrink_0();
 
         if !sess.workspace_path.trim().is_empty() {
             let ws_ed = sess.workspace_path.clone();
             let ws_fd = sess.workspace_path.clone();
-            let hover_bg = p.bg_hover;
             if !self.state.editors.editors.is_empty() {
-                right = right.child(
-                    div()
-                        .id("bottom-bar-open-editor")
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
-                        .hover(move |s| s.bg(hover_bg))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .text_size(px(11.0))
-                        .text_color(p.text_muted)
+                right = right.child(sep()).child(
+                    flat_btn("bottom-bar-open-editor", p.text_secondary)
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.handle_open_project_in_editor(ws_ed.clone(), None, cx);
                         }))
-                        .child(icon(IconName::ExternalLink, p.text_muted, px(11.5)))
+                        .child(icon(IconName::ExternalLink, p.text_muted, px(12.0)))
                         .child("Editor"),
                 );
             }
-            right = right.child(
-                div()
-                    .id("bottom-bar-open-finder")
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
-                    .hover(move |s| s.bg(hover_bg))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(11.0))
-                    .text_color(p.text_muted)
+            right = right.child(sep()).child(
+                flat_btn("bottom-bar-open-finder", p.text_secondary)
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.handle_open_folder(ws_fd.clone(), cx);
                     }))
-                    .child(icon(IconName::FolderOpen, p.text_muted, px(11.5)))
+                    .child(icon(IconName::FolderOpen, p.text_muted, px(12.0)))
                     .child("Finder"),
             );
         }
 
+        let thinking_color = if self.state.show_all_thinking {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
         right = right
+            .child(sep())
             .child(
-                themed_meta_pill(
-                    "bottom-bar-thinking-toggle",
-                    "Thinking",
-                    Some(IconName::Eye),
-                    self.state.show_all_thinking,
-                    None,
-                    p,
-                )
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.handle_toggle_all_thinking(cx);
-                })),
-            )
-            .child(
-                themed_meta_pill(
-                    "bottom-bar-auto-approve-toggle",
-                    aa_label,
-                    Some(IconName::ShieldCheck),
-                    session_direct || inherited_on,
-                    aa_accent,
-                    p,
-                )
-                .when(!self.auto_approve_pending, |pill| {
-                    pill.on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.toggle_auto_approve(
-                            agent_desk_core::auto_approve::AutoApproveScope::Session,
-                            Some(aa_sid.clone()),
-                            !session_direct,
-                            cx,
-                        );
+                flat_btn("bottom-bar-thinking-toggle", thinking_color)
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_toggle_all_thinking(cx);
                     }))
-                }),
+                    .child(icon(
+                        IconName::Eye,
+                        if self.state.show_all_thinking {
+                            p.accent_primary
+                        } else {
+                            p.text_muted
+                        },
+                        px(12.0),
+                    ))
+                    .child("Thinking"),
+            )
+            .child(sep())
+            .child(
+                flat_btn("bottom-bar-auto-approve-toggle", aa_color)
+                    .when(inherited_on && !session_direct, |el| el.opacity(0.85))
+                    .when(!self.auto_approve_pending, |el| {
+                        el.on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.toggle_auto_approve(
+                                agent_desk_core::auto_approve::AutoApproveScope::Session,
+                                Some(aa_sid.clone()),
+                                !session_direct,
+                                cx,
+                            );
+                        }))
+                    })
+                    .child(icon(
+                        IconName::ShieldCheck,
+                        if session_direct || inherited_on {
+                            p.status_positive_ink
+                        } else {
+                            p.text_muted
+                        },
+                        px(12.0),
+                    ))
+                    .child(aa_label),
             );
 
         div()
             .id("chat-bottom-bar")
             .w_full()
-            .h(px(32.0))
+            .h(px(28.0))
             .flex_shrink_0()
-            .px(px(14.0))
             .border_t_1()
             .border_color(p.border_hairline)
-            .bg(p.bg_session_detail)
+            .bg(p.bg_card)
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
             .child(left)
             .child(right)
     }
@@ -1505,9 +1496,9 @@ impl AgentDeskView {
                     };
                     div()
                         .id(element_id)
-                        .px(px(10.0))
+                        .px(px(9.0))
                         .py(px(4.0))
-                        .rounded(px(6.0))
+                        .rounded(px(7.0))
                         .border_1()
                         .border_color(if active {
                             p.accent_primary
@@ -1520,6 +1511,9 @@ impl AgentDeskView {
                             p.bg_raised
                         })
                         .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
                         .text_size(px(12.0))
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
@@ -1531,6 +1525,15 @@ impl AgentDeskView {
                         } else {
                             p.text_secondary
                         })
+                        .child(agent_logo(
+                            &agent,
+                            if active {
+                                p.text_primary
+                            } else {
+                                p.text_secondary
+                            },
+                            px(14.0),
+                        ))
                         .child(label)
                         .on_click(move |_event, _window, cx| {
                             entity.update(cx, |this, cx| {

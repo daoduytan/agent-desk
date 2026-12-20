@@ -13,7 +13,11 @@
 
 use std::borrow::Cow;
 
-use gpui::{AssetSource, Pixels, Rgba, SharedString, Styled, Svg, svg};
+use agent_desk_core::models::AgentType;
+use gpui::{
+    AnyElement, AssetSource, IntoElement, ObjectFit, Pixels, Rgba, SharedString, Styled,
+    StyledImage, Svg, img, svg,
+};
 
 /// Icon identifiers used by the Part 1 sidebar, settings modal, and project
 /// icon grid. File names are kebab-case under `assets/icons/`.
@@ -315,8 +319,68 @@ fn icon_bytes(name: IconName) -> &'static [u8] {
     }
 }
 
-/// [`gpui::AssetSource`] serving the embedded icon set. Register once via
-/// `Application::new().with_assets(AgentDeskAssets)`.
+fn agent_logo_bytes(file_name: &str) -> Option<&'static [u8]> {
+    match file_name {
+        "antigravity-color.webp" => Some(include_bytes!(
+            "../assets/agent-logo/antigravity-color.webp"
+        )),
+        "codex-color.webp" => Some(include_bytes!("../assets/agent-logo/codex-color.webp")),
+        "cline.svg" => Some(include_bytes!("../assets/agent-logo/cline.svg")),
+        "opencode.svg" => Some(include_bytes!("../assets/agent-logo/opencode.svg")),
+        "grok.svg" => Some(include_bytes!("../assets/agent-logo/grok.svg")),
+        "devin.svg" => Some(include_bytes!("../assets/agent-logo/devin.svg")),
+        _ => None,
+    }
+}
+
+const ALL_AGENT_LOGO_FILES: [&str; 6] = [
+    "antigravity-color.webp",
+    "codex-color.webp",
+    "cline.svg",
+    "opencode.svg",
+    "grok.svg",
+    "devin.svg",
+];
+
+/// Returns the embedded logo asset path for a coding agent (`agent-logo/...`),
+/// or `None` when the agent uses the generic terminal fallback icon.
+pub fn agent_logo_asset_path(agent: &AgentType) -> Option<&'static str> {
+    match agent {
+        AgentType::Antigravity => Some("agent-logo/antigravity-color.webp"),
+        AgentType::Codex => Some("agent-logo/codex-color.webp"),
+        AgentType::Cline => Some("agent-logo/cline.svg"),
+        AgentType::OpenCode => Some("agent-logo/opencode.svg"),
+        AgentType::Cursor => Some("agent-logo/grok.svg"),
+        AgentType::Devin => Some("agent-logo/devin.svg"),
+        _ => None,
+    }
+}
+
+/// Renders the coding agent logo (full-color WebP for Antigravity/Codex,
+/// theme-tinted SVG for Cline/OpenCode/Grok Build/Devin).
+pub fn agent_logo(agent: &AgentType, mono_color: Rgba, size: Pixels) -> AnyElement {
+    match agent_logo_asset_path(agent) {
+        Some(path) if path.ends_with(".webp") => img(path)
+            .w(size)
+            .h(size)
+            .flex_shrink_0()
+            .object_fit(ObjectFit::Contain)
+            .into_any_element(),
+        Some(path) => svg()
+            .path(path)
+            .w(size)
+            .h(size)
+            .flex_shrink_0()
+            .text_color(mono_color)
+            .into_any_element(),
+        None => icon(IconName::Terminal, mono_color, size)
+            .flex_shrink_0()
+            .into_any_element(),
+    }
+}
+
+/// [`gpui::AssetSource`] serving the embedded icon set and coding agent logos.
+/// Register once via `Application::new().with_assets(AgentDeskAssets)`.
 pub struct AgentDeskAssets;
 
 impl AssetSource for AgentDeskAssets {
@@ -326,6 +390,11 @@ impl AssetSource for AgentDeskAssets {
         {
             return Ok(Some(Cow::Borrowed(icon_bytes(name))));
         }
+        if let Some(rest) = path.strip_prefix("agent-logo/")
+            && let Some(bytes) = agent_logo_bytes(rest)
+        {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
         Ok(None)
     }
 
@@ -334,6 +403,11 @@ impl AssetSource for AgentDeskAssets {
             Ok(IconName::ALL
                 .into_iter()
                 .map(|n| SharedString::from(n.file_name()))
+                .collect())
+        } else if path == "agent-logo" {
+            Ok(ALL_AGENT_LOGO_FILES
+                .into_iter()
+                .map(SharedString::from)
                 .collect())
         } else {
             Ok(Vec::new())
@@ -442,6 +516,34 @@ mod tests {
                 .expect("asset bytes");
             let svg = std::str::from_utf8(&bytes).expect("utf8");
             assert!(svg.contains("stroke=\"currentColor\""));
+        }
+    }
+
+    #[test]
+    fn agent_logos_are_present_and_loadable() {
+        let assets = AgentDeskAssets;
+        let agents = [
+            AgentType::Antigravity,
+            AgentType::Codex,
+            AgentType::Cline,
+            AgentType::OpenCode,
+            AgentType::Cursor,
+            AgentType::Devin,
+        ];
+        for agent in agents {
+            let path = agent_logo_asset_path(&agent).expect("logo path");
+            let bytes = assets
+                .load(path)
+                .expect("load ok")
+                .unwrap_or_else(|| panic!("missing logo {path}"));
+            assert!(!bytes.is_empty(), "{path} empty");
+            if path.ends_with(".svg") {
+                let text = std::str::from_utf8(&bytes).expect("svg utf8");
+                assert!(
+                    text.contains("currentColor"),
+                    "{path} must use currentColor"
+                );
+            }
         }
     }
 
