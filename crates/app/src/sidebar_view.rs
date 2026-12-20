@@ -1,0 +1,2045 @@
+//! Sidebar (Column 1) pure helpers, project appearance persistence, and the
+//! `impl AgentDeskView` render/interaction code (spec §4.5/§4.6).
+
+use std::collections::HashMap;
+
+use agent_desk_core::metadata::VALID_LABEL_COLORS;
+use agent_desk_core::models::SessionLifecycleState;
+use agent_desk_core::settings_store::SettingsStore;
+use gpui::Rgba;
+use serde::{Deserialize, Serialize};
+
+use crate::icons::IconName;
+use crate::theme::ThemeTokens;
+
+// ---- Task 9 render/interaction imports (spec §4.6) ----
+use agent_desk_core::auto_approve::AutoApproveScope;
+use agent_desk_core::models::SessionStatus;
+use agent_desk_core::tunnel::TunnelState;
+use agent_desk_core::workflow::WorkflowRunStatus;
+use agent_desk_server::ServerRuntimeStatus;
+use gpui::{
+    AnyElement, Context, Div, ElementId, FontWeight, MouseButton, MouseDownEvent, Pixels, Point,
+    SharedString, Stateful, Window, WindowControlArea, div, prelude::*, px, rgb, size,
+};
+
+use crate::icons::icon;
+use crate::project_manager_state::{ProjectDeleteTarget, ProjectManagerTab};
+use crate::remote_access_state::SettingsTab;
+use crate::shell_layout::{
+    self, ColumnResizeDrag, ResizeColumn, SidebarSection, TITLEBAR_BAND_HEIGHT,
+};
+use crate::shortcuts::ShortcutsModalTab;
+use crate::state::{ActiveModal, ChatViewMode, SessionStatusFilter};
+use crate::theme::{self, ThemeMode};
+use crate::ui_kit;
+use crate::view::{AgentDeskView, group_usage_counts, label_color_rgb};
+use crate::workflow_state::WorkflowTab;
+
+pub const PROJECT_APPEARANCE_SETTING_BUCKET: &str = "setting";
+pub const PROJECT_APPEARANCE_SETTING_KEY: &str = "desktop_project_appearance_v1";
+const PROJECT_APPEARANCE_SCHEMA: u32 = 1;
+
+/// Per-project color/icon overrides, keyed by normalized project name
+/// (`trim().to_lowercase()`). Port of `projectColors` + `projectIcons` in the
+/// Go `agent-manager` web app, persisted under one `state.db` key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectAppearance {
+    pub colors: HashMap<String, String>,
+    pub icons: HashMap<String, String>,
+}
+
+/// Normalizes a project name into the appearance-map key
+/// (`trim().to_lowercase()`); empty input yields an empty key.
+pub fn normalize_project_key(project_name: &str) -> String {
+    project_name.trim().to_lowercase()
+}
+
+/// The 16 project icons offered by the menu `Icon` grid, in display order.
+/// Port of `PROJECT_ICON_ORDER` in `../agent-manager/web/src/lib/projectIcons.ts`;
+/// persisted values are the kebab-case names.
+pub const PROJECT_ICON_ORDER: [(&str, IconName); 16] = [
+    ("folder", IconName::Folder),
+    ("code", IconName::Code),
+    ("terminal", IconName::Terminal),
+    ("globe", IconName::Globe),
+    ("smartphone", IconName::Smartphone),
+    ("database", IconName::Database),
+    ("server", IconName::Server),
+    ("package", IconName::Package),
+    ("bot", IconName::Bot),
+    ("cpu", IconName::Cpu),
+    ("rocket", IconName::Rocket),
+    ("zap", IconName::Zap),
+    ("layers", IconName::Layers),
+    ("layout", IconName::Layout),
+    ("git-branch", IconName::GitBranch),
+    ("book", IconName::Book),
+];
+
+const DEFAULT_PROJECT_ICON: IconName = IconName::Folder;
+
+fn project_icon_from_name(name: &str) -> Option<IconName> {
+    PROJECT_ICON_ORDER
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, icon)| *icon)
+}
+
+/// Resolves the custom icon for a project; falls back to `folder`.
+pub fn project_icon_name(appearance: &ProjectAppearance, project_name: &str) -> IconName {
+    let key = normalize_project_key(project_name);
+    if key.is_empty() {
+        return DEFAULT_PROJECT_ICON;
+    }
+    appearance
+        .icons
+        .get(&key)
+        .and_then(|raw| project_icon_from_name(raw.trim()))
+        .unwrap_or(DEFAULT_PROJECT_ICON)
+}
+
+/// Resolves the custom label-color name for a project, or `None`.
+/// Returns only the key; callers map it via `label_color_rgb` / theme tokens.
+pub fn project_color_name(
+    appearance: &ProjectAppearance,
+    project_name: &str,
+) -> Option<&'static str> {
+    let key = normalize_project_key(project_name);
+    if key.is_empty() {
+        return None;
+    }
+    let raw = appearance.colors.get(&key)?;
+    let normalized = raw.trim().to_lowercase();
+    VALID_LABEL_COLORS
+        .iter()
+        .copied()
+        .find(|color| *color == normalized)
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProjectAppearancePayload {
+    schema: u32,
+    #[serde(default)]
+    colors: HashMap<String, String>,
+    #[serde(default)]
+    icons: HashMap<String, String>,
+}
+
+/// Keeps only entries with a non-empty normalized key and a valid color name
+/// (8 label colors) / icon name (16 project icons); values are canonicalized.
+fn sanitize_colors(input: HashMap<String, String>) -> HashMap<String, String> {
+    input
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let key = normalize_project_key(&key);
+            if key.is_empty() {
+                return None;
+            }
+            let color = value.trim().to_lowercase();
+            VALID_LABEL_COLORS
+                .iter()
+                .copied()
+                .find(|valid| *valid == color)
+                .map(|valid| (key, valid.to_string()))
+        })
+        .collect()
+}
+
+fn sanitize_icons(input: HashMap<String, String>) -> HashMap<String, String> {
+    input
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let key = normalize_project_key(&key);
+            if key.is_empty() {
+                return None;
+            }
+            let icon = value.trim();
+            PROJECT_ICON_ORDER
+                .iter()
+                .find(|(name, _)| *name == icon)
+                .map(|(name, _)| (key, (*name).to_string()))
+        })
+        .collect()
+}
+
+fn sanitize_appearance(app: &ProjectAppearance) -> ProjectAppearance {
+    ProjectAppearance {
+        colors: sanitize_colors(app.colors.clone()),
+        icons: sanitize_icons(app.icons.clone()),
+    }
+}
+
+/// Loads persisted project appearance; missing/corrupt/unsupported data falls
+/// back to an empty [`ProjectAppearance`] with a stderr warning. Invalid color
+/// or icon values are dropped (spec §4.6 "Project Appearance persistence").
+pub fn load_project_appearance(store: Option<&SettingsStore>) -> ProjectAppearance {
+    let Some(store) = store else {
+        return ProjectAppearance::default();
+    };
+    let raw = match store.get_kv(
+        PROJECT_APPEARANCE_SETTING_BUCKET,
+        PROJECT_APPEARANCE_SETTING_KEY,
+    ) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return ProjectAppearance::default(),
+        Err(err) => {
+            eprintln!("agent-desk: failed to read {PROJECT_APPEARANCE_SETTING_KEY}: {err}");
+            return ProjectAppearance::default();
+        }
+    };
+    let payload: ProjectAppearancePayload = match serde_json::from_str(&raw) {
+        Ok(payload) => payload,
+        Err(err) => {
+            eprintln!("agent-desk: corrupt {PROJECT_APPEARANCE_SETTING_KEY}: {err}");
+            return ProjectAppearance::default();
+        }
+    };
+    if payload.schema != PROJECT_APPEARANCE_SCHEMA {
+        eprintln!(
+            "agent-desk: unsupported {PROJECT_APPEARANCE_SETTING_KEY} schema {}",
+            payload.schema
+        );
+        return ProjectAppearance::default();
+    }
+    sanitize_appearance(&ProjectAppearance {
+        colors: payload.colors,
+        icons: payload.icons,
+    })
+}
+
+/// Persists project appearance. `None` store is a no-op; invalid entries are
+/// filtered out before writing; write errors are returned, never panic.
+pub fn save_project_appearance(
+    store: Option<&SettingsStore>,
+    app: &ProjectAppearance,
+) -> Result<(), String> {
+    let Some(store) = store else {
+        return Ok(());
+    };
+    let sanitized = sanitize_appearance(app);
+    let payload = ProjectAppearancePayload {
+        schema: PROJECT_APPEARANCE_SCHEMA,
+        colors: sanitized.colors,
+        icons: sanitized.icons,
+    };
+    let raw = serde_json::to_string(&payload)
+        .map_err(|err| format!("failed to serialize {PROJECT_APPEARANCE_SETTING_KEY}: {err}"))?;
+    store
+        .set_kv(
+            PROJECT_APPEARANCE_SETTING_BUCKET,
+            PROJECT_APPEARANCE_SETTING_KEY,
+            &raw,
+        )
+        .map_err(|err| format!("failed to save {PROJECT_APPEARANCE_SETTING_KEY}: {err}"))
+}
+
+/// Indicator dot shown on the sidebar ⚙️ Settings button (spec §4.6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsIndicator {
+    None,
+    Active,
+    Danger,
+}
+
+/// Pure decision for the ⚙️ dot: server `Failed` → `Danger`;
+/// keep-awake / global auto-approve / tunnel running → `Active`; else `None`.
+/// `server_running` is accepted for parity with the server status input and
+/// currently does not light the dot on its own.
+pub fn settings_indicator(
+    server_running: bool,
+    server_failed: bool,
+    keep_awake: bool,
+    auto_approve_global: bool,
+    tunnel_running: bool,
+) -> SettingsIndicator {
+    let _ = server_running;
+    if server_failed {
+        SettingsIndicator::Danger
+    } else if keep_awake || auto_approve_global || tunnel_running {
+        SettingsIndicator::Active
+    } else {
+        SettingsIndicator::None
+    }
+}
+
+/// Clickable actions inside the project `…` menu (spec §4.6.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectMenuAction {
+    OpenInEditor,
+    OpenInFinder,
+    Groups,
+    AutoApprove,
+    Hide,
+}
+
+/// One row of the project context menu.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProjectMenuItem {
+    /// Icon + label row; `checked` renders the trailing check (Auto-Approve),
+    /// `danger` tints the label `status_negative_ink` (Hide).
+    Action {
+        action: ProjectMenuAction,
+        icon: IconName,
+        label: &'static str,
+        checked: bool,
+        danger: bool,
+    },
+    Divider,
+    /// 8 color dots + `None` reset row backed by `ProjectAppearance.colors`.
+    ColorRow,
+    /// 4×4 grid of the 16 `PROJECT_ICON_ORDER` icons.
+    IconGrid,
+}
+
+/// Builds the project `…` menu model (spec §4.6.4). Editor/Finder require a
+/// workspace path; the editor item additionally requires an available editor;
+/// `Groups…` requires a managed project id; `Auto-Approve` carries the check.
+pub fn project_menu_model(
+    has_workspace: bool,
+    has_editor: bool,
+    has_project_id: bool,
+    auto_approve_enabled: bool,
+) -> Vec<ProjectMenuItem> {
+    let mut items = Vec::new();
+    if has_workspace && has_editor {
+        items.push(ProjectMenuItem::Action {
+            action: ProjectMenuAction::OpenInEditor,
+            icon: IconName::ExternalLink,
+            label: "Open in Editor",
+            checked: false,
+            danger: false,
+        });
+    }
+    if has_workspace {
+        items.push(ProjectMenuItem::Action {
+            action: ProjectMenuAction::OpenInFinder,
+            icon: IconName::FolderOpen,
+            label: "Open in Finder",
+            checked: false,
+            danger: false,
+        });
+    }
+    if has_project_id {
+        items.push(ProjectMenuItem::Action {
+            action: ProjectMenuAction::Groups,
+            icon: IconName::Layers,
+            label: "Groups…",
+            checked: false,
+            danger: false,
+        });
+    }
+    items.push(ProjectMenuItem::Action {
+        action: ProjectMenuAction::AutoApprove,
+        icon: IconName::ShieldCheck,
+        label: "Auto-Approve",
+        checked: auto_approve_enabled,
+        danger: false,
+    });
+    items.push(ProjectMenuItem::Divider);
+    items.push(ProjectMenuItem::ColorRow);
+    items.push(ProjectMenuItem::IconGrid);
+    items.push(ProjectMenuItem::Divider);
+    items.push(ProjectMenuItem::Action {
+        action: ProjectMenuAction::Hide,
+        icon: IconName::Trash,
+        label: "Hide",
+        checked: false,
+        danger: true,
+    });
+    items
+}
+
+/// Lifecycle color token key resolved against [`ThemeTokens`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifecycleColor {
+    Active,
+    OnHold,
+    Complete,
+    Dropped,
+}
+
+impl LifecycleColor {
+    /// Maps the key onto the matching `lifecycle_*_ink` field of `ThemeTokens`.
+    pub fn resolve(self, p: &ThemeTokens) -> Rgba {
+        match self {
+            Self::Active => p.lifecycle_active_ink,
+            Self::OnHold => p.lifecycle_on_hold_ink,
+            Self::Complete => p.lifecycle_complete_ink,
+            Self::Dropped => p.lifecycle_dropped_ink,
+        }
+    }
+}
+
+/// Static display metadata for one `Status` sidebar row (spec §4.6.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LifecycleMeta {
+    pub label: &'static str,
+    pub icon: IconName,
+    pub color_key: LifecycleColor,
+}
+
+/// English lifecycle row metadata: label + icon + token color key.
+pub fn lifecycle_meta_en(state: SessionLifecycleState) -> LifecycleMeta {
+    match state {
+        SessionLifecycleState::Active => LifecycleMeta {
+            label: "Active",
+            icon: IconName::CircleDot,
+            color_key: LifecycleColor::Active,
+        },
+        SessionLifecycleState::OnHold => LifecycleMeta {
+            label: "On Hold",
+            icon: IconName::PauseCircle,
+            color_key: LifecycleColor::OnHold,
+        },
+        SessionLifecycleState::Complete => LifecycleMeta {
+            label: "Complete",
+            icon: IconName::CheckCircle,
+            color_key: LifecycleColor::Complete,
+        },
+        SessionLifecycleState::Dropped => LifecycleMeta {
+            label: "Dropped",
+            icon: IconName::XCircle,
+            color_key: LifecycleColor::Dropped,
+        },
+    }
+}
+
+/// Footer node label (spec §4.6.9): empty node name shows `Local`,
+/// otherwise `name:port` (e.g. `macbook:7420`).
+pub fn footer_node_label(node_name: &str, port: u16) -> String {
+    let node = node_name.trim();
+    let node = if node.is_empty() { "Local" } else { node };
+    format!("{node}:{port}")
+}
+
+// ===========================================================================
+// Task 9 — Sidebar (Column 1) render + interaction (spec §4.5/§4.6)
+// ===========================================================================
+
+/// State for the project `…` context menu, rendered as a root-level overlay so
+/// it is never clipped by the sidebar scroll area (spec §4.4/§4.6).
+#[derive(Debug, Clone)]
+pub(crate) struct SidebarPopoverState {
+    pub project_name: String,
+    pub position: Point<Pixels>,
+}
+
+/// Estimated pixel height of the project menu for [`ui_kit::clamp_menu_position`];
+/// only used to decide whether the menu flips above the anchor. Values
+/// deliberately overestimate the rendered rows so the menu bottom never lands
+/// outside the viewport.
+fn project_menu_height_px(items: &[ProjectMenuItem]) -> f32 {
+    let mut height = 12.0f32; // menu p(4) top + bottom, padded
+    for item in items {
+        height += match item {
+            ProjectMenuItem::Action { .. } => 32.0, // menu_item_row is exactly 30px
+            ProjectMenuItem::Divider => 10.0,       // 1px + my(4)
+            // "Color" caption + dot row + "None" row ≈ 90px rendered.
+            ProjectMenuItem::ColorRow => 100.0,
+            // "Icon" caption + 4 rows of 30px cells + gaps ≈ 170px rendered.
+            ProjectMenuItem::IconGrid => 195.0,
+        };
+    }
+    height
+}
+
+/// Small muted caption row inside the project menu ("Color" / "Icon").
+fn project_menu_caption(text: &'static str, p: &ThemeTokens) -> Div {
+    div()
+        .w_full()
+        .px(px(8.0))
+        .pt(px(6.0))
+        .pb(px(2.0))
+        .text_size(px(11.0))
+        .text_color(p.text_muted)
+        .child(text)
+}
+
+impl AgentDeskView {
+    // ----- Column resize drag (spec §4.5) -----
+
+    /// Persists `state.shell_layout` to `state.db`; write errors only log.
+    fn persist_shell_layout(&self) {
+        if let Err(err) = shell_layout::save_shell_layout(
+            self.settings_store.as_deref(),
+            &self.state.shell_layout,
+        ) {
+            eprintln!("agent-desk: {err}");
+        }
+    }
+
+    /// `on_mouse_down` on a column resize handle: double-click resets the
+    /// column width to its default, single click starts a drag. Ignored while
+    /// another column drag is already active.
+    pub(crate) fn on_column_resize_down(
+        &mut self,
+        column: ResizeColumn,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.column_drag.is_some() {
+            return;
+        }
+        if event.click_count >= 2 {
+            self.state.shell_layout.reset_width(column);
+            self.persist_shell_layout();
+            cx.notify();
+            return;
+        }
+        let start_width = match column {
+            ResizeColumn::Sidebar => self.state.shell_layout.sidebar_width,
+            ResizeColumn::Inbox => self.state.shell_layout.inbox_width,
+        };
+        self.column_drag = Some(ColumnResizeDrag {
+            column,
+            start_x: f32::from(event.position.x),
+            start_width,
+        });
+        cx.notify();
+    }
+
+    /// Applies an in-progress column drag to the current pointer x.
+    /// Returns `true` when a drag was active.
+    pub(crate) fn on_column_drag_move(&mut self, current_x: f32, cx: &mut Context<Self>) -> bool {
+        let Some(drag) = self.column_drag else {
+            return false;
+        };
+        self.state.shell_layout = self.state.shell_layout.apply_resize_drag(&drag, current_x);
+        cx.notify();
+        true
+    }
+
+    /// Ends the column drag (mouse up / mouse up out) and persists the layout.
+    pub(crate) fn finish_column_drag(&mut self, cx: &mut Context<Self>) {
+        if self.column_drag.take().is_some() {
+            self.persist_shell_layout();
+            cx.notify();
+        }
+    }
+
+    // ----- Sidebar popover (project `…` menu) -----
+
+    pub(crate) fn open_sidebar_project_menu(
+        &mut self,
+        project_name: String,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_inbox_overlays(cx);
+        self.sidebar_popover = Some(SidebarPopoverState {
+            project_name,
+            position,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_sidebar_popover(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_popover.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    // ----- Project appearance -----
+
+    fn persist_project_appearance(&self) {
+        if let Err(err) = save_project_appearance(
+            self.settings_store.as_deref(),
+            &self.state.project_appearance,
+        ) {
+            eprintln!("agent-desk: {err}");
+        }
+    }
+
+    /// Sets (or clears with `None`) a project's color override. Only the 8
+    /// valid label color names are accepted; anything else is ignored.
+    pub(crate) fn set_project_color(
+        &mut self,
+        project_name: &str,
+        color: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = normalize_project_key(project_name);
+        if key.is_empty() {
+            return;
+        }
+        match color {
+            Some(raw) => {
+                let normalized = raw.trim().to_lowercase();
+                let Some(valid) = VALID_LABEL_COLORS
+                    .iter()
+                    .copied()
+                    .find(|candidate| *candidate == normalized)
+                else {
+                    return;
+                };
+                self.state
+                    .project_appearance
+                    .colors
+                    .insert(key, valid.to_string());
+            }
+            None => {
+                self.state.project_appearance.colors.remove(&key);
+            }
+        }
+        self.persist_project_appearance();
+        cx.notify();
+    }
+
+    /// Sets a project's icon override. Only the 16 `PROJECT_ICON_ORDER` names
+    /// are accepted; anything else is ignored.
+    pub(crate) fn set_project_icon(
+        &mut self,
+        project_name: &str,
+        icon_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let key = normalize_project_key(project_name);
+        if key.is_empty() {
+            return;
+        }
+        let normalized = icon_name.trim();
+        let Some((canonical, _)) = PROJECT_ICON_ORDER
+            .iter()
+            .find(|(name, _)| *name == normalized)
+        else {
+            return;
+        };
+        self.state
+            .project_appearance
+            .icons
+            .insert(key, (*canonical).to_string());
+        self.persist_project_appearance();
+        cx.notify();
+    }
+
+    // ----- Sidebar section / nav handlers -----
+
+    pub(crate) fn sidebar_toggle_section(
+        &mut self,
+        section: SidebarSection,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.shell_layout.toggle_section(section);
+        self.persist_shell_layout();
+        cx.notify();
+    }
+
+    /// True when a project/group/lifecycle/label scope filter is active —
+    /// the top-nav rows only highlight when no scope filter narrows the list.
+    fn sidebar_scope_filters_active(&self) -> bool {
+        self.state.selected_project.is_some()
+            || self.state.selected_group_id.is_some()
+            || self.state.selected_lifecycle.is_some()
+            || self.state.selected_label_id.is_some()
+    }
+
+    /// "All sessions": back to Chat view (from Workflows/PR/Extensions),
+    /// clears every filter, then selects the default session.
+    pub(crate) fn sidebar_nav_select_all(&mut self, cx: &mut Context<Self>) {
+        self.close_inbox_overlays(cx);
+        self.update_selection_and_notify(cx, |state| {
+            if matches!(
+                state.chat_view_mode,
+                ChatViewMode::Workflows | ChatViewMode::PullRequests | ChatViewMode::Extensions
+            ) {
+                state.set_chat_view_mode(ChatViewMode::Chat);
+            }
+            state.clear_filters();
+        });
+    }
+
+    /// "Running sessions" / "Recently finished": same reset as All sessions
+    /// plus the requested status filter (the Go `resetHomeFilters` +
+    /// `setHomeStatusFilter` behavior).
+    fn sidebar_nav_status_filter(&mut self, filter: SessionStatusFilter, cx: &mut Context<Self>) {
+        self.close_inbox_overlays(cx);
+        self.update_selection_and_notify(cx, |state| {
+            if matches!(
+                state.chat_view_mode,
+                ChatViewMode::Workflows | ChatViewMode::PullRequests | ChatViewMode::Extensions
+            ) {
+                state.set_chat_view_mode(ChatViewMode::Chat);
+            }
+            state.clear_filters();
+            state.set_status_filter(filter);
+        });
+    }
+
+    // ----- Sidebar render -----
+
+    /// Renders Column 1 (the new English sidebar). Only called while the
+    /// sidebar is expanded; `sidebar_w` is the effective width computed by
+    /// the root render from `ShellLayout::effective_widths`.
+    pub(crate) fn render_sidebar(
+        &self,
+        sidebar_w: f32,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        div()
+            .w(px(sidebar_w))
+            .h_full()
+            .flex_shrink_0()
+            .bg(p.bg_deep)
+            .border_r_1()
+            .border_color(p.border_hairline)
+            .flex()
+            .flex_col()
+            .text_color(p.text_primary)
+            .child(self.render_sidebar_titlebar_band(p))
+            .child(self.render_sidebar_header(cx, p))
+            .child(self.render_sidebar_scroll(now_ms, cx, p))
+            .child(self.render_sidebar_footer(cx, p))
+    }
+
+    /// 38px drag band hosting the macOS traffic lights (spec §4.5).
+    fn render_sidebar_titlebar_band(&self, p: &ThemeTokens) -> Div {
+        div()
+            .h(px(TITLEBAR_BAND_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .bg(p.bg_deep)
+            .window_control_area(WindowControlArea::Drag)
+    }
+
+    /// Header row: brand button (Agent Desk) + ⚙️ Settings with indicator dot.
+    fn render_sidebar_header(&self, cx: &mut Context<Self>, p: &ThemeTokens) -> Div {
+        let settings_active = self.state.active_modal == ActiveModal::Settings;
+        let indicator = settings_indicator(
+            matches!(self.server_status, ServerRuntimeStatus::Running { .. }),
+            matches!(self.server_status, ServerRuntimeStatus::Failed(_)),
+            self.keep_awake_enabled,
+            self.state.auto_approve.global,
+            matches!(self.tunnel_state, TunnelState::Running { .. }),
+        );
+        let indicator_color = match indicator {
+            SettingsIndicator::Danger => p.status_negative,
+            SettingsIndicator::Active => p.status_positive,
+            SettingsIndicator::None => p.text_muted,
+        };
+
+        let brand = div()
+            .id("sidebar-brand-btn")
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .min_w(px(0.0))
+            .flex_1()
+            .px(px(6.0))
+            .py(px(4.0))
+            .rounded(px(8.0))
+            .cursor_pointer()
+            .hover(|style| style.bg(ui_kit::sidebar_row_bg(false, true, p)))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.sidebar_nav_select_all(cx);
+            }))
+            .child(
+                div()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .bg(p.bg_card)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .child(icon(IconName::Terminal, p.text_secondary, px(16.0))),
+            )
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child("Agent Desk"),
+            );
+
+        let settings_button = div().relative().flex_shrink_0().child(
+            ui_kit::icon_button(
+                "sidebar-settings-btn",
+                IconName::Settings,
+                px(32.0),
+                px(16.0),
+                settings_active,
+                p,
+            )
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.open_settings_modal(SettingsTab::Appearance, window, cx);
+            })),
+        );
+        let settings_button = if indicator == SettingsIndicator::None {
+            settings_button
+        } else {
+            settings_button.child(
+                div()
+                    .absolute()
+                    .top(px(3.0))
+                    .right(px(3.0))
+                    .child(ui_kit::status_dot(indicator_color, px(6.0))),
+            )
+        };
+
+        div()
+            .min_h(px(40.0))
+            .w_full()
+            .px(px(12.0))
+            .py(px(4.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .flex_shrink_0()
+            .child(brand)
+            .child(settings_button)
+    }
+
+    /// Scrollable nav + collapsible sections + tools group (spec §4.6.3–4.6.8).
+    fn render_sidebar_scroll(
+        &self,
+        now_ms: i64,
+        cx: &mut Context<Self>,
+        p: &ThemeTokens,
+    ) -> Stateful<Div> {
+        let scope_filtered = self.sidebar_scope_filters_active();
+        let status_filter = self.state.status_filter();
+
+        // --- Top nav: Search / All / Running / Recently finished ---
+        let search_row = ui_kit::sidebar_row(
+            "sidebar-nav-search",
+            Some(ui_kit::SidebarRowLeading::Icon {
+                name: IconName::Search,
+                accent: None,
+            }),
+            "Search",
+            None,
+            self.state.active_modal == ActiveModal::Spotlight,
+            Some(ui_kit::kbd_chip("⌘K", p).into_any_element()),
+            p,
+        )
+        .on_click(cx.listener(|this, _event, window, cx| {
+            this.open_spotlight_modal(window, cx);
+        }));
+
+        let all_row = ui_kit::sidebar_row(
+            "sidebar-nav-all",
+            Some(ui_kit::SidebarRowLeading::Icon {
+                name: IconName::MessageSquare,
+                accent: None,
+            }),
+            "All sessions",
+            Some(self.state.snapshot.sessions.len()),
+            status_filter == SessionStatusFilter::All
+                && !scope_filtered
+                && self.state.chat_view_mode == ChatViewMode::Chat,
+            None,
+            p,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.sidebar_nav_select_all(cx);
+        }));
+
+        let running_count = self.state.running_session_count();
+        let waiting_count = self
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|session| {
+                self.state.effective_session_status(session) == SessionStatus::WaitingPermission
+            })
+            .count();
+        let running_trailing = (running_count > 0).then(|| {
+            let color = if waiting_count > 0 {
+                p.accent_amber
+            } else {
+                p.status_positive
+            };
+            ui_kit::status_dot(color, px(6.0)).into_any_element()
+        });
+        let running_row = ui_kit::sidebar_row(
+            "sidebar-nav-running",
+            Some(ui_kit::SidebarRowLeading::Icon {
+                name: IconName::Activity,
+                accent: None,
+            }),
+            "Running sessions",
+            Some(running_count),
+            status_filter == SessionStatusFilter::Running && !scope_filtered,
+            running_trailing,
+            p,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.sidebar_nav_status_filter(SessionStatusFilter::Running, cx);
+        }));
+
+        let finished_count = self.state.recently_finished_count(now_ms);
+        let finished_trailing = self
+            .state
+            .has_unread_recently_finished(now_ms)
+            .then(|| ui_kit::status_dot(p.status_positive, px(6.0)).into_any_element());
+        let finished_row = ui_kit::sidebar_row(
+            "sidebar-nav-finished",
+            Some(ui_kit::SidebarRowLeading::Icon {
+                name: IconName::Clock,
+                accent: None,
+            }),
+            "Recently finished",
+            Some(finished_count),
+            status_filter == SessionStatusFilter::RecentlyFinished && !scope_filtered,
+            finished_trailing,
+            p,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.sidebar_nav_status_filter(SessionStatusFilter::RecentlyFinished, cx);
+        }));
+
+        // --- Tools group (Workflows / Extensions / Merge-Pull Request) ---
+        let active_wf_count = self.state.active_workflow_runs_count();
+        let has_waiting_checkpoint = self
+            .state
+            .workflows
+            .runs
+            .iter()
+            .any(|run| run.status == WorkflowRunStatus::WaitingCheckpoint);
+        let wf_dot = if self.state.workflows.offline_unavailable {
+            Some(p.text_muted)
+        } else if has_waiting_checkpoint {
+            Some(p.accent_amber)
+        } else if active_wf_count > 0 {
+            Some(p.status_positive)
+        } else {
+            None
+        };
+        let workflows_row = ui_kit::sidebar_row(
+            "sidebar-tool-workflows",
+            Some(ui_kit::SidebarRowLeading::Icon {
+                name: IconName::Workflow,
+                accent: None,
+            }),
+            "Workflows",
+            Some(active_wf_count),
+            self.state.chat_view_mode == ChatViewMode::Workflows,
+            wf_dot.map(|color| ui_kit::status_dot(color, px(6.0)).into_any_element()),
+            p,
+        )
+        .on_click(cx.listener(|this, _event, window, cx| {
+            this.handle_open_workflows(WorkflowTab::Runs, None, window, cx);
+        }));
+
+        let ext_badge_count = self.state.extensions.total_badge_count();
+        let extensions_row = ui_kit::sidebar_row(
+            "sidebar-tool-extensions",
+            Some(ui_kit::SidebarRowLeading::Icon {
+                name: IconName::Blocks,
+                accent: None,
+            }),
+            "Extensions",
+            Some(ext_badge_count),
+            self.state.chat_view_mode == ChatViewMode::Extensions,
+            (ext_badge_count > 0)
+                .then(|| ui_kit::status_dot(p.accent_primary, px(6.0)).into_any_element()),
+            p,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.open_extensions_view(this.state.extensions.active_tab, false, cx);
+        }));
+
+        let pr_count = self.state.gitforge.open_pr_count;
+        let (pr_count_arg, pr_trailing) = if pr_count > 99 {
+            (
+                None,
+                Some(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(p.text_muted)
+                        .child("99+".to_string())
+                        .into_any_element(),
+                ),
+            )
+        } else {
+            (Some(pr_count), None)
+        };
+        let prs_row = ui_kit::sidebar_row(
+            "sidebar-tool-prs",
+            Some(ui_kit::SidebarRowLeading::Icon {
+                name: IconName::GitPullRequest,
+                accent: None,
+            }),
+            "Merge / Pull Request",
+            pr_count_arg,
+            self.state.chat_view_mode == ChatViewMode::PullRequests,
+            pr_trailing,
+            p,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.open_pull_requests_view(true, cx);
+        }));
+
+        div()
+            .id("sidebar-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.sidebar_scroll)
+            .px(px(10.0))
+            .pt(px(2.0))
+            .pb(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(2.0))
+                    .child(search_row)
+                    .child(all_row)
+                    .child(running_row)
+                    .child(finished_row)
+                    .child(self.render_sidebar_projects_section(cx, p))
+                    .child(self.render_sidebar_status_section(cx, p))
+                    .child(self.render_sidebar_labels_section(cx, p))
+                    .child(
+                        div()
+                            .h(px(1.0))
+                            .w_full()
+                            .mt(px(10.0))
+                            .mx(px(0.0))
+                            .mb(px(6.0))
+                            .bg(p.border_hairline),
+                    )
+                    .child(workflows_row)
+                    .child(extensions_row)
+                    .child(prs_row),
+            )
+    }
+
+    /// Collapsible `Projects` section with `+` add button and per-project `…`
+    /// menu (spec §4.6.4).
+    fn render_sidebar_projects_section(&self, cx: &mut Context<Self>, p: &ThemeTokens) -> Div {
+        let collapsed = self
+            .state
+            .shell_layout
+            .is_section_collapsed(SidebarSection::Projects);
+        let projects = self.state.project_entries();
+        let meta = if collapsed && !projects.is_empty() {
+            Some(SharedString::from(projects.len().to_string()))
+        } else {
+            None
+        };
+        let add_button = ui_kit::icon_button(
+            "sidebar-projects-add",
+            IconName::Plus,
+            px(22.0),
+            px(13.0),
+            false,
+            p,
+        )
+        .on_click(cx.listener(|this, _event, window, cx| {
+            cx.stop_propagation();
+            this.open_project_manager_modal(ProjectManagerTab::ImportLocal, window, cx);
+        }));
+        let header = ui_kit::section_header(
+            "sidebar-section-projects",
+            "Projects",
+            collapsed,
+            meta,
+            Some(add_button.into_any_element()),
+            p,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.sidebar_toggle_section(SidebarSection::Projects, cx);
+        }));
+
+        let mut section = div().flex().flex_col().w_full().child(header);
+        if !collapsed {
+            section = section.child(self.render_sidebar_project_rows(cx, p));
+        }
+        section
+    }
+
+    /// Project rows + the selected project's group subtree.
+    fn render_sidebar_project_rows(&self, cx: &mut Context<Self>, p: &ThemeTokens) -> Div {
+        let projects = self.state.project_entries();
+        let selected_key = self
+            .state
+            .selected_project
+            .as_deref()
+            .map(|name| name.trim().to_lowercase());
+        let group_counts = group_usage_counts(&self.state);
+        let mut list = div().flex().flex_col().w_full();
+
+        if projects.is_empty() {
+            return list.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .text_size(px(12.0))
+                    .text_color(p.text_muted)
+                    .child("No projects"),
+            );
+        }
+
+        for (idx, entry) in projects.iter().enumerate() {
+            let name_key = entry.name.trim().to_lowercase();
+            let is_selected = selected_key.as_deref() == Some(name_key.as_str());
+            let icon_name = project_icon_name(&self.state.project_appearance, &entry.name);
+            let accent = project_color_name(&self.state.project_appearance, &entry.name)
+                .map(|color| rgb(label_color_rgb(color)));
+
+            let menu_name = entry.name.clone();
+            let more_button = ui_kit::icon_button(
+                ElementId::named_usize("sidebar-project-menu", idx),
+                IconName::MoreHorizontal,
+                px(22.0),
+                px(14.0),
+                false,
+                p,
+            )
+            .on_click(cx.listener(
+                move |this, event: &gpui::ClickEvent, _window, cx| {
+                    cx.stop_propagation();
+                    this.open_sidebar_project_menu(menu_name.clone(), event.position(), cx);
+                },
+            ));
+
+            let select_name = entry.name.clone();
+            list = list.child(
+                ui_kit::sidebar_row(
+                    ElementId::named_usize("sidebar-project", idx),
+                    Some(ui_kit::SidebarRowLeading::Icon {
+                        name: icon_name,
+                        accent,
+                    }),
+                    entry.name.clone(),
+                    Some(entry.session_count),
+                    is_selected,
+                    Some(more_button.into_any_element()),
+                    p,
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    let project = select_name.clone();
+                    this.update_selection_and_notify(cx, move |state| {
+                        state.select_project(Some(project));
+                    });
+                })),
+            );
+
+            if is_selected {
+                list = list.child(self.render_sidebar_project_groups(
+                    &entry.name,
+                    &group_counts,
+                    cx,
+                    p,
+                ));
+            }
+        }
+        list
+    }
+
+    /// Group subtree shown under the selected project (spec §4.6.4): a
+    /// `Groups` sub-header plus group rows, or a muted `No groups` line.
+    fn render_sidebar_project_groups(
+        &self,
+        project_name: &str,
+        group_counts: &HashMap<String, usize>,
+        cx: &mut Context<Self>,
+        p: &ThemeTokens,
+    ) -> Div {
+        let groups = self.state.groups_for_project_name(project_name);
+        let mut tree = div()
+            .ml(px(10.0))
+            .pl(px(8.0))
+            .mt(px(2.0))
+            .mb(px(4.0))
+            .border_l_1()
+            .border_color(p.border_hairline)
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_muted)
+                    .child("Groups"),
+            );
+
+        if groups.is_empty() {
+            return tree.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .text_size(px(12.0))
+                    .text_color(p.text_muted)
+                    .child("No groups"),
+            );
+        }
+
+        for (g_idx, grp) in groups.iter().enumerate() {
+            let g_active = self.state.selected_group_id.as_deref() == Some(grp.id.as_str());
+            let g_count = group_counts.get(&grp.id).copied().unwrap_or(0);
+            let gid = grp.id.clone();
+            tree = tree.child(
+                ui_kit::sidebar_row(
+                    ElementId::named_usize("sidebar-group", g_idx),
+                    Some(ui_kit::SidebarRowLeading::Dot(p.accent_primary)),
+                    grp.name.clone(),
+                    Some(g_count),
+                    g_active,
+                    None,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    let target_gid = (!g_active).then(|| gid.clone());
+                    this.update_selection_and_notify(cx, move |state| {
+                        state.select_group(target_gid);
+                    });
+                })),
+            );
+        }
+        tree
+    }
+
+    /// Collapsible `Status` section: 4 lifecycle rows + `Clear` action
+    /// (spec §4.6.5).
+    fn render_sidebar_status_section(&self, cx: &mut Context<Self>, p: &ThemeTokens) -> Div {
+        let collapsed = self
+            .state
+            .shell_layout
+            .is_section_collapsed(SidebarSection::Status);
+        let selected = self.state.selected_lifecycle;
+        let meta = if collapsed {
+            selected.map(|lc| SharedString::from(lifecycle_meta_en(lc).label))
+        } else {
+            None
+        };
+        let clear_action = selected.map(|_| {
+            div()
+                .id("sidebar-status-clear")
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .text_color(p.text_muted)
+                .hover(|style| style.text_color(p.text_primary))
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    cx.stop_propagation();
+                    this.update_selection_and_notify(cx, |state| {
+                        state.selected_lifecycle = None;
+                    });
+                }))
+                .child("Clear")
+                .into_any_element()
+        });
+        let header = ui_kit::section_header(
+            "sidebar-section-status",
+            "Status",
+            collapsed,
+            meta,
+            clear_action,
+            p,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.sidebar_toggle_section(SidebarSection::Status, cx);
+        }));
+
+        let mut section = div().flex().flex_col().w_full().child(header);
+        if !collapsed {
+            let mut body = div().flex().flex_col().w_full();
+            for (idx, (lc, count)) in self.state.lifecycle_counts().into_iter().enumerate() {
+                let meta = lifecycle_meta_en(lc);
+                let color = meta.color_key.resolve(p);
+                let is_selected = selected == Some(lc);
+                body = body.child(
+                    ui_kit::sidebar_row(
+                        ElementId::named_usize("sidebar-lifecycle", idx),
+                        Some(ui_kit::SidebarRowLeading::Icon {
+                            name: meta.icon,
+                            accent: Some(color),
+                        }),
+                        meta.label,
+                        Some(count),
+                        is_selected,
+                        None,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.update_selection_and_notify(cx, move |state| {
+                            state.toggle_lifecycle(lc);
+                        });
+                    })),
+                );
+            }
+            section = section.child(body);
+        }
+        section
+    }
+
+    /// Collapsible `Labels` section with `Manage` action (spec §4.6.6).
+    fn render_sidebar_labels_section(&self, cx: &mut Context<Self>, p: &ThemeTokens) -> Div {
+        let collapsed = self
+            .state
+            .shell_layout
+            .is_section_collapsed(SidebarSection::Labels);
+        let manage_action = div()
+            .id("sidebar-labels-manage")
+            .px(px(6.0))
+            .py(px(1.0))
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .text_size(px(11.0))
+            .text_color(p.text_muted)
+            .hover(|style| style.text_color(p.text_primary))
+            .on_click(cx.listener(|this, _event, window, cx| {
+                cx.stop_propagation();
+                this.open_label_manager_modal(window, cx);
+            }))
+            .child("Manage")
+            .into_any_element();
+        let header = ui_kit::section_header(
+            "sidebar-section-labels",
+            "Labels",
+            collapsed,
+            None,
+            Some(manage_action),
+            p,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.sidebar_toggle_section(SidebarSection::Labels, cx);
+        }));
+
+        let mut section = div().flex().flex_col().w_full().child(header);
+        if !collapsed {
+            let labels = self.state.label_counts();
+            let mut body = div().flex().flex_col().w_full();
+            if labels.is_empty() {
+                body = body.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .text_size(px(12.0))
+                        .text_color(p.text_muted)
+                        .child("No labels"),
+                );
+            } else {
+                for (idx, (label, count)) in labels.iter().enumerate() {
+                    let is_selected =
+                        self.state.selected_label_id.as_deref() == Some(label.id.as_str());
+                    let label_id = label.id.clone();
+                    let dot_color = rgb(label_color_rgb(&label.color));
+                    body = body.child(
+                        ui_kit::sidebar_row(
+                            ElementId::named_usize("sidebar-label", idx),
+                            Some(ui_kit::SidebarRowLeading::Dot(dot_color)),
+                            label.name.clone(),
+                            Some(*count),
+                            is_selected,
+                            None,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                let target_id = label_id.clone();
+                                this.update_selection_and_notify(cx, move |state| {
+                                    state.toggle_label(target_id);
+                                });
+                            },
+                        )),
+                    );
+                }
+            }
+            section = section.child(body);
+        }
+        section
+    }
+
+    /// One-line footer: `node:port` status button + Shortcuts + theme toggle
+    /// (spec §4.6.9).
+    fn render_sidebar_footer(&self, cx: &mut Context<Self>, p: &ThemeTokens) -> Div {
+        let (node_name, port) = match &self.server_handle {
+            Some(handle) => (handle.live_settings().node_name, handle.local_addr().port()),
+            None => (String::new(), 7420u16),
+        };
+        let node_label = footer_node_label(&node_name, port);
+        let dot_color = match &self.server_status {
+            ServerRuntimeStatus::Running { .. } => p.status_positive,
+            ServerRuntimeStatus::Failed(_) => p.accent_amber,
+        };
+
+        let node_button = div()
+            .id("sidebar-settings-node")
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .px(px(6.0))
+            .rounded(px(7.0))
+            .cursor_pointer()
+            .hover(|style| style.bg(ui_kit::sidebar_row_bg(false, true, p)))
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.open_settings_modal(SettingsTab::RemoteAccess, window, cx);
+            }))
+            .child(ui_kit::status_dot(dot_color, px(7.0)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(p.text_secondary)
+                    .child(node_label),
+            );
+
+        let shortcuts_button = ui_kit::icon_button(
+            "sidebar-footer-shortcuts",
+            IconName::Command,
+            px(28.0),
+            px(15.0),
+            false,
+            p,
+        )
+        .on_click(cx.listener(|this, _event, window, cx| {
+            this.open_shortcuts_modal(ShortcutsModalTab::Help, window, cx);
+        }));
+
+        let theme_icon = match self.state.theme.mode {
+            ThemeMode::Dark => IconName::Sun,
+            ThemeMode::Light => IconName::Moon,
+        };
+        let theme_button = ui_kit::icon_button(
+            "sidebar-footer-theme",
+            theme_icon,
+            px(28.0),
+            px(15.0),
+            false,
+            p,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.toggle_theme_mode(cx);
+        }));
+
+        div()
+            .min_h(px(46.0))
+            .w_full()
+            .border_t_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_deep)
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0()
+            .child(node_button)
+            .child(shortcuts_button)
+            .child(theme_button)
+    }
+
+    // ----- Project `…` menu (popover) -----
+
+    /// Workspace path of a managed project, or `None` when unknown/empty.
+    fn sidebar_project_workspace_path(&self, project_name: &str) -> Option<String> {
+        self.state
+            .snapshot
+            .projects
+            .iter()
+            .find(|project| {
+                project
+                    .name
+                    .trim()
+                    .eq_ignore_ascii_case(project_name.trim())
+            })
+            .map(|project| project.path.trim().to_string())
+            .filter(|path| !path.is_empty())
+    }
+
+    /// Inputs for [`project_menu_model`] resolved from live state.
+    fn sidebar_project_menu_items(&self, project_name: &str) -> Vec<ProjectMenuItem> {
+        let has_workspace = self.sidebar_project_workspace_path(project_name).is_some();
+        let has_editor = !self.state.editors.editors.is_empty();
+        let has_project_id = self
+            .state
+            .resolve_project_id_for_name(project_name)
+            .is_some();
+        let proj_key = normalize_project_key(project_name);
+        let auto_approve_enabled = self
+            .state
+            .auto_approve
+            .projects
+            .iter()
+            .any(|(key, &enabled)| enabled && normalize_project_key(key) == proj_key);
+        project_menu_model(
+            has_workspace,
+            has_editor,
+            has_project_id,
+            auto_approve_enabled,
+        )
+    }
+
+    /// Dispatches a project menu action; the popover always closes first
+    /// (color/icon picks keep it open by not going through this path).
+    pub(crate) fn sidebar_project_menu_action(
+        &mut self,
+        project_name: String,
+        action: ProjectMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Notify so the popover dismisses even when the action early-returns
+        // without its own notify (e.g. Open in Editor/Finder with no server).
+        self.close_sidebar_popover(cx);
+        match action {
+            ProjectMenuAction::OpenInEditor => {
+                if let Some(workspace) = self.sidebar_project_workspace_path(&project_name) {
+                    self.handle_open_project_in_editor(workspace, None, cx);
+                }
+            }
+            ProjectMenuAction::OpenInFinder => {
+                if let Some(workspace) = self.sidebar_project_workspace_path(&project_name) {
+                    self.handle_open_folder(workspace, cx);
+                }
+            }
+            ProjectMenuAction::Groups => {
+                if let Some(project_id) = self.state.resolve_project_id_for_name(&project_name) {
+                    self.open_group_manager_modal(project_id, window, cx);
+                }
+            }
+            ProjectMenuAction::AutoApprove => {
+                let proj_key = normalize_project_key(&project_name);
+                let enabled = self
+                    .state
+                    .auto_approve
+                    .projects
+                    .iter()
+                    .any(|(key, &value)| value && normalize_project_key(key) == proj_key);
+                self.toggle_auto_approve(
+                    AutoApproveScope::Project,
+                    Some(project_name),
+                    !enabled,
+                    cx,
+                );
+            }
+            ProjectMenuAction::Hide => {
+                let workspace = self.sidebar_project_workspace_path(&project_name);
+                let project_id = self.state.resolve_project_id_for_name(&project_name);
+                self.open_project_manager_modal(ProjectManagerTab::ManageAndEditors, window, cx);
+                self.state.project_manager.confirm_hide_project = Some(ProjectDeleteTarget {
+                    name: project_name,
+                    path: workspace.unwrap_or_default(),
+                    project_id,
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    /// Root-level overlay: transparent click-catcher + clamped menu card
+    /// (spec §4.4 popover_menu). Rendered before modals/lightbox.
+    pub(crate) fn render_sidebar_popover(
+        &self,
+        popover: &SidebarPopoverState,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let items = self.sidebar_project_menu_items(&popover.project_name);
+        let menu_size = size(px(254.0), px(project_menu_height_px(&items)));
+        let (x, y) =
+            ui_kit::clamp_menu_position(popover.position, window.viewport_size(), menu_size);
+        let project_name = popover.project_name.clone();
+
+        let mut menu = div()
+            .id("sidebar-project-menu-card")
+            .absolute()
+            .left(x)
+            .top(y)
+            .w(px(254.0))
+            .flex()
+            .flex_col()
+            .p(px(4.0))
+            .bg(ui_kit::popover_menu_bg(p))
+            .text_color(p.text_primary)
+            .border_1()
+            .border_color(p.menu_border)
+            .rounded(px(10.0))
+            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(|_event, _window, cx| {
+                cx.stop_propagation();
+            });
+
+        for (idx, item) in items.iter().enumerate() {
+            menu = menu.child(self.render_project_menu_entry(idx, item, &project_name, cx, p));
+        }
+
+        div()
+            .id("sidebar-popover-overlay")
+            .absolute()
+            .inset_0()
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.close_sidebar_popover(cx);
+            }))
+            .child(menu)
+    }
+
+    /// Renders one [`ProjectMenuItem`] inside the project popover.
+    fn render_project_menu_entry(
+        &self,
+        idx: usize,
+        item: &ProjectMenuItem,
+        project_name: &str,
+        cx: &mut Context<Self>,
+        p: &ThemeTokens,
+    ) -> AnyElement {
+        match item {
+            ProjectMenuItem::Action {
+                action,
+                icon: icon_name,
+                label,
+                checked,
+                danger,
+            } => {
+                let action = *action;
+                let name = project_name.to_string();
+                ui_kit::menu_item_row(
+                    ElementId::named_usize("project-menu-action", idx),
+                    Some(*icon_name),
+                    *label,
+                    *danger,
+                    *checked,
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _event, window, cx| {
+                    this.sidebar_project_menu_action(name.clone(), action, window, cx);
+                }))
+                .into_any_element()
+            }
+            ProjectMenuItem::Divider => ui_kit::menu_divider(p).into_any_element(),
+            ProjectMenuItem::ColorRow => self
+                .render_project_menu_color_row(idx, project_name, cx, p)
+                .into_any_element(),
+            ProjectMenuItem::IconGrid => self
+                .render_project_menu_icon_grid(idx, project_name, cx, p)
+                .into_any_element(),
+        }
+    }
+
+    /// `Color` row: caption + 8 label-color dots + `None` reset (spec §4.6.4).
+    fn render_project_menu_color_row(
+        &self,
+        idx: usize,
+        project_name: &str,
+        cx: &mut Context<Self>,
+        p: &ThemeTokens,
+    ) -> Div {
+        let current =
+            project_color_name(&self.state.project_appearance, project_name).map(str::to_string);
+        let mut dots = div().flex().flex_wrap().gap(px(6.0));
+        for color in VALID_LABEL_COLORS {
+            let is_selected = current.as_deref() == Some(color);
+            let dot_color = rgb(label_color_rgb(color));
+            let name = project_name.to_string();
+            let color_name = color.to_string();
+            dots = dots.child(
+                div()
+                    .id(ElementId::named_usize(
+                        "project-menu-color",
+                        idx.saturating_mul(16).saturating_add(
+                            VALID_LABEL_COLORS
+                                .iter()
+                                .position(|c| *c == color)
+                                .unwrap_or(0),
+                        ),
+                    ))
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(dot_color)
+                    .border_1()
+                    .border_color(if is_selected {
+                        p.accent_primary
+                    } else {
+                        p.menu_border
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(p.text_muted))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.set_project_color(&name, Some(&color_name), cx);
+                    })),
+            );
+        }
+
+        let none_name = project_name.to_string();
+        let none_row = div()
+            .id(ElementId::named_usize("project-menu-color-none", idx))
+            .w_full()
+            .h(px(26.0))
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .text_size(px(12.0))
+            .text_color(p.text_muted)
+            .hover(|style| style.bg(p.menu_hover_bg).text_color(p.text_primary))
+            .on_click(cx.listener(move |this, _event, _window, cx| {
+                this.set_project_color(&none_name, None, cx);
+            }))
+            .child("None");
+
+        div()
+            .w_full()
+            .px(px(8.0))
+            .py(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(project_menu_caption("Color", p))
+            .child(dots)
+            .child(none_row)
+    }
+
+    /// `Icon` grid: caption + 4×4 grid of the 16 project icons (spec §4.6.4).
+    fn render_project_menu_icon_grid(
+        &self,
+        idx: usize,
+        project_name: &str,
+        cx: &mut Context<Self>,
+        p: &ThemeTokens,
+    ) -> Div {
+        let current = project_icon_name(&self.state.project_appearance, project_name);
+        let mut grid = div()
+            .w_full()
+            .px(px(8.0))
+            .py(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(project_menu_caption("Icon", p));
+        for row in 0..4usize {
+            let mut row_el = div().flex().gap(px(4.0));
+            for col in 0..4usize {
+                let cell_idx = row.saturating_mul(4).saturating_add(col);
+                let Some((icon_str, icon_name)) = PROJECT_ICON_ORDER.get(cell_idx) else {
+                    continue;
+                };
+                let is_selected = *icon_name == current;
+                let name = project_name.to_string();
+                let icon_value = (*icon_str).to_string();
+                let icon_color = if is_selected {
+                    p.text_primary
+                } else {
+                    p.text_muted
+                };
+                row_el = row_el.child(
+                    div()
+                        .id(ElementId::named_usize(
+                            "project-menu-icon",
+                            idx.saturating_mul(16).saturating_add(cell_idx),
+                        ))
+                        .w(px(30.0))
+                        .h(px(30.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .border_1()
+                        .border_color(if is_selected {
+                            p.accent_primary
+                        } else {
+                            p.menu_border
+                        })
+                        .bg(if is_selected {
+                            p.menu_active_bg
+                        } else {
+                            Rgba {
+                                r: 0.0,
+                                g: 0.0,
+                                b: 0.0,
+                                a: 0.0,
+                            }
+                        })
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p.menu_hover_bg))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.set_project_icon(&name, &icon_value, cx);
+                        }))
+                        .child(icon(*icon_name, icon_color, px(15.0))),
+                );
+            }
+            grid = grid.child(row_el);
+        }
+        grid
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{ColorSchemeId, ThemeMode, palette};
+    use agent_desk_core::settings_store::SettingsStore;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "agent-desk-sidebar-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn actions(model: &[ProjectMenuItem]) -> Vec<ProjectMenuAction> {
+        model
+            .iter()
+            .filter_map(|item| match item {
+                ProjectMenuItem::Action { action, .. } => Some(*action),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn checked(model: &[ProjectMenuItem], action: ProjectMenuAction) -> bool {
+        model.iter().any(|item| match item {
+            ProjectMenuItem::Action {
+                action: a, checked, ..
+            } => *a == action && *checked,
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn settings_indicator_reports_danger_active_none() {
+        // Danger: server failed wins over every other signal.
+        assert_eq!(
+            settings_indicator(false, true, true, true, true),
+            SettingsIndicator::Danger
+        );
+        assert_eq!(
+            settings_indicator(true, true, false, false, false),
+            SettingsIndicator::Danger
+        );
+        // Active: keep-awake, global auto-approve, or tunnel running.
+        assert_eq!(
+            settings_indicator(true, false, true, false, false),
+            SettingsIndicator::Active
+        );
+        assert_eq!(
+            settings_indicator(false, false, false, true, false),
+            SettingsIndicator::Active
+        );
+        assert_eq!(
+            settings_indicator(false, false, false, false, true),
+            SettingsIndicator::Active
+        );
+        // None: nothing noteworthy.
+        assert_eq!(
+            settings_indicator(true, false, false, false, false),
+            SettingsIndicator::None
+        );
+        assert_eq!(
+            settings_indicator(false, false, false, false, false),
+            SettingsIndicator::None
+        );
+    }
+
+    #[test]
+    fn project_menu_model_hides_editor_and_finder_without_workspace_and_shows_check_when_auto_approve_on()
+     {
+        // No workspace: Open in Editor / Open in Finder hidden; Groups… hidden
+        // without project id; Auto-Approve present with check flag.
+        let model = project_menu_model(false, true, false, true);
+        let acts = actions(&model);
+        assert!(!acts.contains(&ProjectMenuAction::OpenInEditor));
+        assert!(!acts.contains(&ProjectMenuAction::OpenInFinder));
+        assert!(!acts.contains(&ProjectMenuAction::Groups));
+        assert!(acts.contains(&ProjectMenuAction::AutoApprove));
+        assert!(checked(&model, ProjectMenuAction::AutoApprove));
+        assert!(acts.contains(&ProjectMenuAction::Hide));
+        assert!(model.contains(&ProjectMenuItem::ColorRow));
+        assert!(model.contains(&ProjectMenuItem::IconGrid));
+
+        // Workspace + editor + project id + auto-approve off: all actions,
+        // Auto-Approve unchecked.
+        let model = project_menu_model(true, true, true, false);
+        let acts = actions(&model);
+        assert_eq!(
+            acts,
+            vec![
+                ProjectMenuAction::OpenInEditor,
+                ProjectMenuAction::OpenInFinder,
+                ProjectMenuAction::Groups,
+                ProjectMenuAction::AutoApprove,
+                ProjectMenuAction::Hide,
+            ]
+        );
+        assert!(!checked(&model, ProjectMenuAction::AutoApprove));
+
+        // Workspace without editor: Finder stays, Editor hidden.
+        let model = project_menu_model(true, false, true, false);
+        let acts = actions(&model);
+        assert!(!acts.contains(&ProjectMenuAction::OpenInEditor));
+        assert!(acts.contains(&ProjectMenuAction::OpenInFinder));
+
+        // Divider placement: one after Auto-Approve, one before Hide.
+        let dividers = model
+            .iter()
+            .filter(|item| matches!(item, ProjectMenuItem::Divider))
+            .count();
+        assert_eq!(dividers, 2);
+    }
+
+    #[test]
+    fn project_appearance_normalizes_keys_and_ignores_invalid_colors_icons() {
+        let mut colors = HashMap::new();
+        colors.insert("  My Project ".to_string(), " Blue ".to_string());
+        colors.insert("bad-color".to_string(), "chartreuse".to_string());
+        colors.insert("".to_string(), "red".to_string());
+        let mut icons = HashMap::new();
+        icons.insert("My Project".to_string(), "git-branch".to_string());
+        icons.insert("bad-icon".to_string(), "nonsense".to_string());
+        icons.insert("Other".to_string(), "folder".to_string());
+        let app = ProjectAppearance { colors, icons };
+
+        let dir = TempDir::new("appearance");
+        let store = SettingsStore::open(dir.path().join("state.db")).expect("open store");
+        save_project_appearance(Some(&store), &app).expect("save appearance");
+        let loaded = load_project_appearance(Some(&store));
+
+        // Keys normalized (trim + lowercase); invalid values dropped.
+        assert_eq!(
+            loaded.colors.get("my project").map(String::as_str),
+            Some("blue")
+        );
+        assert!(!loaded.colors.contains_key("bad-color"));
+        assert!(!loaded.colors.contains_key(""));
+        assert_eq!(
+            loaded.icons.get("my project").map(String::as_str),
+            Some("git-branch")
+        );
+        assert!(!loaded.icons.contains_key("bad-icon"));
+        assert_eq!(
+            loaded.icons.get("other").map(String::as_str),
+            Some("folder")
+        );
+
+        // project_icon_name / project_color_name resolve through the table.
+        assert_eq!(
+            project_icon_name(&loaded, "  MY PROJECT "),
+            IconName::GitBranch
+        );
+        assert_eq!(project_icon_name(&loaded, "unknown"), IconName::Folder);
+        assert_eq!(project_color_name(&loaded, "my project"), Some("blue"));
+        assert_eq!(project_color_name(&loaded, "unknown"), None);
+
+        // Directly corrupted store payload is filtered on load too.
+        store
+            .set_kv(
+                "setting",
+                "desktop_project_appearance_v1",
+                r#"{"schema":1,"colors":{"X":"not-a-color","Y":"red"},"icons":{"X":"bad","Y":"rocket"}}"#,
+            )
+            .expect("seed corrupt payload");
+        let loaded = load_project_appearance(Some(&store));
+        assert_eq!(
+            loaded.colors,
+            HashMap::from([("y".to_string(), "red".to_string())])
+        );
+        assert_eq!(
+            loaded.icons,
+            HashMap::from([("y".to_string(), "rocket".to_string())])
+        );
+
+        // None store: load defaults, save is a no-op Ok.
+        assert_eq!(load_project_appearance(None), ProjectAppearance::default());
+        assert!(save_project_appearance(None, &app).is_ok());
+    }
+
+    #[test]
+    fn lifecycle_meta_en_maps_all_four_states_to_icons_and_tokens() {
+        let tokens = palette(ColorSchemeId::Default, ThemeMode::Dark);
+        let cases = [
+            (
+                SessionLifecycleState::Active,
+                "Active",
+                IconName::CircleDot,
+                LifecycleColor::Active,
+                tokens.lifecycle_active_ink,
+            ),
+            (
+                SessionLifecycleState::OnHold,
+                "On Hold",
+                IconName::PauseCircle,
+                LifecycleColor::OnHold,
+                tokens.lifecycle_on_hold_ink,
+            ),
+            (
+                SessionLifecycleState::Complete,
+                "Complete",
+                IconName::CheckCircle,
+                LifecycleColor::Complete,
+                tokens.lifecycle_complete_ink,
+            ),
+            (
+                SessionLifecycleState::Dropped,
+                "Dropped",
+                IconName::XCircle,
+                LifecycleColor::Dropped,
+                tokens.lifecycle_dropped_ink,
+            ),
+        ];
+        for (state, label, icon, color_key, expected_rgba) in cases {
+            let meta = lifecycle_meta_en(state);
+            assert_eq!(meta.label, label);
+            assert_eq!(meta.icon, icon);
+            assert_eq!(meta.color_key, color_key);
+            let resolved = meta.color_key.resolve(tokens);
+            assert!(
+                (resolved.r - expected_rgba.r).abs() < 0.0001
+                    && (resolved.g - expected_rgba.g).abs() < 0.0001
+                    && (resolved.b - expected_rgba.b).abs() < 0.0001
+                    && (resolved.a - expected_rgba.a).abs() < 0.0001,
+                "{state:?} resolved to wrong token color"
+            );
+        }
+    }
+
+    #[test]
+    fn footer_node_label_defaults_local() {
+        assert_eq!(footer_node_label("", 7420), "Local:7420");
+        assert_eq!(footer_node_label("   ", 7420), "Local:7420");
+        assert_eq!(footer_node_label("macbook", 7420), "macbook:7420");
+        assert_eq!(footer_node_label("  node-1 ", 9000), "node-1:9000");
+    }
+}

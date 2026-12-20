@@ -15,7 +15,7 @@ use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, prelud
 
 use crate::project_manager_state::{ProjectDeleteTarget, ProjectManagerState, ProjectManagerTab};
 use crate::state::ActiveModal;
-use crate::view::{AgentDeskView, rgb_alpha};
+use crate::view::AgentDeskView;
 
 fn resolve_home_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -1005,6 +1005,7 @@ impl AgentDeskView {
     }
 
     pub(crate) fn render_project_manager_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let pm = &self.state.project_manager;
         let tabs = [
             (ProjectManagerTab::ImportLocal, "Import có sẵn"),
@@ -1023,11 +1024,15 @@ impl AgentDeskView {
                     .py(px(6.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(if active { rgb(0x3b82f6) } else { rgb(0x3f3f46) })
-                    .bg(if active {
-                        rgb_alpha(0x2563eb, 0x33)
+                    .border_color(if active {
+                        p.focus_ring
                     } else {
-                        rgb(0x18181b)
+                        p.border_strong
+                    })
+                    .bg(if active {
+                        crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
+                    } else {
+                        p.bg_raised
                     })
                     .cursor_pointer()
                     .text_xs()
@@ -1036,7 +1041,11 @@ impl AgentDeskView {
                     } else {
                         FontWeight::NORMAL
                     })
-                    .text_color(if active { rgb(0xdbeafe) } else { rgb(0xd4d4d8) })
+                    .text_color(if active {
+                        crate::theme::status_ink_for_hex(0xdbeafe, p)
+                    } else {
+                        p.text_secondary
+                    })
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.state.project_manager.active_tab = tab;
                         this.state.project_manager.error = None;
@@ -1071,10 +1080,10 @@ impl AgentDeskView {
                     .py(px(8.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb(0x7f1d1d))
-                    .bg(rgb_alpha(0xdc2626, 0x20))
+                    .border_color(p.status_negative_border)
+                    .bg(crate::theme::status_tint_for_hex(0xdc2626, 0.125, p))
                     .text_xs()
-                    .text_color(rgb(0xfca5a5))
+                    .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
                     .child(err.clone()),
             );
         }
@@ -1085,10 +1094,10 @@ impl AgentDeskView {
                     .py(px(8.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb(0x166534))
-                    .bg(rgb_alpha(0x16a34a, 0x20))
+                    .border_color(p.status_positive_border)
+                    .bg(crate::theme::status_tint_for_hex(0x16a34a, 0.125, p))
                     .text_xs()
-                    .text_color(rgb(0x86efac))
+                    .text_color(crate::theme::status_ink_for_hex(0x86efac, p))
                     .child(notice.clone()),
             );
         }
@@ -1116,8 +1125,8 @@ impl AgentDeskView {
             .p(px(18.0))
             .rounded(px(12.0))
             .border_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x111113))
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -1130,7 +1139,7 @@ impl AgentDeskView {
                         div()
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf4f4f5))
+                            .text_color(p.text_primary)
                             .child("Quản lý Dự án & Editors"),
                     )
                     .child(
@@ -1139,11 +1148,11 @@ impl AgentDeskView {
                             .px(px(8.0))
                             .py(px(4.0))
                             .rounded(px(6.0))
-                            .bg(rgb(0x27272a))
-                            .hover(|s| s.bg(rgb(0x3f3f46)))
+                            .bg(p.bg_hover)
+                            .hover(|s| s.bg(p.bg_hover))
                             .cursor_pointer()
                             .text_xs()
-                            .text_color(rgb(0xe4e4e7))
+                            .text_color(p.text_secondary)
                             .on_click(cx.listener(|this, _event, window, cx| {
                                 this.close_active_modal(window, cx);
                             }))
@@ -1155,6 +1164,7 @@ impl AgentDeskView {
     }
 
     fn render_pm_import_tab(&self, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let pm = &self.state.project_manager;
         let listing = pm.browse_listing.as_ref();
         let parent = listing.map(|l| l.parent.clone()).unwrap_or_default();
@@ -1170,10 +1180,10 @@ impl AgentDeskView {
                     .px(px(8.0))
                     .py(px(4.0))
                     .rounded(px(6.0))
-                    .bg(rgb(0x27272a))
+                    .bg(p.bg_hover)
                     .when(has_parent, |el| {
                         let up_target = parent.clone();
-                        el.hover(|s| s.bg(rgb(0x3f3f46)))
+                        el.hover(|s| s.bg(p.bg_hover))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 this.load_project_browser_dir(Some(up_target.clone()), cx);
@@ -1181,9 +1191,9 @@ impl AgentDeskView {
                     })
                     .text_xs()
                     .text_color(if has_parent {
-                        rgb(0xe4e4e7)
+                        p.text_secondary
                     } else {
-                        rgb(0x71717a)
+                        p.text_muted
                     })
                     .child("↑ Lên"),
             )
@@ -1194,7 +1204,7 @@ impl AgentDeskView {
                     .truncate()
                     .font_family("Menlo")
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .child(if current.is_empty() {
                         "Đang tải...".to_string()
                     } else {
@@ -1209,11 +1219,11 @@ impl AgentDeskView {
                     .px(px(8.0))
                     .py(px(4.0))
                     .rounded(px(6.0))
-                    .bg(rgb(0x2563eb))
-                    .hover(|s| s.bg(rgb(0x1d4ed8)))
+                    .bg(p.btn_primary_bg)
+                    .hover(|s| s.bg(p.btn_primary_hover))
                     .cursor_pointer()
                     .text_xs()
-                    .text_color(rgb(0xffffff))
+                    .text_color(p.btn_primary_ink)
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.handle_import_local_project(import_cur.clone(), cx);
                     }))
@@ -1223,14 +1233,19 @@ impl AgentDeskView {
         wrap = wrap.child(bar);
 
         if let Some(err) = &pm.browse_error {
-            wrap = wrap.child(div().text_xs().text_color(rgb(0xf87171)).child(err.clone()));
+            wrap = wrap.child(
+                div()
+                    .text_xs()
+                    .text_color(crate::theme::status_ink_for_hex(0xf87171, p))
+                    .child(err.clone()),
+            );
         }
 
         if pm.browse_loading && listing.is_none() {
             return wrap.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x71717a))
+                    .text_color(p.text_muted)
                     .child("Đang duyệt thư mục..."),
             );
         }
@@ -1240,7 +1255,7 @@ impl AgentDeskView {
                 wrap = wrap.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0x71717a))
+                        .text_color(p.text_muted)
                         .child("Không có thư mục con nào."),
                 );
             } else {
@@ -1252,8 +1267,8 @@ impl AgentDeskView {
                         .py(px(7.0))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(rgb(0x27272a))
-                        .bg(rgb(0x18181b))
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_raised)
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1274,7 +1289,7 @@ impl AgentDeskView {
                                     div()
                                         .truncate()
                                         .text_xs()
-                                        .text_color(rgb(0xf4f4f5))
+                                        .text_color(p.text_primary)
                                         .child(format!("📁 {}", entry.name)),
                                 )
                                 .when(entry.is_git_repo, |el| {
@@ -1283,9 +1298,11 @@ impl AgentDeskView {
                                             .px(px(5.0))
                                             .py(px(1.0))
                                             .rounded(px(4.0))
-                                            .bg(rgb(0x27272a))
+                                            .bg(p.bg_hover)
                                             .text_size(px(10.0))
-                                            .text_color(rgb(0x93c5fd))
+                                            .text_color(crate::theme::status_ink_for_hex(
+                                                0x93c5fd, p,
+                                            ))
                                             .child("git"),
                                     )
                                 }),
@@ -1297,22 +1314,22 @@ impl AgentDeskView {
                             .py(px(3.0))
                             .rounded(px(5.0))
                             .bg(if entry.imported {
-                                rgb(0x27272a)
+                                p.bg_hover
                             } else {
-                                rgb(0x2563eb)
+                                p.btn_primary_bg
                             })
                             .when(!entry.imported && !pm.busy, |el| {
-                                el.hover(|s| s.bg(rgb(0x1d4ed8))).cursor_pointer().on_click(
-                                    cx.listener(move |this, _event, _window, cx| {
+                                el.hover(|s| s.bg(p.btn_primary_hover))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
                                         this.handle_import_local_project(import_path.clone(), cx);
-                                    }),
-                                )
+                                    }))
                             })
                             .text_xs()
                             .text_color(if entry.imported {
-                                rgb(0x71717a)
+                                p.text_muted
                             } else {
-                                rgb(0xffffff)
+                                p.btn_primary_ink
                             })
                             .child(if entry.imported {
                                 "Đã thêm"
@@ -1328,6 +1345,7 @@ impl AgentDeskView {
     }
 
     fn render_pm_create_tab(&self, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let pm = &self.state.project_manager;
         let can_submit = pm.can_submit_create();
         let preview = pm.create_target_preview();
@@ -1337,12 +1355,12 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(div().text_xs().text_color(rgb(0xa1a1aa)).child("Tên dự án"))
+            .child(div().text_xs().text_color(p.text_muted).child("Tên dự án"))
             .child(self.pm_create_name_input.clone())
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .child("Thư mục cha"),
             )
             .child(self.pm_create_parent_input.clone())
@@ -1351,7 +1369,7 @@ impl AgentDeskView {
                     div()
                         .font_family("Menlo")
                         .text_xs()
-                        .text_color(rgb(0x71717a))
+                        .text_color(p.text_muted)
                         .child(format!("Đích: {preview}")),
                 )
             })
@@ -1362,11 +1380,11 @@ impl AgentDeskView {
                     .py(px(5.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x18181b))
+                    .border_color(p.border_strong)
+                    .bg(p.bg_raised)
                     .cursor_pointer()
                     .text_xs()
-                    .text_color(rgb(0xe4e4e7))
+                    .text_color(p.text_secondary)
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.state.project_manager.create_init_git =
                             !this.state.project_manager.create_init_git;
@@ -1386,23 +1404,23 @@ impl AgentDeskView {
                         .py(px(6.0))
                         .rounded(px(6.0))
                         .bg(if can_submit {
-                            rgb(0x2563eb)
+                            p.btn_primary_bg
                         } else {
-                            rgb(0x27272a)
+                            p.bg_hover
                         })
                         .when(can_submit, |el| {
-                            el.hover(|s| s.bg(rgb(0x1d4ed8))).cursor_pointer().on_click(
-                                cx.listener(|this, _event, _window, cx| {
+                            el.hover(|s| s.bg(p.btn_primary_hover))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.handle_create_local_project(cx);
-                                }),
-                            )
+                                }))
                         })
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if can_submit {
-                            rgb(0xffffff)
+                            p.btn_primary_ink
                         } else {
-                            rgb(0x71717a)
+                            p.text_muted
                         })
                         .child(if pm.busy {
                             "Đang tạo..."
@@ -1414,6 +1432,7 @@ impl AgentDeskView {
     }
 
     fn render_pm_clone_tab(&self, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let pm = &self.state.project_manager;
         let can_submit = pm.can_submit_clone();
         let preview = pm.clone_target_preview();
@@ -1425,21 +1444,21 @@ impl AgentDeskView {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .child("Git URL (HTTPS / SSH)"),
             )
             .child(self.pm_clone_url_input.clone())
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .child("Thư mục cha"),
             )
             .child(self.pm_clone_parent_input.clone())
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .child("Tên thư mục (tùy chọn — bỏ trống tự suy từ repo)"),
             )
             .child(self.pm_clone_folder_input.clone())
@@ -1448,7 +1467,7 @@ impl AgentDeskView {
                     div()
                         .font_family("Menlo")
                         .text_xs()
-                        .text_color(rgb(0x71717a))
+                        .text_color(p.text_muted)
                         .child(format!("Đích: {preview}")),
                 )
             })
@@ -1462,17 +1481,17 @@ impl AgentDeskView {
                         .rounded(px(5.0))
                         .border_1()
                         .border_color(if selected_id.is_none() {
-                            rgb(0x3b82f6)
+                            p.focus_ring
                         } else {
-                            rgb(0x3f3f46)
+                            p.border_strong
                         })
                         .bg(if selected_id.is_none() {
-                            rgb_alpha(0x3b82f6, 0x22)
+                            crate::theme::status_tint_for_hex(0x3b82f6, 0.133, p)
                         } else {
-                            rgb(0x18181b)
+                            p.bg_raised
                         })
                         .text_xs()
-                        .text_color(rgb(0xe4e4e7))
+                        .text_color(p.text_secondary)
                         .cursor_pointer()
                         .child("Không chọn")
                         .on_click(cx.listener(|this, _e, _w, cx| {
@@ -1490,14 +1509,18 @@ impl AgentDeskView {
                             .py(px(3.0))
                             .rounded(px(5.0))
                             .border_1()
-                            .border_color(if active { rgb(0x3b82f6) } else { rgb(0x3f3f46) })
-                            .bg(if active {
-                                rgb_alpha(0x3b82f6, 0x22)
+                            .border_color(if active {
+                                p.focus_ring
                             } else {
-                                rgb(0x18181b)
+                                p.border_strong
+                            })
+                            .bg(if active {
+                                crate::theme::status_tint_for_hex(0x3b82f6, 0.133, p)
+                            } else {
+                                p.bg_raised
                             })
                             .text_xs()
-                            .text_color(rgb(0xe4e4e7))
+                            .text_color(p.text_secondary)
                             .cursor_pointer()
                             .child(format!("{} · {}", acc.provider.display_name(), acc.label))
                             .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -1509,7 +1532,7 @@ impl AgentDeskView {
                 el.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0xa1a1aa))
+                        .text_color(p.text_muted)
                         .child("Tài khoản Git đã lưu (tự dùng PAT phía máy chủ)"),
                 )
                 .child(acc_row)
@@ -1517,7 +1540,7 @@ impl AgentDeskView {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .child("Access Token / PAT dùng 1 lần (chỉ lưu trong RAM, không ghi đĩa)"),
             )
             .child(self.pm_clone_token_input.clone())
@@ -1529,23 +1552,23 @@ impl AgentDeskView {
                         .py(px(6.0))
                         .rounded(px(6.0))
                         .bg(if can_submit {
-                            rgb(0x2563eb)
+                            p.btn_primary_bg
                         } else {
-                            rgb(0x27272a)
+                            p.bg_hover
                         })
                         .when(can_submit, |el| {
-                            el.hover(|s| s.bg(rgb(0x1d4ed8))).cursor_pointer().on_click(
-                                cx.listener(|this, _event, _window, cx| {
+                            el.hover(|s| s.bg(p.btn_primary_hover))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.handle_start_clone_project(cx);
-                                }),
-                            )
+                                }))
                         })
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if can_submit {
-                            rgb(0xffffff)
+                            p.btn_primary_ink
                         } else {
-                            rgb(0x71717a)
+                            p.text_muted
                         })
                         .child(if pm.busy {
                             "Đang bắt đầu..."
@@ -1560,7 +1583,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xd4d4d8))
+                    .text_color(p.text_secondary)
                     .child("Trạng thái clone"),
             );
             for job in &self.state.project_clone_jobs {
@@ -1575,8 +1598,8 @@ impl AgentDeskView {
                         .py(px(6.0))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(rgb(0x27272a))
-                        .bg(rgb(0x18181b))
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_raised)
                         .flex()
                         .items_center()
                         .justify_between()
@@ -1591,7 +1614,7 @@ impl AgentDeskView {
                                     div()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(0xf4f4f5))
+                                        .text_color(p.text_primary)
                                         .child(job.remote_full_name.clone()),
                                 )
                                 .child(
@@ -1599,14 +1622,16 @@ impl AgentDeskView {
                                         .truncate()
                                         .font_family("Menlo")
                                         .text_size(px(10.0))
-                                        .text_color(rgb(0x71717a))
+                                        .text_color(p.text_muted)
                                         .child(job.target_path.clone()),
                                 )
                                 .when(!job.error.is_empty(), |el| {
                                     el.child(
                                         div()
                                             .text_size(px(11.0))
-                                            .text_color(rgb(0xfca5a5))
+                                            .text_color(crate::theme::status_ink_for_hex(
+                                                0xfca5a5, p,
+                                            ))
                                             .child(job.error.clone()),
                                     )
                                 }),
@@ -1627,6 +1652,7 @@ impl AgentDeskView {
     }
 
     fn render_pm_manage_tab(&self, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let pm = &self.state.project_manager;
         let editors = &self.state.editors;
         let mut wrap = div().flex().flex_col().gap(px(12.0));
@@ -1640,7 +1666,7 @@ impl AgentDeskView {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0xa1a1aa))
+                        .text_color(p.text_muted)
                         .child("Thư mục workspace mặc định"),
                 )
                 .child(
@@ -1655,11 +1681,11 @@ impl AgentDeskView {
                                 .px(px(10.0))
                                 .py(px(6.0))
                                 .rounded(px(6.0))
-                                .bg(rgb(0x27272a))
-                                .hover(|s| s.bg(rgb(0x3f3f46)))
+                                .bg(p.bg_hover)
+                                .hover(|s| s.bg(p.bg_hover))
                                 .cursor_pointer()
                                 .text_xs()
-                                .text_color(rgb(0xe4e4e7))
+                                .text_color(p.text_secondary)
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.handle_save_default_workspace_dir(cx);
                                 }))
@@ -1680,15 +1706,23 @@ impl AgentDeskView {
                     .py(px(4.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(if is_def { rgb(0x3b82f6) } else { rgb(0x3f3f46) })
-                    .bg(if is_def {
-                        rgb_alpha(0x2563eb, 0x33)
+                    .border_color(if is_def {
+                        p.focus_ring
                     } else {
-                        rgb(0x18181b)
+                        p.border_strong
+                    })
+                    .bg(if is_def {
+                        crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
+                    } else {
+                        p.bg_raised
                     })
                     .cursor_pointer()
                     .text_xs()
-                    .text_color(if is_def { rgb(0xdbeafe) } else { rgb(0xd4d4d8) })
+                    .text_color(if is_def {
+                        crate::theme::status_ink_for_hex(0xdbeafe, p)
+                    } else {
+                        p.text_secondary
+                    })
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.handle_set_default_editor(ed_id.clone(), cx);
                     }))
@@ -1712,7 +1746,7 @@ impl AgentDeskView {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(0xa1a1aa))
+                                .text_color(p.text_muted)
                                 .child(format!("Editors cài trên máy ({})", editors.editors.len())),
                         )
                         .child(
@@ -1721,11 +1755,11 @@ impl AgentDeskView {
                                 .px(px(8.0))
                                 .py(px(3.0))
                                 .rounded(px(5.0))
-                                .bg(rgb(0x27272a))
-                                .hover(|s| s.bg(rgb(0x3f3f46)))
+                                .bg(p.bg_hover)
+                                .hover(|s| s.bg(p.bg_hover))
                                 .cursor_pointer()
                                 .text_xs()
-                                .text_color(rgb(0xe4e4e7))
+                                .text_color(p.text_secondary)
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.handle_refresh_editors(cx);
                                 }))
@@ -1735,7 +1769,7 @@ impl AgentDeskView {
                 .child(if editors.editors.is_empty() {
                     div()
                         .text_xs()
-                        .text_color(rgb(0x71717a))
+                        .text_color(p.text_muted)
                         .child("Chưa phát hiện editor nào được hỗ trợ.")
                 } else {
                     ed_row
@@ -1746,7 +1780,7 @@ impl AgentDeskView {
         let mut header = div().flex().items_center().justify_between().child(
             div()
                 .text_xs()
-                .text_color(rgb(0xa1a1aa))
+                .text_color(p.text_muted)
                 .child(format!("Dự án ({})", self.state.snapshot.projects.len())),
         );
         if pm.confirm_clean_idle {
@@ -1761,10 +1795,10 @@ impl AgentDeskView {
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(5.0))
-                            .bg(rgb(0xdc2626))
+                            .bg(p.status_negative)
                             .cursor_pointer()
                             .text_xs()
-                            .text_color(rgb(0xffffff))
+                            .text_color(p.btn_primary_ink)
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.handle_clean_idle_projects(cx);
                             }))
@@ -1776,10 +1810,10 @@ impl AgentDeskView {
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(5.0))
-                            .bg(rgb(0x27272a))
+                            .bg(p.bg_hover)
                             .cursor_pointer()
                             .text_xs()
-                            .text_color(rgb(0xe4e4e7))
+                            .text_color(p.text_secondary)
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.state.project_manager.confirm_clean_idle = false;
                                 cx.notify();
@@ -1794,11 +1828,11 @@ impl AgentDeskView {
                     .px(px(8.0))
                     .py(px(3.0))
                     .rounded(px(5.0))
-                    .bg(rgb(0x27272a))
-                    .hover(|s| s.bg(rgb(0x3f3f46)))
+                    .bg(p.bg_hover)
+                    .hover(|s| s.bg(p.bg_hover))
                     .cursor_pointer()
                     .text_xs()
-                    .text_color(rgb(0xe4e4e7))
+                    .text_color(p.text_secondary)
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.state.project_manager.confirm_clean_idle = true;
                         cx.notify();
@@ -1827,11 +1861,11 @@ impl AgentDeskView {
                         .px(px(7.0))
                         .py(px(3.0))
                         .rounded(px(5.0))
-                        .bg(rgb(0x27272a))
-                        .hover(|s| s.bg(rgb(0x3f3f46)))
+                        .bg(p.bg_hover)
+                        .hover(|s| s.bg(p.bg_hover))
                         .cursor_pointer()
                         .text_size(px(11.0))
-                        .text_color(rgb(0xe4e4e7))
+                        .text_color(p.text_secondary)
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.handle_open_project_in_editor(p_ed.clone(), None, cx);
                         }))
@@ -1846,11 +1880,11 @@ impl AgentDeskView {
                         .px(px(7.0))
                         .py(px(3.0))
                         .rounded(px(5.0))
-                        .bg(rgb(0x27272a))
-                        .hover(|s| s.bg(rgb(0x3f3f46)))
+                        .bg(p.bg_hover)
+                        .hover(|s| s.bg(p.bg_hover))
                         .cursor_pointer()
                         .text_size(px(11.0))
-                        .text_color(rgb(0xe4e4e7))
+                        .text_color(p.text_secondary)
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.handle_open_folder(p_fd.clone(), cx);
                         }))
@@ -1865,11 +1899,11 @@ impl AgentDeskView {
                         .px(px(7.0))
                         .py(px(3.0))
                         .rounded(px(5.0))
-                        .bg(rgb(0x27272a))
-                        .hover(|s| s.bg(rgb(0x3f3f46)))
+                        .bg(p.bg_hover)
+                        .hover(|s| s.bg(p.bg_hover))
                         .cursor_pointer()
                         .text_size(px(11.0))
-                        .text_color(rgb(0xfcd34d))
+                        .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.handle_unregister_project(pid.clone(), cx);
                         }))
@@ -1886,10 +1920,10 @@ impl AgentDeskView {
                             .px(px(7.0))
                             .py(px(3.0))
                             .rounded(px(5.0))
-                            .bg(rgb(0xdc2626))
+                            .bg(p.status_negative)
                             .cursor_pointer()
                             .text_size(px(11.0))
-                            .text_color(rgb(0xffffff))
+                            .text_color(p.btn_primary_ink)
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 this.handle_hide_project(hn.clone(), hp.clone(), cx);
                             }))
@@ -1901,10 +1935,10 @@ impl AgentDeskView {
                             .px(px(7.0))
                             .py(px(3.0))
                             .rounded(px(5.0))
-                            .bg(rgb(0x27272a))
+                            .bg(p.bg_hover)
                             .cursor_pointer()
                             .text_size(px(11.0))
-                            .text_color(rgb(0xe4e4e7))
+                            .text_color(p.text_secondary)
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.state.project_manager.confirm_hide_project = None;
                                 cx.notify();
@@ -1923,11 +1957,11 @@ impl AgentDeskView {
                         .px(px(7.0))
                         .py(px(3.0))
                         .rounded(px(5.0))
-                        .bg(rgb(0x27272a))
-                        .hover(|s| s.bg(rgb(0x3f3f46)))
+                        .bg(p.bg_hover)
+                        .hover(|s| s.bg(p.bg_hover))
                         .cursor_pointer()
                         .text_size(px(11.0))
-                        .text_color(rgb(0xf87171))
+                        .text_color(crate::theme::status_ink_for_hex(0xf87171, p))
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.state.project_manager.confirm_hide_project = Some(target.clone());
                             cx.notify();
@@ -1942,8 +1976,8 @@ impl AgentDeskView {
                     .py(px(7.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb(0x27272a))
-                    .bg(rgb(0x18181b))
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1959,7 +1993,7 @@ impl AgentDeskView {
                                     .truncate()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0xf4f4f5))
+                                    .text_color(p.text_primary)
                                     .child(proj.name.clone()),
                             )
                             .child(
@@ -1967,7 +2001,7 @@ impl AgentDeskView {
                                     .truncate()
                                     .font_family("Menlo")
                                     .text_size(px(10.0))
-                                    .text_color(rgb(0x71717a))
+                                    .text_color(p.text_muted)
                                     .child(proj.path.clone()),
                             ),
                     )
@@ -1986,7 +2020,7 @@ impl AgentDeskView {
         // Hidden projects restore
         if !self.state.hidden_projects.is_empty() {
             let mut hidden_box = div().flex().flex_col().gap(px(5.0)).child(
-                div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
+                div().text_xs().text_color(p.text_muted).child(format!(
                     "Dự án đã ẩn ({})",
                     self.state.hidden_projects.len()
                 )),
@@ -1999,8 +2033,8 @@ impl AgentDeskView {
                         .py(px(5.0))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(rgb(0x27272a))
-                        .bg(rgb(0x18181b))
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_raised)
                         .flex()
                         .items_center()
                         .justify_between()
@@ -2012,7 +2046,7 @@ impl AgentDeskView {
                                 .truncate()
                                 .font_family("Menlo")
                                 .text_xs()
-                                .text_color(rgb(0xa1a1aa))
+                                .text_color(p.text_muted)
                                 .child(key.clone()),
                         )
                         .child(
@@ -2021,11 +2055,11 @@ impl AgentDeskView {
                                 .px(px(8.0))
                                 .py(px(3.0))
                                 .rounded(px(5.0))
-                                .bg(rgb(0x27272a))
-                                .hover(|s| s.bg(rgb(0x3f3f46)))
+                                .bg(p.bg_hover)
+                                .hover(|s| s.bg(p.bg_hover))
                                 .cursor_pointer()
                                 .text_xs()
-                                .text_color(rgb(0x93c5fd))
+                                .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
                                 .on_click(cx.listener(move |this, _event, _window, cx| {
                                     this.handle_unhide_project(restore_key.clone(), cx);
                                 }))

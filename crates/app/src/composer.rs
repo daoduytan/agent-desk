@@ -5,9 +5,66 @@ use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, GlobalElementId, Image, InspectorElementId,
     IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels, Point,
-    Render, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, div,
-    fill, point, prelude::*, px, relative, rgb, rgba, size,
+    Render, Rgba, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
+    div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
+
+use crate::theme::ThemeTokens;
+
+/// Color palette for [`ComposerView`]. Defaults to the dark reference look so
+/// unmigrated modals/forms stay readable; themed surfaces call
+/// [`ComposerView::set_theme`] with [`ComposerTheme::from_tokens`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ComposerTheme {
+    pub bg: Rgba,
+    pub bg_disabled: Rgba,
+    pub border: Rgba,
+    pub border_focused: Rgba,
+    pub text: Rgba,
+    pub text_focused: Rgba,
+    pub text_disabled: Rgba,
+    pub placeholder: Rgba,
+    pub caret: Rgba,
+    pub selection_bg: Rgba,
+}
+
+impl Default for ComposerTheme {
+    fn default() -> Self {
+        Self {
+            bg: rgb(0x18181b),
+            bg_disabled: rgb(0x141416),
+            border: rgb(0x3f3f46),
+            border_focused: rgb(0x3b82f6),
+            text: rgb(0xe4e4e7),
+            text_focused: rgb(0xf4f4f5),
+            text_disabled: rgb(0x71717a),
+            placeholder: rgb(0x71717a),
+            caret: rgb(0x60a5fa),
+            selection_bg: rgba(0x3b82f655),
+        }
+    }
+}
+
+impl ComposerTheme {
+    /// Derives input colors from the active [`ThemeTokens`] (Dark or Light).
+    pub fn from_tokens(p: &ThemeTokens) -> Self {
+        Self {
+            bg: p.bg_card,
+            bg_disabled: p.bg_raised,
+            border: p.border_hairline,
+            border_focused: p.focus_ring,
+            text: p.text_primary,
+            text_focused: p.text_primary,
+            text_disabled: p.text_muted,
+            placeholder: p.text_muted,
+            caret: p.focus_ring,
+            selection_bg: Rgba {
+                a: 0.30,
+                ..p.focus_ring
+            },
+        }
+    }
+}
 
 type SubmitCallback = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
 type EscapeCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
@@ -517,6 +574,7 @@ pub struct ComposerView {
     single_line: bool,
     allow_empty_submit: bool,
     clear_on_submit: bool,
+    theme: ComposerTheme,
     focus_handle: FocusHandle,
     on_submit: SubmitCallback,
     on_escape: Option<EscapeCallback>,
@@ -542,6 +600,7 @@ impl ComposerView {
             single_line: false,
             allow_empty_submit: false,
             clear_on_submit: true,
+            theme: ComposerTheme::default(),
             focus_handle: cx.focus_handle(),
             on_submit: Rc::new(on_submit),
             on_escape: None,
@@ -598,6 +657,12 @@ impl ComposerView {
 
     pub fn set_clear_on_submit(&mut self, clear: bool) {
         self.clear_on_submit = clear;
+    }
+
+    pub fn set_theme(&mut self, theme: ComposerTheme) {
+        if self.theme != theme {
+            self.theme = theme;
+        }
     }
 
     pub fn set_disabled(
@@ -1046,12 +1111,13 @@ impl EntityInputHandler for ComposerView {
 impl Render for ComposerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
+        let t = self.theme;
         let (bg, border, text_color) = if self.disabled {
-            (rgb(0x141416), rgb(0x27272a), rgb(0x71717a))
+            (t.bg_disabled, t.border, t.text_disabled)
         } else if is_focused {
-            (rgb(0x18181b), rgb(0x3b82f6), rgb(0xf4f4f5))
+            (t.bg, t.border_focused, t.text_focused)
         } else {
-            (rgb(0x18181b), rgb(0x3f3f46), rgb(0xe4e4e7))
+            (t.bg, t.border, t.text)
         };
 
         let (min_height, max_height, padding_y) = if self.single_line {
@@ -1146,7 +1212,7 @@ impl Element for ComposerInputElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let (content, selected_range, marked_range, placeholder, disabled) = {
+        let (content, selected_range, marked_range, placeholder, disabled, input_theme) = {
             let view = self.input.read(cx);
             (
                 view.state.content().to_owned(),
@@ -1154,6 +1220,7 @@ impl Element for ComposerInputElement {
                 view.state.marked_range(),
                 view.placeholder.clone(),
                 view.disabled,
+                view.theme,
             )
         };
 
@@ -1172,7 +1239,7 @@ impl Element for ComposerInputElement {
                 vec![TextRun {
                     len: placeholder_shared.len(),
                     font,
-                    color: rgb(0x71717a).into(),
+                    color: input_theme.placeholder.into(),
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -1185,7 +1252,7 @@ impl Element for ComposerInputElement {
             let cursor = if !disabled {
                 Some(fill(
                     Bounds::new(bounds.origin, size(px(2.0), line_height)),
-                    rgb(0x60a5fa),
+                    input_theme.caret,
                 ))
             } else {
                 None
@@ -1284,7 +1351,7 @@ impl Element for ComposerInputElement {
                     let x_end = bounds.left() + shaped.x_for_index(local_end);
                     selections.push(fill(
                         Bounds::from_corners(point(x_start, line_top), point(x_end, line_bottom)),
-                        rgba(0x3b82f655),
+                        input_theme.selection_bg,
                     ));
                 } else if selected_range.start <= line_range.end
                     && selected_range.end > line_range.end
@@ -1295,7 +1362,7 @@ impl Element for ComposerInputElement {
                             point(x_start, line_top),
                             point(x_start + px(6.0), line_bottom),
                         ),
-                        rgba(0x3b82f655),
+                        input_theme.selection_bg,
                     ));
                 }
             } else if !disabled
@@ -1307,7 +1374,7 @@ impl Element for ComposerInputElement {
                 let cursor_x = bounds.left() + shaped.x_for_index(local_cursor);
                 cursor = Some(fill(
                     Bounds::new(point(cursor_x, line_top), size(px(2.0), line_height)),
-                    rgb(0x60a5fa),
+                    input_theme.caret,
                 ));
             }
 
@@ -1907,5 +1974,23 @@ mod tests {
         state.replace_byte_range(1..2, "X", Some(99));
         assert_eq!(state.content(), "aXc");
         assert_eq!(state.cursor_offset(), 3);
+    }
+
+    #[test]
+    fn composer_theme_from_tokens_follows_dark_and_light_palettes() {
+        use crate::theme::{ColorSchemeId, ThemeMode, palette};
+
+        let dark_p = palette(ColorSchemeId::Default, ThemeMode::Dark);
+        let light_p = palette(ColorSchemeId::Default, ThemeMode::Light);
+        let dark_t = ComposerTheme::from_tokens(dark_p);
+        let light_t = ComposerTheme::from_tokens(light_p);
+
+        assert_eq!(dark_t.bg, dark_p.bg_card);
+        assert_eq!(dark_t.text, dark_p.text_primary);
+        assert_eq!(light_t.bg, light_p.bg_card);
+        assert_eq!(light_t.text, light_p.text_primary);
+        assert_ne!(dark_t.bg, light_t.bg);
+        assert_eq!(light_t.border_focused, light_p.focus_ring);
+        assert!((light_t.selection_bg.a - 0.30).abs() < 1e-4);
     }
 }
