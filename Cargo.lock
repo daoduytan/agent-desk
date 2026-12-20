@@ -51,6 +51,8 @@ dependencies = [
  "agent-desk-core",
  "agent-desk-server",
  "gpui",
+ "objc",
+ "raw-window-handle",
  "serde",
  "serde_json",
 ]
