@@ -1691,6 +1691,10 @@ pub struct AgentDeskView {
     pub(crate) composer_preview_mode: bool,
     /// Open project `…` context menu popover (spec §4.6), rendered at root.
     pub(crate) sidebar_popover: Option<SidebarPopoverState>,
+    /// Whether the top-bar Tools dropdown menu is open.
+    pub(crate) tools_dropdown_open: bool,
+    /// Tracks last applied native macOS traffic-light visibility.
+    pub(crate) traffic_light_sync: crate::macos_window::TrafficLightSyncState,
     /// Whether the Inbox filter popover is currently open (rendered at root).
     pub(crate) inbox_filter_open: bool,
     /// Anchor position for the Inbox filter popover.
@@ -2754,6 +2758,8 @@ impl AgentDeskView {
             markdown_panel_scroll: ScrollHandle::new(),
             composer_preview_mode: false,
             sidebar_popover: None,
+            tools_dropdown_open: false,
+            traffic_light_sync: crate::macos_window::TrafficLightSyncState::default(),
             inbox_filter_open: false,
             inbox_filter_anchor: Point::default(),
             inbox_filter_scroll: ScrollHandle::new(),
@@ -3336,9 +3342,19 @@ impl AgentDeskView {
         self.state.toggle_sidebar();
         self.state.shell_layout.sidebar_collapsed = self.state.sidebar_collapsed;
         self.persist_shell_layout();
+        self.tools_dropdown_open = false;
         self.close_sidebar_popover(cx);
         self.close_inbox_overlays(cx);
         cx.notify();
+    }
+
+    pub(crate) fn sync_traffic_lights(&mut self, window: &Window) {
+        if let Some(hidden) = self
+            .traffic_light_sync
+            .next_hidden_update(self.state.sidebar_collapsed, window.is_fullscreen())
+        {
+            crate::macos_window::set_traffic_lights_hidden(window, hidden);
+        }
     }
 
     pub(crate) fn trigger_copied_feedback(&mut self, key: String, cx: &mut Context<Self>) {
@@ -5051,6 +5067,12 @@ impl AgentDeskView {
             if !focused_composing {
                 if self.chat_selection.is_some() {
                     self.clear_chat_text_selection(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if self.tools_dropdown_open {
+                    self.tools_dropdown_open = false;
+                    cx.notify();
                     cx.stop_propagation();
                     return;
                 }
@@ -16667,6 +16689,7 @@ impl Render for AgentDeskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now_ms = now_epoch_ms();
         let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        self.sync_traffic_lights(window);
         self.sync_all_input_themes(p, cx);
         let surfaces = theme::content_surfaces(self.state.theme.mode, p);
         let window_w = f32::from(window.viewport_size().width);
@@ -16681,7 +16704,7 @@ impl Render for AgentDeskView {
         let mut root = div()
             .relative()
             .flex()
-            .flex_row()
+            .flex_col()
             .size_full()
             .bg(surfaces.root_bg)
             .text_color(p.text_primary)
@@ -16693,10 +16716,12 @@ impl Render for AgentDeskView {
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
                     this.clear_chat_text_selection(cx);
-                    if this.composer_plus_menu_open
+                    if this.tools_dropdown_open
+                        || this.composer_plus_menu_open
                         || this.composer_thread_menu_open
                         || this.composer_draft_project_menu_open
                     {
+                        this.tools_dropdown_open = false;
                         this.composer_plus_menu_open = false;
                         this.composer_thread_menu_open = false;
                         this.composer_draft_project_menu_open = false;
@@ -16713,10 +16738,13 @@ impl Render for AgentDeskView {
             }))
             .on_action(|_: &CloseWindow, window, _| window.remove_window());
 
+        root = root.child(self.render_top_bar(p, cx));
+        let mut columns = div().flex().flex_row().flex_1().min_h(px(0.0)).w_full();
+
         // Column 1 — resizable sidebar (spec §4.5/§4.6).
         if !self.state.sidebar_collapsed {
-            root = root.child(self.render_sidebar(sidebar_w, now_ms, cx));
-            root = root.child(
+            columns = columns.child(self.render_sidebar(sidebar_w, now_ms, cx));
+            columns = columns.child(
                 ui_kit::column_resize_handle(
                     "column-resize-sidebar",
                     self.column_drag
@@ -16758,8 +16786,8 @@ impl Render for AgentDeskView {
 
         // Column 2 — resizable inbox (hidden on full-width tool screens).
         if !is_tool_screen {
-            root = root.child(self.render_inbox_panel(now_ms, inbox_w, p, &surfaces, cx));
-            root = root.child(
+            columns = columns.child(self.render_inbox_panel(now_ms, inbox_w, p, &surfaces, cx));
+            columns = columns.child(
                 ui_kit::column_resize_handle(
                     "column-resize-inbox",
                     self.column_drag
@@ -16778,51 +16806,10 @@ impl Render for AgentDeskView {
         // Column 3 — fills the remaining width.
         let show_voice_strip =
             is_tool_screen || is_split_active || self.state.new_session_draft.is_some();
-        let tool_drag_strip = (is_tool_screen && self.state.sidebar_collapsed).then(|| {
-            div()
-                .h(px(shell_layout::TITLEBAR_BAND_HEIGHT))
-                .w_full()
-                .flex_shrink_0()
-                .bg(p.bg_deep)
-                .border_b_1()
-                .border_color(p.border_hairline)
-                .pl(px(shell_layout::TRAFFIC_LIGHT_RESERVED_WIDTH))
-                .pr(px(12.0))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .window_control_area(gpui::WindowControlArea::Drag)
-                .child(
-                    ui_kit::icon_button(
-                        "tool-expand-sidebar-btn",
-                        crate::icons::IconName::PanelLeft,
-                        px(26.0),
-                        px(15.0),
-                        false,
-                        p,
-                    )
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.toggle_sidebar(cx);
-                    })),
-                )
-                .child(
-                    ui_kit::icon_button(
-                        "tool-open-spotlight-btn",
-                        crate::icons::IconName::Search,
-                        px(26.0),
-                        px(15.0),
-                        false,
-                        p,
-                    )
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.open_spotlight_modal(window, cx);
-                    })),
-                )
-        });
         let voice_strip = show_voice_strip
             .then(|| self.render_voice_status_strip(true, cx))
             .flatten();
-        let col3_wrapped = if tool_drag_strip.is_some() || voice_strip.is_some() {
+        let col3_wrapped = if let Some(strip) = voice_strip {
             div()
                 .flex_1()
                 .min_w(px(0.0))
@@ -16831,8 +16818,7 @@ impl Render for AgentDeskView {
                 .flex_col()
                 .bg(surfaces.col3_bg)
                 .text_color(p.text_primary)
-                .when_some(tool_drag_strip, |el, drag| el.child(drag))
-                .when_some(voice_strip, |el, strip| el.child(strip))
+                .child(strip)
                 .child(col3)
         } else {
             div()
@@ -16843,11 +16829,15 @@ impl Render for AgentDeskView {
                 .text_color(p.text_primary)
                 .child(col3)
         };
-        root = root.child(col3_wrapped);
+        columns = columns.child(col3_wrapped);
+        root = root.child(columns);
 
         // Floating overlays sit above the columns but below modals/lightbox.
         // Never render them over an open modal, even if state is stale.
         if self.state.active_modal == ActiveModal::None {
+            if self.tools_dropdown_open {
+                root = root.child(self.render_tools_dropdown_overlay(p, cx));
+            }
             if let Some(popover) = self.sidebar_popover.clone() {
                 root = root.child(self.render_sidebar_popover(&popover, window, cx));
             }

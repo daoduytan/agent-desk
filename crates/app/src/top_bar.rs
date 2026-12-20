@@ -1,7 +1,22 @@
 //! Pure model and GPUI rendering for the full-width top bar and Tools dropdown.
 
-use crate::icons::IconName;
-use crate::state::ChatViewMode;
+use agent_desk_core::tunnel::TunnelState;
+use agent_desk_core::workflow::WorkflowRunStatus;
+use agent_desk_server::ServerRuntimeStatus;
+use gpui::{
+    Context, Div, FontWeight, MouseButton, Rgba, Stateful, WindowControlArea, div, prelude::*, px,
+    rgba,
+};
+
+use crate::icons::{IconName, icon};
+use crate::remote_access_state::SettingsTab;
+use crate::shell_layout::{TITLEBAR_BAND_HEIGHT, TRAFFIC_LIGHT_RESERVED_WIDTH};
+use crate::sidebar_view::{SettingsIndicator, settings_indicator};
+use crate::state::{ActiveModal, ChatViewMode};
+use crate::theme::ThemeTokens;
+use crate::ui_kit;
+use crate::view::AgentDeskView;
+use crate::workflow_state::WorkflowTab;
 
 /// Identifiers for the three tools exposed in the top-bar dropdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +156,274 @@ pub fn resolve_tool_click(current: ChatViewMode, target: ToolMenuId) -> ChatView
         ChatViewMode::Chat
     } else {
         dest
+    }
+}
+
+fn tool_dot_color(dot: ToolDotKind, p: &ThemeTokens) -> Option<Rgba> {
+    match dot {
+        ToolDotKind::None => None,
+        ToolDotKind::Muted => Some(p.text_muted),
+        ToolDotKind::Positive => Some(p.status_positive),
+        ToolDotKind::Amber => Some(p.accent_amber),
+    }
+}
+
+impl AgentDeskView {
+    fn top_bar_tools_model(&self) -> TopBarToolsModel {
+        let has_waiting_checkpoint = self
+            .state
+            .workflows
+            .runs
+            .iter()
+            .any(|run| run.status == WorkflowRunStatus::WaitingCheckpoint);
+        build_top_bar_tools_model(TopBarToolsInput {
+            chat_view_mode: self.state.chat_view_mode.clone(),
+            workflows_offline: self.state.workflows.offline_unavailable,
+            active_workflow_runs: self.state.active_workflow_runs_count(),
+            has_waiting_checkpoint,
+            open_pr_count: self.state.gitforge.open_pr_count,
+        })
+    }
+
+    /// Full-width 38px top bar hosting macOS traffic-light space (when Sidebar
+    /// is expanded), Toggle Sidebar, drag region, Tools dropdown, and Settings.
+    pub(crate) fn render_top_bar(&self, p: &ThemeTokens, cx: &mut Context<Self>) -> Div {
+        let collapsed = self.state.sidebar_collapsed;
+        let left_pad = if collapsed {
+            px(10.0)
+        } else {
+            px(TRAFFIC_LIGHT_RESERVED_WIDTH)
+        };
+
+        let toggle_sidebar_btn = ui_kit::icon_button(
+            "top-bar-toggle-sidebar-btn",
+            if collapsed {
+                IconName::PanelLeft
+            } else {
+                IconName::PanelLeftClose
+            },
+            px(26.0),
+            px(15.0),
+            collapsed,
+            p,
+        )
+        .on_click(cx.listener(|this, _event, _window, cx| {
+            this.toggle_sidebar(cx);
+        }));
+
+        let tools_model = self.top_bar_tools_model();
+        let tools_open = self.tools_dropdown_open;
+        let tools_lit = tools_model.trigger_active || tools_open;
+        let trigger_bg = if tools_lit {
+            p.bg_raised
+        } else {
+            rgba(0x0000_0000)
+        };
+        let trigger_border = if tools_lit {
+            p.border_strong
+        } else {
+            rgba(0x0000_0000)
+        };
+        let trigger_ink = if tools_lit {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+
+        let mut tools_btn = div()
+            .id("top-bar-tools-btn")
+            .h(px(26.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(trigger_border)
+            .bg(trigger_bg)
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .cursor_pointer()
+            .hover(|style| style.bg(p.bg_hover))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.tools_dropdown_open = !this.tools_dropdown_open;
+                if this.tools_dropdown_open {
+                    this.close_sidebar_popover(cx);
+                    this.close_inbox_overlays(cx);
+                }
+                cx.notify();
+            }))
+            .child(icon(tools_model.trigger_icon, trigger_ink, px(14.0)).flex_shrink_0())
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(trigger_ink)
+                    .child(tools_model.trigger_label),
+            );
+        if let Some(dot_color) = tool_dot_color(tools_model.aggregate_dot, p) {
+            tools_btn = tools_btn.child(ui_kit::status_dot(dot_color, px(6.0)));
+        }
+        tools_btn =
+            tools_btn.child(icon(IconName::ChevronDown, p.text_muted, px(13.0)).flex_shrink_0());
+
+        let settings_active = self.state.active_modal == ActiveModal::Settings;
+        let indicator = settings_indicator(
+            matches!(self.server_status, ServerRuntimeStatus::Running { .. }),
+            matches!(self.server_status, ServerRuntimeStatus::Failed(_)),
+            self.keep_awake_enabled,
+            self.state.auto_approve.global,
+            matches!(self.tunnel_state, TunnelState::Running { .. }),
+        );
+        let indicator_color = match indicator {
+            SettingsIndicator::Danger => p.status_negative,
+            SettingsIndicator::Active => p.status_positive,
+            SettingsIndicator::None => p.text_muted,
+        };
+        let mut settings_btn = div().relative().flex_shrink_0().child(
+            ui_kit::icon_button(
+                "top-bar-settings-btn",
+                IconName::Settings,
+                px(26.0),
+                px(15.0),
+                settings_active,
+                p,
+            )
+            .on_click(cx.listener(|this, _event, window, cx| {
+                this.open_settings_modal(SettingsTab::General, window, cx);
+            })),
+        );
+        if indicator != SettingsIndicator::None {
+            settings_btn = settings_btn.child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .right(px(2.0))
+                    .child(ui_kit::status_dot(indicator_color, px(6.0))),
+            );
+        }
+
+        div()
+            .h(px(TITLEBAR_BAND_HEIGHT))
+            .w_full()
+            .flex_shrink_0()
+            .bg(p.bg_deep)
+            .border_b_1()
+            .border_color(p.border_hairline)
+            .pl(left_pad)
+            .pr(px(10.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(toggle_sidebar_btn)
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .child(tools_btn)
+                    .child(settings_btn),
+            )
+    }
+
+    /// Root-level overlay menu for the top-bar Tools dropdown.
+    pub(crate) fn render_tools_dropdown_overlay(
+        &self,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let model = self.top_bar_tools_model();
+        let mut menu = div()
+            .id("top-bar-tools-menu")
+            .absolute()
+            .top(px(TITLEBAR_BAND_HEIGHT + 4.0))
+            .right(px(10.0))
+            .w(px(216.0))
+            .p(px(4.0))
+            .rounded(px(8.0))
+            .bg(p.bg_card)
+            .border_1()
+            .border_color(p.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            });
+
+        for (idx, item) in model.items.into_iter().enumerate() {
+            let dot_color = tool_dot_color(item.dot, p);
+            let mut row = ui_kit::menu_item_row(
+                gpui::ElementId::named_usize("top-bar-tool-item", idx),
+                Some(item.icon),
+                item.label,
+                false,
+                item.active,
+                item.active,
+                p,
+            );
+            if dot_color.is_some() || item.count_label.is_some() {
+                let mut trailing = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
+                if let Some(color) = dot_color {
+                    trailing = trailing.child(ui_kit::status_dot(color, px(6.0)));
+                }
+                if let Some(count) = item.count_label {
+                    trailing = trailing.child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family("Menlo")
+                            .text_size(px(11.0))
+                            .text_color(p.text_muted)
+                            .child(count),
+                    );
+                }
+                row = row.child(trailing);
+            }
+            let tool_id = item.id;
+            row = row.on_click(cx.listener(move |this, _event, window, cx| {
+                this.tools_dropdown_open = false;
+                let dest = resolve_tool_click(this.state.chat_view_mode.clone(), tool_id);
+                if dest == ChatViewMode::Chat {
+                    this.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
+                } else {
+                    match tool_id {
+                        ToolMenuId::Workflows => {
+                            this.handle_open_workflows(WorkflowTab::Runs, None, window, cx);
+                        }
+                        ToolMenuId::PullRequests => {
+                            this.open_pull_requests_view(true, cx);
+                        }
+                        ToolMenuId::Extensions => {
+                            this.open_extensions_view(this.state.extensions.active_tab, false, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            }));
+            menu = menu.child(row);
+        }
+
+        div()
+            .id("top-bar-tools-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.tools_dropdown_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(menu)
     }
 }
 
