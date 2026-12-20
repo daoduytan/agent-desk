@@ -13,6 +13,7 @@ mod gitforge_view;
 mod icons;
 mod inbox_state;
 mod inbox_view;
+mod macos_window;
 mod markdown;
 mod markdown_panel_state;
 mod markdown_panel_view;
