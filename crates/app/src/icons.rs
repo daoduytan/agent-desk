@@ -91,10 +91,13 @@ pub enum IconName {
     Square,
     Paperclip,
     ArrowLeft,
+    // Part 4 composer / split
+    ArrowUp,
+    Maximize2,
 }
 
 impl IconName {
-    pub const ALL: [Self; 64] = [
+    pub const ALL: [Self; 66] = [
         Self::Terminal,
         Self::Settings,
         Self::Search,
@@ -159,6 +162,8 @@ impl IconName {
         Self::Square,
         Self::Paperclip,
         Self::ArrowLeft,
+        Self::ArrowUp,
+        Self::Maximize2,
     ];
 
     /// Asset path looked up by [`AgentDeskAssets`], e.g. `"icons/terminal.svg"`.
@@ -228,6 +233,8 @@ impl IconName {
             Self::Square => "icons/square.svg",
             Self::Paperclip => "icons/paperclip.svg",
             Self::ArrowLeft => "icons/arrow-left.svg",
+            Self::ArrowUp => "icons/arrow-up.svg",
+            Self::Maximize2 => "icons/maximize-2.svg",
         }
     }
 
@@ -303,6 +310,8 @@ fn icon_bytes(name: IconName) -> &'static [u8] {
         IconName::Square => include_bytes!("../assets/icons/square.svg"),
         IconName::Paperclip => include_bytes!("../assets/icons/paperclip.svg"),
         IconName::ArrowLeft => include_bytes!("../assets/icons/arrow-left.svg"),
+        IconName::ArrowUp => include_bytes!("../assets/icons/arrow-up.svg"),
+        IconName::Maximize2 => include_bytes!("../assets/icons/maximize-2.svg"),
     }
 }
 
@@ -412,6 +421,20 @@ mod tests {
             IconName::ArrowLeft,
         ];
         for name in required {
+            assert!(IconName::ALL.contains(&name));
+            let bytes = assets
+                .load(name.asset_path())
+                .expect("load")
+                .expect("asset bytes");
+            let svg = std::str::from_utf8(&bytes).expect("utf8");
+            assert!(svg.contains("stroke=\"currentColor\""));
+        }
+    }
+
+    #[test]
+    fn part4_composer_split_icons_present_and_loadable() {
+        let assets = AgentDeskAssets;
+        for name in [IconName::ArrowUp, IconName::Maximize2] {
             assert!(IconName::ALL.contains(&name));
             let bytes = assets
                 .load(name.asset_path())
