@@ -1672,8 +1672,10 @@ pub struct AgentDeskView {
     /// Whether the Inbox filter popover is currently open (rendered at root).
     pub(crate) inbox_filter_open: bool,
     /// Anchor position for the Inbox filter popover.
+    #[allow(dead_code)]
     pub(crate) inbox_filter_anchor: Point<Pixels>,
     /// Scroll handle for the Inbox filter popover body.
+    #[allow(dead_code)]
     pub(crate) inbox_filter_scroll: ScrollHandle,
     /// Open right-click / `⋯` Session Context Menu popover (rendered at root).
     pub(crate) session_context_menu: Option<SessionContextMenuState>,
@@ -9483,54 +9485,50 @@ impl AgentDeskView {
                     )
             }
             ActiveHeaderPopover::EditorPicker => {
+                use crate::ui_kit::menu_item_row;
+
                 let ws_path = sess.workspace_path.clone();
-                let mut col = div().flex().flex_col().gap(px(4.0));
+                let mut col = div().flex().flex_col().gap(px(2.0));
                 for ed in &self.state.editors.editors {
                     let ed_id = ed.id.clone();
                     let ws_open = ws_path.clone();
                     let is_def = self.state.editors.default_editor == ed.id;
                     col = col.child(
-                        div()
-                            .id(SharedString::from(format!("hdr-ed-opt-{}", ed.id)))
-                            .w_full()
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(if is_def {
-                                crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
+                        menu_item_row(
+                            SharedString::from(format!("hdr-ed-opt-{}", ed.id)),
+                            Some(crate::icons::IconName::ExternalLink),
+                            if is_def {
+                                format!("{} (default)", ed.name)
                             } else {
-                                p.bg_raised
-                            })
-                            .hover(|s| s.bg(p.bg_hover))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(p.text_primary)
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                ed.name.clone()
+                            },
+                            false,
+                            is_def,
+                            is_def,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
                                 this.state.close_header_popover();
                                 this.handle_open_project_in_editor(
                                     ws_open.clone(),
                                     Some(ed_id.clone()),
                                     cx,
                                 );
-                            }))
-                            .child(if is_def {
-                                format!("{} (mặc định)", ed.name)
-                            } else {
-                                ed.name.clone()
-                            }),
+                            },
+                        )),
                     );
                 }
                 div()
+                    .w(px(228.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(p.menu_border)
+                    .bg(p.menu_bg)
+                    .p(px(5.0))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_secondary)
-                            .child("Mở bằng editor"),
-                    )
+                    .gap(px(2.0))
                     .child(col)
             }
             ActiveHeaderPopover::Group => {
@@ -9774,129 +9772,64 @@ impl AgentDeskView {
                 card
             }
             ActiveHeaderPopover::Lifecycle => {
+                use crate::ui_kit::{menu_divider, menu_item_row};
+
                 let options = [
                     SessionLifecycleState::Active,
                     SessionLifecycleState::OnHold,
                     SessionLifecycleState::Complete,
                     SessionLifecycleState::Dropped,
                 ];
-                let mut list_col = div().flex().flex_col().gap(px(4.0));
+                let mut list_col = div().flex().flex_col().gap(px(2.0));
                 for (idx, lc) in options.into_iter().enumerate() {
                     let raw_val = lifecycle_api_value(lc);
                     let title = lifecycle_label(lc);
                     let is_current = sess.lifecycle_state == lc;
                     let sid = sess.id.clone();
                     list_col = list_col.child(
-                        div()
-                            .id(("header-lifecycle-opt", idx))
-                            .w_full()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(if is_current {
-                                crate::theme::status_tint_for_hex(0x3b82f6, 0.502, p)
-                            } else {
-                                p.border_hairline
-                            })
-                            .bg(if is_current {
-                                crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
-                            } else {
-                                p.bg_raised
-                            })
-                            .hover(move |style| {
-                                style.bg(if is_current {
-                                    crate::theme::status_tint_for_hex(0x2563eb, 0.267, p)
-                                } else {
-                                    p.bg_hover
-                                })
-                            })
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .text_xs()
-                            .text_color(if is_current {
-                                p.btn_primary_ink
-                            } else {
-                                p.text_secondary
-                            })
-                            .on_click(cx.listener(move |this, _event, window, cx| {
+                        menu_item_row(
+                            ("header-lifecycle-opt", idx),
+                            None,
+                            title,
+                            false,
+                            is_current,
+                            is_current,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, window, cx| {
                                 this.mutate_session_lifecycle(sid.clone(), raw_val, window, cx);
-                            }))
-                            .child(title)
-                            .when(is_current, |el| {
-                                el.child(
-                                    div()
-                                        .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
-                                        .child("✓"),
-                                )
-                            }),
+                            },
+                        )),
                     );
                 }
 
                 let reset_sid = sess.id.clone();
-                list_col = list_col.child(
-                    div()
-                        .id("header-lifecycle-reset-btn")
-                        .mt(px(4.0))
-                        .pt(px(6.0))
-                        .border_t_1()
-                        .border_color(p.border_hairline)
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .bg(p.bg_raised)
-                        .hover(|style| style.bg(p.bg_hover))
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.mutate_session_lifecycle(reset_sid.clone(), "", window, cx);
-                        }))
-                        .child("Đặt mặc định (Đang làm)"),
+                list_col = list_col.child(menu_divider(p)).child(
+                    menu_item_row(
+                        "header-lifecycle-reset-btn",
+                        None,
+                        "Reset to Active",
+                        false,
+                        false,
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.mutate_session_lifecycle(reset_sid.clone(), "", window, cx);
+                    })),
                 );
 
                 div()
-                    .w(px(230.0))
+                    .w(px(216.0))
                     .rounded(px(10.0))
                     .border_1()
-                    .border_color(p.border_strong)
-                    .bg(p.bg_card)
-                    .p(px(10.0))
+                    .border_color(p.menu_border)
+                    .bg(p.menu_bg)
+                    .p(px(5.0))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_secondary)
-                                    .child("Trạng thái vòng đời"),
-                            )
-                            .child(
-                                div()
-                                    .id("header-lifecycle-close-btn")
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .hover(|style| style.bg(p.bg_hover))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.state.close_header_popover();
-                                        cx.notify();
-                                    }))
-                                    .child("✕"),
-                            ),
-                    )
+                    .gap(px(2.0))
                     .child(list_col)
             }
             ActiveHeaderPopover::Labels => {
@@ -11209,13 +11142,127 @@ impl AgentDeskView {
     }
 
     fn render_agent_picker_popover(&self, cx: &mut Context<Self>) -> Div {
+        self.render_unified_agent_model_popover(true, cx)
+    }
+
+    /// Unified Go-style `AgentModelPicker` dropdown with a top coding-agent logo tab bar
+    /// and a scrollable model list directly underneath.
+    fn render_unified_agent_model_popover(
+        &self,
+        show_agent_tabs: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        use crate::icons::{IconName, agent_logo, icon};
+
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
-        let current_agent = self
-            .state
-            .active_session()
-            .map(|sess| sess.agent_type.clone())
-            .unwrap_or(AgentType::Antigravity);
-        let target_agent = self.state.active_composer_agent_type();
+        let tinted = |color: Rgba, alpha: f32| Rgba { a: alpha, ..color };
+        let active_agent = self.state.active_composer_agent_type();
+        let agent_models = self.state.models_for_agent(&active_agent);
+        let agent_default_id = self.state.default_model_id_for_agent(&active_agent);
+        let active_effective = self.state.effective_model_for_active();
+        let has_explicit_override = if self.state.new_session_draft.is_some() {
+            self.state.draft_selected_model.is_some()
+        } else {
+            self.state
+                .selected_session_id
+                .as_deref()
+                .is_some_and(|sid| self.state.selected_model_by_session.contains_key(sid))
+        };
+        let default_selected = !has_explicit_override;
+        let is_refreshing = self.state.models_refreshing;
+        let is_model_locked = agent_model_locked(&active_agent);
+
+        let mut card = div()
+            .w_full()
+            .max_w(px(340.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(p.menu_border)
+            .bg(p.menu_bg)
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+
+        if show_agent_tabs {
+            let mut tab_bar = div()
+                .w_full()
+                .px(px(6.0))
+                .py(px(6.0))
+                .border_b_1()
+                .border_color(p.border_hairline)
+                .flex()
+                .items_center()
+                .gap(px(4.0));
+            for agent in [
+                AgentType::Antigravity,
+                AgentType::OpenCode,
+                AgentType::Codex,
+                AgentType::Cline,
+                AgentType::Cursor,
+                AgentType::Devin,
+            ] {
+                let is_sel = agent == active_agent;
+                let row_id = match agent {
+                    AgentType::Antigravity => "agent-picker-row-antigravity",
+                    AgentType::Cline => "agent-picker-row-cline",
+                    AgentType::Cursor => "agent-picker-row-cursor",
+                    AgentType::Devin => "agent-picker-row-devin",
+                    AgentType::OpenCode => "agent-picker-row-opencode",
+                    AgentType::Codex => "agent-picker-row-codex",
+                    _ => "agent-picker-row-other",
+                };
+                let chosen = agent.clone();
+                let hover_bg = p.menu_hover_bg;
+                tab_bar = tab_bar.child(
+                    div()
+                        .id(row_id)
+                        .flex_1()
+                        .h(px(32.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(if is_sel {
+                            p.accent_primary
+                        } else {
+                            Rgba {
+                                a: 0.0,
+                                ..p.border_hairline
+                            }
+                        })
+                        .bg(if is_sel {
+                            tinted(p.accent_primary, 0.14)
+                        } else {
+                            Rgba {
+                                a: 0.0,
+                                ..p.menu_bg
+                            }
+                        })
+                        .hover(move |s| {
+                            s.bg(if is_sel {
+                                tinted(p.accent_primary, 0.18)
+                            } else {
+                                hover_bg
+                            })
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.handle_set_session_target_agent(chosen.clone(), cx);
+                        }))
+                        .child(agent_logo(
+                            &agent,
+                            if is_sel {
+                                p.text_primary
+                            } else {
+                                p.text_secondary
+                            },
+                            px(16.0),
+                        )),
+                );
+            }
+            card = card.child(tab_bar);
+        }
 
         let header = div()
             .px(px(10.0))
@@ -11228,123 +11275,264 @@ impl AgentDeskView {
             .gap(px(8.0))
             .child(
                 div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_secondary)
-                    .child("Chọn Agent cho lượt gửi này"),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(agent_logo(&active_agent, p.text_secondary, px(13.0)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_secondary)
+                            .child(format!("Models · {}", active_agent.display_name())),
+                    ),
             )
             .child(
                 div()
-                    .id("agent-picker-close-btn")
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(p.bg_raised)
-                    .hover(|style| style.bg(p.bg_hover))
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.handle_close_composer_pickers(cx);
-                    }))
-                    .child("Đóng"),
-            );
-
-        let mut list = div().p(px(6.0)).flex().flex_col().gap(px(3.0));
-        for agent in [
-            AgentType::Antigravity,
-            AgentType::Cline,
-            AgentType::Cursor,
-            AgentType::Devin,
-            AgentType::OpenCode,
-            AgentType::Codex,
-        ] {
-            let is_selected = agent == target_agent;
-            let is_current = agent == current_agent;
-            let row_id = match agent {
-                AgentType::Antigravity => "agent-picker-row-antigravity",
-                AgentType::Cline => "agent-picker-row-cline",
-                AgentType::Cursor => "agent-picker-row-cursor",
-                AgentType::Devin => "agent-picker-row-devin",
-                AgentType::OpenCode => "agent-picker-row-opencode",
-                AgentType::Codex => "agent-picker-row-codex",
-                _ => "agent-picker-row-other",
-            };
-            let label = agent.display_name().to_string();
-            let chosen = agent.clone();
-            let mut row = div()
-                .id(row_id)
-                .px(px(8.0))
-                .py(px(5.0))
-                .rounded(px(6.0))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_between()
-                .bg(if is_selected {
-                    p.btn_primary_hover
-                } else {
-                    p.bg_raised
-                })
-                .hover(move |style| {
-                    style.bg(if is_selected {
-                        p.btn_primary_hover
-                    } else {
-                        p.bg_hover
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .when(!is_model_locked, |el| {
+                        el.child(
+                            div()
+                                .id("model-picker-refresh-btn")
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(5.0))
+                                .hover(|s| s.bg(p.menu_hover_bg))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.handle_refresh_models(cx);
+                                }))
+                                .child(icon(
+                                    IconName::RefreshCw,
+                                    if is_refreshing {
+                                        p.accent_primary
+                                    } else {
+                                        p.text_muted
+                                    },
+                                    px(12.0),
+                                )),
+                        )
                     })
-                })
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.handle_set_session_target_agent(chosen.clone(), cx);
-                }))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(if is_selected {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if is_selected {
-                            crate::theme::status_ink_for_hex(0xdbeafe, p)
-                        } else {
-                            p.text_secondary
-                        })
-                        .child(label),
-                );
-            if is_current {
-                row = row.child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
-                        .child("Hiện tại"),
-                );
-            }
-            list = list.child(row);
+                    .child(
+                        div()
+                            .id("agent-picker-close-btn")
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(5.0))
+                            .hover(|s| s.bg(p.menu_hover_bg))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.handle_close_composer_pickers(cx);
+                            }))
+                            .child(icon(IconName::X, p.text_muted, px(12.0))),
+                    ),
+            );
+        card = card.child(header);
+
+        let mut list_box = div()
+            .id("model-picker-scroll")
+            .w_full()
+            .max_h(px(240.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .p(px(5.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+
+        if let Some(err) = self.state.models_refresh_error.as_deref() {
+            list_box = list_box.child(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(p.status_negative_surface)
+                    .text_xs()
+                    .text_color(p.status_negative_ink)
+                    .child(err.to_string()),
+            );
         }
 
-        let hint = div()
-            .px(px(10.0))
-            .py(px(5.0))
-            .border_t_1()
-            .border_color(p.border_hairline)
-            .text_size(px(10.0))
-            .text_color(p.text_muted)
-            .child("Chuyển agent sẽ tự động bàn giao ngữ cảnh delta ở lượt gửi này.");
+        if is_model_locked {
+            list_box = list_box.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(8.0))
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child(format!(
+                        "{} uses its configured CLI default model.",
+                        active_agent.display_name()
+                    )),
+            );
+        } else {
+            let def_label = agent_default_id
+                .as_deref()
+                .map(|id| {
+                    self.state
+                        .model_display_label_for_agent(&active_agent, Some(id))
+                })
+                .unwrap_or_else(|| "Default".to_string());
+            list_box = list_box.child(
+                div()
+                    .id("model-option-default")
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(if default_selected {
+                        p.menu_active_bg
+                    } else {
+                        Rgba {
+                            a: 0.0,
+                            ..p.menu_bg
+                        }
+                    })
+                    .hover(|s| s.bg(p.menu_hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_select_model(None, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if default_selected {
+                                        p.text_primary
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .child(format!("Default · {def_label}")),
+                            ),
+                    )
+                    .when(default_selected, |el| {
+                        el.child(icon(IconName::Check, p.accent_primary, px(13.0)))
+                    }),
+            );
 
-        div().w_full().px(px(16.0)).pb(px(4.0)).child(
-            div()
-                .w_full()
-                .max_w(px(340.0))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(p.border_hairline)
-                .bg(p.bg_card)
-                .flex()
-                .flex_col()
-                .child(header)
-                .child(list)
-                .child(hint),
-        )
+            if agent_models.is_empty() {
+                list_box = list_box.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("No model list loaded yet. Click refresh to fetch."),
+                );
+            } else {
+                for (idx, model) in agent_models.iter().enumerate() {
+                    let is_selected = has_explicit_override
+                        && active_effective.as_deref() == Some(model.id.as_str());
+                    let is_default_tag =
+                        model.is_default || agent_default_id.as_deref() == Some(model.id.as_str());
+                    let display_name = if model.name.trim().is_empty() {
+                        model.id.clone()
+                    } else {
+                        model.name.clone()
+                    };
+                    let model_id = model.id.clone();
+                    list_box = list_box.child(
+                        div()
+                            .id(("model-option", idx))
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(if is_selected {
+                                p.menu_active_bg
+                            } else {
+                                Rgba {
+                                    a: 0.0,
+                                    ..p.menu_bg
+                                }
+                            })
+                            .hover(|s| s.bg(p.menu_hover_bg))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.handle_select_model(Some(model_id.clone()), cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .font_weight(if is_selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_selected {
+                                                p.text_primary
+                                            } else {
+                                                p.text_secondary
+                                            })
+                                            .child(display_name),
+                                    )
+                                    .when(is_default_tag, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(p.bg_raised)
+                                                .text_size(px(10.0))
+                                                .text_color(p.text_muted)
+                                                .child("Default"),
+                                        )
+                                    }),
+                            )
+                            .when(is_selected, |el| {
+                                el.child(icon(IconName::Check, p.accent_primary, px(13.0)))
+                            }),
+                    );
+                }
+            }
+        }
+
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(20.0))
+            .pt(px(4.0))
+            .pb(px(4.0))
+            .bg(p.bg_session_detail)
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(860.0))
+                    .mx_auto()
+                    .child(card.child(list_box)),
+            )
     }
 
     fn render_composer_attach_popover(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -11920,364 +12108,7 @@ impl AgentDeskView {
     }
 
     fn render_model_picker_popover(&self, cx: &mut Context<Self>) -> Div {
-        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
-        let active_agent = self.state.active_composer_agent_type();
-        let agent_models = self.state.models_for_agent(&active_agent);
-        let agent_default_id = self.state.default_model_id_for_agent(&active_agent);
-        let active_effective = self.state.effective_model_for_active();
-        let has_explicit_override = if self.state.new_session_draft.is_some() {
-            self.state.draft_selected_model.is_some()
-        } else {
-            self.state
-                .selected_session_id
-                .as_deref()
-                .is_some_and(|sid| self.state.selected_model_by_session.contains_key(sid))
-        };
-        let default_selected = !has_explicit_override;
-        let is_refreshing = self.state.models_refreshing;
-        let default_row_label = if active_agent == AgentType::Antigravity {
-            "Mặc định (ACP)".to_string()
-        } else {
-            format!("Mặc định ({})", active_agent.display_name())
-        };
-
-        let header = div()
-            .px(px(10.0))
-            .py(px(6.0))
-            .border_b_1()
-            .border_color(p.border_hairline)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_secondary)
-                    .child(format!("Chọn Model · {}", active_agent.display_name())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .id("model-picker-refresh-btn")
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(p.border_strong)
-                            .bg(p.bg_raised)
-                            .hover(|style| style.bg(p.bg_hover))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(if is_refreshing {
-                                p.text_muted
-                            } else {
-                                p.text_secondary
-                            })
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.handle_refresh_models(cx);
-                            }))
-                            .child(if is_refreshing {
-                                "Đang tải..."
-                            } else {
-                                "Làm mới"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("model-picker-close-btn")
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(p.bg_raised)
-                            .hover(|style| style.bg(p.bg_hover))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .on_click(cx.listener(|this, _event, _window, cx| {
-                                this.handle_close_composer_pickers(cx);
-                            }))
-                            .child("✕"),
-                    ),
-            );
-
-        let mut list_box = div()
-            .id("model-picker-scroll")
-            .w_full()
-            .max_h(px(220.0))
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .p(px(6.0))
-            .flex()
-            .flex_col()
-            .gap(px(3.0));
-
-        if let Some(err) = self.state.models_refresh_error.as_deref() {
-            list_box = list_box.child(
-                div()
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
-                    .bg(crate::theme::status_tint_for_hex(0x7f1d1d, 0.251, p))
-                    .text_xs()
-                    .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
-                    .child(err.to_string()),
-            );
-        }
-
-        let mut default_left = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .flex_1()
-            .min_w(px(0.0))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if default_selected {
-                        p.btn_primary_ink
-                    } else {
-                        p.text_secondary
-                    })
-                    .child(default_row_label),
-            );
-        let default_subtitle_id = if default_selected {
-            active_effective.as_deref().or(agent_default_id.as_deref())
-        } else {
-            agent_default_id.as_deref()
-        };
-        if let Some(default_id) = default_subtitle_id {
-            let label = self
-                .state
-                .model_display_label_for_agent(&active_agent, Some(default_id));
-            default_left = default_left.child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_xs()
-                    .text_color(p.text_muted)
-                    .child(format!("· {label}")),
-            );
-        }
-
-        let mut default_row = div()
-            .id("model-option-default")
-            .w_full()
-            .px(px(8.0))
-            .py(px(6.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(if default_selected {
-                crate::theme::status_tint_for_hex(0x3b82f6, 0.502, p)
-            } else {
-                p.border_hairline
-            })
-            .bg(if default_selected {
-                crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
-            } else {
-                p.bg_raised
-            })
-            .hover(move |style| {
-                style.bg(if default_selected {
-                    crate::theme::status_tint_for_hex(0x2563eb, 0.267, p)
-                } else {
-                    p.bg_hover
-                })
-            })
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.handle_select_model(None, cx);
-            }))
-            .child(default_left);
-
-        if default_selected {
-            default_row = default_row.child(
-                div()
-                    .flex_shrink_0()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
-                    .child("✓"),
-            );
-        }
-        list_box = list_box.child(default_row);
-
-        if agent_models.is_empty() {
-            let mut note = div()
-                .w_full()
-                .px(px(8.0))
-                .py(px(6.0))
-                .flex()
-                .flex_col()
-                .gap(px(3.0));
-            if let Some(current_id) = active_effective.as_deref() {
-                note = note.child(div().text_xs().text_color(p.text_muted).child(format!(
-                    "Model hiện tại: {}",
-                    self.state
-                        .model_display_label_for_agent(&active_agent, Some(current_id))
-                )));
-            }
-            note = note.child(div().text_xs().text_color(p.text_muted).child(format!(
-                "Chưa có danh sách model cho {}. Bấm Làm mới để tải danh sách từ CLI.",
-                active_agent.display_name()
-            )));
-            list_box = list_box.child(note);
-        } else {
-            for (idx, model) in agent_models.iter().enumerate() {
-                let is_selected =
-                    has_explicit_override && active_effective.as_deref() == Some(model.id.as_str());
-                let is_default_tag =
-                    model.is_default || agent_default_id.as_deref() == Some(model.id.as_str());
-                let display_name = if model.name.trim().is_empty() {
-                    model.id.clone()
-                } else {
-                    model.name.clone()
-                };
-                let show_raw_id = display_name != model.id;
-                let model_id = model.id.clone();
-
-                let mut left = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_selected {
-                                p.btn_primary_ink
-                            } else {
-                                p.text_secondary
-                            })
-                            .child(display_name),
-                    );
-
-                if !model.provider.trim().is_empty() {
-                    left = left.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(4.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(p.bg_hover)
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child(model.provider.clone()),
-                    );
-                }
-
-                if show_raw_id {
-                    left = left.child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .font_family("Menlo")
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child(model.id.clone()),
-                    );
-                }
-
-                if is_default_tag {
-                    left = left.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(p.bg_hover)
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child("Mặc định"),
-                    );
-                }
-
-                let mut row = div()
-                    .id(("model-option", idx))
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(if is_selected {
-                        crate::theme::status_tint_for_hex(0x3b82f6, 0.502, p)
-                    } else {
-                        p.border_hairline
-                    })
-                    .bg(if is_selected {
-                        crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
-                    } else {
-                        p.bg_raised
-                    })
-                    .hover(move |style| {
-                        style.bg(if is_selected {
-                            crate::theme::status_tint_for_hex(0x2563eb, 0.267, p)
-                        } else {
-                            p.bg_hover
-                        })
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.handle_select_model(Some(model_id.clone()), cx);
-                    }))
-                    .child(left);
-
-                if is_selected {
-                    row = row.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
-                            .child("✓"),
-                    );
-                }
-
-                list_box = list_box.child(row);
-            }
-        }
-
-        div()
-            .w_full()
-            .flex_shrink_0()
-            .px(px(16.0))
-            .pt(px(8.0))
-            .pb(px(4.0))
-            .border_t_1()
-            .border_color(p.border_hairline)
-            .bg(p.bg_session_detail)
-            .child(
-                div()
-                    .w_full()
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .bg(p.bg_card)
-                    .flex()
-                    .flex_col()
-                    .child(header)
-                    .child(list_box),
-            )
+        self.render_unified_agent_model_popover(self.state.new_session_draft.is_none(), cx)
     }
 
     fn render_skill_picker_popover(&self, cx: &mut Context<Self>) -> Div {
@@ -12944,108 +12775,79 @@ impl AgentDeskView {
             .state
             .active_session()
             .is_some_and(|sess| active_agent != sess.agent_type);
-        let agent_open = editable && show_agent_segment && self.state.agent_picker_open;
-        let pill_active = agent_open || model_open || is_handoff;
+        let model_picker_open_any =
+            editable && ((show_agent_segment && self.state.agent_picker_open) || model_open);
         let pill_border = if is_handoff {
             p.accent_amber_border
-        } else if agent_open || model_open {
+        } else if model_picker_open_any {
             p.accent_primary
         } else {
             p.border_hairline
         };
         let pill_bg = if is_handoff {
             p.accent_amber_surface
-        } else if agent_open || model_open {
+        } else if model_picker_open_any {
             tinted(p.accent_primary, 0.12)
         } else {
             p.bg_raised
         };
 
-        let mut agent_model_pill = div()
+        let agent_model_pill = div()
             .id("composer-agent-model-pill")
             .max_w(px(320.0))
             .h(px(28.0))
-            .px(px(4.0))
+            .px(px(8.0))
             .rounded_full()
             .border_1()
             .border_color(pill_border)
             .bg(pill_bg)
+            .when(editable, |el| {
+                el.hover(move |style| style.bg(chip_hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        if show_agent_segment {
+                            this.handle_toggle_agent_picker(cx);
+                        } else {
+                            this.handle_toggle_model_picker(cx);
+                        }
+                    }))
+            })
             .flex()
             .items_center()
-            .gap(px(2.0))
+            .gap(px(6.0))
             .text_size(px(11.5))
             .font_weight(FontWeight::MEDIUM)
-            .min_w(px(0.0));
-
-        if show_agent_segment {
-            let agent_label = active_agent.display_name().to_string();
-            let agent_color = if !editable {
-                p.text_muted
-            } else if is_handoff || agent_open {
-                p.accent_amber_ink
-            } else {
-                p.text_secondary
-            };
-            agent_model_pill = agent_model_pill
-                .child(
-                    div()
-                        .id("composer-agent-picker-btn")
-                        .flex_shrink_0()
-                        .px(px(6.0))
-                        .py(px(2.5))
-                        .rounded_full()
-                        .when(editable, |el| {
-                            el.hover(move |style| style.bg(chip_hover))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _event, _window, cx| {
-                                    this.handle_toggle_agent_picker(cx);
-                                }))
-                        })
-                        .text_color(agent_color)
-                        .child(agent_label),
-                )
-                .child(div().flex_shrink_0().text_color(p.text_muted).child("·"));
-        }
-
-        let model_can_open = editable && !is_cline_target;
-        let model_text_color = if !model_can_open {
-            p.text_muted
-        } else if pill_active {
-            p.text_primary
-        } else {
-            p.text_secondary
-        };
-        agent_model_pill = agent_model_pill.child(
-            div()
-                .id("composer-model-picker-btn")
-                .flex_1()
-                .min_w(px(0.0))
-                .px(px(6.0))
-                .py(px(2.5))
-                .rounded_full()
-                .when(model_can_open, |el| {
-                    el.hover(move |style| style.bg(chip_hover))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.handle_toggle_model_picker(cx);
-                        }))
-                })
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .text_color(model_text_color)
-                .child(div().min_w(px(0.0)).truncate().child(model_label))
-                .when(model_can_open, |el| {
-                    el.child(
-                        crate::icons::icon(
-                            crate::icons::IconName::ChevronDown,
-                            p.text_muted,
-                            px(11.0),
-                        )
+            .min_w(px(0.0))
+            .child(crate::icons::agent_logo(
+                &active_agent,
+                if !editable {
+                    p.text_muted
+                } else if is_handoff || model_picker_open_any {
+                    p.accent_amber_ink
+                } else {
+                    p.text_primary
+                },
+                px(14.0),
+            ))
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_color(if !editable {
+                        p.text_muted
+                    } else if model_picker_open_any {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .child(model_label),
+            )
+            .when(editable, |el| {
+                el.child(
+                    crate::icons::icon(crate::icons::IconName::ChevronDown, p.text_muted, px(11.0))
                         .flex_shrink_0(),
-                    )
-                }),
-        );
+                )
+            });
 
         let toolbar_row = div()
             .w_full()
@@ -16139,9 +15941,6 @@ impl Render for AgentDeskView {
         if self.state.active_modal == ActiveModal::None {
             if let Some(popover) = self.sidebar_popover.clone() {
                 root = root.child(self.render_sidebar_popover(&popover, window, cx));
-            }
-            if self.inbox_filter_open {
-                root = root.child(self.render_inbox_filter_popover(now_ms, window, cx));
             }
             if let Some(menu) = self.session_context_menu.clone() {
                 root = root.child(self.render_session_context_menu(&menu, window, cx));
