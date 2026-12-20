@@ -1679,6 +1679,8 @@ pub struct AgentDeskView {
     pub(crate) session_context_menu: Option<SessionContextMenuState>,
     /// Whether the compact Composer `+` menu popover is currently open.
     pub(crate) composer_plus_menu_open: bool,
+    /// Whether the inline Sub-session (`ChatThreadBar`) popover above the composer is open.
+    pub(crate) composer_thread_menu_open: bool,
     /// Active or completed drag-to-select text state inside chat message bubbles.
     pub(crate) chat_selection: Option<crate::text_select::ChatTextSelection>,
     /// Prepainted `TextLayout` registry backing drag-to-select hit-testing.
@@ -2669,6 +2671,7 @@ impl AgentDeskView {
             inbox_filter_scroll: ScrollHandle::new(),
             session_context_menu: None,
             composer_plus_menu_open: false,
+            composer_thread_menu_open: false,
             chat_selection: None,
             text_layouts: crate::text_select::TextLayoutRegistry::default(),
             inbox_list: ListState::new(0, ListAlignment::Top, px(240.0)),
@@ -4790,8 +4793,9 @@ impl AgentDeskView {
                     cx.stop_propagation();
                     return;
                 }
-                if self.composer_plus_menu_open {
+                if self.composer_plus_menu_open || self.composer_thread_menu_open {
                     self.composer_plus_menu_open = false;
+                    self.composer_thread_menu_open = false;
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -8090,6 +8094,7 @@ impl AgentDeskView {
             return;
         }
         self.composer_plus_menu_open = false;
+        self.composer_thread_menu_open = false;
         self.state.toggle_agent_picker();
         cx.notify();
     }
@@ -8110,6 +8115,7 @@ impl AgentDeskView {
             return;
         }
         self.composer_plus_menu_open = false;
+        self.composer_thread_menu_open = false;
         self.state.toggle_model_picker();
         cx.notify();
     }
@@ -8199,6 +8205,7 @@ impl AgentDeskView {
 
     fn handle_close_composer_pickers(&mut self, cx: &mut Context<Self>) {
         self.composer_plus_menu_open = false;
+        self.composer_thread_menu_open = false;
         self.state.close_composer_pickers();
         cx.notify();
     }
@@ -8208,6 +8215,7 @@ impl AgentDeskView {
             return;
         }
         self.composer_plus_menu_open = false;
+        self.composer_thread_menu_open = false;
         self.state.toggle_workflow_attach_popover();
         cx.notify();
     }
@@ -12791,6 +12799,7 @@ impl AgentDeskView {
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         let next = !this.composer_plus_menu_open;
                         this.state.close_composer_pickers();
+                        this.composer_thread_menu_open = false;
                         this.composer_plus_menu_open = next;
                         cx.notify();
                     }))
@@ -13365,6 +13374,412 @@ impl AgentDeskView {
         composer_card = composer_card
             .child(div().w_full().min_w(px(0.0)).child(self.composer.clone()))
             .child(composer_footer);
+
+        // Go-style compact Project + Sub-session (`ChatThreadBar`) context strip above the card.
+        let context_strip: Option<Div> = if let Some(draft) = self.state.new_session_draft.as_ref()
+        {
+            let proj_label = if draft.project_name.trim().is_empty() {
+                "Select project".to_string()
+            } else {
+                draft.project_name.trim().to_string()
+            };
+            Some(
+                div()
+                    .w_full()
+                    .max_w(px(860.0))
+                    .mx_auto()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("composer-draft-project-pill")
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if draft.project_name.trim().is_empty() {
+                                p.text_muted
+                            } else {
+                                p.text_secondary
+                            })
+                            .child(crate::icons::icon(
+                                crate::icons::IconName::Folder,
+                                p.text_muted,
+                                px(12.0),
+                            ))
+                            .child(div().max_w(px(180.0)).truncate().child(proj_label)),
+                    ),
+            )
+        } else if let Some(sess) = self.state.active_session() {
+            use crate::icons::IconName;
+            use crate::ui_kit::{menu_divider, menu_item_row};
+
+            let proj_empty = sess.project_name.trim().is_empty();
+            let proj_label = if proj_empty {
+                "Select project".to_string()
+            } else {
+                sess.project_name.trim().to_string()
+            };
+            let move_sid = sess.id.clone();
+            let is_locked = eligibility == ComposerEligibility::DisabledWorkflowLocked;
+            let project_pill = div()
+                .id("composer-project-pill")
+                .h(px(24.0))
+                .px(px(8.0))
+                .rounded_full()
+                .border_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_raised)
+                .when(!is_locked, |el| {
+                    el.hover(move |s| s.bg(chip_hover))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.composer_thread_menu_open = false;
+                            this.open_move_project_modal(move_sid.clone(), window, cx);
+                        }))
+                })
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if proj_empty {
+                    p.text_muted
+                } else {
+                    p.text_secondary
+                })
+                .child(crate::icons::icon(IconName::Folder, p.text_muted, px(12.0)))
+                .child(div().max_w(px(180.0)).truncate().child(proj_label))
+                .child(crate::icons::icon(
+                    IconName::ChevronDown,
+                    p.text_muted,
+                    px(11.0),
+                ));
+
+            let is_child = !sess.parent_session_id.trim().is_empty();
+            let parent_id = sess.parent_session_id.trim().to_string();
+            let thread_sessions: Vec<Session> = if is_child {
+                self.state
+                    .child_sessions_of(&parent_id)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            } else {
+                self.state
+                    .child_sessions_of(&sess.id)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            };
+            let current_sibling_idx = thread_sessions
+                .iter()
+                .position(|s| s.id == sess.id)
+                .map(|i| i.saturating_add(1))
+                .unwrap_or(1);
+            let sub_count = thread_sessions.len();
+            let has_active_sub = thread_sessions.iter().any(|s| {
+                s.id != sess.id
+                    && matches!(
+                        self.state.effective_session_status(s),
+                        SessionStatus::Running | SessionStatus::WaitingPermission
+                    )
+            });
+            let has_waiting_sub = thread_sessions.iter().any(|s| {
+                s.id != sess.id
+                    && self.state.effective_session_status(s) == SessionStatus::WaitingPermission
+            });
+
+            let thread_label = if is_child && sub_count > 1 {
+                format!("{current_sibling_idx}/{sub_count} sub")
+            } else if is_child {
+                "Sub-session".to_string()
+            } else if sub_count > 0 {
+                format!("{sub_count} sub")
+            } else {
+                "Sub-session".to_string()
+            };
+
+            let thread_open = self.composer_thread_menu_open;
+            let thread_active = thread_open || sub_count > 0 || is_child;
+            let can_create_sub = sess.agent_type == AgentType::Antigravity
+                && (!sess.workspace_path.trim().is_empty()
+                    || agent_desk_core::metadata::resolve_root_session_id(
+                        &self.state.snapshot.sessions,
+                        &sess.id,
+                    )
+                    .and_then(|rid| self.state.snapshot.sessions.iter().find(|c| c.id == rid))
+                    .is_some_and(|root| !root.workspace_path.trim().is_empty()));
+
+            let sub_target_sid = if is_child {
+                parent_id.clone()
+            } else {
+                sess.id.clone()
+            };
+            let detach_sid = sess.id.clone();
+            let attach_sid = sess.id.clone();
+            let can_attach = !is_child && self.state.can_attach_parent(&sess.id);
+
+            let thread_pill_btn =
+                div()
+                    .id("composer-thread-pill")
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if thread_open {
+                        p.accent_primary
+                    } else if thread_active {
+                        p.border_strong
+                    } else {
+                        p.border_hairline
+                    })
+                    .bg(if thread_open {
+                        tinted(p.accent_primary, 0.16)
+                    } else {
+                        p.bg_raised
+                    })
+                    .hover(move |s| s.bg(chip_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if thread_active {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.composer_plus_menu_open = false;
+                        this.state.close_composer_pickers();
+                        this.composer_thread_menu_open = !this.composer_thread_menu_open;
+                        cx.notify();
+                    }))
+                    .child(crate::icons::icon(
+                        IconName::GitBranch,
+                        if thread_active {
+                            p.accent_primary
+                        } else {
+                            p.text_muted
+                        },
+                        px(12.0),
+                    ))
+                    .when(has_active_sub, |el| {
+                        el.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(
+                            if has_waiting_sub {
+                                p.accent_amber
+                            } else {
+                                p.status_positive
+                            },
+                        ))
+                    })
+                    .child(thread_label)
+                    .child(crate::icons::icon(
+                        IconName::ChevronDown,
+                        p.text_muted,
+                        px(11.0),
+                    ));
+
+            let thread_wrap = div()
+                .relative()
+                .flex_shrink_0()
+                .child(thread_pill_btn)
+                .when(thread_open, |el| {
+                    let mut menu = div()
+                        .id("composer-thread-popover")
+                        .absolute()
+                        .bottom(px(30.0))
+                        .left(px(0.0))
+                        .w(px(268.0))
+                        .p(px(5.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(p.menu_border)
+                        .bg(p.menu_bg)
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(|_event, _window, cx| {
+                            cx.stop_propagation();
+                        });
+
+                    if is_child {
+                        let parent_title = self
+                            .state
+                            .snapshot
+                            .sessions
+                            .iter()
+                            .find(|c| c.id == parent_id)
+                            .map(|par| {
+                                if par.title.trim().is_empty() {
+                                    par.id.clone()
+                                } else {
+                                    par.title.clone()
+                                }
+                            })
+                            .unwrap_or_else(|| parent_id.clone());
+                        let open_pid = parent_id.clone();
+                        menu = menu
+                            .child(
+                                menu_item_row(
+                                    "composer-thread-open-parent",
+                                    Some(IconName::ArrowLeft),
+                                    format!("Parent: {}", truncate_chars(&parent_title, 22)),
+                                    false,
+                                    false,
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _event, _window, cx| {
+                                        let pid = open_pid.clone();
+                                        this.composer_thread_menu_open = false;
+                                        this.update_selection_and_notify(cx, move |state| {
+                                            state.select_session_from_spotlight(&pid);
+                                        });
+                                    },
+                                )),
+                            )
+                            .child(menu_divider(p));
+                    }
+
+                    if !thread_sessions.is_empty() {
+                        for (idx, sub) in thread_sessions.iter().enumerate() {
+                            let is_current = sub.id == sess.id;
+                            let target_sid = sub.id.clone();
+                            let sub_title = if sub.title.trim().is_empty() {
+                                sub.id.clone()
+                            } else {
+                                sub.title.clone()
+                            };
+                            menu = menu.child(
+                                menu_item_row(
+                                    SharedString::from(format!("composer-thread-item-{idx}")),
+                                    Some(IconName::GitBranch),
+                                    truncate_chars(&sub_title, 26),
+                                    false,
+                                    is_current,
+                                    is_current,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _event, _window, cx| {
+                                        let sid = target_sid.clone();
+                                        this.composer_thread_menu_open = false;
+                                        this.update_selection_and_notify(cx, move |state| {
+                                            state.select_session_from_spotlight(&sid);
+                                        });
+                                    },
+                                )),
+                            );
+                        }
+                        menu = menu.child(menu_divider(p));
+                    }
+
+                    if can_create_sub {
+                        menu = menu.child(
+                            menu_item_row(
+                                "composer-thread-new-sub",
+                                Some(IconName::GitBranchPlus),
+                                "Create new sub-session",
+                                false,
+                                false,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _event, window, cx| {
+                                    this.composer_thread_menu_open = false;
+                                    this.handle_begin_sub_session_draft(
+                                        sub_target_sid.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        );
+                    }
+
+                    if is_child {
+                        menu = menu.child(
+                            menu_item_row(
+                                "composer-thread-detach",
+                                Some(IconName::Link),
+                                "Detach from parent",
+                                false,
+                                false,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _event, window, cx| {
+                                    this.composer_thread_menu_open = false;
+                                    this.mutate_session_parent(
+                                        detach_sid.clone(),
+                                        None,
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        );
+                    } else if can_attach {
+                        menu = menu.child(
+                            menu_item_row(
+                                "composer-thread-attach",
+                                Some(IconName::Link),
+                                "Attach parent...",
+                                false,
+                                false,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _event, window, cx| {
+                                    this.composer_thread_menu_open = false;
+                                    this.open_attach_parent_modal(attach_sid.clone(), window, cx);
+                                },
+                            )),
+                        );
+                    }
+
+                    el.child(menu)
+                });
+
+            Some(
+                div()
+                    .w_full()
+                    .max_w(px(860.0))
+                    .mx_auto()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(project_pill)
+                    .child(thread_wrap),
+            )
+        } else {
+            None
+        };
+
+        if let Some(strip) = context_strip {
+            bar = bar.child(strip);
+        }
 
         bar = bar.child(
             div()
@@ -15606,8 +16021,9 @@ impl Render for AgentDeskView {
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
                     this.clear_chat_text_selection(cx);
-                    if this.composer_plus_menu_open {
+                    if this.composer_plus_menu_open || this.composer_thread_menu_open {
                         this.composer_plus_menu_open = false;
+                        this.composer_thread_menu_open = false;
                         cx.notify();
                     }
                 }),
