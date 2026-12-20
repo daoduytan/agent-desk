@@ -292,42 +292,6 @@ impl AgentDeskView {
         self.last_voice_target = next;
     }
 
-    pub(crate) fn render_voice_header_controls(
-        &self,
-        id_prefix: &'static str,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
-        let enabled = self.state.voice.settings.enabled;
-        div()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .flex_shrink_0()
-            .child(
-                voice_pill_button(
-                    format!("{id_prefix}-voice-toggle"),
-                    if enabled { "Voice: Bật" } else { "Voice" },
-                    enabled,
-                    p,
-                )
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.handle_toggle_voice_enabled(cx);
-                })),
-            )
-            .child(
-                voice_pill_button(
-                    format!("{id_prefix}-voice-settings"),
-                    "⚙",
-                    self.state.active_modal == ActiveModal::VoiceSettings,
-                    p,
-                )
-                .on_click(cx.listener(|this, _event, window, cx| {
-                    this.open_voice_settings_modal(window, cx);
-                })),
-            )
-    }
-
     pub(crate) fn render_voice_status_strip(
         &self,
         compact: bool,

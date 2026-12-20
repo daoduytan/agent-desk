@@ -43,18 +43,30 @@ fn tinted(color: Rgba, alpha: f32) -> Rgba {
     Rgba { a: alpha, ..color }
 }
 
-/// Computes `(bg, border, hover_bg)` for a session card from theme tokens only.
+/// Computes `(bg, border, hover_bg)` for a session card from theme tokens only,
+/// matching Go `.session-card` / `.session-card-active` (left accent bar is
+/// rendered separately as a 3px rail inside the card).
 pub(crate) fn session_card_palette(
     status: SessionStatus,
     is_selected: bool,
     p: &ThemeTokens,
 ) -> (Rgba, Rgba, Rgba) {
     if is_selected {
-        return (
-            tinted(p.accent_primary, 0.12),
-            p.accent_primary,
-            tinted(p.accent_primary, 0.16),
-        );
+        return match status {
+            SessionStatus::WaitingPermission => (
+                p.accent_amber_surface,
+                p.accent_amber_border,
+                p.accent_amber_hover,
+            ),
+            SessionStatus::Error => (
+                p.status_negative_surface,
+                p.status_negative_border,
+                tinted(p.status_negative, 0.22),
+            ),
+            SessionStatus::Running | SessionStatus::Idle => {
+                (p.bg_raised, p.border_strong, p.bg_raised)
+            }
+        };
     }
     match status {
         SessionStatus::WaitingPermission => (
@@ -69,6 +81,16 @@ pub(crate) fn session_card_palette(
         ),
         SessionStatus::Running => (p.bg_card, p.status_positive_border, p.bg_session_hover),
         SessionStatus::Idle => (p.bg_card, p.border_hairline, p.bg_session_hover),
+    }
+}
+
+fn agent_compact_icon(agent: &agent_desk_core::models::AgentType) -> IconName {
+    use agent_desk_core::models::AgentType;
+    match agent {
+        AgentType::Antigravity => IconName::Zap,
+        AgentType::Cline | AgentType::Codex | AgentType::OpenCode => IconName::Terminal,
+        AgentType::Cursor | AgentType::Devin => IconName::Bot,
+        _ => IconName::Code,
     }
 }
 
@@ -1704,7 +1726,33 @@ impl AgentDeskView {
         let is_unread = effective_status == SessionStatus::Idle
             && self.state.is_session_unread_completed(&sess.id);
         let (card_bg, card_border, hover_bg) =
-            session_card_palette(effective_status, is_selected, p);
+            if is_unread && effective_status == SessionStatus::Idle {
+                if is_selected {
+                    (
+                        p.status_positive_surface,
+                        p.status_positive_border,
+                        p.status_positive_surface,
+                    )
+                } else {
+                    (
+                        tinted(p.status_positive_surface, 0.78),
+                        tinted(p.status_positive_border, 0.65),
+                        p.status_positive_surface,
+                    )
+                }
+            } else {
+                session_card_palette(effective_status, is_selected, p)
+            };
+        let accent_bar_color = if is_selected {
+            Some(match effective_status {
+                SessionStatus::WaitingPermission => p.accent_amber_ink,
+                SessionStatus::Error => p.status_negative_ink,
+                _ if is_unread => p.status_positive,
+                _ => p.accent_primary,
+            })
+        } else {
+            None
+        };
 
         let title = if sess.title.trim().is_empty() {
             sess.id.clone()
@@ -1716,26 +1764,31 @@ impl AgentDeskView {
         let active_subagents_summary = inbox_active_subagents_summary(&sess.subagents);
         let lc_meta = lifecycle_meta_en(sess.lifecycle_state);
         let lc_color = lifecycle_ink(lc_meta.color_key, p);
+        let emphasize_title = is_selected
+            || is_unread
+            || effective_status == SessionStatus::Running
+            || effective_status == SessionStatus::WaitingPermission;
 
         let mut top_left = div()
             .flex_1()
             .min_w(px(0.0))
             .flex()
             .items_center()
-            .gap(px(6.0));
+            .gap(px(7.0));
         if sess.lifecycle_state != SessionLifecycleState::Active {
             top_left = top_left.child(icon(lc_meta.icon, lc_color, px(13.0)).flex_shrink_0());
         }
         if is_unread {
-            top_left = top_left.child(ui_kit::status_dot(p.accent_primary, px(6.5)));
+            top_left = top_left.child(ui_kit::status_dot(p.status_positive, px(7.0)));
         }
         top_left = top_left.child(
             div()
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
-                .text_size(px(13.0))
-                .font_weight(if is_selected || is_unread {
+                .text_size(px(14.0))
+                .line_height(px(20.0))
+                .font_weight(if emphasize_title {
                     FontWeight::SEMIBOLD
                 } else {
                     FontWeight::MEDIUM
@@ -1776,14 +1829,19 @@ impl AgentDeskView {
         let mut top_trailing = div()
             .flex()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(6.0))
             .flex_shrink_0()
             .child(menu_btn);
         if !rel_time.is_empty() {
             top_trailing = top_trailing.child(
                 div()
-                    .text_size(px(11.0))
-                    .text_color(p.text_muted)
+                    .text_size(px(11.5))
+                    .line_height(px(16.0))
+                    .text_color(if is_selected {
+                        p.text_secondary
+                    } else {
+                        p.text_muted
+                    })
                     .child(rel_time),
             );
         }
@@ -1792,7 +1850,7 @@ impl AgentDeskView {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
+            .gap(px(10.0))
             .w_full()
             .child(top_left)
             .child(top_trailing);
@@ -1816,23 +1874,24 @@ impl AgentDeskView {
         let mut meta_left = div()
             .flex_1()
             .min_w(px(0.0))
+            .overflow_hidden()
             .flex()
-            .flex_wrap()
             .items_center()
             .gap(px(5.0));
 
-        // Agent badge
+        // Bare agent icon matching Go `<CodingAgentIcon size="xs" bare />`.
         meta_left = meta_left.child(
             div()
                 .flex_shrink_0()
-                .px(px(5.0))
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .bg(p.bg_raised)
-                .text_size(px(10.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text_secondary)
-                .child(sess.agent_type.display_name().to_string()),
+                .flex()
+                .items_center()
+                .gap(px(3.0))
+                .text_color(p.text_muted)
+                .child(icon(
+                    agent_compact_icon(&sess.agent_type),
+                    p.text_muted,
+                    px(12.5),
+                )),
         );
 
         if sess.pinned_at_ms.is_some() {
@@ -2042,13 +2101,26 @@ impl AgentDeskView {
                 "session-{section_prefix}-{idx}-{}",
                 sess.id
             )))
+            .relative()
+            .overflow_hidden()
             .w_full()
-            .px(px(10.0))
-            .py(px(9.0))
-            .rounded(px(9.0))
+            .px(px(14.0))
+            .py(px(12.0))
+            .rounded(px(12.0))
             .border_1()
             .border_color(card_border)
             .bg(card_bg)
+            .when_some(accent_bar_color, |el, bar_color| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .left(px(0.0))
+                        .w(px(3.0))
+                        .bg(bar_color),
+                )
+            })
             .when(
                 sess.lifecycle_state == SessionLifecycleState::Dropped,
                 |el| el.opacity(0.65),
@@ -2161,7 +2233,29 @@ impl AgentDeskView {
         let is_unread = effective_status == SessionStatus::Idle
             && self.state.is_session_unread_completed(&sess.id);
         let (card_bg, card_border, hover_bg) =
-            session_card_palette(effective_status, is_selected, p);
+            if is_unread && effective_status == SessionStatus::Idle {
+                if is_selected {
+                    (
+                        p.status_positive_surface,
+                        p.status_positive_border,
+                        p.status_positive_surface,
+                    )
+                } else {
+                    (
+                        tinted(p.status_positive_surface, 0.78),
+                        tinted(p.status_positive_border, 0.65),
+                        p.status_positive_surface,
+                    )
+                }
+            } else {
+                session_card_palette(effective_status, is_selected, p)
+            };
+        let accent_bar_color = is_selected.then_some(match effective_status {
+            SessionStatus::WaitingPermission => p.accent_amber_ink,
+            SessionStatus::Error => p.status_negative_ink,
+            _ if is_unread => p.status_positive,
+            _ => p.accent_primary,
+        });
         let title = if sess.title.trim().is_empty() {
             sess.id.clone()
         } else {
@@ -2195,7 +2289,7 @@ impl AgentDeskView {
             );
         }
         if is_unread {
-            top_left = top_left.child(ui_kit::status_dot(p.accent_primary, px(6.0)));
+            top_left = top_left.child(ui_kit::status_dot(p.status_positive, px(6.5)));
         }
         top_left = top_left.child(
             div()
@@ -2259,22 +2353,15 @@ impl AgentDeskView {
         let mut meta_left = div()
             .flex_1()
             .min_w(px(0.0))
+            .overflow_hidden()
             .flex()
-            .flex_wrap()
             .items_center()
             .gap(px(4.0))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(4.5))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(p.bg_raised)
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text_secondary)
-                    .child(sess.agent_type.display_name().to_string()),
-            );
+            .child(div().flex_shrink_0().flex().items_center().child(icon(
+                agent_compact_icon(&sess.agent_type),
+                p.text_muted,
+                px(11.5),
+            )));
 
         if sess.pinned_at_ms.is_some() {
             let unpin_sid = sess.id.clone();
@@ -2359,13 +2446,26 @@ impl AgentDeskView {
                 "sub-session-{section_prefix}-{idx}-{}",
                 sess.id
             )))
+            .relative()
+            .overflow_hidden()
             .w_full()
-            .px(px(9.0))
-            .py(px(7.0))
-            .rounded(px(8.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(10.0))
             .border_1()
             .border_color(card_border)
             .bg(card_bg)
+            .when_some(accent_bar_color, |el, bar_color| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .left(px(0.0))
+                        .w(px(3.0))
+                        .bg(bar_color),
+                )
+            })
             .when(
                 sess.lifecycle_state == SessionLifecycleState::Dropped,
                 |el| el.opacity(0.65),
@@ -2490,7 +2590,8 @@ mod tests {
             let (_, run_border, _) = session_card_palette(SessionStatus::Running, false, p);
 
             assert_ne!(idle_bg, idle_hover, "{mode:?} idle hover must differ");
-            assert_eq!(sel_border, p.accent_primary, "{mode:?} selected border");
+            assert_eq!(sel_border, p.border_strong, "{mode:?} selected border");
+            assert_eq!(sel_bg, p.bg_raised, "{mode:?} selected bg");
             assert_ne!(sel_bg, idle_bg, "{mode:?} selected bg must differ");
             assert_eq!(wait_bg, p.accent_amber_surface);
             assert_eq!(wait_border, p.accent_amber_border);

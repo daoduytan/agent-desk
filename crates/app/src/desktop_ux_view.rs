@@ -1530,6 +1530,14 @@ impl AgentDeskView {
             self.on_column_drag_move(f32::from(event.position.x), cx);
             return;
         }
+        if self.chat_selection.as_ref().is_some_and(|s| s.dragging) {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.finish_chat_text_selection_drag(cx);
+                return;
+            }
+            self.update_chat_text_selection_drag(event.position, cx);
+            return;
+        }
         let Some(drag) = self.active_split_drag.clone() else {
             return;
         };
@@ -1564,6 +1572,10 @@ impl AgentDeskView {
         // Column resize drags finalize before split-pane drags (spec §4.5).
         if self.column_drag.is_some() {
             self.finish_column_drag(cx);
+            return;
+        }
+        if self.chat_selection.as_ref().is_some_and(|s| s.dragging) {
+            self.finish_chat_text_selection_drag(cx);
             return;
         }
         if self.active_split_drag.take().is_some() {

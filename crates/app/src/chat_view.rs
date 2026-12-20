@@ -9,10 +9,8 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use agent_desk_core::auto_approve::AutoApproveScope;
-use agent_desk_core::metadata::resolve_root_session_id;
 use agent_desk_core::models::{
-    AgentType, ChatMessage, PromptAttachment, Session, SessionLabel, SessionStatus, SubagentInfo,
+    AgentType, ChatMessage, PromptAttachment, Session, SessionStatus, SubagentInfo,
 };
 use agent_desk_core::workflow::WorkflowRunStatus;
 use gpui::{
@@ -22,19 +20,18 @@ use gpui::{
 use serde_json::Value;
 
 use crate::icons::{IconName, icon};
-use crate::markdown::render_markdown;
-use crate::project_manager_state::ProjectManagerState;
+use crate::markdown::{MarkdownSelectionCtx, render_markdown, render_markdown_selectable};
 use crate::quote_reply::{quote_from_chat_message, quote_from_tool_output};
 use crate::state::{
     ActiveHeaderPopover, ChatRow, ChatViewMode, ComposerEligibility, NewSessionDraft,
     StreamingTurn, format_relative_time,
 };
-use crate::theme::{ThemeMode, ThemeTokens, label_color_tokens};
+use crate::theme::{ThemeMode, ThemeTokens};
 use crate::view::{
     AgentDeskView, attachment_display_name, branch_origin_banner_text, branch_preview_snippet,
     chat_empty_state_text, find_session_workspace_path, is_subagent_active, lifecycle_label,
-    new_session_header_subtitle, role_display_name, session_auto_approve_badge, session_subtitle,
-    status_badge_meta, subagent_display_name, subagent_status_badge_meta, truncate_chars,
+    new_session_header_subtitle, role_display_name, session_subtitle, status_badge_meta,
+    subagent_display_name, subagent_status_badge_meta, truncate_chars,
 };
 
 const THINKING_PREVIEW_MAX_CHARS: usize = 80;
@@ -313,26 +310,6 @@ fn themed_action_chip(
         el = el.child(icon(icon_name, p.text_muted, px(12.0)));
     }
     el.child(label)
-}
-
-fn themed_label_chip(label: &SessionLabel, mode: ThemeMode) -> Div {
-    let tok = label_color_tokens(&label.color, mode);
-    div()
-        .flex_shrink_0()
-        .px(px(7.0))
-        .py(px(2.0))
-        .rounded(px(999.0))
-        .border_1()
-        .border_color(tok.border)
-        .bg(tok.bg)
-        .flex()
-        .items_center()
-        .gap(px(5.0))
-        .text_size(px(11.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(tok.ink)
-        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(tok.dot))
-        .child(label.name.clone())
 }
 
 fn themed_empty_card(msg: &'static str, p: &ThemeTokens) -> Div {
@@ -1217,7 +1194,7 @@ impl AgentDeskView {
         draft: Option<&NewSessionDraft>,
         active_session: Option<&Session>,
         p: &'static ThemeTokens,
-        mode: ThemeMode,
+        _mode: ThemeMode,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut header_left = div()
@@ -1450,15 +1427,7 @@ impl AgentDeskView {
             } else {
                 sess.title.clone()
             };
-            let subtitle = {
-                let base = session_subtitle(sess);
-                let ws = sess.workspace_path.trim();
-                if ws.is_empty() {
-                    base
-                } else {
-                    format!("{base} · {ws}")
-                }
-            };
+            let subtitle = session_subtitle(sess);
             let active_rename = self
                 .state
                 .inline_rename
@@ -1535,6 +1504,9 @@ impl AgentDeskView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .when(sess.pinned_at_ms.is_some(), |el| {
+                        el.child(icon(IconName::Pin, p.accent_amber_ink, px(13.0)).flex_shrink_0())
+                    })
                     .child(
                         div()
                             .min_w(px(0.0))
@@ -1708,22 +1680,10 @@ impl AgentDeskView {
             let effective_status = self.state.effective_session_status(sess);
             let (status_text, status_hex) = status_badge_meta(&effective_status);
             let (status_ink, status_bg, status_border) = status_pill_colors(status_hex, p);
-            header_right = header_right
-                .child(
+            if effective_status != SessionStatus::Idle {
+                header_right = header_right.child(
                     div()
                         .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
-                        .bg(p.bg_raised)
-                        .border_1()
-                        .border_color(p.border_hairline)
-                        .text_size(px(11.0))
-                        .text_color(p.text_secondary)
-                        .child(sess.agent_type.display_name().to_string()),
-                )
-                .child(
-                    div()
-                        .px(px(8.0))
                         .py(px(2.0))
                         .rounded(px(999.0))
                         .border_1()
@@ -1734,68 +1694,51 @@ impl AgentDeskView {
                         .text_color(status_ink)
                         .child(status_text),
                 );
+            }
 
-            let session_direct = self
-                .state
-                .auto_approve
-                .sessions
-                .iter()
-                .any(|(k, &v)| v && k.trim() == sess.id.trim());
-            let session_project =
-                (!sess.project_name.trim().is_empty()).then_some(sess.project_name.as_str());
-            let auto_source = self
-                .state
-                .effective_auto_approve_source(&sess.id, session_project);
-            let inherited_on = !session_direct && auto_source.is_some();
-            let aa_label = if self.auto_approve_pending {
-                "Updating..."
-            } else {
-                session_auto_approve_badge(session_direct, auto_source)
-            };
-            let aa_accent = if self.auto_approve_pending {
-                None
-            } else if session_direct {
-                Some(p.status_positive_ink)
-            } else if inherited_on {
-                Some(p.accent_amber_ink)
-            } else {
-                None
-            };
-            let toggle_session_id = sess.id.clone();
-            let session_aa_pill = themed_meta_pill(
-                "chat-session-auto-approve-toggle",
-                aa_label,
-                Some(IconName::ShieldCheck),
-                session_direct || inherited_on,
-                aa_accent,
+            let lifecycle_open = self.state.active_header_popover == ActiveHeaderPopover::Lifecycle;
+            let lifecycle_btn = themed_meta_pill(
+                "chat-header-lifecycle-btn",
+                lifecycle_label(sess.lifecycle_state),
+                None,
+                lifecycle_open,
+                None,
                 p,
             )
-            .when(!self.auto_approve_pending, |pill| {
-                pill.on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.toggle_auto_approve(
-                        AutoApproveScope::Session,
-                        Some(toggle_session_id.clone()),
-                        !session_direct,
-                        cx,
-                    );
-                }))
-            });
-            header_right = header_right.child(session_aa_pill);
+            .child(icon(IconName::ChevronDown, p.text_muted, px(11.0)))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.state
+                    .toggle_header_popover(ActiveHeaderPopover::Lifecycle);
+                cx.notify();
+            }));
 
-            if self.state.chat_view_mode == ChatViewMode::Chat {
-                header_right = header_right.child(
-                    themed_header_button(
-                        "toggle-all-thinking-btn",
-                        "Thinking",
-                        Some(IconName::Eye),
-                        self.state.show_all_thinking,
-                        p,
-                    )
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.handle_toggle_all_thinking(cx);
-                    })),
-                );
-            }
+            let labels_open = self.state.active_header_popover == ActiveHeaderPopover::Labels;
+            let mut seen_labels = HashSet::new();
+            let assigned_label_count = sess
+                .label_ids
+                .iter()
+                .filter(|id| seen_labels.insert(id.as_str()))
+                .filter(|id| self.labels_by_id.contains_key(id.as_str()))
+                .count();
+            let labels_btn_text = if assigned_label_count == 0 {
+                "Labels".to_string()
+            } else {
+                format!("Labels ({assigned_label_count})")
+            };
+            let labels_btn = themed_meta_pill(
+                "chat-header-labels-btn",
+                labels_btn_text,
+                Some(IconName::Tag),
+                labels_open,
+                None,
+                p,
+            )
+            .child(icon(IconName::ChevronDown, p.text_muted, px(11.0)))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.state
+                    .toggle_header_popover(ActiveHeaderPopover::Labels);
+                cx.notify();
+            }));
 
             let is_chat_mode = self.state.chat_view_mode == ChatViewMode::Chat;
             let is_diff_mode = self.state.chat_view_mode == ChatViewMode::Diff;
@@ -1908,83 +1851,34 @@ impl AgentDeskView {
                 .child(chat_tab)
                 .child(diff_tab);
 
-            header_right = header_right.child(mode_segment);
-            if !sess.workspace_path.trim().is_empty() {
-                let ws_for_ed = sess.workspace_path.clone();
-                let ws_for_fd = sess.workspace_path.clone();
-                if !self.state.editors.editors.is_empty() {
-                    let default_ed_name =
-                        ProjectManagerState::resolve_default_editor(&self.state.editors)
-                            .map(|e| e.name.as_str())
-                            .unwrap_or("Editor");
-                    header_right = header_right.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .child(
-                                themed_header_button(
-                                    "chat-open-editor-btn",
-                                    default_ed_name.to_string(),
-                                    Some(IconName::ExternalLink),
-                                    false,
-                                    p,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _event, _window, cx| {
-                                        this.handle_open_project_in_editor(
-                                            ws_for_ed.clone(),
-                                            None,
-                                            cx,
-                                        );
-                                    },
-                                )),
-                            )
-                            .when(self.state.editors.editors.len() > 1, |el| {
-                                let picker_open = self.state.active_header_popover
-                                    == ActiveHeaderPopover::EditorPicker;
-                                el.child(
-                                    themed_header_button(
-                                        "chat-open-editor-picker-btn",
-                                        "",
-                                        Some(IconName::ChevronDown),
-                                        picker_open,
-                                        p,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _event, _window, cx| {
-                                            this.state.toggle_header_popover(
-                                                ActiveHeaderPopover::EditorPicker,
-                                            );
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            }),
-                    );
-                }
-                header_right = header_right.child(
-                    themed_header_button(
-                        "chat-open-finder-btn",
-                        "Finder",
-                        Some(IconName::FolderOpen),
-                        false,
-                        p,
-                    )
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.handle_open_folder(ws_for_fd.clone(), cx);
-                    })),
-                );
-            }
-            header_right = header_right.child(self.render_split_header_controls(&sess.id, cx));
+            let menu_open = self.state.active_header_popover == ActiveHeaderPopover::SessionMenu;
+            let actions_menu_btn = crate::ui_kit::icon_button(
+                "chat-header-actions-menu-btn",
+                IconName::MoreHorizontal,
+                px(28.0),
+                px(16.0),
+                menu_open,
+                p,
+            )
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.state
+                    .toggle_header_popover(ActiveHeaderPopover::SessionMenu);
+                cx.notify();
+            }));
+
+            header_right = header_right
+                .child(lifecycle_btn)
+                .child(labels_btn)
+                .child(mode_segment);
 
             if is_diff_mode {
                 let refresh_session_id = sess.id.clone();
                 header_right = header_right.child(
-                    themed_header_button(
+                    crate::ui_kit::icon_button(
                         "diff-refresh-btn",
-                        "Refresh",
-                        Some(IconName::RefreshCw),
+                        IconName::RefreshCw,
+                        px(28.0),
+                        px(14.0),
                         false,
                         p,
                     )
@@ -1993,6 +1887,10 @@ impl AgentDeskView {
                     })),
                 );
             }
+
+            header_right = header_right
+                .child(actions_menu_btn)
+                .child(self.render_split_header_controls(&sess.id, cx));
         } else {
             header_right = header_right.child(
                 themed_header_button(
@@ -2017,338 +1915,16 @@ impl AgentDeskView {
             .justify_between()
             .gap(px(12.0))
             .child(header_left)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .child(self.render_voice_header_controls("chat-header", cx)),
-                    )
-                    .child(header_right),
-            );
+            .child(header_right);
 
-        let mut header_wrap = div()
+        div()
             .flex_shrink_0()
             .border_b_1()
             .border_color(p.border_hairline)
             .bg(p.bg_session_detail)
             .flex()
             .flex_col()
-            .child(top_bar);
-
-        if draft.is_none()
-            && !matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. })
-            && let Some(sess) = active_session
-        {
-            let is_pinned = sess.pinned_at_ms.is_some();
-            let pin_sid = sess.id.clone();
-            let existing_pin = sess.pinned_at_ms;
-            let pin_btn = themed_meta_pill(
-                "chat-header-pin-btn",
-                if is_pinned { "Unpin" } else { "Pin" },
-                Some(IconName::Pin),
-                is_pinned,
-                is_pinned.then_some(p.accent_amber_ink),
-                p,
-            )
-            .on_click(cx.listener(move |this, _event, window, cx| {
-                this.mutate_session_pin(
-                    pin_sid.clone(),
-                    !is_pinned,
-                    existing_pin,
-                    false,
-                    window,
-                    cx,
-                );
-            }));
-
-            let lifecycle_open = self.state.active_header_popover == ActiveHeaderPopover::Lifecycle;
-            let lifecycle_btn = themed_meta_pill(
-                "chat-header-lifecycle-btn",
-                lifecycle_label(sess.lifecycle_state),
-                None,
-                lifecycle_open,
-                None,
-                p,
-            )
-            .child(icon(IconName::ChevronDown, p.text_muted, px(11.0)))
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.state
-                    .toggle_header_popover(ActiveHeaderPopover::Lifecycle);
-                cx.notify();
-            }));
-
-            let labels_open = self.state.active_header_popover == ActiveHeaderPopover::Labels;
-            let mut seen_labels = HashSet::new();
-            let assigned_labels: Vec<&SessionLabel> = sess
-                .label_ids
-                .iter()
-                .filter(|id| seen_labels.insert(id.as_str()))
-                .filter_map(|id| self.labels_by_id.get(id.as_str()))
-                .collect();
-            let labels_btn_text = if assigned_labels.is_empty() {
-                "Labels".to_string()
-            } else {
-                format!("Labels ({})", assigned_labels.len())
-            };
-            let labels_btn = themed_meta_pill(
-                "chat-header-labels-btn",
-                labels_btn_text,
-                Some(IconName::Tag),
-                labels_open,
-                None,
-                p,
-            )
-            .child(icon(IconName::ChevronDown, p.text_muted, px(11.0)))
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.state
-                    .toggle_header_popover(ActiveHeaderPopover::Labels);
-                cx.notify();
-            }));
-
-            let is_child = !sess.parent_session_id.trim().is_empty();
-            let mut left_meta = div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .child(pin_btn)
-                .child(lifecycle_btn)
-                .child(labels_btn);
-
-            if !is_child {
-                let group_open = self.state.active_header_popover == ActiveHeaderPopover::Group;
-                let assigned_group = (!sess.group_id.trim().is_empty())
-                    .then(|| self.groups_by_id.get(sess.group_id.trim()))
-                    .flatten();
-                let group_btn_text = match assigned_group {
-                    Some(grp) => format!("Group: {}", truncate_chars(&grp.name, 20)),
-                    None => "Group".to_string(),
-                };
-                let group_btn = themed_meta_pill(
-                    "chat-header-group-btn",
-                    group_btn_text,
-                    Some(IconName::Layers),
-                    group_open || assigned_group.is_some(),
-                    (group_open || assigned_group.is_some()).then_some(p.diff_renamed_ink),
-                    p,
-                )
-                .child(icon(IconName::ChevronDown, p.text_muted, px(11.0)))
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.state.toggle_header_popover(ActiveHeaderPopover::Group);
-                    cx.notify();
-                }));
-                left_meta = left_meta.child(group_btn);
-            }
-
-            let can_create_sub = sess.agent_type == AgentType::Antigravity
-                && (!sess.workspace_path.trim().is_empty()
-                    || resolve_root_session_id(&self.state.snapshot.sessions, &sess.id)
-                        .and_then(|rid| {
-                            self.state
-                                .snapshot
-                                .sessions
-                                .iter()
-                                .find(|candidate| candidate.id == rid)
-                        })
-                        .is_some_and(|root| !root.workspace_path.trim().is_empty()));
-            if can_create_sub {
-                let sub_sid = sess.id.clone();
-                left_meta = left_meta.child(
-                    themed_meta_pill(
-                        "chat-header-sub-session-btn",
-                        "Sub-session",
-                        Some(IconName::Plus),
-                        false,
-                        None,
-                        p,
-                    )
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.handle_begin_sub_session_draft(sub_sid.clone(), window, cx);
-                    })),
-                );
-            }
-
-            if is_child {
-                let parent_id = sess.parent_session_id.trim().to_string();
-                let parent_title = self
-                    .state
-                    .snapshot
-                    .sessions
-                    .iter()
-                    .find(|candidate| candidate.id == parent_id)
-                    .map(|parent| {
-                        if parent.title.trim().is_empty() {
-                            parent.id.clone()
-                        } else {
-                            parent.title.clone()
-                        }
-                    })
-                    .unwrap_or_else(|| parent_id.clone());
-                let jump_pid = parent_id.clone();
-                let detach_cid = sess.id.clone();
-                left_meta = left_meta
-                    .child(
-                        themed_meta_pill(
-                            "chat-header-parent-jump-btn",
-                            format!("Parent: {}", truncate_chars(&parent_title, 20)),
-                            Some(IconName::ArrowLeft),
-                            true,
-                            Some(p.link_ink),
-                            p,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _event, _window, cx| {
-                                let target_pid = jump_pid.clone();
-                                this.update_selection_and_notify(cx, move |state| {
-                                    state.select_session_from_spotlight(&target_pid);
-                                });
-                            },
-                        )),
-                    )
-                    .child(
-                        themed_meta_pill(
-                            "chat-header-detach-parent-btn",
-                            "Detach",
-                            None,
-                            false,
-                            None,
-                            p,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _event, window, cx| {
-                                this.mutate_session_parent(
-                                    detach_cid.clone(),
-                                    None,
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )),
-                    );
-            } else if self.state.can_attach_parent(&sess.id) {
-                let attach_sid = sess.id.clone();
-                left_meta = left_meta.child(
-                    themed_meta_pill(
-                        "chat-header-attach-parent-btn",
-                        "Attach parent",
-                        Some(IconName::Link),
-                        false,
-                        None,
-                        p,
-                    )
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        this.open_attach_parent_modal(attach_sid.clone(), window, cx);
-                    })),
-                );
-            } else {
-                let child_count = self.state.child_sessions_of(&sess.id).len();
-                if child_count > 0 {
-                    let noun = if child_count == 1 {
-                        "sub-session"
-                    } else {
-                        "sub-sessions"
-                    };
-                    left_meta = left_meta.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(999.0))
-                            .border_1()
-                            .border_color(p.border_hairline)
-                            .bg(p.bg_raised)
-                            .text_size(px(11.0))
-                            .text_color(p.text_muted)
-                            .child(format!("{child_count} {noun}")),
-                    );
-                }
-            }
-
-            for label in assigned_labels {
-                left_meta = left_meta.child(themed_label_chip(label, mode));
-            }
-
-            let move_sid = sess.id.clone();
-            let delete_sid = sess.id.clone();
-            let hover_bg = p.bg_hover;
-            let del_hover = tinted(p.status_negative, 0.24);
-            let right_meta = div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .id("chat-header-move-project-btn")
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(p.border_hairline)
-                        .bg(p.bg_raised)
-                        .hover(move |style| style.bg(hover_bg))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text_secondary)
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.open_move_project_modal(move_sid.clone(), window, cx);
-                        }))
-                        .child(icon(IconName::Folder, p.text_muted, px(12.0)))
-                        .child("Move"),
-                )
-                .child(
-                    div()
-                        .id("chat-header-delete-session-btn")
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(p.status_negative_border)
-                        .bg(p.status_negative_surface)
-                        .hover(move |style| style.bg(del_hover))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.status_negative_ink)
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.open_delete_session_modal(delete_sid.clone(), window, cx);
-                        }))
-                        .child(icon(IconName::Trash, p.status_negative_ink, px(12.0)))
-                        .child("Delete"),
-                );
-
-            header_wrap = header_wrap.child(
-                div()
-                    .w_full()
-                    .px(px(16.0))
-                    .pt(px(0.0))
-                    .pb(px(7.0))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(left_meta)
-                    .child(right_meta),
-            );
-        }
-
-        header_wrap
+            .child(top_bar)
     }
 
     fn render_message_item(
@@ -2662,11 +2238,27 @@ impl AgentDeskView {
             } else {
                 p.text_primary
             };
-            container = container.child(render_markdown(
+            let sel_author = if is_user {
+                "You".to_string()
+            } else {
+                role_display_name(&msg.role).to_string()
+            };
+            let sel_bg = tinted(p.accent_primary, 0.28);
+            let sel_ctx = MarkdownSelectionCtx {
+                selection: self.chat_selection.as_ref(),
+                selection_bg: sel_bg,
+                registry: &self.text_layouts,
+                view_entity: &view_entity,
+                session_id: &source_session_id,
+                message_id: &msg.id,
+                author: &sel_author,
+            };
+            container = container.child(render_markdown_selectable(
                 &msg.content,
                 &format!("msg-{row_ix}-{}", msg.id),
                 p,
                 body_color,
+                Some(&sel_ctx),
             ));
         }
 
@@ -3053,11 +2645,23 @@ impl AgentDeskView {
         }
 
         if !turn.assistant_text.is_empty() {
-            assistant_area = assistant_area.child(render_markdown(
+            let sid = self.state.selected_session_id.as_deref().unwrap_or("");
+            let sel_bg = tinted(p.accent_primary, 0.28);
+            let sel_ctx = MarkdownSelectionCtx {
+                selection: self.chat_selection.as_ref(),
+                selection_bg: sel_bg,
+                registry: &self.text_layouts,
+                view_entity,
+                session_id: sid,
+                message_id: "streaming",
+                author: "Assistant",
+            };
+            assistant_area = assistant_area.child(render_markdown_selectable(
                 &turn.assistant_text,
                 "stream-assistant",
                 p,
                 p.text_primary,
+                Some(&sel_ctx),
             ));
         } else if turn.thinking_text.trim().is_empty() {
             assistant_area = assistant_area.child(

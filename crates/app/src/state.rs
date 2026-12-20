@@ -326,6 +326,7 @@ pub enum ActiveHeaderPopover {
     Labels,
     Group,
     EditorPicker,
+    SessionMenu,
 }
 
 /// Quick actions surfaced inside the Spotlight modal (`Cmd+K`).
