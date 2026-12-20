@@ -408,6 +408,7 @@ impl AgentDeskView {
                             let hover_bg = p.bg_hover;
                             div()
                                 .w_full()
+                                .px(px(20.0))
                                 .pb(px(12.0))
                                 .flex()
                                 .justify_center()
@@ -461,6 +462,7 @@ impl AgentDeskView {
                             };
                             div()
                                 .w_full()
+                                .px(px(20.0))
                                 .pb(px(18.0))
                                 .flex()
                                 .justify_center()
@@ -481,6 +483,7 @@ impl AgentDeskView {
                             };
                             div()
                                 .w_full()
+                                .px(px(20.0))
                                 .pb(px(18.0))
                                 .flex()
                                 .justify_center()
@@ -494,7 +497,6 @@ impl AgentDeskView {
                 .flex_1()
                 .min_h(px(0.0))
                 .size_full()
-                .px(px(20.0))
                 .py(px(16.0))
                 .into_any_element()
             };
@@ -672,12 +674,272 @@ impl AgentDeskView {
                 col = col.child(notice);
             }
 
-            col.child(self.render_composer_bar(cx)).on_drop(cx.listener(
-                |this, paths: &ExternalPaths, _window, cx| {
-                    this.handle_external_file_drop(paths.paths(), cx);
-                },
-            ))
+            col = col.child(self.render_composer_bar(cx));
+            if draft.is_none()
+                && let Some(sess) = active_session
+            {
+                col = col.child(self.render_chat_bottom_bar(sess, p, cx));
+            }
+            col.on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+                this.handle_external_file_drop(paths.paths(), cx);
+            }))
         }
+    }
+
+    fn render_chat_bottom_bar(
+        &self,
+        sess: &Session,
+        p: &'static ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let diff_summary = self
+            .state
+            .diff_by_session
+            .get(&sess.id)
+            .and_then(|st| st.summary.as_ref());
+        let branch_label = diff_summary
+            .filter(|s| s.is_git_repo && !s.branch.trim().is_empty())
+            .map(|s| s.branch.trim().to_string())
+            .or_else(|| {
+                let ws = sess.workspace_path.trim();
+                (!ws.is_empty()).then(|| {
+                    Path::new(ws)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(ws)
+                        .to_string()
+                })
+            });
+
+        let mut left = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .min_w(px(0.0))
+            .overflow_hidden();
+
+        if let Some(branch) = branch_label {
+            let sid_refresh = sess.id.clone();
+            let hover_bg = p.bg_hover;
+            left = left
+                .child(
+                    div()
+                        .id("bottom-bar-branch-chip")
+                        .min_w(px(0.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_secondary)
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.handle_set_chat_view_mode(ChatViewMode::Diff, cx);
+                        }))
+                        .child(icon(IconName::GitBranch, p.text_muted, px(12.0)).flex_shrink_0())
+                        .child(div().min_w(px(0.0)).truncate().child(branch)),
+                )
+                .when(!sess.workspace_path.trim().is_empty(), |el| {
+                    el.child(
+                        div()
+                            .id("bottom-bar-git-refresh")
+                            .flex_shrink_0()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(4.0))
+                            .hover(move |s| s.bg(hover_bg))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.request_diff_summary_load(sid_refresh.clone(), true, cx);
+                            }))
+                            .child(icon(IconName::RefreshCw, p.text_muted, px(11.5))),
+                    )
+                });
+        }
+
+        if let Some(summary) = diff_summary.filter(|s| s.is_git_repo && s.total_files > 0) {
+            let hover_bg = p.bg_hover;
+            left = left.child(
+                div()
+                    .id("bottom-bar-diff-count")
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.handle_set_chat_view_mode(ChatViewMode::Diff, cx);
+                    }))
+                    .child(format!(
+                        "{} {}",
+                        summary.total_files,
+                        if summary.total_files == 1 {
+                            "file"
+                        } else {
+                            "files"
+                        }
+                    ))
+                    .when(summary.total_additions > 0, |el| {
+                        el.child(
+                            div()
+                                .text_color(p.diff_add_ink)
+                                .child(format!("+{}", summary.total_additions)),
+                        )
+                    })
+                    .when(summary.total_deletions > 0, |el| {
+                        el.child(
+                            div()
+                                .text_color(p.diff_del_ink)
+                                .child(format!("-{}", summary.total_deletions)),
+                        )
+                    }),
+            );
+        }
+
+        // Right side trailing controls matching Go SessionGitStatusBar.
+        let session_direct = self
+            .state
+            .auto_approve
+            .sessions
+            .iter()
+            .any(|(k, &v)| v && k.trim() == sess.id.trim());
+        let session_project =
+            (!sess.project_name.trim().is_empty()).then_some(sess.project_name.as_str());
+        let auto_source = self
+            .state
+            .effective_auto_approve_source(&sess.id, session_project);
+        let inherited_on = !session_direct && auto_source.is_some();
+        let aa_label = if self.auto_approve_pending {
+            "Updating..."
+        } else {
+            crate::view::session_auto_approve_badge(session_direct, auto_source)
+        };
+        let aa_accent = if self.auto_approve_pending {
+            None
+        } else if session_direct {
+            Some(p.status_positive_ink)
+        } else if inherited_on {
+            Some(p.accent_amber_ink)
+        } else {
+            None
+        };
+        let aa_sid = sess.id.clone();
+
+        let mut right = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+
+        if !sess.workspace_path.trim().is_empty() {
+            let ws_ed = sess.workspace_path.clone();
+            let ws_fd = sess.workspace_path.clone();
+            let hover_bg = p.bg_hover;
+            if !self.state.editors.editors.is_empty() {
+                right = right.child(
+                    div()
+                        .id("bottom-bar-open-editor")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .hover(move |s| s.bg(hover_bg))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.0))
+                        .text_color(p.text_muted)
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.handle_open_project_in_editor(ws_ed.clone(), None, cx);
+                        }))
+                        .child(icon(IconName::ExternalLink, p.text_muted, px(11.5)))
+                        .child("Editor"),
+                );
+            }
+            right = right.child(
+                div()
+                    .id("bottom-bar-open-finder")
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_open_folder(ws_fd.clone(), cx);
+                    }))
+                    .child(icon(IconName::FolderOpen, p.text_muted, px(11.5)))
+                    .child("Finder"),
+            );
+        }
+
+        right = right
+            .child(
+                themed_meta_pill(
+                    "bottom-bar-thinking-toggle",
+                    "Thinking",
+                    Some(IconName::Eye),
+                    self.state.show_all_thinking,
+                    None,
+                    p,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.handle_toggle_all_thinking(cx);
+                })),
+            )
+            .child(
+                themed_meta_pill(
+                    "bottom-bar-auto-approve-toggle",
+                    aa_label,
+                    Some(IconName::ShieldCheck),
+                    session_direct || inherited_on,
+                    aa_accent,
+                    p,
+                )
+                .when(!self.auto_approve_pending, |pill| {
+                    pill.on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.toggle_auto_approve(
+                            agent_desk_core::auto_approve::AutoApproveScope::Session,
+                            Some(aa_sid.clone()),
+                            !session_direct,
+                            cx,
+                        );
+                    }))
+                }),
+            );
+
+        div()
+            .id("chat-bottom-bar")
+            .w_full()
+            .h(px(32.0))
+            .flex_shrink_0()
+            .px(px(14.0))
+            .border_t_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_session_detail)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(left)
+            .child(right)
     }
 
     fn render_subagent_readonly_footer(
