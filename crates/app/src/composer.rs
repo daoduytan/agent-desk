@@ -69,6 +69,7 @@ impl ComposerTheme {
 type SubmitCallback = Rc<dyn Fn(String, &mut Window, &mut App) + 'static>;
 type EscapeCallback = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 type NavigateCallback = Rc<dyn Fn(i32, &mut Window, &mut App) + 'static>;
+type TabCallback = Rc<dyn Fn(bool, &mut Window, &mut App) + 'static>;
 type PasteImageCallback = Rc<dyn Fn(Image, &mut Window, &mut App) + 'static>;
 
 fn clamp_char_boundary(text: &str, offset: usize) -> usize {
@@ -138,6 +139,7 @@ pub struct ComposerState {
     content: String,
     selected_range: Range<usize>,
     marked_range: Option<Range<usize>>,
+    selection_anchor: Option<usize>,
 }
 
 impl ComposerState {
@@ -175,6 +177,17 @@ impl ComposerState {
         let end = self.content.len();
         self.selected_range = end..end;
         self.marked_range = None;
+        self.selection_anchor = None;
+    }
+
+    /// Replaces the entire buffer and selection atomically (used by markdown editing helpers).
+    pub fn apply_buffer_edit(&mut self, next_text: String, next_range: Range<usize>) {
+        let start = clamp_char_boundary(&next_text, next_range.start);
+        let end = clamp_char_boundary(&next_text, next_range.end.max(start));
+        self.content = next_text;
+        self.selected_range = start..end;
+        self.marked_range = None;
+        self.selection_anchor = None;
     }
 
     pub fn take_trimmed_prompt(&mut self) -> Option<String> {
@@ -348,6 +361,7 @@ impl ComposerState {
     }
 
     pub fn move_left(&mut self) {
+        self.selection_anchor = None;
         if !self.selected_range.is_empty() {
             let start = clamp_char_boundary(&self.content, self.selected_range.start);
             self.selected_range = start..start;
@@ -358,6 +372,7 @@ impl ComposerState {
     }
 
     pub fn move_right(&mut self) {
+        self.selection_anchor = None;
         if !self.selected_range.is_empty() {
             let end = clamp_char_boundary(&self.content, self.selected_range.end);
             self.selected_range = end..end;
@@ -368,16 +383,130 @@ impl ComposerState {
     }
 
     pub fn move_home(&mut self) {
+        self.selection_anchor = None;
         self.selected_range = 0..0;
     }
 
     pub fn move_end(&mut self) {
+        self.selection_anchor = None;
         let end = self.content.len();
         self.selected_range = end..end;
     }
 
+    fn current_selection_anchor_and_focus(&self) -> (usize, usize) {
+        let start = clamp_char_boundary(&self.content, self.selected_range.start);
+        let end = clamp_char_boundary(&self.content, self.selected_range.end.max(start));
+        match self.selection_anchor {
+            Some(anchor) => {
+                let a = clamp_char_boundary(&self.content, anchor);
+                if a == start {
+                    (start, end)
+                } else {
+                    (end, start)
+                }
+            }
+            None => (start, end),
+        }
+    }
+
+    fn set_selection_from_anchor_focus(&mut self, anchor: usize, focus: usize) {
+        let a = clamp_char_boundary(&self.content, anchor);
+        let f = clamp_char_boundary(&self.content, focus);
+        if a == f {
+            self.selected_range = a..a;
+            self.selection_anchor = None;
+        } else if a < f {
+            self.selected_range = a..f;
+            self.selection_anchor = Some(a);
+        } else {
+            self.selected_range = f..a;
+            self.selection_anchor = Some(a);
+        }
+    }
+
+    pub fn extend_selection_left(&mut self) {
+        let (anchor, focus) = self.current_selection_anchor_and_focus();
+        let next_focus = self.previous_char_boundary(focus);
+        self.set_selection_from_anchor_focus(anchor, next_focus);
+    }
+
+    pub fn extend_selection_right(&mut self) {
+        let (anchor, focus) = self.current_selection_anchor_and_focus();
+        let next_focus = self.next_char_boundary(focus);
+        self.set_selection_from_anchor_focus(anchor, next_focus);
+    }
+
+    pub fn extend_selection_home(&mut self) {
+        let (anchor, _focus) = self.current_selection_anchor_and_focus();
+        self.set_selection_from_anchor_focus(anchor, 0);
+    }
+
+    pub fn extend_selection_end(&mut self) {
+        let (anchor, _focus) = self.current_selection_anchor_and_focus();
+        self.set_selection_from_anchor_focus(anchor, self.content.len());
+    }
+
+    pub fn move_up(&mut self) {
+        if !self.selected_range.is_empty() {
+            let start = clamp_char_boundary(&self.content, self.selected_range.start);
+            self.selected_range = start..start;
+            return;
+        }
+        let cursor = clamp_char_boundary(&self.content, self.selected_range.start);
+        let before = &self.content[..cursor];
+        let Some(prev_nl) = before.rfind('\n') else {
+            self.selected_range = 0..0;
+            return;
+        };
+        let line_start = prev_nl.saturating_add(1);
+        let target_col = self.content[line_start..cursor].chars().count();
+        let prev_line_start = self.content[..prev_nl]
+            .rfind('\n')
+            .map_or(0, |idx| idx.saturating_add(1));
+        let prev_line = &self.content[prev_line_start..prev_nl];
+        let offset = prev_line
+            .char_indices()
+            .nth(target_col)
+            .map_or(prev_line.len(), |(byte_idx, _)| byte_idx);
+        let next = clamp_char_boundary(&self.content, prev_line_start.saturating_add(offset));
+        self.selected_range = next..next;
+    }
+
+    pub fn move_down(&mut self) {
+        if !self.selected_range.is_empty() {
+            let end = clamp_char_boundary(&self.content, self.selected_range.end);
+            self.selected_range = end..end;
+            return;
+        }
+        let cursor = clamp_char_boundary(&self.content, self.selected_range.end);
+        let after = &self.content[cursor..];
+        let Some(rel_next_nl) = after.find('\n') else {
+            let end = self.content.len();
+            self.selected_range = end..end;
+            return;
+        };
+        let cur_line_start = self.content[..cursor]
+            .rfind('\n')
+            .map_or(0, |idx| idx.saturating_add(1));
+        let target_col = self.content[cur_line_start..cursor].chars().count();
+        let next_line_start = cursor.saturating_add(rel_next_nl).saturating_add(1);
+        let next_line_end = self.content[next_line_start..]
+            .find('\n')
+            .map_or(self.content.len(), |rel| {
+                next_line_start.saturating_add(rel)
+            });
+        let next_line = &self.content[next_line_start..next_line_end];
+        let offset = next_line
+            .char_indices()
+            .nth(target_col)
+            .map_or(next_line.len(), |(byte_idx, _)| byte_idx);
+        let next = clamp_char_boundary(&self.content, next_line_start.saturating_add(offset));
+        self.selected_range = next..next;
+    }
+
     pub fn select_all(&mut self) {
         self.selected_range = 0..self.content.len();
+        self.selection_anchor = None;
     }
 
     pub fn selected_text(&self) -> &str {
@@ -468,6 +597,360 @@ impl ComposerState {
     }
 }
 
+/// Markdown formatting shortcuts supported in markdown-enabled composers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkdownShortcut {
+    Bold,
+    Italic,
+    Code,
+}
+
+fn is_valid_http_url(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"));
+    if let Some(after) = rest {
+        let host = after.split(['/', '?', '#']).next().unwrap_or("");
+        !host.is_empty()
+    } else {
+        false
+    }
+}
+
+fn parse_fence_open(line: &str) -> Option<(char, usize)> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = &line[leading_spaces..];
+    let first = rest.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let fence_len = rest.bytes().take_while(|&b| b as char == first).count();
+    if fence_len < 3 {
+        return None;
+    }
+    let info = &rest[fence_len..];
+    if first == '`' && info.contains('`') {
+        return None;
+    }
+    Some((first, fence_len))
+}
+
+fn is_fence_close(line: &str, open_char: char, open_len: usize) -> bool {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let rest = &line[leading_spaces..];
+    let fence_len = rest.bytes().take_while(|&b| b as char == open_char).count();
+    if fence_len < open_len {
+        return false;
+    }
+    rest[fence_len..].chars().all(|c| c == ' ' || c == '\t')
+}
+
+/// Returns `true` when `cursor` lies inside an unclosed fenced code block.
+pub fn is_inside_unclosed_code_fence(text: &str, cursor: usize) -> bool {
+    let end = clamp_char_boundary(text, cursor);
+    let before = &text[..end];
+    let mut open: Option<(char, usize)> = None;
+    for line in before.split('\n') {
+        let clean = line.strip_suffix('\r').unwrap_or(line);
+        if let Some((ch, len)) = open {
+            if is_fence_close(clean, ch, len) {
+                open = None;
+            }
+        } else if let Some(spec) = parse_fence_open(clean) {
+            open = Some(spec);
+        }
+    }
+    open.is_some()
+}
+
+fn split_leading_ws(line: &str) -> (&str, &str) {
+    let idx = line
+        .char_indices()
+        .find(|(_, c)| *c != ' ' && *c != '\t')
+        .map_or(line.len(), |(i, _)| i);
+    (&line[..idx], &line[idx..])
+}
+
+fn parse_list_continuation(line_before_cursor: &str) -> Option<(&str, String, &str)> {
+    let (indent, rest) = split_leading_ws(line_before_cursor);
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'-' | b'*' | b'+') && bytes[1] == b' ' {
+        let marker_char = bytes[0] as char;
+        let after = &rest[2..];
+        if let Some(check_rest) = after
+            .strip_prefix("[ ] ")
+            .or_else(|| after.strip_prefix("[x] "))
+            .or_else(|| after.strip_prefix("[X] "))
+        {
+            return Some((indent, format!("{marker_char} [ ] "), check_rest));
+        }
+        return Some((indent, format!("{marker_char} "), after));
+    }
+    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len > 0 && rest.len() >= digits_len.saturating_add(2) {
+        let punct = rest.as_bytes()[digits_len];
+        let space = rest.as_bytes()[digits_len.saturating_add(1)];
+        if (punct == b'.' || punct == b')') && space == b' ' {
+            let num: u64 = rest[..digits_len].parse().ok()?;
+            let next_num = num.saturating_add(1);
+            let after = &rest[digits_len.saturating_add(2)..];
+            return Some((indent, format!("{next_num}{} ", punct as char), after));
+        }
+    }
+    None
+}
+
+/// Continues code-fence indentation, bullet/checklist/ordered lists, or exits empty list markers.
+pub fn apply_markdown_newline(text: &str, range: Range<usize>) -> Option<(String, Range<usize>)> {
+    let start = clamp_char_boundary(text, range.start);
+    let end = clamp_char_boundary(text, range.end.max(start));
+    let line_start = text[..start].rfind('\n').map_or(0, |i| i.saturating_add(1));
+    let line_before = &text[line_start..start];
+    let line_end = text[end..]
+        .find('\n')
+        .map_or(text.len(), |rel| end.saturating_add(rel));
+    let rest_of_line = &text[end..line_end];
+
+    if is_inside_unclosed_code_fence(text, start) {
+        let (indent, _) = split_leading_ws(line_before);
+        let insert = format!("\n{indent}");
+        let mut next = String::with_capacity(text.len().saturating_add(insert.len()));
+        next.push_str(&text[..start]);
+        next.push_str(&insert);
+        next.push_str(&text[end..]);
+        let cursor = start.saturating_add(insert.len());
+        return Some((next, cursor..cursor));
+    }
+
+    let (indent, next_marker, after_marker) = parse_list_continuation(line_before)?;
+    if start == end && after_marker.trim().is_empty() && rest_of_line.trim().is_empty() {
+        let mut next = String::with_capacity(text.len());
+        next.push_str(&text[..line_start]);
+        next.push_str(&text[line_end..]);
+        return Some((next, line_start..line_start));
+    }
+
+    let insert = format!("\n{indent}{next_marker}");
+    let mut next = String::with_capacity(text.len().saturating_add(insert.len()));
+    next.push_str(&text[..start]);
+    next.push_str(&insert);
+    next.push_str(&text[end..]);
+    let cursor = start.saturating_add(insert.len());
+    Some((next, cursor..cursor))
+}
+
+fn is_contextual_indent_line(line: &str) -> bool {
+    let (_, rest) = split_leading_ws(line);
+    if rest.starts_with('>') {
+        return true;
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'-' | b'*' | b'+') && bytes[1] == b' ' {
+        return true;
+    }
+    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits_len > 0
+        && rest.len() >= digits_len.saturating_add(2)
+        && matches!(rest.as_bytes()[digits_len], b'.' | b')')
+        && rest.as_bytes()[digits_len.saturating_add(1)] == b' '
+}
+
+/// Indents or outdents selected lines (or contextual list/quote/fence lines).
+pub fn apply_markdown_indent(
+    text: &str,
+    range: Range<usize>,
+    outdent: bool,
+) -> Option<(String, Range<usize>)> {
+    let start = clamp_char_boundary(text, range.start);
+    let end = clamp_char_boundary(text, range.end.max(start));
+    let has_selection = start != end;
+    let block_start = text[..start].rfind('\n').map_or(0, |i| i.saturating_add(1));
+    let effective_end = if has_selection && end > block_start && text.as_bytes()[end - 1] == b'\n' {
+        end.saturating_sub(1)
+    } else {
+        end
+    };
+    let block_end = text[effective_end..]
+        .find('\n')
+        .map_or(text.len(), |rel| effective_end.saturating_add(rel));
+    let block_text = &text[block_start..block_end];
+
+    if !has_selection
+        && !is_inside_unclosed_code_fence(text, start)
+        && !is_contextual_indent_line(block_text)
+    {
+        return None;
+    }
+
+    let mut first_delta: isize = 0;
+    let mut total_delta: isize = 0;
+    let mut updated_lines = Vec::new();
+    for (idx, line) in block_text.split('\n').enumerate() {
+        if !outdent {
+            if idx == 0 {
+                first_delta = 2;
+            }
+            total_delta = total_delta.saturating_add(2);
+            updated_lines.push(format!("  {line}"));
+        } else if let Some(stripped) = line.strip_prefix("  ") {
+            if idx == 0 {
+                first_delta = -2;
+            }
+            total_delta = total_delta.saturating_sub(2);
+            updated_lines.push(stripped.to_string());
+        } else if let Some(stripped) = line.strip_prefix('\t').or_else(|| line.strip_prefix(' ')) {
+            if idx == 0 {
+                first_delta = -1;
+            }
+            total_delta = total_delta.saturating_sub(1);
+            updated_lines.push(stripped.to_string());
+        } else {
+            updated_lines.push(line.to_string());
+        }
+    }
+
+    if total_delta == 0 {
+        return Some((text.to_string(), start..end));
+    }
+
+    let joined = updated_lines.join("\n");
+    let mut next = String::with_capacity(
+        text.len()
+            .saturating_sub(block_text.len())
+            .saturating_add(joined.len()),
+    );
+    next.push_str(&text[..block_start]);
+    next.push_str(&joined);
+    next.push_str(&text[block_end..]);
+
+    let next_start_raw = (start as isize).saturating_add(first_delta);
+    let next_start = (next_start_raw.max(block_start as isize) as usize).min(next.len());
+    let next_end_raw = (end as isize).saturating_add(total_delta);
+    let next_end = (next_end_raw.max(next_start as isize) as usize).min(next.len());
+    let next_start = clamp_char_boundary(&next, next_start);
+    let next_end = clamp_char_boundary(&next, next_end);
+    Some((next, next_start..next_end))
+}
+
+fn count_trailing_byte(text: &str, byte: u8) -> usize {
+    text.bytes().rev().take_while(|&b| b == byte).count()
+}
+
+fn count_leading_byte(text: &str, byte: u8) -> usize {
+    text.bytes().take_while(|&b| b == byte).count()
+}
+
+fn toggle_wrap(
+    text: &str,
+    range: Range<usize>,
+    prefix: &str,
+    suffix: &str,
+) -> (String, Range<usize>) {
+    let start = clamp_char_boundary(text, range.start);
+    let end = clamp_char_boundary(text, range.end.max(start));
+    let before = &text[..start];
+    let selected = &text[start..end];
+    let after = &text[end..];
+
+    let outer_wrapped = if prefix == "*" && suffix == "*" {
+        count_trailing_byte(before, b'*') % 2 == 1 && count_leading_byte(after, b'*') % 2 == 1
+    } else {
+        before.ends_with(prefix) && after.starts_with(suffix)
+    };
+    if outer_wrapped {
+        let mut next = String::with_capacity(text.len());
+        next.push_str(&before[..before.len().saturating_sub(prefix.len())]);
+        next.push_str(selected);
+        next.push_str(&after[suffix.len()..]);
+        let next_start = start.saturating_sub(prefix.len());
+        return (next, next_start..next_start.saturating_add(selected.len()));
+    }
+
+    if selected.len() >= prefix.len().saturating_add(suffix.len())
+        && selected.starts_with(prefix)
+        && selected.ends_with(suffix)
+    {
+        let inner = &selected[prefix.len()..selected.len().saturating_sub(suffix.len())];
+        let mut next = String::with_capacity(text.len());
+        next.push_str(before);
+        next.push_str(inner);
+        next.push_str(after);
+        return (next, start..start.saturating_add(inner.len()));
+    }
+
+    let mut next = String::with_capacity(
+        text.len()
+            .saturating_add(prefix.len())
+            .saturating_add(suffix.len()),
+    );
+    next.push_str(before);
+    next.push_str(prefix);
+    next.push_str(selected);
+    next.push_str(suffix);
+    next.push_str(after);
+    let next_start = start.saturating_add(prefix.len());
+    (next, next_start..next_start.saturating_add(selected.len()))
+}
+
+/// Toggles Markdown wrapping for Bold, Italic, or inline/fenced Code.
+pub fn apply_markdown_shortcut(
+    text: &str,
+    range: Range<usize>,
+    shortcut: MarkdownShortcut,
+) -> (String, Range<usize>) {
+    match shortcut {
+        MarkdownShortcut::Bold => toggle_wrap(text, range, "**", "**"),
+        MarkdownShortcut::Italic => toggle_wrap(text, range, "*", "*"),
+        MarkdownShortcut::Code => {
+            let start = clamp_char_boundary(text, range.start);
+            let end = clamp_char_boundary(text, range.end.max(start));
+            if text[start..end].contains('\n') {
+                toggle_wrap(text, range, "```\n", "\n```")
+            } else {
+                toggle_wrap(text, range, "`", "`")
+            }
+        }
+    }
+}
+
+/// Wraps non-URL selected text in a Markdown link `[selected](url)` when pasting an HTTP(S) URL.
+pub fn apply_markdown_paste_url(
+    text: &str,
+    range: Range<usize>,
+    pasted: &str,
+) -> Option<(String, Range<usize>)> {
+    let start = clamp_char_boundary(text, range.start);
+    let end = clamp_char_boundary(text, range.end.max(start));
+    if start == end {
+        return None;
+    }
+    let selected = &text[start..end];
+    if selected.trim().is_empty() || is_valid_http_url(selected) {
+        return None;
+    }
+    let trimmed_paste = pasted.trim();
+    if !is_valid_http_url(trimmed_paste) {
+        return None;
+    }
+    let replacement = format!("[{selected}]({trimmed_paste})");
+    let mut next = String::with_capacity(text.len().saturating_add(replacement.len()));
+    next.push_str(&text[..start]);
+    next.push_str(&replacement);
+    next.push_str(&text[end..]);
+    let cursor = start.saturating_add(replacement.len());
+    Some((next, cursor..cursor))
+}
+
 /// Returns `true` for app-global shortcuts (`Cmd+Q`, `Cmd+W`, `Cmd+R`, `Cmd+B`, `Cmd+K`)
 /// that `ComposerView::on_key_down` must let propagate to GPUI's global keybindings.
 pub fn should_propagate_global_shortcut(
@@ -553,8 +1036,8 @@ pub fn resolve_composer_key_action(
         }
         "enter" => ComposerKeyAction::Submit,
         "escape" if !shift && has_on_escape => ComposerKeyAction::Escape,
-        "up" if !shift && has_on_navigate => ComposerKeyAction::Navigate(-1),
-        "down" if !shift && has_on_navigate => ComposerKeyAction::Navigate(1),
+        "up" if single_line && !shift && has_on_navigate => ComposerKeyAction::Navigate(-1),
+        "down" if single_line && !shift && has_on_navigate => ComposerKeyAction::Navigate(1),
         _ => ComposerKeyAction::Ignore,
     }
 }
@@ -580,9 +1063,11 @@ pub struct ComposerView {
     on_submit: SubmitCallback,
     on_escape: Option<EscapeCallback>,
     on_navigate: Option<NavigateCallback>,
+    on_tab: Option<TabCallback>,
     on_popup_confirm: Option<EscapeCallback>,
     on_paste_image: Option<PasteImageCallback>,
     popup_capture: bool,
+    markdown_editing: bool,
     last_lines: Vec<LayoutLine>,
     last_bounds: Option<Bounds<Pixels>>,
     last_line_height: Option<Pixels>,
@@ -607,9 +1092,11 @@ impl ComposerView {
             on_submit: Rc::new(on_submit),
             on_escape: None,
             on_navigate: None,
+            on_tab: None,
             on_popup_confirm: None,
             on_paste_image: None,
             popup_capture: false,
+            markdown_editing: false,
             last_lines: Vec::new(),
             last_bounds: None,
             last_line_height: None,
@@ -630,6 +1117,16 @@ impl ComposerView {
 
     pub fn set_on_navigate(&mut self, cb: impl Fn(i32, &mut Window, &mut App) + 'static) {
         self.on_navigate = Some(Rc::new(cb));
+    }
+
+    /// Registers a `Tab`/`Shift+Tab` callback fired when popup capture is inactive.
+    pub fn set_on_tab(&mut self, cb: impl Fn(bool, &mut Window, &mut App) + 'static) {
+        self.on_tab = Some(Rc::new(cb));
+    }
+
+    /// Enables or disables smart Markdown editing shortcuts and URL link pasting.
+    pub fn set_markdown_editing(&mut self, enabled: bool) {
+        self.markdown_editing = enabled;
     }
 
     /// Registers the `@` mention popup confirm callback (Enter/Tab while captured).
@@ -795,6 +1292,28 @@ impl ComposerView {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+        let not_composing = !self.state.is_composing_ime();
+        let cmd_only = mods.platform && !mods.shift && !mods.control && !mods.alt;
+
+        // In markdown editors, Cmd+B formats Bold ONLY when text is selected;
+        // otherwise it propagates to ToggleSidebar as usual.
+        if self.markdown_editing
+            && !self.single_line
+            && not_composing
+            && cmd_only
+            && key.eq_ignore_ascii_case("b")
+            && !self.state.selected_text().is_empty()
+        {
+            let (next, rng) = apply_markdown_shortcut(
+                self.state.content(),
+                self.state.selected_range(),
+                MarkdownShortcut::Bold,
+            );
+            self.state.apply_buffer_edit(next, rng);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
 
         if should_propagate_global_shortcut(key, mods.platform, mods.shift, mods.control, mods.alt)
         {
@@ -806,8 +1325,78 @@ impl ComposerView {
         }
 
         let no_cmd_ctrl_alt = !mods.platform && !mods.control && !mods.alt;
-        let cmd_only = mods.platform && !mods.shift && !mods.control && !mods.alt;
-        let not_composing = !self.state.is_composing_ime();
+
+        if self.markdown_editing && !self.single_line && not_composing {
+            let cmd_shift = mods.platform && mods.shift && !mods.control && !mods.alt;
+            if cmd_shift && key.eq_ignore_ascii_case("b") {
+                let (next, rng) = apply_markdown_shortcut(
+                    self.state.content(),
+                    self.state.selected_range(),
+                    MarkdownShortcut::Bold,
+                );
+                self.state.apply_buffer_edit(next, rng);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if cmd_only && (key.eq_ignore_ascii_case("i") || key.eq_ignore_ascii_case("e")) {
+                let shortcut = if key.eq_ignore_ascii_case("i") {
+                    MarkdownShortcut::Italic
+                } else {
+                    MarkdownShortcut::Code
+                };
+                let (next, rng) = apply_markdown_shortcut(
+                    self.state.content(),
+                    self.state.selected_range(),
+                    shortcut,
+                );
+                self.state.apply_buffer_edit(next, rng);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if key == "tab"
+                && no_cmd_ctrl_alt
+                && !self.popup_capture
+                && let Some((next, rng)) = apply_markdown_indent(
+                    self.state.content(),
+                    self.state.selected_range(),
+                    mods.shift,
+                )
+            {
+                self.state.apply_buffer_edit(next, rng);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if key == "enter"
+                && no_cmd_ctrl_alt
+                && !mods.shift
+                && !self.popup_capture
+                && is_inside_unclosed_code_fence(self.state.content(), self.state.cursor_offset())
+                && let Some((next, rng)) =
+                    apply_markdown_newline(self.state.content(), self.state.selected_range())
+            {
+                self.state.apply_buffer_edit(next, rng);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        if key == "tab"
+            && no_cmd_ctrl_alt
+            && !self.popup_capture
+            && not_composing
+            && let Some(on_tab) = self.on_tab.clone()
+        {
+            let shift = mods.shift;
+            window.defer(cx, move |window, cx| {
+                on_tab(shift, window, cx);
+            });
+            cx.stop_propagation();
+            return;
+        }
 
         match resolve_composer_key_action(
             key,
@@ -827,7 +1416,15 @@ impl ComposerView {
                 return;
             }
             ComposerKeyAction::InsertNewline => {
-                self.state.insert_newline();
+                if self.markdown_editing
+                    && !self.single_line
+                    && let Some((next, rng)) =
+                        apply_markdown_newline(self.state.content(), self.state.selected_range())
+                {
+                    self.state.apply_buffer_edit(next, rng);
+                } else {
+                    self.state.insert_newline();
+                }
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -895,8 +1492,14 @@ impl ComposerView {
                 cx.notify();
                 cx.stop_propagation();
             }
-            "left" if !mods.shift && !mods.control && !mods.alt && not_composing => {
-                if mods.platform {
+            "left" if !mods.control && !mods.alt && not_composing => {
+                if mods.shift {
+                    if mods.platform {
+                        self.state.extend_selection_home();
+                    } else {
+                        self.state.extend_selection_left();
+                    }
+                } else if mods.platform {
                     self.state.move_home();
                 } else {
                     self.state.move_left();
@@ -904,8 +1507,14 @@ impl ComposerView {
                 cx.notify();
                 cx.stop_propagation();
             }
-            "right" if !mods.shift && !mods.control && !mods.alt && not_composing => {
-                if mods.platform {
+            "right" if !mods.control && !mods.alt && not_composing => {
+                if mods.shift {
+                    if mods.platform {
+                        self.state.extend_selection_end();
+                    } else {
+                        self.state.extend_selection_right();
+                    }
+                } else if mods.platform {
                     self.state.move_end();
                 } else {
                     self.state.move_right();
@@ -913,13 +1522,31 @@ impl ComposerView {
                 cx.notify();
                 cx.stop_propagation();
             }
-            "home" if no_cmd_ctrl_alt && !mods.shift && not_composing => {
-                self.state.move_home();
+            "home" if no_cmd_ctrl_alt && not_composing => {
+                if mods.shift {
+                    self.state.extend_selection_home();
+                } else {
+                    self.state.move_home();
+                }
                 cx.notify();
                 cx.stop_propagation();
             }
-            "end" if no_cmd_ctrl_alt && !mods.shift && not_composing => {
-                self.state.move_end();
+            "end" if no_cmd_ctrl_alt && not_composing => {
+                if mods.shift {
+                    self.state.extend_selection_end();
+                } else {
+                    self.state.move_end();
+                }
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "up" if !self.single_line && no_cmd_ctrl_alt && !mods.shift && not_composing => {
+                self.state.move_up();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "down" if !self.single_line && no_cmd_ctrl_alt && !mods.shift && not_composing => {
+                self.state.move_down();
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -947,8 +1574,19 @@ impl ComposerView {
             "v" | "V" if cmd_only => {
                 let clipboard = cx.read_from_clipboard();
                 if let Some(text) = clipboard.as_ref().and_then(|item| item.text()) {
-                    let normalized = self.normalize_inserted_text(&text);
-                    self.state.insert_text(&normalized);
+                    if self.markdown_editing
+                        && !self.single_line
+                        && let Some((next, rng)) = apply_markdown_paste_url(
+                            self.state.content(),
+                            self.state.selected_range(),
+                            &text,
+                        )
+                    {
+                        self.state.apply_buffer_edit(next, rng);
+                    } else {
+                        let normalized = self.normalize_inserted_text(&text);
+                        self.state.insert_text(&normalized);
+                    }
                     cx.notify();
                 } else if let Some(image) = clipboard.and_then(|item| {
                     item.into_entries().find_map(|entry| match entry {
@@ -1953,6 +2591,87 @@ mod tests {
     }
 
     #[test]
+    fn multiline_composer_ignores_navigate_when_popup_closed_and_moves_vertical_cursor() {
+        // Multiline input with popup closed must NOT hijack Up/Down to popup navigation.
+        assert_eq!(
+            resolve_composer_key_action(
+                "up", false, false, false, false, false, false, true, true, false, true
+            ),
+            ComposerKeyAction::Ignore
+        );
+        assert_eq!(
+            resolve_composer_key_action(
+                "down", false, false, false, false, false, false, true, true, false, true
+            ),
+            ComposerKeyAction::Ignore
+        );
+        // Single-line input (e.g. Spotlight) keeps Up/Down navigation even when popup_capture=false.
+        assert_eq!(
+            resolve_composer_key_action(
+                "up", false, false, false, false, true, false, true, true, false, false
+            ),
+            ComposerKeyAction::Navigate(-1)
+        );
+        assert_eq!(
+            resolve_composer_key_action(
+                "down", false, false, false, false, true, false, true, true, false, false
+            ),
+            ComposerKeyAction::Navigate(1)
+        );
+        // Multiline input WITH popup_capture=true still routes Up/Down to the popup.
+        assert_eq!(
+            resolve_composer_key_action(
+                "up", false, false, false, false, false, false, true, true, true, true
+            ),
+            ComposerKeyAction::Navigate(-1)
+        );
+
+        let mut state = ComposerState::new();
+        let text = "Xin chào\nab\nThế giới 🚀";
+        state.set_text(text);
+        // Start on line 3 after "Thế giới " (char col 9).
+        let line3_start = text.rfind('\n').expect("last nl") + 1;
+        let col9_byte = line3_start + "Thế giới ".len();
+        state.selected_range = col9_byte..col9_byte;
+
+        // Moving up to shorter line 2 ("ab") clamps to end of line 2.
+        state.move_up();
+        let line1_end = text.find('\n').expect("first nl");
+        let line2_start = line1_end + 1;
+        let line2_end = text.rfind('\n').expect("last nl");
+        assert_eq!(state.selected_range, line2_end..line2_end);
+
+        // Moving up from line 2 col 2 lands on line 1 char col 2 ("Xi|n chào").
+        state.move_up();
+        let expected_col2 = "Xi".len();
+        assert_eq!(state.selected_range, expected_col2..expected_col2);
+
+        // Moving up from first line clamps to start of text (0).
+        state.move_up();
+        assert_eq!(state.selected_range, 0..0);
+
+        // Moving down from start of line 1 lands on start of line 2.
+        state.move_down();
+        assert_eq!(state.selected_range, line2_start..line2_start);
+
+        // Moving down from line 2 col 0 lands on start of line 3.
+        state.move_down();
+        assert_eq!(state.selected_range, line3_start..line3_start);
+
+        // Moving down from last line clamps to text.len().
+        state.move_down();
+        assert_eq!(state.selected_range, text.len()..text.len());
+
+        // Active selection collapses to start on move_up and end on move_down.
+        state.selected_range = line2_start..line3_start;
+        state.move_up();
+        assert_eq!(state.selected_range, line2_start..line2_start);
+        state.selected_range = line2_start..line3_start;
+        state.move_down();
+        assert_eq!(state.selected_range, line3_start..line3_start);
+    }
+
+    #[test]
     fn replace_byte_range_replaces_utf8_range_and_clears_marked_range() {
         let mut state = ComposerState::new();
         state.set_text("Xin chào @ma");
@@ -2007,5 +2726,67 @@ mod tests {
         assert_ne!(dark_t.bg, light_t.bg);
         assert_eq!(light_t.border_focused, light_p.focus_ring);
         assert!((light_t.selection_bg.a - 0.30).abs() < 1e-4);
+    }
+
+    #[test]
+    fn markdown_editing_helpers_handle_fences_lists_indent_shortcuts_and_url_paste() {
+        assert!(is_inside_unclosed_code_fence("```rust\nlet x = 1;", 14));
+        assert!(!is_inside_unclosed_code_fence(
+            "```rust\nlet x = 1;\n```",
+            22
+        ));
+
+        let (nl_fence, _) =
+            apply_markdown_newline("```rust\n  let x = 1;", 20..20).expect("fence indent");
+        assert_eq!(nl_fence, "```rust\n  let x = 1;\n  ");
+
+        let (nl_bullet, _) = apply_markdown_newline("- item", 6..6).expect("bullet");
+        assert_eq!(nl_bullet, "- item\n- ");
+
+        let (nl_check, _) = apply_markdown_newline("- [ ] todo", 10..10).expect("checklist");
+        assert_eq!(nl_check, "- [ ] todo\n- [ ] ");
+
+        let (nl_ord, _) = apply_markdown_newline("1. first", 8..8).expect("ordered");
+        assert_eq!(nl_ord, "1. first\n2. ");
+
+        let (nl_exit, rng_exit) = apply_markdown_newline("- ", 2..2).expect("exit empty");
+        assert_eq!(nl_exit, "");
+        assert_eq!(rng_exit, 0..0);
+
+        assert_eq!(apply_markdown_indent("plain line", 3..3, false), None);
+        let (indented, _) = apply_markdown_indent("- item", 2..2, false).expect("indent");
+        assert_eq!(indented, "  - item");
+        let (outdented, _) = apply_markdown_indent("  - item", 4..4, true).expect("outdent");
+        assert_eq!(outdented, "- item");
+
+        let (bold, b_rng) = apply_markdown_shortcut("hello", 0..5, MarkdownShortcut::Bold);
+        assert_eq!(bold, "**hello**");
+        let (unbold, _) = apply_markdown_shortcut(&bold, b_rng, MarkdownShortcut::Bold);
+        assert_eq!(unbold, "hello");
+
+        let (italic, _) = apply_markdown_shortcut("hello", 0..5, MarkdownShortcut::Italic);
+        assert_eq!(italic, "*hello*");
+
+        let (code_inline, _) = apply_markdown_shortcut("x", 0..1, MarkdownShortcut::Code);
+        assert_eq!(code_inline, "`x`");
+        let (code_block, _) = apply_markdown_shortcut("a\nb", 0..3, MarkdownShortcut::Code);
+        assert_eq!(code_block, "```\na\nb\n```");
+
+        let (linked, _) =
+            apply_markdown_paste_url("docs", 0..4, "https://example.com").expect("link");
+        assert_eq!(linked, "[docs](https://example.com)");
+        assert_eq!(
+            apply_markdown_paste_url("https://a.com", 0..13, "https://b.com"),
+            None
+        );
+
+        let mut st = ComposerState::new();
+        st.set_text("Xin chào");
+        st.extend_selection_left();
+        assert_eq!(st.selected_text(), "o");
+        st.extend_selection_left();
+        assert_eq!(st.selected_text(), "ào");
+        st.extend_selection_right();
+        assert_eq!(st.selected_text(), "o");
     }
 }

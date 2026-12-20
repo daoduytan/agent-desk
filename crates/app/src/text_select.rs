@@ -171,6 +171,10 @@ impl TextLayoutRegistry {
         self.0.borrow_mut().insert(block_id, layout);
     }
 
+    pub fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+
     /// Maps a window-space pointer position to a clamped UTF-8 byte index in
     /// `block_id`'s text, returning `None` if the block has not been prepainted.
     pub fn byte_index_for_position(

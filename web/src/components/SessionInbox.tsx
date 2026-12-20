@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { matchesSearchQuery } from "../lib/search";
+import { CodingAgentIcon } from "./CodingAgentIcon";
 import { formatActiveSubagentsSummary } from "../lib/subagents";
 import {
   countActiveWorkflowRuns,
@@ -672,12 +673,7 @@ export function SessionInbox({
             </span>
           )}
           <span className="agent-badge">
-            {session.agentType === "antigravity" && (
-              <img
-                src="/agent-logo/antigravity-color.webp"
-                alt="Antigravity"
-              />
-            )}
+            <CodingAgentIcon agentType={session.agentType} size={13} />
             {agentDisplayName(session.agentType)}
           </span>
           {session.projectName && (

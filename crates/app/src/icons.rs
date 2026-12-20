@@ -98,10 +98,14 @@ pub enum IconName {
     // Part 4 composer / split
     ArrowUp,
     Maximize2,
+    // Settings parity (Go)
+    Mic,
+    RotateCcw,
+    Volume2,
 }
 
 impl IconName {
-    pub const ALL: [Self; 66] = [
+    pub const ALL: [Self; 69] = [
         Self::Terminal,
         Self::Settings,
         Self::Search,
@@ -168,6 +172,9 @@ impl IconName {
         Self::ArrowLeft,
         Self::ArrowUp,
         Self::Maximize2,
+        Self::Mic,
+        Self::RotateCcw,
+        Self::Volume2,
     ];
 
     /// Asset path looked up by [`AgentDeskAssets`], e.g. `"icons/terminal.svg"`.
@@ -239,6 +246,9 @@ impl IconName {
             Self::ArrowLeft => "icons/arrow-left.svg",
             Self::ArrowUp => "icons/arrow-up.svg",
             Self::Maximize2 => "icons/maximize-2.svg",
+            Self::Mic => "icons/mic.svg",
+            Self::RotateCcw => "icons/rotate-ccw.svg",
+            Self::Volume2 => "icons/volume-2.svg",
         }
     }
 
@@ -316,6 +326,9 @@ fn icon_bytes(name: IconName) -> &'static [u8] {
         IconName::ArrowLeft => include_bytes!("../assets/icons/arrow-left.svg"),
         IconName::ArrowUp => include_bytes!("../assets/icons/arrow-up.svg"),
         IconName::Maximize2 => include_bytes!("../assets/icons/maximize-2.svg"),
+        IconName::Mic => include_bytes!("../assets/icons/mic.svg"),
+        IconName::RotateCcw => include_bytes!("../assets/icons/rotate-ccw.svg"),
+        IconName::Volume2 => include_bytes!("../assets/icons/volume-2.svg"),
     }
 }
 

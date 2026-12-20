@@ -1,23 +1,32 @@
 use std::path::PathBuf;
 
-use agent_desk_core::auto_approve::AutoApproveScope;
+use agent_desk_core::auto_approve::{AutoApproveScope, normalize_project_key};
+use agent_desk_core::gitforge::GitProvider;
 use agent_desk_core::hooks::{
     default_antigravity_hooks_path, inspect_antigravity_hooks, install_antigravity_hooks,
     uninstall_antigravity_hooks,
 };
+use agent_desk_core::models::AgentType;
 use agent_desk_core::network::{AccessEndpoint, access_url_priority, slugify_node_id};
 use agent_desk_core::qr::QrMatrix;
 use agent_desk_core::settings_store::generate_access_pin;
 use agent_desk_core::tunnel::TunnelState;
+use agent_desk_core::voice::settings::{
+    VoiceAnnounceScope, VoiceCompletionVerbosity, VoiceInputMode, VoiceLang, VoiceSettingsPatch,
+};
 use agent_desk_server::ServerRuntimeStatus;
 use gpui::{
-    App, Bounds, Context, Div, Element, ElementId, FontWeight, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, Pixels, Rgba, Stateful, Style, Window, div, fill, point, prelude::*, px,
-    relative, rgb, size,
+    AnyElement, App, Bounds, Context, Div, Element, ElementId, FontWeight, GlobalElementId,
+    InspectorElementId, IntoElement, LayoutId, Pixels, Rgba, SharedString, Stateful, Style, Window,
+    div, fill, point, prelude::*, px, relative, rgb, size,
 };
 
-use crate::icons::{IconName, icon};
-use crate::remote_access_state::SettingsTab;
+use crate::icons::{IconName, agent_logo, icon};
+use crate::remote_access_state::{SettingsNavGroup, SettingsTab};
+use crate::shortcuts::{
+    SHORTCUT_CATEGORY_ORDER, SHORTCUT_DEFINITIONS, definition_for, format_binding_mac,
+    is_system_reserved_binding, resolve_effective_bindings,
+};
 use crate::state::ActiveModal;
 use crate::theme::{self, COLOR_SCHEME_META, ColorSchemeId, ThemeMode, ThemeTokens};
 use crate::ui_kit;
@@ -143,6 +152,10 @@ impl AgentDeskView {
         self.state.remote_access.active_tab = tab;
         self.state.remote_access.error = None;
         self.state.remote_access.notice = None;
+        self.state.remote_access.editing_workspace_dir = false;
+        self.state.remote_access.show_add_git_account = false;
+        self.state.shortcuts_modal.cancel_recording();
+        self.state.shortcuts_modal.cancel_conflict();
         if let Some(handle) = &self.server_handle {
             let live = handle.live_settings();
             let running_port = handle.local_addr().port();
@@ -150,11 +163,28 @@ impl AgentDeskView {
             self.state
                 .remote_access
                 .populate_from_live(&live, running_port);
+            self.state.default_workspace_dir = handle.default_workspace_dir();
+            self.state.editors = handle.editors_snapshot();
+            if let Some(gf) = handle.git_forge() {
+                self.state.gitforge.apply_snapshot(gf.state_snapshot());
+            }
         } else {
             self.state.remote_access.error = Some(
                 "Embedded server is not running — check whether the port is already in use, then reopen the app."
                     .to_string(),
             );
+            if self.state.default_workspace_dir.is_empty() {
+                self.state.default_workspace_dir =
+                    resolve_home_dir().to_string_lossy().into_owned();
+            }
+        }
+        let default_ws = self.state.default_workspace_dir.clone();
+        self.state.project_manager.default_workspace_dir_draft = default_ws.clone();
+        self.pm_default_ws_input.update(cx, |input, cx| {
+            input.restore_text(default_ws, cx);
+        });
+        if self.state.voice.available_voices.is_empty() {
+            self.handle_refresh_voice_list(cx);
         }
         self.sync_remote_access_inputs(cx);
         self.state.open_modal(ActiveModal::Settings);
@@ -498,10 +528,10 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    /// Unified Settings modal: title **Settings**, `x` close button, three
-    /// pill tabs (`Appearance & General`, `Remote Access & QR`,
-    /// `Server & Hooks`) over a ~70vh scrolling body. All colors come from
-    /// `ThemeTokens` so a theme change restyles the open modal immediately.
+    /// Unified two-column Settings modal matching Go `agent-manager`
+    /// (`SettingsScreen.tsx`): topbar with host pill + close button, 224px
+    /// grouped sidebar nav (`Workspace`, `Alerts & Input`, `Integrations`),
+    /// and a scrollable right content pane with flat `settings-card` groups.
     pub(crate) fn render_settings_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let ra = &self.state.remote_access;
@@ -519,23 +549,61 @@ impl AgentDeskView {
             .as_ref()
             .map(|h| h.live_settings().configured_port)
             .unwrap_or(7420);
+        let node_name = self
+            .server_handle
+            .as_ref()
+            .map(|h| h.live_settings().node_name)
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "Mac".to_string());
+        let node_online = matches!(self.server_status, ServerRuntimeStatus::Running { .. });
+
+        let host_pill = div()
+            .px(px(10.0))
+            .py(px(4.0))
+            .rounded(px(999.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(ui_kit::status_dot(
+                if node_online {
+                    p.status_positive
+                } else {
+                    p.status_negative
+                },
+                px(7.0),
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .child(node_name),
+            );
 
         let header = div()
-            .px(px(16.0))
-            .py(px(12.0))
+            .h(px(52.0))
+            .px(px(20.0))
             .border_b_1()
             .border_color(p.border_hairline)
+            .bg(p.bg_page)
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(12.0))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
                     .child(
                         div()
-                            .text_sm()
+                            .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
                             .child("Settings"),
@@ -547,7 +615,7 @@ impl AgentDeskView {
                                 auth_enabled,
                                 ..
                             } => format!(
-                                "Running {bind_addr} · {}",
+                                "{bind_addr} · {}",
                                 if *auth_enabled {
                                     "PIN protected"
                                 } else {
@@ -561,81 +629,174 @@ impl AgentDeskView {
                     )),
             )
             .child(
-                ui_kit::icon_button(
-                    "settings-close-btn",
-                    IconName::X,
-                    px(28.0),
-                    px(15.0),
-                    false,
-                    p,
-                )
-                .on_click(cx.listener(|this, _event, window, cx| {
-                    this.close_active_modal(window, cx);
-                })),
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(host_pill)
+                    .child(
+                        ui_kit::icon_button(
+                            "settings-close-btn",
+                            IconName::X,
+                            px(28.0),
+                            px(15.0),
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, window, cx| {
+                                this.close_active_modal(window, cx);
+                            },
+                        )),
+                    ),
             );
 
-        let tabs = div()
-            .px(px(16.0))
-            .py(px(10.0))
-            .border_b_1()
+        // Left grouped navigation rail (224px, matching Go desktop layout)
+        let mut nav = div()
+            .id("settings-nav-rail")
+            .w(px(224.0))
+            .h_full()
+            .flex_shrink_0()
+            .border_r_1()
             .border_color(p.border_hairline)
+            .bg(p.bg_deep)
+            .px(px(12.0))
+            .py(px(18.0))
+            .overflow_y_scroll()
             .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap(px(8.0))
-            .children(SettingsTab::ALL.into_iter().enumerate().map(|(idx, tab)| {
-                let active = ra.active_tab == tab;
+            .flex_col()
+            .gap(px(18.0));
+
+        for (g_idx, group) in SettingsNavGroup::ALL.into_iter().enumerate() {
+            let mut section = div().flex().flex_col().gap(px(2.0)).child(
                 div()
-                    .id(("settings-tab", idx))
-                    .cursor_pointer()
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .rounded(px(7.0))
+                    .px(px(10.0))
+                    .pb(px(4.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_muted)
+                    .child(group.label()),
+            );
+
+            for (t_idx, &tab) in group.tabs().iter().enumerate() {
+                let is_active = ra.active_tab == tab;
+                let hover_bg = p.menu_hover_bg;
+                let trailing = self.render_settings_nav_meta(tab, live_configured_port, p);
+                let mut item = div()
+                    .id(("settings-tab", g_idx * 16 + t_idx))
+                    .w_full()
+                    .min_h(px(36.0))
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
                     .border_1()
-                    .border_color(if active {
-                        p.accent_primary
+                    .border_color(if is_active {
+                        p.border_hairline
                     } else {
-                        p.border_strong
+                        token_alpha(p.border_hairline, 0.0)
                     })
-                    .bg(if active {
-                        token_alpha(p.accent_primary, 0.15)
+                    .bg(if is_active {
+                        p.bg_card
                     } else {
-                        p.bg_raised
+                        token_alpha(p.bg_card, 0.0)
                     })
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if active {
-                        p.accent_primary
-                    } else {
-                        p.text_secondary
-                    })
+                    .hover(move |s| if is_active { s } else { s.bg(hover_bg) })
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(9.0))
+                    .child(icon(
+                        tab.icon(),
+                        if is_active {
+                            p.text_primary
+                        } else {
+                            p.text_muted
+                        },
+                        px(15.0),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.0))
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_active {
+                                p.text_primary
+                            } else {
+                                p.text_secondary
+                            })
+                            .child(tab.label()),
+                    )
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.state.remote_access.active_tab = tab;
                         this.state.remote_access.error = None;
                         this.state.remote_access.notice = None;
+                        if tab != SettingsTab::Shortcuts {
+                            this.state.shortcuts_modal.cancel_recording();
+                            this.state.shortcuts_modal.cancel_conflict();
+                        }
+                        if tab == SettingsTab::Voice && this.state.voice.available_voices.is_empty()
+                        {
+                            this.handle_refresh_voice_list(cx);
+                        }
                         cx.notify();
-                    }))
-                    .child(tab.label())
-            }));
+                    }));
 
-        let mut body = div()
-            .id("settings-scroll-body")
-            .track_scroll(&self.remote_access_scroll)
-            .flex_1()
-            .min_h_0()
-            .max_h(relative(0.7))
-            .overflow_y_scroll()
-            .p(px(16.0))
+                if let Some(meta) = trailing {
+                    item = item.child(meta);
+                }
+
+                section = section.child(item);
+            }
+
+            nav = nav.child(section);
+        }
+
+        // Right scrollable pane with Go-style pane header + cards
+        let active_tab = ra.active_tab;
+        let pane_header = div()
+            .w_full()
+            .pb(px(16.0))
+            .border_b_1()
+            .border_color(p.border_hairline)
             .flex()
             .flex_col()
-            .gap(px(12.0));
+            .gap(px(4.0))
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child(active_tab.title()),
+            )
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(p.text_muted)
+                    .child(active_tab.description()),
+            );
+
+        let mut content = div()
+            .w_full()
+            .max_w(px(720.0))
+            .flex()
+            .flex_col()
+            .gap(px(22.0))
+            .child(pane_header);
 
         if let Some(err) = ra.error.as_ref() {
-            body = body.child(
+            content = content.child(
                 div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(7.0))
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(9.0))
                     .border_1()
                     .border_color(p.status_negative_border)
                     .bg(p.status_negative_surface)
@@ -645,11 +806,11 @@ impl AgentDeskView {
             );
         }
         if let Some(notice) = ra.notice.as_ref() {
-            body = body.child(
+            content = content.child(
                 div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(7.0))
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(9.0))
                     .border_1()
                     .border_color(p.status_positive_border)
                     .bg(p.status_positive_surface)
@@ -659,139 +820,452 @@ impl AgentDeskView {
             );
         }
 
-        body = match ra.active_tab {
-            SettingsTab::Appearance => self.append_appearance_tab(body, p, cx),
+        let mut tab_body = div()
+            .id("settings-tab-body")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(20.0));
+
+        tab_body = match active_tab {
+            SettingsTab::General => self.append_general_tab(tab_body, live_configured_port, p, cx),
+            SettingsTab::Agents => self.append_agents_tab(tab_body, p, cx),
+            SettingsTab::Notifications => self.append_notifications_tab(tab_body, p, cx),
+            SettingsTab::Voice => self.append_voice_tab(tab_body, p, cx),
+            SettingsTab::Git => self.append_git_tab(tab_body, p, cx),
+            SettingsTab::Shortcuts => self.append_shortcuts_tab(tab_body, p, cx),
             SettingsTab::RemoteAccess => {
-                self.append_remote_access_tab(body, active_token.as_deref(), p, cx)
+                self.append_remote_access_tab(tab_body, active_token.as_deref(), p, cx)
             }
             SettingsTab::Server => {
-                self.append_server_tab(body, running_port, live_configured_port, p, cx)
+                self.append_server_tab(tab_body, running_port, live_configured_port, p, cx)
             }
         };
+        content = content.child(tab_body);
+
+        let pane = div()
+            .id("settings-scroll-body")
+            .track_scroll(&self.remote_access_scroll)
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .bg(p.bg_page)
+            .px(px(28.0))
+            .py(px(24.0))
+            .child(content);
 
         div()
             .id("settings-modal")
-            .w(px(720.0))
-            .max_w(relative(0.92))
+            .w(px(1020.0))
+            .max_w(relative(0.94))
+            .h(px(760.0))
             .max_h(relative(0.9))
             .rounded(px(12.0))
             .border_1()
             .border_color(p.border_strong)
-            .bg(p.bg_card)
+            .bg(p.bg_page)
             .flex()
             .flex_col()
             .overflow_hidden()
             .child(header)
-            .child(tabs)
-            .child(body)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .child(nav)
+                    .child(pane),
+            )
     }
 
-    /// Appearance & General tab (spec §4.7): a **Theme** section with a
-    /// Dark/Light segmented control and a 4×2 grid of scheme cards built
-    /// from [`COLOR_SCHEME_META`], plus a **General** section with the Keep
-    /// Awake and Global Auto-Approve switches.
-    fn append_appearance_tab(
+    fn render_settings_nav_meta(
+        &self,
+        tab: SettingsTab,
+        live_configured_port: u16,
+        p: &ThemeTokens,
+    ) -> Option<AnyElement> {
+        let count_pill = |count: usize| -> AnyElement {
+            div()
+                .min_w(px(19.0))
+                .h(px(19.0))
+                .px(px(6.0))
+                .rounded(px(999.0))
+                .border_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_raised)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_secondary)
+                .child(count.to_string())
+                .into_any_element()
+        };
+
+        match tab {
+            SettingsTab::General => {
+                if matches!(self.server_status, ServerRuntimeStatus::Failed(_)) {
+                    Some(ui_kit::status_dot(p.status_negative, px(6.0)).into_any_element())
+                } else if self.state.remote_access.port_restart_pending {
+                    Some(ui_kit::status_dot(p.accent_amber, px(6.0)).into_any_element())
+                } else {
+                    None
+                }
+            }
+            SettingsTab::Agents => Some(count_pill(6)),
+            SettingsTab::Notifications => {
+                let on = matches!(self.server_status, ServerRuntimeStatus::Running { .. });
+                Some(
+                    ui_kit::status_dot(
+                        if on {
+                            p.status_positive
+                        } else {
+                            p.border_strong
+                        },
+                        px(6.0),
+                    )
+                    .into_any_element(),
+                )
+            }
+            SettingsTab::Voice => Some(
+                ui_kit::status_dot(
+                    if self.state.voice.settings.enabled {
+                        p.status_positive
+                    } else {
+                        p.border_strong
+                    },
+                    px(6.0),
+                )
+                .into_any_element(),
+            ),
+            SettingsTab::Git => {
+                let gf = &self.state.gitforge;
+                if gf.accounts.iter().any(|a| !a.last_error.trim().is_empty()) {
+                    Some(ui_kit::status_dot(p.status_negative, px(6.0)).into_any_element())
+                } else if !gf.watched_repos.is_empty() {
+                    Some(count_pill(gf.watched_repos.len()))
+                } else if !gf.accounts.is_empty() {
+                    Some(count_pill(gf.accounts.len()))
+                } else {
+                    None
+                }
+            }
+            SettingsTab::Shortcuts => {
+                let count = self.state.shortcut_overrides.len();
+                (count > 0).then(|| count_pill(count))
+            }
+            SettingsTab::RemoteAccess => match &self.tunnel_state {
+                TunnelState::Running { .. } => {
+                    Some(ui_kit::status_dot(p.status_positive, px(6.0)).into_any_element())
+                }
+                TunnelState::Starting => {
+                    Some(ui_kit::status_dot(p.accent_amber, px(6.0)).into_any_element())
+                }
+                TunnelState::Error { .. } => {
+                    Some(ui_kit::status_dot(p.status_negative, px(6.0)).into_any_element())
+                }
+                TunnelState::Stopped => None,
+            },
+            SettingsTab::Server => {
+                if self
+                    .state
+                    .remote_access
+                    .hooks_port_mismatch(live_configured_port)
+                    || self.state.remote_access.port_restart_pending
+                {
+                    Some(ui_kit::status_dot(p.accent_amber, px(6.0)).into_any_element())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Reusable section container matching Go `.settings-section`.
+    fn settings_section(
+        &self,
+        title: impl Into<SharedString>,
+        meta: Option<SharedString>,
+        trailing: Option<AnyElement>,
+        content: AnyElement,
+        p: &ThemeTokens,
+    ) -> Div {
+        let mut head = div()
+            .w_full()
+            .px(px(2.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_primary)
+                    .child(title.into()),
+            );
+        if let Some(el) = trailing {
+            head = head.child(el);
+        } else if let Some(m) = meta {
+            head = head.child(div().text_xs().text_color(p.text_muted).child(m));
+        }
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(head)
+            .child(content)
+    }
+
+    /// Reusable card container matching Go `.settings-card`.
+    fn settings_card(&self, p: &ThemeTokens) -> Div {
+        div()
+            .w_full()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+    }
+
+    /// Reusable row inside a `settings_card` with optional top divider.
+    fn settings_row(
+        &self,
+        title: impl Into<SharedString>,
+        desc: impl Into<SharedString>,
+        control: AnyElement,
+        with_divider: bool,
+        p: &ThemeTokens,
+    ) -> Div {
+        let mut row = div()
+            .w_full()
+            .px(px(18.0))
+            .py(px(14.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(18.0));
+        if with_divider {
+            row = row.border_t_1().border_color(p.border_hairline);
+        }
+        row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_primary)
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(p.text_muted)
+                        .child(desc.into()),
+                ),
+        )
+        .child(div().flex_shrink_0().child(control))
+    }
+
+    /// Switch matching Go's `Switch` (green default or amber for auto-approve).
+    fn settings_switch(
+        &self,
+        id: impl Into<ElementId>,
+        checked: bool,
+        amber: bool,
+        p: &ThemeTokens,
+    ) -> Stateful<Div> {
+        if !amber {
+            return ui_kit::toggle_switch(id, checked, p);
+        }
+        let track = if checked { p.accent_amber } else { p.bg_hover };
+        let knob = if checked {
+            p.btn_primary_ink
+        } else {
+            p.text_muted
+        };
+        div()
+            .id(id)
+            .w(px(36.0))
+            .h(px(20.0))
+            .rounded_full()
+            .flex_shrink_0()
+            .bg(track)
+            .p(px(2.0))
+            .flex()
+            .items_center()
+            .when(checked, |el| el.justify_end())
+            .cursor_pointer()
+            .child(
+                div()
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .bg(knob),
+            )
+    }
+
+    /// Compact secondary/primary action button matching Go `.btn-secondary` / `.btn-primary`.
+    fn settings_button(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        icon_name: Option<IconName>,
+        primary: bool,
+        p: &ThemeTokens,
+    ) -> Stateful<Div> {
+        let idle_bg = if primary {
+            p.btn_primary_bg
+        } else {
+            p.bg_raised
+        };
+        let hover_bg = if primary {
+            p.btn_primary_hover
+        } else {
+            p.bg_hover
+        };
+        let fg = if primary {
+            p.btn_primary_ink
+        } else {
+            p.text_primary
+        };
+        let border_color = if primary {
+            p.btn_primary_bg
+        } else {
+            p.border_strong
+        };
+        let mut btn = div()
+            .id(id)
+            .h(px(30.0))
+            .px(px(11.0))
+            .rounded(px(7.0))
+            .border_1()
+            .border_color(border_color)
+            .bg(idle_bg)
+            .hover(move |s| s.bg(hover_bg))
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(fg);
+        if let Some(name) = icon_name {
+            btn = btn.child(icon(name, fg, px(13.0)));
+        }
+        btn.child(label.into())
+    }
+
+    fn settings_segmented_option(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        active: bool,
+        p: &ThemeTokens,
+    ) -> Stateful<Div> {
+        let active_bg = token_alpha(p.accent_primary, 0.16);
+        let transparent = token_alpha(p.text_primary, 0.0);
+        let hover_bg = p.bg_hover;
+        div()
+            .id(id)
+            .cursor_pointer()
+            .px(px(12.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .text_xs()
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if active {
+                p.accent_primary
+            } else {
+                p.text_secondary
+            })
+            .bg(if active { active_bg } else { transparent })
+            .hover(move |s| s.bg(if active { active_bg } else { hover_bg }))
+            .child(label.into())
+    }
+
+    /// **General** tab mirroring Go `SettingsScreen` (`DevicePanel` + `Workspace & Projects`).
+    fn append_general_tab(
         &self,
         mut body: Stateful<Div>,
+        live_configured_port: u16,
         p: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let mode = self.state.theme.mode;
-        let transparent = token_alpha(p.text_primary, 0.0);
-        let seg_active_bg = token_alpha(p.accent_primary, 0.15);
-        let seg_hover = p.bg_hover;
-
-        body = body.child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_secondary)
-                .child("Theme"),
-        );
-
-        // Dark / Light segmented control bound to `state.theme.mode`.
         let mode_dark = mode == ThemeMode::Dark;
         let mode_light = mode == ThemeMode::Light;
-        let segmented = div()
+
+        // 1. Appearance section
+        let theme_segmented = div()
             .flex()
             .flex_row()
-            .gap(px(4.0))
+            .gap(px(3.0))
             .p(px(3.0))
-            .rounded(px(9.0))
+            .rounded(px(8.0))
             .border_1()
             .border_color(p.border_hairline)
             .bg(p.bg_raised)
             .child(
-                div()
-                    .id("theme-mode-dark")
-                    .cursor_pointer()
-                    .px(px(18.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if mode_dark {
-                        p.accent_primary
-                    } else {
-                        p.text_secondary
-                    })
-                    .bg(if mode_dark {
-                        seg_active_bg
-                    } else {
-                        transparent
-                    })
-                    .hover(move |s| s.bg(if mode_dark { seg_active_bg } else { seg_hover }))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.set_theme_mode(ThemeMode::Dark, cx);
-                    }))
-                    .child("Dark"),
-            )
-            .child(
-                div()
-                    .id("theme-mode-light")
-                    .cursor_pointer()
-                    .px(px(18.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if mode_light {
-                        p.accent_primary
-                    } else {
-                        p.text_secondary
-                    })
-                    .bg(if mode_light {
-                        seg_active_bg
-                    } else {
-                        transparent
-                    })
-                    .hover(move |s| s.bg(if mode_light { seg_active_bg } else { seg_hover }))
+                self.settings_segmented_option("theme-mode-light", "Light", mode_light, p)
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.set_theme_mode(ThemeMode::Light, cx);
-                    }))
-                    .child("Light"),
+                    })),
+            )
+            .child(
+                self.settings_segmented_option("theme-mode-dark", "Dark", mode_dark, p)
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        this.set_theme_mode(ThemeMode::Dark, cx);
+                    })),
             );
-        body = body.child(segmented);
 
-        // 4×2 grid of color-scheme cards (4 swatches for the active mode,
-        // label + flavor label; selected card gets an accent border + check).
-        let mut grid = div().flex().flex_row().flex_wrap().gap(px(8.0));
+        let mut grid = div().w_full().flex().flex_row().flex_wrap().gap(px(10.0));
         for (idx, meta) in COLOR_SCHEME_META.iter().enumerate() {
             let selected = self.state.theme.scheme == meta.id;
             let variant = match mode {
                 ThemeMode::Dark => meta.dark,
                 ThemeMode::Light => meta.light,
             };
-            let mut swatches = div().h(px(36.0)).flex().flex_row().flex_shrink_0();
+            let mut swatches = div()
+                .h(px(22.0))
+                .w_full()
+                .rounded(px(6.0))
+                .overflow_hidden()
+                .flex()
+                .flex_row();
             for swatch in variant.swatches {
                 swatches = swatches.child(div().flex_1().h_full().bg(rgb(swatch)));
             }
             let scheme = meta.id;
+            let hover_border = p.border_strong;
+            let hover_bg = p.bg_raised;
             grid = grid.child(
                 div()
                     .id(("theme-scheme-card", idx))
-                    .w(px(160.0))
+                    .w(px(162.0))
                     .cursor_pointer()
+                    .p(px(10.0))
                     .rounded(px(10.0))
                     .border_1()
                     .border_color(if selected {
@@ -800,17 +1274,1955 @@ impl AgentDeskView {
                         p.border_hairline
                     })
                     .bg(if selected {
-                        token_alpha(p.accent_primary, 0.08)
+                        token_alpha(p.accent_primary, 0.10)
                     } else {
                         p.bg_raised
                     })
-                    .overflow_hidden()
+                    .hover(move |s| {
+                        if selected {
+                            s
+                        } else {
+                            s.border_color(hover_border).bg(hover_bg)
+                        }
+                    })
                     .flex()
                     .flex_col()
+                    .gap(px(8.0))
                     .child(swatches)
                     .child(
                         div()
-                            .p(px(8.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .child(meta.label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(p.text_muted)
+                                            .child(variant.flavor_label),
+                                    ),
+                            )
+                            .when(selected, |el| {
+                                el.child(icon(IconName::Check, p.accent_primary, px(13.0)))
+                            }),
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.set_color_scheme(scheme, cx);
+                    })),
+            );
+        }
+
+        let appearance_card = self
+            .settings_card(p)
+            .child(self.settings_row(
+                "Theme",
+                "Choose Light or Dark display mode.",
+                theme_segmented.into_any_element(),
+                false,
+                p,
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(18.0))
+                    .py(px(14.0))
+                    .border_t_1()
+                    .border_color(p.border_hairline)
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .child("Color theme"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(p.text_muted)
+                                    .child("Choose a color palette. Automatically adapts to Light or Dark mode."),
+                            ),
+                    )
+                    .child(grid),
+            );
+        body = body.child(self.settings_section(
+            "Appearance",
+            None,
+            None,
+            appearance_card.into_any_element(),
+            p,
+        ));
+
+        // 2. Approvals section (Hooks status + Global & per-project Auto-Approve)
+        let hooks_installed = self
+            .state
+            .remote_access
+            .hooks_status
+            .as_ref()
+            .is_some_and(|st| st.installed);
+        let hooks_mismatch = self
+            .state
+            .remote_access
+            .hooks_port_mismatch(live_configured_port);
+        let hooks_desc = if hooks_mismatch {
+            "Installed for a different port — open Server & Hooks to update."
+        } else if hooks_installed {
+            "Active: Antigravity approval requests can be forwarded to your phone."
+        } else {
+            "Antigravity hooks are not installed yet. Configure them in Server & Hooks."
+        };
+
+        let auto_approve_global = self.state.auto_approve.global;
+        let mut approvals_card = self
+            .settings_card(p)
+            .child(self.settings_row(
+                "Approve commands from phone",
+                hooks_desc,
+                self.settings_button(
+                    "settings-jump-hooks-btn",
+                    if hooks_installed && !hooks_mismatch {
+                        "Manage hooks"
+                    } else {
+                        "Configure"
+                    },
+                    Some(IconName::Server),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.state.remote_access.active_tab = SettingsTab::Server;
+                    cx.notify();
+                }))
+                .into_any_element(),
+                false,
+                p,
+            ))
+            .child(
+                div()
+                    .id("appearance-global-auto-approve-row")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        let next = !this.state.auto_approve.global;
+                        this.toggle_auto_approve(AutoApproveScope::Global, None, next, cx);
+                    }))
+                    .child(self.settings_row(
+                        "Auto-approve commands",
+                        if auto_approve_global {
+                            "On: Automatically approve commands and choose the recommended option for all sessions."
+                        } else {
+                            "Off: Only auto-approve in projects, sessions, or workflows where it is explicitly enabled."
+                        },
+                        self.settings_switch(
+                            "appearance-global-auto-approve-switch",
+                            auto_approve_global,
+                            true,
+                            p,
+                        )
+                        .into_any_element(),
+                        true,
+                        p,
+                    )),
+            );
+
+        // Per-project auto-approve toggles (matches Go SettingsSheet)
+        let mut project_names: Vec<String> = Vec::new();
+        let mut seen_keys = std::collections::HashSet::new();
+        for proj in &self.state.snapshot.projects {
+            let trimmed = proj.name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = normalize_project_key(trimmed);
+            if seen_keys.insert(key) {
+                project_names.push(trimmed.to_string());
+            }
+        }
+        for sess in &self.state.snapshot.sessions {
+            let trimmed = sess.project_name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = normalize_project_key(trimmed);
+            if seen_keys.insert(key) {
+                project_names.push(trimmed.to_string());
+            }
+        }
+        project_names.sort_by_key(|a| a.to_lowercase());
+
+        if !project_names.is_empty() {
+            let mut per_proj = div()
+                .w_full()
+                .px(px(18.0))
+                .py(px(12.0))
+                .border_t_1()
+                .border_color(p.border_hairline)
+                .bg(token_alpha(p.bg_deep, 0.35))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_muted)
+                        .child("Per-project Auto-Approve"),
+                );
+
+            for (idx, name) in project_names.into_iter().enumerate() {
+                let key = normalize_project_key(&name);
+                let enabled = self
+                    .state
+                    .auto_approve
+                    .projects
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(false);
+                let target_name = name.clone();
+                let desc = if !enabled && auto_approve_global {
+                    "Inherited from Global Auto-Approve"
+                } else if enabled {
+                    "Auto-approve enabled for this project"
+                } else {
+                    "Manual approval required"
+                };
+                per_proj = per_proj.child(
+                    div()
+                        .id(("settings-proj-auto-approve", idx))
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_card)
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.toggle_auto_approve(
+                                AutoApproveScope::Project,
+                                Some(target_name.clone()),
+                                !enabled,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .truncate()
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_muted)
+                                        .child(desc),
+                                ),
+                        )
+                        .child(self.settings_switch(
+                            ("settings-proj-auto-approve-sw", idx),
+                            enabled,
+                            true,
+                            p,
+                        )),
+                );
+            }
+            approvals_card = approvals_card.child(per_proj);
+        }
+
+        body = body.child(self.settings_section(
+            "Approvals",
+            None,
+            None,
+            approvals_card.into_any_element(),
+            p,
+        ));
+
+        // 3. Workspace & Projects section (Default dir + Default local editor)
+        let editing_ws = self.state.remote_access.editing_workspace_dir;
+        let ws_display = if self.state.default_workspace_dir.trim().is_empty() {
+            "Not configured".to_string()
+        } else {
+            self.state.default_workspace_dir.clone()
+        };
+        let mut ws_card = self.settings_card(p).child(
+            div()
+                .w_full()
+                .px(px(18.0))
+                .py(px(14.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(16.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child("Default workspace directory"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(p.text_muted)
+                                .child("Default root folder when creating new projects or cloning repositories from GitHub / GitLab."),
+                        )
+                        .when(!editing_ws, |el| {
+                            el.child(
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(p.border_hairline)
+                                    .bg(p.bg_raised)
+                                    .text_xs()
+                                    .text_color(p.text_primary)
+                                    .truncate()
+                                    .child(ws_display),
+                            )
+                        }),
+                )
+                .when(!editing_ws, |el| {
+                    el.child(
+                        self.settings_button(
+                            "settings-edit-ws-btn",
+                            "Edit",
+                            Some(IconName::Pencil),
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            let cur = this.state.default_workspace_dir.clone();
+                            this.state.project_manager.default_workspace_dir_draft = cur.clone();
+                            this.pm_default_ws_input.update(cx, |input, cx| {
+                                input.restore_text(cur, cx);
+                            });
+                            this.state.remote_access.editing_workspace_dir = true;
+                            cx.notify();
+                        })),
+                    )
+                }),
+        );
+
+        if editing_ws {
+            ws_card = ws_card.child(
+                div()
+                    .w_full()
+                    .px(px(18.0))
+                    .py(px(14.0))
+                    .border_t_1()
+                    .border_color(p.border_hairline)
+                    .bg(token_alpha(p.bg_deep, 0.35))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .bg(p.bg_card)
+                            .child(self.pm_default_ws_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                self.settings_button(
+                                    "settings-cancel-ws-btn",
+                                    "Cancel",
+                                    None,
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        this.state.remote_access.editing_workspace_dir = false;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                self.settings_button(
+                                    "settings-save-ws-btn",
+                                    "Save",
+                                    Some(IconName::Check),
+                                    true,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        this.handle_save_default_workspace_dir(cx);
+                                        this.state.remote_access.editing_workspace_dir = false;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+
+        // Default local editor row + selector pills + Refresh
+        let editors = &self.state.editors;
+        let mut editor_controls = div().flex().flex_wrap().items_center().gap(px(6.0));
+        for (idx, ed) in editors.editors.iter().enumerate() {
+            let is_def = editors.default_editor == ed.id;
+            let ed_id = ed.id.clone();
+            editor_controls = editor_controls.child(
+                div()
+                    .id(("settings-editor-pill", idx))
+                    .cursor_pointer()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(if is_def {
+                        p.accent_primary
+                    } else {
+                        p.border_hairline
+                    })
+                    .bg(if is_def {
+                        token_alpha(p.accent_primary, 0.14)
+                    } else {
+                        p.bg_raised
+                    })
+                    .text_xs()
+                    .font_weight(if is_def {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_def {
+                        p.accent_primary
+                    } else {
+                        p.text_secondary
+                    })
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_set_default_editor(ed_id.clone(), cx);
+                    }))
+                    .child(ed.name.clone()),
+            );
+        }
+        ws_card = ws_card.child(
+            div()
+                .w_full()
+                .px(px(18.0))
+                .py(px(14.0))
+                .border_t_1()
+                .border_color(p.border_hairline)
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child("Default local editor"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(p.text_muted)
+                                        .child("Editor used when opening files from Git diffs or opening projects on this machine."),
+                                ),
+                        )
+                        .child(
+                            self.settings_button(
+                                "settings-refresh-editors-btn",
+                                "Refresh",
+                                Some(IconName::RefreshCw),
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.handle_refresh_editors(cx);
+                            })),
+                        ),
+                )
+                .child(if editors.editors.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("No supported desktop editors detected on this machine.")
+                        .into_any_element()
+                } else {
+                    editor_controls.into_any_element()
+                }),
+        );
+        body = body.child(self.settings_section(
+            "Workspace & Projects",
+            None,
+            None,
+            ws_card.into_any_element(),
+            p,
+        ));
+
+        // 4. System section (Keep Awake + Host runtime summary)
+        let host_meta = self
+            .server_handle
+            .as_ref()
+            .map(|h| SharedString::from(h.live_settings().node_name));
+        let keep_awake = self.keep_awake_enabled;
+        let system_card = self.settings_card(p).child(
+            div()
+                .id("appearance-keep-awake-row")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.toggle_keep_awake(cx);
+                }))
+                .child(
+                    self.settings_row(
+                        "Prevent sleep (Keep Awake)",
+                        if keep_awake {
+                            "On: Keep this Mac awake using caffeinate while Agent Desk is running."
+                        } else {
+                            "Off: Allow this Mac to sleep normally per macOS settings."
+                        },
+                        self.settings_switch("appearance-keep-awake-switch", keep_awake, false, p)
+                            .into_any_element(),
+                        false,
+                        p,
+                    ),
+                ),
+        );
+        body = body.child(self.settings_section(
+            "System",
+            host_meta,
+            None,
+            system_card.into_any_element(),
+            p,
+        ));
+
+        body
+    }
+
+    /// **Coding Agents** tab mirroring Go `CodingAgentsPanel` using real
+    /// embedded logos and discovered models from `state.models_catalog`.
+    fn append_agents_tab(
+        &self,
+        mut body: Stateful<Div>,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let agents = [
+            AgentType::Antigravity,
+            AgentType::OpenCode,
+            AgentType::Codex,
+            AgentType::Cline,
+            AgentType::Cursor,
+            AgentType::Devin,
+        ];
+        let refreshing = self.state.models_refreshing;
+        let topbar = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(div().text_xs().text_color(p.text_muted).child(
+                if let Some(err) = self.state.models_refresh_error.as_ref() {
+                    format!("Model discovery error: {err}")
+                } else {
+                    format!("{} integrated coding agents", agents.len())
+                },
+            ))
+            .child(
+                self.settings_button(
+                    "settings-refresh-models-btn",
+                    if refreshing { "Scanning..." } else { "Refresh" },
+                    Some(IconName::RefreshCw),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.handle_refresh_models(cx);
+                })),
+            );
+        body = body.child(topbar);
+
+        let mut list_card = self.settings_card(p);
+        for (idx, agent) in agents.iter().enumerate() {
+            let models = self.state.models_catalog.models_for(agent);
+            let is_default = matches!(agent, AgentType::Antigravity);
+            let mut row = div()
+                .w_full()
+                .px(px(18.0))
+                .py(px(14.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0));
+            if idx > 0 {
+                row = row.border_t_1().border_color(p.border_hairline);
+            }
+            let model_summary = if models.is_empty() {
+                "No models discovered yet".to_string()
+            } else if models.len() == 1 {
+                "1 model".to_string()
+            } else {
+                format!("{} models", models.len())
+            };
+            row = row
+                .child(
+                    div()
+                        .w(px(34.0))
+                        .h(px(34.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_raised)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(agent_logo(agent, p.text_primary, px(20.0))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(agent.display_name().to_string()),
+                                )
+                                .when(is_default, |el| {
+                                    el.child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(1.0))
+                                            .rounded(px(999.0))
+                                            .border_1()
+                                            .border_color(token_alpha(p.accent_primary, 0.35))
+                                            .bg(token_alpha(p.accent_primary, 0.12))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.accent_primary)
+                                            .child("Default"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child(ui_kit::status_dot(
+                                    if !models.is_empty() {
+                                        p.status_positive
+                                    } else {
+                                        p.border_strong
+                                    },
+                                    px(6.0),
+                                ))
+                                .child(model_summary),
+                        ),
+                );
+            list_card = list_card.child(row);
+        }
+
+        body = body.child(self.settings_section(
+            "In use",
+            None,
+            None,
+            list_card.into_any_element(),
+            p,
+        ));
+
+        body = body.child(
+            div()
+                .w_full()
+                .px(px(14.0))
+                .py(px(11.0))
+                .rounded(px(9.0))
+                .border_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_card)
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(10.0))
+                .child(icon(IconName::AlertTriangle, p.text_muted, px(15.0)))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("Local CLI auto-installation and quota polling from the Go server are not yet ported to Agent Desk. Use Refresh above to re-scan installed agent models."),
+                ),
+        );
+
+        body
+    }
+
+    /// **Notifications** tab mirroring Go `PushPanel`.
+    fn append_notifications_tab(
+        &self,
+        mut body: Stateful<Div>,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let server_online = matches!(self.server_status, ServerRuntimeStatus::Running { .. });
+        let tunnel_running = matches!(self.tunnel_state, TunnelState::Running { .. });
+
+        let pill = div()
+            .h(px(22.0))
+            .px(px(9.0))
+            .rounded(px(999.0))
+            .border_1()
+            .border_color(if server_online {
+                p.status_positive_border
+            } else {
+                p.border_hairline
+            })
+            .bg(if server_online {
+                p.status_positive_surface
+            } else {
+                p.bg_raised
+            })
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(ui_kit::status_dot(
+                if server_online {
+                    p.status_positive
+                } else {
+                    p.border_strong
+                },
+                px(6.0),
+            ))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if server_online {
+                        p.status_positive_ink
+                    } else {
+                        p.text_secondary
+                    })
+                    .child(if server_online { "Ready" } else { "Offline" }),
+            );
+
+        let card = self
+            .settings_card(p)
+            .child(self.settings_row(
+                "Push notifications (Web Push)",
+                "Enable and test lock-screen push notifications directly inside the Mobile PWA opened from your phone.",
+                self.settings_button(
+                    "settings-open-remote-btn",
+                    "Open Remote Access & QR",
+                    Some(IconName::Smartphone),
+                    true,
+                    p,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.state.remote_access.active_tab = SettingsTab::RemoteAccess;
+                    cx.notify();
+                }))
+                .into_any_element(),
+                false,
+                p,
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(18.0))
+                    .py(px(12.0))
+                    .border_t_1()
+                    .border_color(p.border_hairline)
+                    .bg(token_alpha(p.bg_deep, 0.35))
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(9.0))
+                            .border_1()
+                            .border_color(if tunnel_running {
+                                p.status_positive_border
+                            } else {
+                                p.accent_amber_border
+                            })
+                            .bg(if tunnel_running {
+                                p.status_positive_surface
+                            } else {
+                                p.accent_amber_surface
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(10.0))
+                            .child(icon(
+                                if tunnel_running {
+                                    IconName::CheckCircle
+                                } else {
+                                    IconName::Smartphone
+                                },
+                                if tunnel_running {
+                                    p.status_positive_ink
+                                } else {
+                                    p.accent_amber_ink
+                                },
+                                px(15.0),
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(if tunnel_running {
+                                        p.status_positive_ink
+                                    } else {
+                                        p.accent_amber_ink
+                                    })
+                                    .child(if tunnel_running {
+                                        "HTTPS tunnel is active. Scan the QR code on iPhone or Android, install the PWA to your Home Screen, and enable Web Push in mobile Settings."
+                                    } else {
+                                        "Browsers require HTTPS to deliver lock-screen Web Push notifications. Start the ngrok HTTPS tunnel (or open via Tailscale HTTPS) in Remote Access & QR."
+                                    }),
+                            ),
+                    ),
+            );
+
+        body = body.child(self.settings_section(
+            "This device",
+            None,
+            Some(pill.into_any_element()),
+            card.into_any_element(),
+            p,
+        ));
+        body
+    }
+
+    /// **Voice** tab mirroring Go `VoiceSettingsPanel`, reusing existing desktop TTS handlers.
+    fn append_voice_tab(
+        &self,
+        mut body: Stateful<Div>,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let s = &self.state.voice.settings;
+
+        // 1. General
+        let lang_seg = div()
+            .flex()
+            .flex_row()
+            .gap(px(3.0))
+            .p(px(3.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_raised)
+            .child(
+                self.settings_segmented_option(
+                    "s-voice-lang-en",
+                    "English (en-US)",
+                    s.lang == VoiceLang::EnUs,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.handle_update_voice_settings(
+                        VoiceSettingsPatch {
+                            lang: Some(VoiceLang::EnUs),
+                            voice_uri: Some(String::new()),
+                            ..VoiceSettingsPatch::default()
+                        },
+                        cx,
+                    );
+                })),
+            )
+            .child(
+                self.settings_segmented_option(
+                    "s-voice-lang-vi",
+                    "Vietnamese (vi-VN)",
+                    s.lang == VoiceLang::ViVn,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.handle_update_voice_settings(
+                        VoiceSettingsPatch {
+                            lang: Some(VoiceLang::ViVn),
+                            voice_uri: Some(String::new()),
+                            ..VoiceSettingsPatch::default()
+                        },
+                        cx,
+                    );
+                })),
+            );
+
+        let general_card = self
+            .settings_card(p)
+            .child(
+                div()
+                    .id("s-voice-enabled-row")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        this.handle_toggle_voice_enabled(cx);
+                    }))
+                    .child(self.settings_row(
+                        "Voice mode",
+                        if s.enabled {
+                            "On: Spoken responses and Read buttons are enabled in desktop sessions."
+                        } else {
+                            "Off: Enable for spoken agent announcements via macOS say."
+                        },
+                        self.settings_switch("s-voice-enabled-sw", s.enabled, false, p)
+                            .into_any_element(),
+                        false,
+                        p,
+                    )),
+            )
+            .child(self.settings_row(
+                "Language",
+                "Primary language for speech output and voice selection.",
+                lang_seg.into_any_element(),
+                true,
+                p,
+            ));
+        body = body.child(self.settings_section(
+            "General",
+            None,
+            None,
+            general_card.into_any_element(),
+            p,
+        ));
+
+        // 2. TTS
+        let verb_seg = div()
+            .flex()
+            .flex_row()
+            .gap(px(3.0))
+            .p(px(3.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_raised)
+            .child(
+                self.settings_segmented_option(
+                    "s-voice-verb-short",
+                    "Done only",
+                    s.completion_verbosity == VoiceCompletionVerbosity::Short,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.handle_update_voice_settings(
+                        VoiceSettingsPatch {
+                            completion_verbosity: Some(VoiceCompletionVerbosity::Short),
+                            ..VoiceSettingsPatch::default()
+                        },
+                        cx,
+                    );
+                })),
+            )
+            .child(
+                self.settings_segmented_option(
+                    "s-voice-verb-brief",
+                    "Summary",
+                    s.completion_verbosity == VoiceCompletionVerbosity::Brief,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.handle_update_voice_settings(
+                        VoiceSettingsPatch {
+                            completion_verbosity: Some(VoiceCompletionVerbosity::Brief),
+                            ..VoiceSettingsPatch::default()
+                        },
+                        cx,
+                    );
+                })),
+            )
+            .child(
+                self.settings_segmented_option(
+                    "s-voice-verb-full",
+                    "Full",
+                    s.completion_verbosity == VoiceCompletionVerbosity::Full,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.handle_update_voice_settings(
+                        VoiceSettingsPatch {
+                            completion_verbosity: Some(VoiceCompletionVerbosity::Full),
+                            ..VoiceSettingsPatch::default()
+                        },
+                        cx,
+                    );
+                })),
+            );
+
+        let scope_seg = div()
+            .flex()
+            .flex_row()
+            .gap(px(3.0))
+            .p(px(3.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_raised)
+            .child(
+                self.settings_segmented_option(
+                    "s-voice-scope-active",
+                    "Active session",
+                    s.announce_scope == VoiceAnnounceScope::ActiveChat,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.handle_update_voice_settings(
+                        VoiceSettingsPatch {
+                            announce_scope: Some(VoiceAnnounceScope::ActiveChat),
+                            ..VoiceSettingsPatch::default()
+                        },
+                        cx,
+                    );
+                })),
+            )
+            .child(
+                self.settings_segmented_option(
+                    "s-voice-scope-all",
+                    "All sessions",
+                    s.announce_scope == VoiceAnnounceScope::AllSessions,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.handle_update_voice_settings(
+                        VoiceSettingsPatch {
+                            announce_scope: Some(VoiceAnnounceScope::AllSessions),
+                            ..VoiceSettingsPatch::default()
+                        },
+                        cx,
+                    );
+                })),
+            );
+
+        let target_prefix = match s.lang {
+            VoiceLang::ViVn => "vi",
+            VoiceLang::EnUs => "en",
+        };
+        let mut voices: Vec<_> = self
+            .state
+            .voice
+            .available_voices
+            .iter()
+            .filter(|v| v.locale.to_lowercase().starts_with(target_prefix))
+            .cloned()
+            .collect();
+        if voices.is_empty() {
+            voices = self.state.voice.available_voices.clone();
+        }
+        voices.truncate(14);
+
+        let mut voice_chips = div().flex().flex_wrap().gap(px(6.0)).child(
+            self.settings_segmented_option(
+                "s-voice-uri-default",
+                "Language default",
+                s.voice_uri.is_empty(),
+                p,
+            )
+            .border_1()
+            .border_color(if s.voice_uri.is_empty() {
+                p.accent_primary
+            } else {
+                p.border_hairline
+            })
+            .on_click(cx.listener(|this, _e, _w, cx| {
+                this.handle_update_voice_settings(
+                    VoiceSettingsPatch {
+                        voice_uri: Some(String::new()),
+                        ..VoiceSettingsPatch::default()
+                    },
+                    cx,
+                );
+            })),
+        );
+        for (idx, v) in voices.into_iter().enumerate() {
+            let vid = v.id.clone();
+            let active = s.voice_uri == vid;
+            let label = format!("{} ({})", v.name, v.locale);
+            voice_chips = voice_chips.child(
+                self.settings_segmented_option(("s-voice-uri", idx), label, active, p)
+                    .border_1()
+                    .border_color(if active {
+                        p.accent_primary
+                    } else {
+                        p.border_hairline
+                    })
+                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                        this.handle_update_voice_settings(
+                            VoiceSettingsPatch {
+                                voice_uri: Some(vid.clone()),
+                                ..VoiceSettingsPatch::default()
+                            },
+                            cx,
+                        );
+                    })),
+            );
+        }
+
+        let rate_str = {
+            let raw = format!("{:.2}", s.rate);
+            format!("{}x", raw.strip_suffix('0').unwrap_or(&raw))
+        };
+        let rate_controls = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                self.settings_button("s-voice-rate-down", "-", None, false, p)
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        let next = (this.state.voice.settings.rate - 0.05).max(0.8);
+                        this.handle_update_voice_settings(
+                            VoiceSettingsPatch {
+                                rate: Some(next),
+                                ..VoiceSettingsPatch::default()
+                            },
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                div()
+                    .min_w(px(40.0))
+                    .flex()
+                    .justify_center()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_primary)
+                    .child(rate_str),
+            )
+            .child(
+                self.settings_button("s-voice-rate-up", "+", None, false, p)
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        let next = (this.state.voice.settings.rate + 0.05).min(1.5);
+                        this.handle_update_voice_settings(
+                            VoiceSettingsPatch {
+                                rate: Some(next),
+                                ..VoiceSettingsPatch::default()
+                            },
+                            cx,
+                        );
+                    })),
+            )
+            .child(
+                self.settings_button(
+                    "s-voice-test-btn",
+                    "Test voice",
+                    Some(IconName::Volume2),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.handle_test_voice(cx);
+                })),
+            )
+            .child(
+                self.settings_button("s-voice-stop-btn", "Stop", None, false, p)
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        this.handle_stop_voice_speaking(cx);
+                    })),
+            );
+
+        let tts_card = self
+            .settings_card(p)
+            .child(
+                div()
+                    .id("s-voice-auto-speak-row")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        let next = !this.state.voice.settings.auto_speak;
+                        this.handle_update_voice_settings(
+                            VoiceSettingsPatch {
+                                auto_speak: Some(next),
+                                ..VoiceSettingsPatch::default()
+                            },
+                            cx,
+                        );
+                    }))
+                    .child(self.settings_row(
+                        "Auto-speak notifications & replies",
+                        "Automatically speak when the agent finishes replying, requests approval, or hits an error.",
+                        self.settings_switch("s-voice-auto-speak-sw", s.auto_speak, false, p)
+                            .into_any_element(),
+                        false,
+                        p,
+                    )),
+            )
+            .child(self.settings_row(
+                "Completion verbosity",
+                "Choose \"Done\" only, a brief summary, or the full code-filtered response.",
+                verb_seg.into_any_element(),
+                true,
+                p,
+            ))
+            .child(self.settings_row(
+                "Announcement scope",
+                "Respect the focused pane when Split Panes are active.",
+                scope_seg.into_any_element(),
+                true,
+                p,
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(18.0))
+                    .py(px(14.0))
+                    .border_t_1()
+                    .border_color(p.border_hairline)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .child("Voice"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(p.text_muted)
+                                            .child("Choose a macOS system voice or use the language default."),
+                                    ),
+                            )
+                            .child(
+                                self.settings_button(
+                                    "s-voice-refresh-btn",
+                                    if self.state.voice.voices_loading {
+                                        "Loading..."
+                                    } else {
+                                        "Refresh"
+                                    },
+                                    Some(IconName::RefreshCw),
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(|this, _e, _w, cx| {
+                                    this.handle_refresh_voice_list(cx);
+                                })),
+                            ),
+                    )
+                    .child(voice_chips),
+            )
+            .child(self.settings_row(
+                "Speech rate",
+                "Adjust speech speed from 0.8x to 1.5x and preview with Test voice.",
+                rate_controls.into_any_element(),
+                true,
+                p,
+            ));
+
+        body = body.child(self.settings_section(
+            "Text-to-Speech (TTS)",
+            None,
+            None,
+            tts_card.into_any_element(),
+            p,
+        ));
+
+        // 3. STT (saved for 5D-2)
+        body = body.child(
+            div()
+                .w_full()
+                .px(px(13.0))
+                .py(px(10.0))
+                .rounded(px(9.0))
+                .border_1()
+                .border_color(p.accent_amber_border)
+                .bg(p.accent_amber_surface)
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(10.0))
+                .child(icon(IconName::AlertTriangle, p.accent_amber_ink, px(15.0)))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(p.accent_amber_ink)
+                        .child("Native microphone capture (macOS Speech.framework) arrives in Stage 5D-2. For now you can use macOS Dictation (Fn × 2) or full two-way Voice in the Mobile PWA."),
+                ),
+        );
+
+        let trigger_seg = div()
+            .flex()
+            .flex_row()
+            .gap(px(3.0))
+            .p(px(3.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_raised)
+            .child(
+                self.settings_segmented_option(
+                    "s-voice-input-tap",
+                    "Tap to talk",
+                    s.input_mode == VoiceInputMode::TapToTalk,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.handle_update_voice_settings(
+                        VoiceSettingsPatch {
+                            input_mode: Some(VoiceInputMode::TapToTalk),
+                            ..VoiceSettingsPatch::default()
+                        },
+                        cx,
+                    );
+                })),
+            )
+            .child(
+                self.settings_segmented_option(
+                    "s-voice-input-auto",
+                    "Auto-listen",
+                    s.input_mode == VoiceInputMode::AutoListen,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    this.handle_update_voice_settings(
+                        VoiceSettingsPatch {
+                            input_mode: Some(VoiceInputMode::AutoListen),
+                            ..VoiceSettingsPatch::default()
+                        },
+                        cx,
+                    );
+                })),
+            );
+
+        let stt_card = self
+            .settings_card(p)
+            .child(self.settings_row(
+                "Microphone trigger",
+                "Saved preference for native speech input.",
+                trigger_seg.into_any_element(),
+                false,
+                p,
+            ))
+            .child(
+                div()
+                    .id("s-voice-auto-send-row")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        let next = !this.state.voice.settings.auto_send;
+                        this.handle_update_voice_settings(
+                            VoiceSettingsPatch {
+                                auto_send: Some(next),
+                                ..VoiceSettingsPatch::default()
+                            },
+                            cx,
+                        );
+                    }))
+                    .child(self.settings_row(
+                        "Auto-send after speaking",
+                        "Turn off to review and edit the prompt before sending.",
+                        self.settings_switch("s-voice-auto-send-sw", s.auto_send, false, p)
+                            .into_any_element(),
+                        true,
+                        p,
+                    )),
+            )
+            .child(
+                div()
+                    .id("s-voice-commands-row")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        let next = !this.state.voice.settings.voice_commands;
+                        this.handle_update_voice_settings(
+                            VoiceSettingsPatch {
+                                voice_commands: Some(next),
+                                ..VoiceSettingsPatch::default()
+                            },
+                            cx,
+                        );
+                    }))
+                    .child(self.settings_row(
+                        "Voice commands for approvals & answers",
+                        "Recognize quick commands such as approve, skip, choose 1, repeat, and stop speaking.",
+                        self.settings_switch("s-voice-commands-sw", s.voice_commands, false, p)
+                            .into_any_element(),
+                        true,
+                        p,
+                    )),
+            );
+
+        body = body.child(self.settings_section(
+            "Speech Input (STT)",
+            None,
+            None,
+            stt_card.into_any_element(),
+            p,
+        ));
+        body
+    }
+
+    /// **Git Integration** tab mirroring Go `GitIntegrationPanel`.
+    fn append_git_tab(
+        &self,
+        mut body: Stateful<Div>,
+        p: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let gf = &self.state.gitforge;
+        let show_add = self.state.remote_access.show_add_git_account;
+
+        if let Some(err) = gf.modal_error.as_ref() {
+            body = body.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(p.status_negative_border)
+                    .bg(p.status_negative_surface)
+                    .text_xs()
+                    .text_color(p.status_negative_ink)
+                    .child(err.clone()),
+            );
+        }
+        if let Some(notice) = gf.modal_notice.as_ref() {
+            body = body.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(p.status_positive_border)
+                    .bg(p.status_positive_surface)
+                    .text_xs()
+                    .text_color(p.status_positive_ink)
+                    .child(notice.clone()),
+            );
+        }
+
+        // Connected accounts section
+        let mut accounts_stack = div().flex().flex_col().gap(px(12.0));
+        if show_add {
+            let provider_seg = div()
+                .flex()
+                .flex_row()
+                .gap(px(3.0))
+                .p(px(3.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_raised)
+                .child(
+                    self.settings_segmented_option(
+                        "s-gf-prov-gh",
+                        "GitHub",
+                        gf.new_account_provider == GitProvider::Github,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        this.state.gitforge.new_account_provider = GitProvider::Github;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    self.settings_segmented_option(
+                        "s-gf-prov-gl",
+                        "GitLab",
+                        gf.new_account_provider == GitProvider::Gitlab,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        this.state.gitforge.new_account_provider = GitProvider::Gitlab;
+                        cx.notify();
+                    })),
+                );
+
+            let input_box = |el: AnyElement| {
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .bg(p.bg_deep)
+                    .child(el)
+            };
+
+            let mut form = self
+                .settings_card(p)
+                .p(px(18.0))
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_secondary)
+                                .child("Platform"),
+                        )
+                        .child(provider_seg),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_secondary)
+                                .child("Label (optional)"),
+                        )
+                        .child(input_box(
+                            self.gf_account_label_input.clone().into_any_element(),
+                        )),
+                );
+
+            if gf.new_account_provider == GitProvider::Gitlab {
+                form = form.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_secondary)
+                                .child("GitLab URL (self-hosted or gitlab.com)"),
+                        )
+                        .child(input_box(
+                            self.gf_account_base_url_input.clone().into_any_element(),
+                        )),
+                );
+            }
+
+            form = form
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_secondary)
+                                .child("Personal Access Token (PAT)"),
+                        )
+                        .child(input_box(
+                            self.gf_account_token_input.clone().into_any_element(),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(
+                            self.settings_button("s-gf-add-cancel", "Cancel", None, false, p)
+                                .on_click(cx.listener(|this, _e, _w, cx| {
+                                    this.clear_gitforge_sensitive_inputs(cx);
+                                    this.state.remote_access.show_add_git_account = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            self.settings_button(
+                                "s-gf-add-submit",
+                                if gf.modal_busy {
+                                    "Verifying..."
+                                } else {
+                                    "Connect account"
+                                },
+                                Some(IconName::Check),
+                                true,
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                |this, _e, _w, cx| {
+                                    this.submit_add_gitforge_account(cx);
+                                },
+                            )),
+                        ),
+                );
+            accounts_stack = accounts_stack.child(form);
+        }
+
+        let mut accounts_card = self.settings_card(p);
+        if gf.accounts.is_empty() {
+            accounts_card = accounts_card.child(
+                div()
+                    .p(px(18.0))
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child("No GitHub or GitLab accounts connected yet."),
+            );
+        } else {
+            for (idx, acc) in gf.accounts.iter().enumerate() {
+                let aid = acc.id.clone();
+                let mut item = div()
+                    .w_full()
+                    .px(px(18.0))
+                    .py(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0));
+                if idx > 0 {
+                    item = item.border_t_1().border_color(p.border_hairline);
+                }
+                let title = if acc.label.trim().is_empty() {
+                    acc.username.clone()
+                } else {
+                    acc.label.clone()
+                };
+                item = item.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(1.0))
+                                                .rounded(px(999.0))
+                                                .border_1()
+                                                .border_color(p.border_hairline)
+                                                .bg(p.bg_raised)
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_secondary)
+                                                .child(acc.provider.display_name()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_primary)
+                                                .child(title),
+                                        )
+                                        .when(!acc.username.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.text_muted)
+                                                    .child(format!("@{}", acc.username)),
+                                            )
+                                        }),
+                                )
+                                .when(!acc.base_url.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child(acc.base_url.clone()),
+                                    )
+                                }),
+                        )
+                        .child(
+                            self.settings_button(
+                                ("s-gf-del-acc", idx),
+                                "Delete",
+                                Some(IconName::Trash),
+                                false,
+                                p,
+                            )
+                            .text_color(p.status_negative_ink)
+                            .on_click(cx.listener(
+                                move |this, _e, _w, cx| {
+                                    this.delete_gitforge_account(aid.clone(), cx);
+                                },
+                            )),
+                        ),
+                );
+                if !acc.last_error.trim().is_empty() {
+                    item = item.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(p.status_negative_border)
+                            .bg(p.status_negative_surface)
+                            .text_xs()
+                            .text_color(p.status_negative_ink)
+                            .child(acc.last_error.clone()),
+                    );
+                }
+                accounts_card = accounts_card.child(item);
+            }
+        }
+        accounts_stack = accounts_stack.child(accounts_card);
+
+        body = body.child(
+            self.settings_section(
+                format!("Connected accounts ({})", gf.accounts.len()),
+                None,
+                Some(
+                    self.settings_button(
+                        "s-gf-toggle-add-btn",
+                        if show_add { "Close" } else { "Add account" },
+                        Some(if show_add {
+                            IconName::X
+                        } else {
+                            IconName::Plus
+                        }),
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        let next = !this.state.remote_access.show_add_git_account;
+                        if !next {
+                            this.clear_gitforge_sensitive_inputs(cx);
+                        }
+                        this.state.remote_access.show_add_git_account = next;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                ),
+                accounts_stack.into_any_element(),
+                p,
+            ),
+        );
+
+        // Watched repositories section
+        let mut repos_card = self.settings_card(p);
+        if !gf.accounts.is_empty() {
+            repos_card = repos_card.child(
+                div()
+                    .w_full()
+                    .px(px(18.0))
+                    .py(px(12.0))
+                    .border_b_1()
+                    .border_color(p.border_hairline)
+                    .bg(token_alpha(p.bg_deep, 0.35))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .bg(p.bg_card)
+                            .child(self.gf_remote_query_input.clone()),
+                    )
+                    .child(
+                        self.settings_button(
+                            "s-gf-search-repos-btn",
+                            if gf.remote_repos_loading {
+                                "Searching..."
+                            } else {
+                                "Search repos"
+                            },
+                            Some(IconName::Search),
+                            true,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _e, _w, cx| {
+                            this.load_gitforge_remote_repos(cx);
+                        })),
+                    ),
+            );
+        }
+
+        for (idx, cand) in gf.remote_repos.iter().take(15).enumerate() {
+            let full_name = cand.full_name.clone();
+            let sub = if cand.local_project_name.is_empty() {
+                None
+            } else {
+                Some(format!("Local project: {}", cand.local_project_name))
+            };
+            repos_card = repos_card.child(
+                div()
+                    .w_full()
+                    .px(px(18.0))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(p.border_hairline)
+                    .bg(token_alpha(p.accent_primary, 0.04))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .child(cand.full_name.clone()),
+                            )
+                            .when_some(sub, |el, s| {
+                                el.child(
+                                    div().text_size(px(11.0)).text_color(p.text_muted).child(s),
+                                )
+                            }),
+                    )
+                    .child(if cand.already_watched {
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child("Watching")
+                            .into_any_element()
+                    } else {
+                        self.settings_button(
+                            ("s-gf-watch-cand", idx),
+                            "Watch",
+                            Some(IconName::Plus),
+                            true,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.watch_gitforge_repo(full_name.clone(), cx);
+                        }))
+                        .into_any_element()
+                    }),
+            );
+        }
+
+        if gf.watched_repos.is_empty() {
+            repos_card = repos_card.child(
+                div()
+                    .p(px(18.0))
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child("No repositories watched yet. Connect an account and search to start tracking Pull / Merge Requests."),
+            );
+        } else {
+            for (idx, repo) in gf.watched_repos.iter().enumerate() {
+                let rid_toggle = repo.id.clone();
+                let rid_del = repo.id.clone();
+                let next_notify = !repo.notify_new_pr;
+                let mut row = div()
+                    .w_full()
+                    .px(px(18.0))
+                    .py(px(12.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0));
+                if idx > 0 {
+                    row = row.border_t_1().border_color(p.border_hairline);
+                }
+                row = row
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -819,121 +3231,302 @@ impl AgentDeskView {
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .justify_between()
-                                    .gap(px(6.0))
+                                    .gap(px(8.0))
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .px(px(7.0))
+                                            .py(px(1.0))
+                                            .rounded(px(999.0))
+                                            .border_1()
+                                            .border_color(p.border_hairline)
+                                            .bg(p.bg_raised)
+                                            .text_size(px(11.0))
+                                            .text_color(p.text_secondary)
+                                            .child(repo.provider.display_name()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.text_primary)
-                                            .child(meta.label),
-                                    )
-                                    .when(selected, |el| {
-                                        el.child(icon(IconName::Check, p.accent_primary, px(12.0)))
-                                    }),
+                                            .child(repo.full_name.clone()),
+                                    ),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(p.text_muted)
-                                    .child(variant.flavor_label),
+                                    .child(format!("{} open PR/MR", repo.open_pr_count)),
                             ),
                     )
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.set_color_scheme(scheme, cx);
-                    })),
-            );
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .id(("s-gf-push-toggle", idx))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .on_click(cx.listener(move |this, _e, _w, cx| {
+                                        this.toggle_gitforge_repo_notify(
+                                            rid_toggle.clone(),
+                                            next_notify,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(div().text_xs().text_color(p.text_muted).child("Push"))
+                                    .child(ui_kit::toggle_switch(
+                                        ("s-gf-push-sw", idx),
+                                        repo.notify_new_pr,
+                                        p,
+                                    )),
+                            )
+                            .child(
+                                ui_kit::icon_button(
+                                    ("s-gf-del-repo", idx),
+                                    IconName::Trash,
+                                    px(28.0),
+                                    px(14.0),
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _e, _w, cx| {
+                                        this.remove_gitforge_watched_repo(rid_del.clone(), cx);
+                                    },
+                                )),
+                            ),
+                    );
+                repos_card = repos_card.child(row);
+            }
         }
-        body = body.child(grid);
 
-        // --- General section ---
-        body = body.child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_secondary)
-                .child("General"),
-        );
-
-        let keep_awake_row = self
-            .appearance_toggle_row(
-                "appearance-keep-awake-row",
-                "appearance-keep-awake-switch",
-                "Keep Awake",
-                "Keep this Mac awake while Agent Desk is running",
-                self.keep_awake_enabled,
-                p,
-            )
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.toggle_keep_awake(cx);
-            }));
-        body = body.child(keep_awake_row);
-
-        let auto_approve_enabled = self.state.auto_approve.global;
-        let auto_approve_row = self
-            .appearance_toggle_row(
-                "appearance-global-auto-approve-row",
-                "appearance-global-auto-approve-switch",
-                "Global Auto-Approve",
-                "Auto-approve permission prompts for all projects",
-                auto_approve_enabled,
-                p,
-            )
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                let next = !this.state.auto_approve.global;
-                this.toggle_auto_approve(AutoApproveScope::Global, None, next, cx);
-            }));
-        body = body.child(auto_approve_row);
-
+        body = body.child(self.settings_section(
+            format!("Watched repositories ({})", gf.watched_repos.len()),
+            None,
+            None,
+            repos_card.into_any_element(),
+            p,
+        ));
         body
     }
 
-    /// Labeled settings row for the Appearance tab: title + subtitle on the
-    /// left, a [`ui_kit::toggle_switch`] on the right. The caller attaches
-    /// `.on_click(...)` to flip the underlying state.
-    fn appearance_toggle_row(
+    /// **Keyboard Shortcuts** tab mirroring Go `ShortcutsSettingsPanel`.
+    fn append_shortcuts_tab(
         &self,
-        row_id: &'static str,
-        switch_id: &'static str,
-        title: &'static str,
-        subtitle: &'static str,
-        checked: bool,
+        mut body: Stateful<Div>,
         p: &ThemeTokens,
+        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let row_hover = p.bg_hover;
-        div()
-            .id(row_id)
+        let modal_state = &self.state.shortcuts_modal;
+        let effective = resolve_effective_bindings(&self.state.shortcut_overrides);
+        let override_count = self.state.shortcut_overrides.len();
+
+        let toolbar = div()
             .w_full()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .px(px(10.0))
-            .py(px(9.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(p.border_hairline)
-            .bg(p.bg_raised)
-            .hover(move |s| s.bg(row_hover))
-            .cursor_pointer()
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .text_xs()
+                    .text_color(p.text_muted)
+                    .child("Click any key chip to rebind. Press Backspace while recording to unassign, or Esc to cancel."),
+            )
+            .child(
+                self.settings_button(
+                    "s-shortcuts-reset-all",
+                    if override_count > 0 {
+                        format!("Reset all defaults ({override_count})")
+                    } else {
+                        "Reset all defaults".to_string()
+                    },
+                    Some(IconName::RotateCcw),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _e, _w, cx| {
+                    if this.state.shortcut_overrides.is_empty() {
+                        return;
+                    }
+                    this.state
+                        .shortcuts_modal
+                        .reset_all(&mut this.state.shortcut_overrides);
+                    this.persist_shortcuts();
+                    cx.notify();
+                })),
+            );
+        body = body.child(toolbar);
+
+        if let Some(conflict) = modal_state.pending_conflict.clone() {
+            let target_label = definition_for(conflict.action).label;
+            let conflict_label = definition_for(conflict.conflicting_action).label;
+            let key_text =
+                format_binding_mac(Some(&conflict.binding)).unwrap_or(conflict.binding.clone());
+            body = body.child(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(9.0))
+                    .border_1()
+                    .border_color(p.accent_amber_border)
+                    .bg(p.accent_amber_surface)
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_primary)
-                            .child(title),
+                            .flex_1()
+                            .text_xs()
+                            .text_color(p.accent_amber_ink)
+                            .child(format!(
+                                "{key_text} is already assigned to \"{conflict_label}\". Reassign to \"{target_label}\"?"
+                            )),
                     )
-                    .child(div().text_xs().text_color(p.text_muted).child(subtitle)),
-            )
-            .child(ui_kit::toggle_switch(switch_id, checked, p))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .child(
+                                self.settings_button("s-sc-conflict-reassign", "Reassign", None, true, p)
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        if this
+                                            .state
+                                            .shortcuts_modal
+                                            .confirm_reassign(&mut this.state.shortcut_overrides)
+                                        {
+                                            this.persist_shortcuts();
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                self.settings_button("s-sc-conflict-cancel", "Cancel", None, false, p)
+                                    .on_click(cx.listener(|this, _e, _w, cx| {
+                                        this.state.shortcuts_modal.cancel_conflict();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        for category in SHORTCUT_CATEGORY_ORDER {
+            let mut card = self.settings_card(p);
+            for (idx, def) in SHORTCUT_DEFINITIONS
+                .iter()
+                .filter(|d| d.category == *category)
+                .enumerate()
+            {
+                let action_id = def.id;
+                let is_recording = modal_state.recording_action == Some(action_id);
+                let is_modified = self.state.shortcut_overrides.contains_key(&action_id);
+                let eff_opt = effective.get(&action_id).and_then(Option::as_deref);
+                let display = format_binding_mac(eff_opt);
+                let sys_warn = eff_opt.is_some_and(is_system_reserved_binding);
+
+                let record_btn = div()
+                    .id(SharedString::from(format!("s-sc-rec-{action_id:?}")))
+                    .min_w(px(96.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if is_recording {
+                        p.accent_primary
+                    } else {
+                        p.border_strong
+                    })
+                    .bg(if is_recording {
+                        token_alpha(p.accent_primary, 0.16)
+                    } else {
+                        p.bg_raised
+                    })
+                    .hover(|s| s.bg(p.bg_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .justify_center()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if is_recording {
+                        p.accent_primary
+                    } else if display.is_some() {
+                        p.text_primary
+                    } else {
+                        p.text_muted
+                    })
+                    .on_click(cx.listener(move |this, _e, window, cx| {
+                        this.state.shortcuts_modal.start_recording(action_id);
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    }))
+                    .child(if is_recording {
+                        "Press a key...".to_string()
+                    } else {
+                        display.unwrap_or_else(|| "Unassigned".to_string())
+                    });
+
+                let mut controls = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(record_btn);
+                if is_modified {
+                    controls = controls.child(
+                        ui_kit::icon_button(
+                            SharedString::from(format!("s-sc-rst-{action_id:?}")),
+                            IconName::RotateCcw,
+                            px(28.0),
+                            px(13.0),
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _e, _w, cx| {
+                            this.state
+                                .shortcuts_modal
+                                .reset_one(&mut this.state.shortcut_overrides, action_id);
+                            this.persist_shortcuts();
+                            cx.notify();
+                        })),
+                    );
+                }
+
+                let desc = if sys_warn {
+                    format!("{} (May be intercepted by macOS)", def.description)
+                } else {
+                    def.description.to_string()
+                };
+                card = card.child(self.settings_row(
+                    def.label,
+                    desc,
+                    controls.into_any_element(),
+                    idx > 0,
+                    p,
+                ));
+            }
+            body = body.child(self.settings_section(
+                category.label_vi(),
+                None,
+                None,
+                card.into_any_element(),
+                p,
+            ));
+        }
+        body
     }
 
     fn append_remote_access_tab(
