@@ -1691,8 +1691,6 @@ pub struct AgentDeskView {
     pub(crate) composer_preview_mode: bool,
     /// Open project `…` context menu popover (spec §4.6), rendered at root.
     pub(crate) sidebar_popover: Option<SidebarPopoverState>,
-    /// Whether the top-bar Tools dropdown menu is open.
-    pub(crate) tools_dropdown_open: bool,
     /// Tracks last applied native macOS traffic-light visibility.
     pub(crate) traffic_light_sync: crate::macos_window::TrafficLightSyncState,
     /// Whether the Inbox filter popover is currently open (rendered at root).
@@ -2758,7 +2756,6 @@ impl AgentDeskView {
             markdown_panel_scroll: ScrollHandle::new(),
             composer_preview_mode: false,
             sidebar_popover: None,
-            tools_dropdown_open: false,
             traffic_light_sync: crate::macos_window::TrafficLightSyncState::default(),
             inbox_filter_open: false,
             inbox_filter_anchor: Point::default(),
@@ -3342,7 +3339,6 @@ impl AgentDeskView {
         self.state.toggle_sidebar();
         self.state.shell_layout.sidebar_collapsed = self.state.sidebar_collapsed;
         self.persist_shell_layout();
-        self.tools_dropdown_open = false;
         self.close_sidebar_popover(cx);
         self.close_inbox_overlays(cx);
         cx.notify();
@@ -5070,8 +5066,11 @@ impl AgentDeskView {
                     cx.stop_propagation();
                     return;
                 }
-                if self.tools_dropdown_open {
-                    self.tools_dropdown_open = false;
+                if crate::top_bar::should_dismiss_tools_dropdown_on_escape(
+                    &self.state.active_modal,
+                    self.state.tools_dropdown_open,
+                ) {
+                    self.state.tools_dropdown_open = false;
                     cx.notify();
                     cx.stop_propagation();
                     return;
@@ -16716,12 +16715,12 @@ impl Render for AgentDeskView {
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
                     this.clear_chat_text_selection(cx);
-                    if this.tools_dropdown_open
+                    if this.state.tools_dropdown_open
                         || this.composer_plus_menu_open
                         || this.composer_thread_menu_open
                         || this.composer_draft_project_menu_open
                     {
-                        this.tools_dropdown_open = false;
+                        this.state.tools_dropdown_open = false;
                         this.composer_plus_menu_open = false;
                         this.composer_thread_menu_open = false;
                         this.composer_draft_project_menu_open = false;
@@ -16835,7 +16834,7 @@ impl Render for AgentDeskView {
         // Floating overlays sit above the columns but below modals/lightbox.
         // Never render them over an open modal, even if state is stale.
         if self.state.active_modal == ActiveModal::None {
-            if self.tools_dropdown_open {
+            if self.state.tools_dropdown_open {
                 root = root.child(self.render_tools_dropdown_overlay(p, cx));
             }
             if let Some(popover) = self.sidebar_popover.clone() {

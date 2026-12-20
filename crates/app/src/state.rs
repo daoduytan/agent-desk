@@ -767,6 +767,8 @@ pub struct WorkspaceState {
     pub messages_by_session: HashMap<String, Vec<ChatMessage>>,
     pub load_error: Option<String>,
     pub sidebar_collapsed: bool,
+    /// Whether the top-bar Tools dropdown menu is open.
+    pub tools_dropdown_open: bool,
     pub selected_project: Option<String>,
     pub selected_group_id: Option<String>,
     pub selected_lifecycle: Option<SessionLifecycleState>,
@@ -891,6 +893,7 @@ impl WorkspaceState {
             messages_by_session: HashMap::new(),
             load_error,
             sidebar_collapsed: false,
+            tools_dropdown_open: false,
             selected_project: None,
             selected_group_id: None,
             selected_lifecycle: None,
@@ -2361,6 +2364,7 @@ impl WorkspaceState {
     /// Toggles sidebar visibility.
     pub fn toggle_sidebar(&mut self) {
         self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.tools_dropdown_open = false;
     }
 
     /// Clears all active filters and reconciles the default session selection.
@@ -3816,6 +3820,7 @@ impl WorkspaceState {
     /// Switches Column 3 between Chat stream, Git diff viewer, and read-only subagent viewer modes.
     pub fn set_chat_view_mode(&mut self, mode: ChatViewMode) {
         self.chat_view_mode = mode;
+        self.tools_dropdown_open = false;
         if !matches!(self.chat_view_mode, ChatViewMode::Subagent { .. }) {
             self.subagent_loading = None;
             self.subagent_error = None;
@@ -4532,6 +4537,7 @@ impl WorkspaceState {
             self.workflows.cancel_attach_editor();
         }
         self.active_modal = modal;
+        self.tools_dropdown_open = false;
         self.close_composer_pickers();
         self.active_header_popover = ActiveHeaderPopover::None;
         self.inline_rename = None;
