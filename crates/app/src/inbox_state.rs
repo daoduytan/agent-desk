@@ -332,9 +332,7 @@ pub fn collect_needs_approval_items(state: &WorkspaceState) -> Vec<InboxApproval
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let subagent_id = parent_session_id
-            .is_some()
-            .then(|| perm.session_id.clone());
+        let subagent_id = parent_session_id.is_some().then(|| perm.session_id.clone());
         let session_title = state
             .snapshot
             .sessions
@@ -377,18 +375,13 @@ pub fn session_delete_blocker(state: &WorkspaceState, session_id: &str) -> Optio
     if state.has_active_workflow_for_session(session_id) {
         return Some("Blocked by an active workflow run");
     }
-    if let Some(sess) = state
-        .snapshot
-        .sessions
-        .iter()
-        .find(|s| s.id == session_id)
-    {
-        if matches!(
+    if let Some(sess) = state.snapshot.sessions.iter().find(|s| s.id == session_id)
+        && matches!(
             state.effective_session_status(sess),
             SessionStatus::Running | SessionStatus::WaitingPermission
-        ) {
-            return Some("Stop the session before deleting");
-        }
+        )
+    {
+        return Some("Stop the session before deleting");
     }
     if state
         .queued_prompts
@@ -409,10 +402,10 @@ pub fn build_session_context_menu_items(
         return Vec::new();
     };
     let is_pinned = sess.pinned_at_ms.is_some();
-    let has_parent = !sess.parent_session_id.trim().is_empty()
-        && sess.parent_session_id.trim() != sess.id;
-    let can_create_sub = sess.agent_type == AgentType::Antigravity
-        && !sess.workspace_path.trim().is_empty();
+    let has_parent =
+        !sess.parent_session_id.trim().is_empty() && sess.parent_session_id.trim() != sess.id;
+    let can_create_sub =
+        sess.agent_type == AgentType::Antigravity && !sess.workspace_path.trim().is_empty();
     let can_attach = !has_parent && state.can_attach_parent(session_id);
     let blocker = session_delete_blocker(state, session_id);
 
@@ -533,8 +526,7 @@ pub fn session_menu_height_px(items: &[SessionMenuItem]) -> f32 {
 pub fn strip_markdown_summary(raw: &str) -> String {
     let mut out = String::new();
     for part in raw.split_whitespace() {
-        let cleaned = part
-            .trim_matches(|c: char| matches!(c, '*' | '_' | '`' | '#' | '~' | '>'));
+        let cleaned = part.trim_matches(|c: char| matches!(c, '*' | '_' | '`' | '#' | '~' | '>'));
         if cleaned.is_empty() {
             continue;
         }
@@ -657,7 +649,15 @@ mod tests {
         let rows = state.build_inbox_rows_at(20_000);
         let root_count = rows
             .iter()
-            .filter(|row| matches!(row, InboxRow::Session { is_child: false, .. }))
+            .filter(|row| {
+                matches!(
+                    row,
+                    InboxRow::Session {
+                        is_child: false,
+                        ..
+                    }
+                )
+            })
             .count();
         let child_count = rows
             .iter()
@@ -671,7 +671,15 @@ mod tests {
         let rows_all = state.build_inbox_rows_at(20_000);
         let root_all = rows_all
             .iter()
-            .filter(|row| matches!(row, InboxRow::Session { is_child: false, .. }))
+            .filter(|row| {
+                matches!(
+                    row,
+                    InboxRow::Session {
+                        is_child: false,
+                        ..
+                    }
+                )
+            })
             .count();
         assert_eq!(root_all, 22);
         assert!(
@@ -737,9 +745,7 @@ mod tests {
             sessions: vec![s_active.clone(), s_bg.clone()],
             ..WorkspaceSnapshot::default()
         });
-        state
-            .synthetic_sessions
-            .insert("s-active".into(), s_active);
+        state.synthetic_sessions.insert("s-active".into(), s_active);
         state.synthetic_sessions.insert("s-bg".into(), s_bg);
         state.select_session("s-active".to_string());
 
@@ -842,7 +848,10 @@ mod tests {
             ..WorkspaceSnapshot::default()
         });
 
-        assert_eq!(build_inbox_header_model(&state, 10_000).title, "All sessions");
+        assert_eq!(
+            build_inbox_header_model(&state, 10_000).title,
+            "All sessions"
+        );
         state.set_status_filter(SessionStatusFilter::Running);
         assert_eq!(
             build_inbox_header_model(&state, 10_000).title,
