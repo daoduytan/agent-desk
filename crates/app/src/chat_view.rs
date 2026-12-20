@@ -301,9 +301,6 @@ fn themed_action_chip(
         .px(px(6.0))
         .py(px(2.0))
         .rounded(px(5.0))
-        .border_1()
-        .border_color(p.border_hairline)
-        .bg(p.bg_raised)
         .hover(move |style| style.bg(hover_bg))
         .cursor_pointer()
         .flex()
@@ -311,9 +308,9 @@ fn themed_action_chip(
         .gap(px(4.0))
         .text_size(px(11.0))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(p.text_secondary);
+        .text_color(p.text_muted);
     if let Some(icon_name) = leading_icon {
-        el = el.child(icon(icon_name, p.text_muted, px(11.0)));
+        el = el.child(icon(icon_name, p.text_muted, px(12.0)));
     }
     el.child(label)
 }
@@ -375,146 +372,155 @@ impl AgentDeskView {
             self.state.active_session()
         };
 
-        let body: AnyElement = if let Some(draft) = draft {
-            self.render_draft_empty_state(draft)
-                .flex_1()
-                .min_h(px(0.0))
-                .bg(p.bg_session_detail)
-                .into_any_element()
-        } else if active_session.is_none() {
-            let empty_text = if self.state.snapshot.sessions.is_empty() {
-                "No sessions available in this workspace yet."
-            } else {
-                "Select a session from the inbox to view its conversation."
-            };
-            div()
-                .flex_1()
-                .min_h(px(0.0))
-                .p(px(16.0))
-                .child(themed_empty_card(empty_text, p))
-                .into_any_element()
-        } else if self.state.chat_view_mode == ChatViewMode::Diff {
-            self.render_diff_body(p, cx)
-        } else if self.chat_rows.is_empty() {
-            let empty_msg = match &self.state.chat_view_mode {
-                ChatViewMode::Subagent { subagent_id, .. } => {
-                    if self.state.subagent_loading.as_deref() == Some(subagent_id.as_str()) {
-                        "Loading subagent progress..."
-                    } else if self.state.subagent_error.is_some() {
-                        "Failed to load subagent history."
-                    } else {
-                        "No messages recorded for this subagent yet."
-                    }
-                }
-                ChatViewMode::Chat
-                | ChatViewMode::Diff
-                | ChatViewMode::Workflows
-                | ChatViewMode::PullRequests
-                | ChatViewMode::Extensions => {
-                    chat_empty_state_text(self.state.load_error.as_deref())
-                }
-            };
-            div()
-                .flex_1()
-                .min_h(px(0.0))
-                .p(px(16.0))
-                .child(themed_empty_card(empty_msg, p))
-                .into_any_element()
-        } else {
-            let view_entity = cx.entity().clone();
-            list(self.chat_list.clone(), move |ix, _window, cx| {
-                let view = view_entity.read(cx);
-                let Some(row) = view.chat_rows.get(ix) else {
-                    return div().into_any_element();
+        let body: AnyElement =
+            if let Some(draft) = draft {
+                self.render_draft_empty_state(draft)
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .bg(p.bg_session_detail)
+                    .into_any_element()
+            } else if active_session.is_none() {
+                let empty_text = if self.state.snapshot.sessions.is_empty() {
+                    "No sessions available in this workspace yet."
+                } else {
+                    "Select a session from the inbox to view its conversation."
                 };
-                match row {
-                    ChatRow::LoadMore { hidden_older } => {
-                        let entity = view_entity.clone();
-                        let hover_bg = p.bg_hover;
-                        div()
-                            .w_full()
-                            .pb(px(12.0))
-                            .flex()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .id("load-more-messages-btn")
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(8.0))
-                                    .border_1()
-                                    .border_color(p.border_hairline)
-                                    .bg(p.bg_card)
-                                    .hover(move |style| style.bg(hover_bg))
-                                    .cursor_pointer()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_secondary)
-                                    .on_click(move |_event, _window, cx| {
-                                        entity.update(cx, |this, cx| {
-                                            this.handle_load_more_messages(cx);
-                                        });
-                                    })
-                                    .child(format!("Load older messages ({hidden_older})")),
-                            )
-                            .into_any_element()
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .p(px(16.0))
+                    .child(themed_empty_card(empty_text, p))
+                    .into_any_element()
+            } else if self.state.chat_view_mode == ChatViewMode::Diff {
+                self.render_diff_body(p, cx)
+            } else if self.chat_rows.is_empty() {
+                let empty_msg = match &self.state.chat_view_mode {
+                    ChatViewMode::Subagent { subagent_id, .. } => {
+                        if self.state.subagent_loading.as_deref() == Some(subagent_id.as_str()) {
+                            "Loading subagent progress..."
+                        } else if self.state.subagent_error.is_some() {
+                            "Failed to load subagent history."
+                        } else {
+                            "No messages recorded for this subagent yet."
+                        }
                     }
-                    ChatRow::Message { message_index } => {
-                        let msg = match &view.state.chat_view_mode {
-                            ChatViewMode::Subagent { subagent_id, .. } => view
-                                .state
-                                .subagent_messages
-                                .get(subagent_id)
-                                .and_then(|msgs| msgs.get(*message_index)),
-                            ChatViewMode::Chat
-                            | ChatViewMode::Diff
-                            | ChatViewMode::Workflows
-                            | ChatViewMode::PullRequests
-                            | ChatViewMode::Extensions => view
-                                .state
-                                .selected_session_id
-                                .as_deref()
-                                .and_then(|session_id| {
-                                    view.state
-                                        .messages_by_session
-                                        .get(session_id)
-                                        .and_then(|msgs| msgs.get(*message_index))
-                                }),
-                        };
-                        let Some(msg) = msg else {
-                            return div().into_any_element();
-                        };
-                        div()
-                            .w_full()
-                            .pb(px(14.0))
-                            .child(view.render_message_item(
-                                ix,
-                                msg,
-                                now_ms,
-                                p,
-                                view_entity.clone(),
-                            ))
-                            .into_any_element()
+                    ChatViewMode::Chat
+                    | ChatViewMode::Diff
+                    | ChatViewMode::Workflows
+                    | ChatViewMode::PullRequests
+                    | ChatViewMode::Extensions => {
+                        chat_empty_state_text(self.state.load_error.as_deref())
                     }
-                    ChatRow::StreamingTurn => {
-                        let Some(turn) = view.state.active_streaming_turn() else {
-                            return div().into_any_element();
-                        };
-                        div()
-                            .w_full()
-                            .pb(px(14.0))
-                            .child(view.render_streaming_turn(turn, now_ms, p, &view_entity))
-                            .into_any_element()
+                };
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .p(px(16.0))
+                    .child(themed_empty_card(empty_msg, p))
+                    .into_any_element()
+            } else {
+                let view_entity = cx.entity().clone();
+                list(self.chat_list.clone(), move |ix, _window, cx| {
+                    let view = view_entity.read(cx);
+                    let Some(row) = view.chat_rows.get(ix) else {
+                        return div().into_any_element();
+                    };
+                    match row {
+                        ChatRow::LoadMore { hidden_older } => {
+                            let entity = view_entity.clone();
+                            let hover_bg = p.bg_hover;
+                            div()
+                                .w_full()
+                                .pb(px(12.0))
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .id("load-more-messages-btn")
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(8.0))
+                                        .border_1()
+                                        .border_color(p.border_hairline)
+                                        .bg(p.bg_card)
+                                        .hover(move |style| style.bg(hover_bg))
+                                        .cursor_pointer()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_secondary)
+                                        .on_click(move |_event, _window, cx| {
+                                            entity.update(cx, |this, cx| {
+                                                this.handle_load_more_messages(cx);
+                                            });
+                                        })
+                                        .child(format!("Load older messages ({hidden_older})")),
+                                )
+                                .into_any_element()
+                        }
+                        ChatRow::Message { message_index } => {
+                            let msg = match &view.state.chat_view_mode {
+                                ChatViewMode::Subagent { subagent_id, .. } => view
+                                    .state
+                                    .subagent_messages
+                                    .get(subagent_id)
+                                    .and_then(|msgs| msgs.get(*message_index)),
+                                ChatViewMode::Chat
+                                | ChatViewMode::Diff
+                                | ChatViewMode::Workflows
+                                | ChatViewMode::PullRequests
+                                | ChatViewMode::Extensions => {
+                                    view.state.selected_session_id.as_deref().and_then(
+                                        |session_id| {
+                                            view.state
+                                                .messages_by_session
+                                                .get(session_id)
+                                                .and_then(|msgs| msgs.get(*message_index))
+                                        },
+                                    )
+                                }
+                            };
+                            let Some(msg) = msg else {
+                                return div().into_any_element();
+                            };
+                            div()
+                                .w_full()
+                                .pb(px(18.0))
+                                .flex()
+                                .justify_center()
+                                .child(div().w_full().max_w(px(860.0)).child(
+                                    view.render_message_item(
+                                        ix,
+                                        msg,
+                                        now_ms,
+                                        p,
+                                        view_entity.clone(),
+                                    ),
+                                ))
+                                .into_any_element()
+                        }
+                        ChatRow::StreamingTurn => {
+                            let Some(turn) = view.state.active_streaming_turn() else {
+                                return div().into_any_element();
+                            };
+                            div()
+                                .w_full()
+                                .pb(px(18.0))
+                                .flex()
+                                .justify_center()
+                                .child(div().w_full().max_w(px(860.0)).child(
+                                    view.render_streaming_turn(turn, now_ms, p, &view_entity),
+                                ))
+                                .into_any_element()
+                        }
                     }
-                }
-            })
-            .flex_1()
-            .min_h(px(0.0))
-            .size_full()
-            .px(px(20.0))
-            .py(px(16.0))
-            .into_any_element()
-        };
+                })
+                .flex_1()
+                .min_h(px(0.0))
+                .size_full()
+                .px(px(20.0))
+                .py(px(16.0))
+                .into_any_element()
+            };
 
         let mut col = div()
             .flex_1()
@@ -2330,15 +2336,13 @@ impl AgentDeskView {
                 div()
                     .w_full()
                     .px(px(16.0))
-                    .py(px(6.0))
-                    .border_t_1()
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_card)
+                    .pt(px(0.0))
+                    .pb(px(7.0))
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(left_meta)
                     .child(right_meta),
             );
@@ -2465,11 +2469,11 @@ impl AgentDeskView {
             0
         };
 
-        let mut meta_right = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
+        let mut actions_row = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
         if !rel_time.is_empty() {
-            meta_right = meta_right.child(
+            actions_row = actions_row.child(
                 div()
-                    .pr(px(3.0))
+                    .pr(px(4.0))
                     .text_size(px(11.0))
                     .text_color(p.text_muted)
                     .child(rel_time),
@@ -2477,7 +2481,7 @@ impl AgentDeskView {
         }
         if !msg.content.trim().is_empty() {
             let copy_text = msg.content.clone();
-            meta_right = meta_right.child(
+            actions_row = actions_row.child(
                 themed_action_chip(
                     SharedString::from(format!("msg-copy-btn-{row_ix}-{}", msg.id)),
                     "Copy",
@@ -2492,7 +2496,7 @@ impl AgentDeskView {
         }
         if let Some(quote) = quote_from_chat_message(msg, &source_session_id) {
             let quote_entity = view_entity.clone();
-            meta_right = meta_right.child(
+            actions_row = actions_row.child(
                 themed_action_chip(
                     SharedString::from(format!("msg-quote-btn-{row_ix}-{}", msg.id)),
                     "Quote",
@@ -2512,7 +2516,7 @@ impl AgentDeskView {
             let branch_step = msg.step_index;
             let branch_preview = branch_preview_snippet(msg);
             let branch_entity = view_entity.clone();
-            meta_right = meta_right.child(
+            actions_row = actions_row.child(
                 themed_action_chip(
                     SharedString::from(format!("msg-branch-btn-{row_ix}-{}", msg.id)),
                     "Branch",
@@ -2535,50 +2539,73 @@ impl AgentDeskView {
                 }),
             );
         }
-        if self.state.voice.can_speak_message(msg) {
+
+        let speak_control = if self.state.voice.can_speak_message(msg) {
             let msg_key = if msg.id.trim().is_empty() {
                 format!("{row_ix}-{}", msg.step_index)
             } else {
                 msg.id.clone()
             };
-            meta_right = meta_right.child(div().flex_shrink_0().child(
-                self.render_message_speak_button(
-                    row_ix,
-                    msg_key,
-                    msg.content.clone(),
-                    view_entity.clone(),
-                ),
-            ));
-        }
+            Some(
+                div()
+                    .flex_shrink_0()
+                    .child(self.render_message_speak_button(
+                        row_ix,
+                        msg_key,
+                        msg.content.clone(),
+                        view_entity.clone(),
+                    )),
+            )
+        } else {
+            None
+        };
 
+        // Go-style header row for assistant/system only (user bubble omits header inside bubble).
         let meta_row = div()
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.0))
             .w_full()
-            .child(meta_left)
-            .child(meta_right);
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(if is_subagent_task_card {
+                                p.diff_renamed_ink
+                            } else if is_system {
+                                p.text_muted
+                            } else {
+                                p.accent_primary
+                            }),
+                    )
+                    .child(meta_left),
+            )
+            .when_some(speak_control, |el, ctrl| el.child(ctrl));
 
-        // User message: right-aligned bubble. Assistant: open reading layout.
+        // User message: clean right-aligned rounded bubble; actions sit quietly below.
         let mut container = if is_user {
             div()
-                .w_full()
-                .max_w(px(720.0))
+                .max_w(px(640.0))
                 .px(px(14.0))
-                .py(px(11.0))
-                .rounded(px(12.0))
+                .py(px(10.0))
+                .rounded(px(14.0))
                 .border_1()
                 .border_color(p.msg_user_border)
                 .bg(p.msg_user_bg)
                 .flex()
                 .flex_col()
-                .gap(px(7.0))
-                .child(meta_row)
+                .gap(px(6.0))
         } else if is_subagent_task_card {
             div()
                 .w_full()
-                .max_w(px(860.0))
                 .px(px(14.0))
                 .py(px(11.0))
                 .rounded(px(10.0))
@@ -2592,7 +2619,6 @@ impl AgentDeskView {
         } else if is_system {
             div()
                 .w_full()
-                .max_w(px(860.0))
                 .px(px(12.0))
                 .py(px(9.0))
                 .rounded(px(8.0))
@@ -2606,12 +2632,10 @@ impl AgentDeskView {
         } else {
             div()
                 .w_full()
-                .max_w(px(860.0))
-                .px(px(4.0))
-                .py(px(4.0))
+                .py(px(2.0))
                 .flex()
                 .flex_col()
-                .gap(px(7.0))
+                .gap(px(8.0))
                 .child(meta_row)
         };
 
@@ -2650,11 +2674,25 @@ impl AgentDeskView {
             container = container.child(self.render_message_tool(row_ix, msg, p, view_entity));
         }
 
-        div()
-            .w_full()
-            .flex()
-            .when(is_user, |el| el.justify_end())
-            .child(container)
+        if is_user {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(4.0))
+                .child(container)
+                .child(actions_row)
+        } else {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(4.0))
+                .child(container)
+                .child(actions_row)
+        }
     }
 
     fn render_message_thinking(
@@ -2893,44 +2931,35 @@ impl AgentDeskView {
             ));
         }
 
-        let user_bubble = div().w_full().flex().justify_end().child(
-            div()
-                .w_full()
-                .max_w(px(720.0))
-                .px(px(14.0))
-                .py(px(11.0))
-                .rounded(px(12.0))
-                .border_1()
-                .border_color(p.msg_user_border)
-                .bg(p.msg_user_bg)
-                .flex()
-                .flex_col()
-                .gap(px(7.0))
-                .child(
+        let user_bubble = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .max_w(px(640.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(14.0))
+                    .border_1()
+                    .border_color(p.msg_user_border)
+                    .bg(p.msg_user_bg)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(user_prompt_area),
+            )
+            .when(!rel_time.is_empty(), |el| {
+                el.child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .w_full()
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.msg_user_ink)
-                                .child("You"),
-                        )
-                        .when(!rel_time.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(p.text_muted)
-                                    .child(rel_time),
-                            )
-                        }),
+                        .pr(px(4.0))
+                        .text_size(px(11.0))
+                        .text_color(p.text_muted)
+                        .child(rel_time),
                 )
-                .child(user_prompt_area),
-        );
+            });
 
         let mut assistant_meta = div()
             .flex()

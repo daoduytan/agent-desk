@@ -419,6 +419,7 @@ pub fn column_resize_handle(
         .id(element_id)
         .group(group.clone())
         .w(px(6.0))
+        .mx(px(-2.5))
         .h_full()
         .flex()
         .items_center()
