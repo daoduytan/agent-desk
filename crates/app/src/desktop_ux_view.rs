@@ -1331,14 +1331,6 @@ impl AgentDeskView {
         self.handle_split_focused_pane(direction, Some(session_id), cx);
     }
 
-    pub(crate) fn handle_open_session_in_right_split(
-        &mut self,
-        session_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        self.handle_open_session_in_split(session_id, SplitDirection::Column, cx);
-    }
-
     pub(crate) fn handle_split_specific_pane(
         &mut self,
         pane_id: String,

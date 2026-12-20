@@ -6,9 +6,7 @@
 use std::collections::HashSet;
 
 use agent_desk_core::auto_approve::{AutoApproveScope, normalize_project_key};
-use agent_desk_core::models::{
-    AgentType, Session, SessionLabel, SessionLifecycleState, SessionStatus,
-};
+use agent_desk_core::models::{Session, SessionLabel, SessionLifecycleState, SessionStatus};
 use gpui::{
     AnyElement, Context, Div, ElementId, Entity, FontWeight, MouseButton, MouseDownEvent, Pixels,
     Point, Rgba, SharedString, Stateful, Window, WindowControlArea, div, list, prelude::*, px,
@@ -24,13 +22,15 @@ use crate::inbox_state::{
     session_menu_height_px, strip_markdown_summary,
 };
 use crate::shell_layout::{TITLEBAR_BAND_HEIGHT, TRAFFIC_LIGHT_RESERVED_WIDTH};
-use crate::sidebar_view::{LifecycleColor, lifecycle_meta_en, project_color_name, project_icon_name};
+use crate::sidebar_view::{
+    LifecycleColor, lifecycle_meta_en, project_color_name, project_icon_name,
+};
 use crate::split_layout::SplitDirection;
 use crate::state::{InboxRow, SessionStatusFilter, format_relative_time};
 use crate::theme::{self, ContentSurfaces, ThemeTokens, label_color_tokens};
 use crate::ui_kit;
 use crate::view::{
-    AgentDeskView, inbox_active_subagents_summary, inbox_status_badge_meta, now_epoch_ms,
+    AgentDeskView, inbox_active_subagents_summary, inbox_status_badge_meta,
     project_auto_approve_label,
 };
 use crate::workflow_state::WorkflowTab;
@@ -67,11 +67,7 @@ pub(crate) fn session_card_palette(
             p.status_negative_border,
             tinted(p.status_negative, 0.22),
         ),
-        SessionStatus::Running => (
-            p.bg_card,
-            p.status_positive_border,
-            p.bg_session_hover,
-        ),
+        SessionStatus::Running => (p.bg_card, p.status_positive_border, p.bg_session_hover),
         SessionStatus::Idle => (p.bg_card, p.border_hairline, p.bg_session_hover),
     }
 }
@@ -342,11 +338,8 @@ impl AgentDeskView {
                             .gap(px(6.0));
                         let mut title_row = div().flex().items_center().gap(px(5.0));
                         if *title == "Pinned" {
-                            title_row = title_row.child(icon(
-                                IconName::Pin,
-                                palette.text_muted,
-                                px(12.0),
-                            ));
+                            title_row =
+                                title_row.child(icon(IconName::Pin, palette.text_muted, px(12.0)));
                         }
                         title_row = title_row.child(
                             div()
@@ -402,10 +395,9 @@ impl AgentDeskView {
                                 .into_any_element()
                         }
                     }
-                    InboxRow::ShowMore { remaining } => {
-                        view.render_show_more_row(*remaining, &palette, view_entity.clone())
-                            .into_any_element()
-                    }
+                    InboxRow::ShowMore { remaining } => view
+                        .render_show_more_row(*remaining, &palette, view_entity.clone())
+                        .into_any_element(),
                 }
             })
             .flex_1()
@@ -1034,17 +1026,13 @@ impl AgentDeskView {
         let cur_status = self.state.status_filter();
         let cur_filters = active_filter_count(&self.state);
 
-        let mut head = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_primary)
-                    .child("Filters"),
-            );
+        let mut head = div().flex().items_center().justify_between().child(
+            div()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_primary)
+                .child("Filters"),
+        );
         if cur_filters > 0 {
             head = head.child(
                 div()
@@ -1348,11 +1336,7 @@ impl AgentDeskView {
                     .py(px(3.5))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(if active {
-                        lc_ink
-                    } else {
-                        p.border_hairline
-                    })
+                    .border_color(if active { lc_ink } else { p.border_hairline })
                     .bg(if active {
                         tinted(lc_ink, 0.16)
                     } else {
@@ -1419,8 +1403,7 @@ impl AgentDeskView {
         if !labels.is_empty() {
             let mut label_chips = div().flex().flex_wrap().gap(px(5.0));
             for (idx, (label, _count)) in labels.into_iter().enumerate() {
-                let active =
-                    self.state.selected_label_id.as_deref() == Some(label.id.as_str());
+                let active = self.state.selected_label_id.as_deref() == Some(label.id.as_str());
                 let tok = label_color_tokens(&label.color, mode);
                 let label_id = label.id.clone();
                 label_chips = label_chips.child(
@@ -1553,7 +1536,14 @@ impl AgentDeskView {
                 {
                     let existing_pin = sess.pinned_at_ms;
                     let next_pinned = existing_pin.is_none();
-                    self.mutate_session_pin(session_id, next_pinned, existing_pin, false, window, cx);
+                    self.mutate_session_pin(
+                        session_id,
+                        next_pinned,
+                        existing_pin,
+                        false,
+                        window,
+                        cx,
+                    );
                 }
             }
             SessionMenuAction::Rename => {
@@ -1580,7 +1570,10 @@ impl AgentDeskView {
     ) -> Stateful<Div> {
         let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let items = build_session_context_menu_items(&self.state, &menu_state.session_id);
-        let menu_size = size(px(SESSION_MENU_WIDTH_PX), px(session_menu_height_px(&items)));
+        let menu_size = size(
+            px(SESSION_MENU_WIDTH_PX),
+            px(session_menu_height_px(&items)),
+        );
         let (x, y) =
             ui_kit::clamp_menu_position(menu_state.position, window.viewport_size(), menu_size);
         let sid = menu_state.session_id.clone();
@@ -1661,14 +1654,16 @@ impl AgentDeskView {
                                 false,
                                 p,
                             )
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                this.handle_session_menu_action(
-                                    target_sid.clone(),
-                                    action,
-                                    window,
-                                    cx,
-                                );
-                            })),
+                            .on_click(cx.listener(
+                                move |this, _event, window, cx| {
+                                    this.handle_session_menu_action(
+                                        target_sid.clone(),
+                                        action,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
                         );
                     }
                 }
@@ -1679,9 +1674,12 @@ impl AgentDeskView {
             .id("session-context-menu-overlay")
             .absolute()
             .inset_0()
-            .on_mouse_down(MouseButton::Right, cx.listener(|this, _event, _window, cx| {
-                this.close_session_context_menu(cx);
-            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _event, _window, cx| {
+                    this.close_session_context_menu(cx);
+                }),
+            )
             .on_click(cx.listener(|this, _event, _window, cx| {
                 this.close_session_context_menu(cx);
             }))
@@ -1878,7 +1876,12 @@ impl AgentDeskView {
                         let tok = label_color_tokens(c, mode);
                         (tok.bg, tok.border, tok.ink, tok.dot)
                     }
-                    None => (p.bg_raised, p.border_hairline, p.text_secondary, p.text_muted),
+                    None => (
+                        p.bg_raised,
+                        p.border_hairline,
+                        p.text_secondary,
+                        p.text_muted,
+                    ),
                 };
             meta_left = meta_left.child(
                 div()
@@ -2057,14 +2060,17 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .gap(px(5.0))
-            .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, _window, cx| {
-                cx.stop_propagation();
-                let sid = ctx_sid.clone();
-                let pos = event.position;
-                ctx_entity.update(cx, |this, cx| {
-                    this.open_session_context_menu(sid, pos, SessionMenuSource::Context, cx);
-                });
-            })
+            .on_mouse_down(
+                MouseButton::Right,
+                move |event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    let sid = ctx_sid.clone();
+                    let pos = event.position;
+                    ctx_entity.update(cx, |this, cx| {
+                        this.open_session_context_menu(sid, pos, SessionMenuSource::Context, cx);
+                    });
+                },
+            )
             .on_click(move |_event, _window, cx| {
                 let target_id = select_sid.clone();
                 select_entity.update(cx, |this, cx| {
@@ -2186,8 +2192,9 @@ impl AgentDeskView {
             );
         if sess.lifecycle_state != SessionLifecycleState::Active {
             let lc_meta = lifecycle_meta_en(sess.lifecycle_state);
-            top_left = top_left
-                .child(icon(lc_meta.icon, lifecycle_ink(lc_meta.color_key, p), px(12.0)).flex_shrink_0());
+            top_left = top_left.child(
+                icon(lc_meta.icon, lifecycle_ink(lc_meta.color_key, p), px(12.0)).flex_shrink_0(),
+            );
         }
         if is_unread {
             top_left = top_left.child(ui_kit::status_dot(p.accent_primary, px(6.0)));
@@ -2370,14 +2377,17 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, _window, cx| {
-                cx.stop_propagation();
-                let sid = ctx_sid.clone();
-                let pos = event.position;
-                ctx_entity.update(cx, |this, cx| {
-                    this.open_session_context_menu(sid, pos, SessionMenuSource::Context, cx);
-                });
-            })
+            .on_mouse_down(
+                MouseButton::Right,
+                move |event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    let sid = ctx_sid.clone();
+                    let pos = event.position;
+                    ctx_entity.update(cx, |this, cx| {
+                        this.open_session_context_menu(sid, pos, SessionMenuSource::Context, cx);
+                    });
+                },
+            )
             .on_click(move |_event, _window, cx| {
                 let target_id = select_sid.clone();
                 select_entity.update(cx, |this, cx| {
@@ -2462,10 +2472,7 @@ mod tests {
     #[test]
     fn inbox_filter_popover_height_and_empty_copy() {
         assert_eq!(empty_state_copy(false, false).0, "No sessions yet");
-        assert_eq!(
-            empty_state_copy(true, true).0,
-            "No matching sessions found"
-        );
+        assert_eq!(empty_state_copy(true, true).0, "No matching sessions found");
         let h_small = filter_popover_estimate_height(2, 0);
         let h_large = filter_popover_estimate_height(30, 30);
         assert!(h_small >= 240.0);

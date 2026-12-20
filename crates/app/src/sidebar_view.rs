@@ -526,6 +526,7 @@ impl AgentDeskView {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        self.close_inbox_overlays(cx);
         self.sidebar_popover = Some(SidebarPopoverState {
             project_name,
             position,
@@ -636,6 +637,7 @@ impl AgentDeskView {
     /// "All sessions": back to Chat view (from Workflows/PR/Extensions),
     /// clears every filter, then selects the default session.
     pub(crate) fn sidebar_nav_select_all(&mut self, cx: &mut Context<Self>) {
+        self.close_inbox_overlays(cx);
         self.update_selection_and_notify(cx, |state| {
             if matches!(
                 state.chat_view_mode,
@@ -651,6 +653,7 @@ impl AgentDeskView {
     /// plus the requested status filter (the Go `resetHomeFilters` +
     /// `setHomeStatusFilter` behavior).
     fn sidebar_nav_status_filter(&mut self, filter: SessionStatusFilter, cx: &mut Context<Self>) {
+        self.close_inbox_overlays(cx);
         self.update_selection_and_notify(cx, |state| {
             if matches!(
                 state.chat_view_mode,
@@ -875,6 +878,10 @@ impl AgentDeskView {
         }));
 
         let finished_count = self.state.recently_finished_count(now_ms);
+        let finished_trailing = self
+            .state
+            .has_unread_recently_finished(now_ms)
+            .then(|| ui_kit::status_dot(p.status_positive, px(6.0)).into_any_element());
         let finished_row = ui_kit::sidebar_row(
             "sidebar-nav-finished",
             Some(ui_kit::SidebarRowLeading::Icon {
@@ -884,7 +891,7 @@ impl AgentDeskView {
             "Recently finished",
             Some(finished_count),
             status_filter == SessionStatusFilter::RecentlyFinished && !scope_filtered,
-            None,
+            finished_trailing,
             p,
         )
         .on_click(cx.listener(|this, _event, _window, cx| {
