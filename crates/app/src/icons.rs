@@ -74,10 +74,21 @@ pub enum IconName {
     RefreshCw,
     AlertTriangle,
     Download,
+    // Part 2 inbox / context menu
+    PanelLeft,
+    PanelLeftClose,
+    Sliders,
+    Pin,
+    Pencil,
+    Columns2,
+    Rows2,
+    Lock,
+    ArrowRight,
+    GitBranchPlus,
 }
 
 impl IconName {
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 59] = [
         Self::Terminal,
         Self::Settings,
         Self::Search,
@@ -127,6 +138,16 @@ impl IconName {
         Self::RefreshCw,
         Self::AlertTriangle,
         Self::Download,
+        Self::PanelLeft,
+        Self::PanelLeftClose,
+        Self::Sliders,
+        Self::Pin,
+        Self::Pencil,
+        Self::Columns2,
+        Self::Rows2,
+        Self::Lock,
+        Self::ArrowRight,
+        Self::GitBranchPlus,
     ];
 
     /// Asset path looked up by [`AgentDeskAssets`], e.g. `"icons/terminal.svg"`.
@@ -181,6 +202,16 @@ impl IconName {
             Self::RefreshCw => "icons/refresh-cw.svg",
             Self::AlertTriangle => "icons/alert-triangle.svg",
             Self::Download => "icons/download.svg",
+            Self::PanelLeft => "icons/panel-left.svg",
+            Self::PanelLeftClose => "icons/panel-left-close.svg",
+            Self::Sliders => "icons/sliders.svg",
+            Self::Pin => "icons/pin.svg",
+            Self::Pencil => "icons/pencil.svg",
+            Self::Columns2 => "icons/columns-2.svg",
+            Self::Rows2 => "icons/rows-2.svg",
+            Self::Lock => "icons/lock.svg",
+            Self::ArrowRight => "icons/arrow-right.svg",
+            Self::GitBranchPlus => "icons/git-branch-plus.svg",
         }
     }
 
@@ -241,6 +272,16 @@ fn icon_bytes(name: IconName) -> &'static [u8] {
         IconName::RefreshCw => include_bytes!("../assets/icons/refresh-cw.svg"),
         IconName::AlertTriangle => include_bytes!("../assets/icons/alert-triangle.svg"),
         IconName::Download => include_bytes!("../assets/icons/download.svg"),
+        IconName::PanelLeft => include_bytes!("../assets/icons/panel-left.svg"),
+        IconName::PanelLeftClose => include_bytes!("../assets/icons/panel-left-close.svg"),
+        IconName::Sliders => include_bytes!("../assets/icons/sliders.svg"),
+        IconName::Pin => include_bytes!("../assets/icons/pin.svg"),
+        IconName::Pencil => include_bytes!("../assets/icons/pencil.svg"),
+        IconName::Columns2 => include_bytes!("../assets/icons/columns-2.svg"),
+        IconName::Rows2 => include_bytes!("../assets/icons/rows-2.svg"),
+        IconName::Lock => include_bytes!("../assets/icons/lock.svg"),
+        IconName::ArrowRight => include_bytes!("../assets/icons/arrow-right.svg"),
+        IconName::GitBranchPlus => include_bytes!("../assets/icons/git-branch-plus.svg"),
     }
 }
 
@@ -311,6 +352,32 @@ mod tests {
         assert!(assets.load("icons/nope.svg").expect("load").is_none());
         assert!(assets.load("other/x.svg").expect("load").is_none());
         assert!(assets.list("other").expect("list").is_empty());
+    }
+
+    #[test]
+    fn part2_inbox_icons_present_and_loadable() {
+        let assets = AgentDeskAssets;
+        let required = [
+            IconName::PanelLeft,
+            IconName::PanelLeftClose,
+            IconName::Sliders,
+            IconName::Pin,
+            IconName::Pencil,
+            IconName::Columns2,
+            IconName::Rows2,
+            IconName::Lock,
+            IconName::ArrowRight,
+            IconName::GitBranchPlus,
+        ];
+        for name in required {
+            assert!(IconName::ALL.contains(&name));
+            let bytes = assets
+                .load(name.asset_path())
+                .expect("load")
+                .expect("asset bytes");
+            let svg = std::str::from_utf8(&bytes).expect("utf8");
+            assert!(svg.contains("stroke=\"currentColor\""));
+        }
     }
 
     #[test]
