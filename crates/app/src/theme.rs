@@ -198,20 +198,17 @@ pub fn palette(scheme: ColorSchemeId, mode: ThemeMode) -> &'static ThemeTokens {
     palettes::palette(scheme, mode)
 }
 
-// Legacy dark content surfaces kept for Columns 2/3 while the chrome
-// (sidebar, titlebar band, resize handles, popovers, modals) goes light.
-// Port of the pre-theme hardcoded values `0x09090b` / `0x111113` / `0x27272a`.
+// Legacy dark content surface kept for Column 3 (Chat) while Columns 1/2
+// (Sidebar, Inbox, titlebar band, resize handles, popovers, modals) follow
+// the active theme. Part 3 removes this exception.
 const LEGACY_CONTENT_BG: u32 = 0x09090b;
-const LEGACY_INBOX_BG: u32 = 0x111113;
-const LEGACY_INBOX_BORDER: u32 = 0x27272a;
 
 /// Surface colors for the 3-column shell (spec §4.5 `content_surfaces`).
 ///
-/// `Dark`: every column follows the active palette. `Light`: the Sidebar,
-/// titlebar band, handles, popovers and modals use the light palette, but
-/// Columns 2 (Inbox) and 3 (Chat) keep their legacy dark surfaces so the
-/// not-yet-retokenized content stays readable — Part 2–3 removes the
-/// exception.
+/// `Dark`: every column follows the active palette. `Light`: Columns 1/2
+/// (Sidebar, Inbox), titlebar band, handles, popovers and modals use the light
+/// palette, while Column 3 (Chat) keeps its legacy dark surface so the
+/// not-yet-retokenized content stays readable until Part 3.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContentSurfaces {
     /// Root background behind the whole column row.
@@ -228,17 +225,137 @@ pub struct ContentSurfaces {
 /// palette for the same mode (i.e. `palette(sel.scheme, sel.mode)`).
 pub fn content_surfaces(mode: ThemeMode, p: &'static ThemeTokens) -> ContentSurfaces {
     match mode {
-        ThemeMode::Dark => ContentSurfaces {
+        ThemeMode::Dark | ThemeMode::Light => ContentSurfaces {
             root_bg: p.bg_deep,
             col2_bg: p.bg_session_list,
             col2_border: p.border_hairline,
-            col3_bg: p.bg_session_detail,
+            col3_bg: match mode {
+                ThemeMode::Dark => p.bg_session_detail,
+                ThemeMode::Light => rgb(LEGACY_CONTENT_BG),
+            },
         },
-        ThemeMode::Light => ContentSurfaces {
-            root_bg: rgb(LEGACY_CONTENT_BG),
-            col2_bg: rgb(LEGACY_INBOX_BG),
-            col2_border: rgb(LEGACY_INBOX_BORDER),
-            col3_bg: rgb(LEGACY_CONTENT_BG),
+    }
+}
+
+/// Semantic Dark/Light colors for session labels and project pills, ported from
+/// `../agent-manager/web/src/styles.css` `.label-color-*` blocks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LabelColorTokens {
+    pub bg: Rgba,
+    pub border: Rgba,
+    pub ink: Rgba,
+    pub dot: Rgba,
+}
+
+const fn rgba_u8(hex_rgb: u32, alpha: f32) -> Rgba {
+    Rgba {
+        r: ((hex_rgb >> 16) & 0xff) as f32 / 255.0,
+        g: ((hex_rgb >> 8) & 0xff) as f32 / 255.0,
+        b: (hex_rgb & 0xff) as f32 / 255.0,
+        a: alpha,
+    }
+}
+
+/// Returns Dark or Light tokens for one of the 8 label colors, falling back to
+/// `"slate"` for empty or unrecognized values.
+pub fn label_color_tokens(color: &str, mode: ThemeMode) -> LabelColorTokens {
+    let key = color.trim().to_ascii_lowercase();
+    match (key.as_str(), mode) {
+        ("blue", ThemeMode::Dark) => LabelColorTokens {
+            bg: rgba_u8(0x3b82f6, 0.16),
+            border: rgba_u8(0x60a5fa, 0.42),
+            ink: rgba_u8(0xbfdbfe, 1.0),
+            dot: rgba_u8(0x60a5fa, 1.0),
+        },
+        ("red", ThemeMode::Dark) => LabelColorTokens {
+            bg: rgba_u8(0xef4444, 0.16),
+            border: rgba_u8(0xf87171, 0.44),
+            ink: rgba_u8(0xfecaca, 1.0),
+            dot: rgba_u8(0xf87171, 1.0),
+        },
+        ("purple", ThemeMode::Dark) => LabelColorTokens {
+            bg: rgba_u8(0xa855f7, 0.16),
+            border: rgba_u8(0xc084fc, 0.44),
+            ink: rgba_u8(0xe9d5ff, 1.0),
+            dot: rgba_u8(0xc084fc, 1.0),
+        },
+        ("amber", ThemeMode::Dark) => LabelColorTokens {
+            bg: rgba_u8(0xf59e0b, 0.16),
+            border: rgba_u8(0xfbbf24, 0.44),
+            ink: rgba_u8(0xfde68a, 1.0),
+            dot: rgba_u8(0xfbbf24, 1.0),
+        },
+        ("green", ThemeMode::Dark) => LabelColorTokens {
+            bg: rgba_u8(0x22c55e, 0.16),
+            border: rgba_u8(0x4ade80, 0.42),
+            ink: rgba_u8(0xbbf7d0, 1.0),
+            dot: rgba_u8(0x4ade80, 1.0),
+        },
+        ("teal", ThemeMode::Dark) => LabelColorTokens {
+            bg: rgba_u8(0x14b8a6, 0.16),
+            border: rgba_u8(0x2dd4bf, 0.42),
+            ink: rgba_u8(0x99f6e4, 1.0),
+            dot: rgba_u8(0x2dd4bf, 1.0),
+        },
+        ("pink", ThemeMode::Dark) => LabelColorTokens {
+            bg: rgba_u8(0xec4899, 0.16),
+            border: rgba_u8(0xf472b6, 0.44),
+            ink: rgba_u8(0xfbcfe8, 1.0),
+            dot: rgba_u8(0xf472b6, 1.0),
+        },
+        (_, ThemeMode::Dark) => LabelColorTokens {
+            bg: rgba_u8(0x94a3b8, 0.16),
+            border: rgba_u8(0x94a3b8, 0.38),
+            ink: rgba_u8(0xe2e8f0, 1.0),
+            dot: rgba_u8(0x94a3b8, 1.0),
+        },
+        ("blue", ThemeMode::Light) => LabelColorTokens {
+            bg: rgba_u8(0xeff6ff, 1.0),
+            border: rgba_u8(0x2563eb, 0.36),
+            ink: rgba_u8(0x1d4ed8, 1.0),
+            dot: rgba_u8(0x2563eb, 1.0),
+        },
+        ("red", ThemeMode::Light) => LabelColorTokens {
+            bg: rgba_u8(0xfef2f2, 1.0),
+            border: rgba_u8(0xdc2626, 0.36),
+            ink: rgba_u8(0xb91c1c, 1.0),
+            dot: rgba_u8(0xdc2626, 1.0),
+        },
+        ("purple", ThemeMode::Light) => LabelColorTokens {
+            bg: rgba_u8(0xfaf5ff, 1.0),
+            border: rgba_u8(0x9333ea, 0.36),
+            ink: rgba_u8(0x7e22ce, 1.0),
+            dot: rgba_u8(0x9333ea, 1.0),
+        },
+        ("amber", ThemeMode::Light) => LabelColorTokens {
+            bg: rgba_u8(0xfffbeb, 1.0),
+            border: rgba_u8(0xd97706, 0.40),
+            ink: rgba_u8(0xb45309, 1.0),
+            dot: rgba_u8(0xd97706, 1.0),
+        },
+        ("green", ThemeMode::Light) => LabelColorTokens {
+            bg: rgba_u8(0xf0fdf4, 1.0),
+            border: rgba_u8(0x16a34a, 0.36),
+            ink: rgba_u8(0x15803d, 1.0),
+            dot: rgba_u8(0x16a34a, 1.0),
+        },
+        ("teal", ThemeMode::Light) => LabelColorTokens {
+            bg: rgba_u8(0xf0fdfa, 1.0),
+            border: rgba_u8(0x0d9488, 0.36),
+            ink: rgba_u8(0x0f766e, 1.0),
+            dot: rgba_u8(0x0d9488, 1.0),
+        },
+        ("pink", ThemeMode::Light) => LabelColorTokens {
+            bg: rgba_u8(0xfdf2f8, 1.0),
+            border: rgba_u8(0xdb2777, 0.36),
+            ink: rgba_u8(0xbe185d, 1.0),
+            dot: rgba_u8(0xdb2777, 1.0),
+        },
+        (_, ThemeMode::Light) => LabelColorTokens {
+            bg: rgba_u8(0xf1f5f9, 1.0),
+            border: rgba_u8(0x64748b, 0.36),
+            ink: rgba_u8(0x334155, 1.0),
+            dot: rgba_u8(0x64748b, 1.0),
         },
     }
 }
@@ -589,13 +706,13 @@ mod tests {
         assert_eq!(to_hex8(dark.col2_border), to_hex8(dark_p.border_hairline));
         assert_eq!(to_hex8(dark.col3_bg), to_hex8(dark_p.bg_session_detail));
 
-        // Light: identical legacy dark content surfaces for every scheme.
+        // Light: Columns 1 & 2 follow the light palette; Column 3 stays legacy dark until Part 3.
         for scheme in ColorSchemeId::ALL {
             let light_p = palette(scheme, ThemeMode::Light);
             let light = content_surfaces(ThemeMode::Light, light_p);
-            assert_eq!(to_hex8(light.root_bg), 0x09090bff, "{scheme:?} root");
-            assert_eq!(to_hex8(light.col2_bg), 0x111113ff, "{scheme:?} col2");
-            assert_eq!(to_hex8(light.col2_border), 0x27272aff, "{scheme:?} border");
+            assert_eq!(to_hex8(light.root_bg), to_hex8(light_p.bg_deep), "{scheme:?} root");
+            assert_eq!(to_hex8(light.col2_bg), to_hex8(light_p.bg_session_list), "{scheme:?} col2");
+            assert_eq!(to_hex8(light.col2_border), to_hex8(light_p.border_hairline), "{scheme:?} border");
             assert_eq!(to_hex8(light.col3_bg), 0x09090bff, "{scheme:?} col3");
         }
     }
@@ -638,6 +755,42 @@ mod tests {
         // None store -> default on load; save is a no-op success.
         assert_eq!(load_theme(None), ThemeSelection::default());
         assert!(save_theme(None, &sel).is_ok());
+    }
+
+    #[test]
+    fn label_color_tokens_cover_eight_colors_dark_and_light_with_slate_fallback() {
+        let names = [
+            "blue", "red", "purple", "amber", "green", "teal", "pink", "slate",
+        ];
+        for name in names {
+            let dark = label_color_tokens(name, ThemeMode::Dark);
+            let light = label_color_tokens(name, ThemeMode::Light);
+            assert_ne!(dark.bg, light.bg, "{name} bg must differ between dark/light");
+            assert_ne!(dark.ink, light.ink, "{name} ink must differ between dark/light");
+            assert_ne!(dark.dot, light.dot, "{name} dot must differ between dark/light");
+        }
+        assert_eq!(
+            label_color_tokens(" Blue ", ThemeMode::Dark),
+            label_color_tokens("blue", ThemeMode::Dark)
+        );
+        assert_eq!(
+            label_color_tokens("unknown", ThemeMode::Light),
+            label_color_tokens("slate", ThemeMode::Light)
+        );
+        assert_eq!(
+            label_color_tokens("", ThemeMode::Dark),
+            label_color_tokens("slate", ThemeMode::Dark)
+        );
+    }
+
+    #[test]
+    fn content_surfaces_light_mode_uses_theme_for_col2_and_legacy_dark_for_col3() {
+        let p = palette(ColorSchemeId::Default, ThemeMode::Light);
+        let s = content_surfaces(ThemeMode::Light, p);
+        assert_eq!(s.root_bg, p.bg_deep);
+        assert_eq!(s.col2_bg, p.bg_session_list);
+        assert_eq!(s.col2_border, p.border_hairline);
+        assert_eq!(s.col3_bg, rgb(0x09090b));
     }
 
     #[test]
