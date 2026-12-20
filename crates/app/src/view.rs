@@ -146,11 +146,11 @@ const SUBAGENT_STOPPED_SUMMARY: &str = "Đã dừng bởi người dùng";
 /// Formats the Project-scoped Auto-Approve pill label with UTF-8 char-safe truncation.
 pub fn project_auto_approve_label(project: &str, enabled: bool) -> String {
     let clean = truncate_chars(project, PROJECT_AUTO_APPROVE_MAX_CHARS);
-    let status = if enabled { "Bật" } else { "Tắt" };
+    let status = if enabled { "On" } else { "Off" };
     if clean.is_empty() {
-        format!("Tự duyệt dự án: {status}")
+        format!("Auto-Approve: {status}")
     } else {
-        format!("Tự duyệt {clean}: {status}")
+        format!("{clean}: Auto-Approve {status}")
     }
 }
 
@@ -275,23 +275,23 @@ pub fn label_color_rgb(color: &str) -> u32 {
     }
 }
 
-/// Returns the Vietnamese status label and accent RGB color for a session status.
+/// Returns the English status label and accent RGB color for a session status.
 pub fn status_badge_meta(status: &SessionStatus) -> (&'static str, u32) {
     match status {
-        SessionStatus::Running => ("Đang chạy", 0x22c55e),
-        SessionStatus::WaitingPermission => ("Cần duyệt", 0xf59e0b),
-        SessionStatus::Idle => ("Sẵn sàng", 0x71717a),
-        SessionStatus::Error => ("Lỗi", 0xef4444),
+        SessionStatus::Running => ("Running", 0x22c55e),
+        SessionStatus::WaitingPermission => ("Approval", 0xf59e0b),
+        SessionStatus::Idle => ("Ready", 0x71717a),
+        SessionStatus::Error => ("Error", 0xef4444),
     }
 }
 
-/// Returns the Inbox pill label and RGB color, distinguishing `"Chờ subagent"` from direct `"Đang chạy"`.
+/// Returns the Inbox pill label and RGB color, distinguishing `"Subagents"` from direct `"Running"`.
 pub fn inbox_status_badge_meta(
     status: &SessionStatus,
     waiting_subagents: bool,
 ) -> (&'static str, u32) {
     if *status == SessionStatus::Running && waiting_subagents {
-        ("Chờ subagent", 0x06b6d4)
+        ("Subagents", 0x06b6d4)
     } else {
         status_badge_meta(status)
     }
@@ -359,9 +359,9 @@ pub fn inbox_active_subagents_summary(subagents: &[SubagentInfo]) -> Option<(Str
         .collect();
     let extra = active.len().saturating_sub(2);
     let line = if extra > 0 {
-        format!("Subagent: {} (+{extra})", names.join(", "))
+        format!("Working: {} (+{extra})", names.join(", "))
     } else {
-        format!("Subagent: {}", names.join(", "))
+        format!("Working: {}", names.join(", "))
     };
     Some((line, has_waiting_perm))
 }
@@ -425,13 +425,13 @@ pub fn split_diff_path(path: &str) -> (&str, &str) {
     }
 }
 
-/// Returns the Vietnamese display label for a session lifecycle state.
+/// Returns the English display label for a session lifecycle state.
 pub fn lifecycle_label(state: SessionLifecycleState) -> &'static str {
     match state {
-        SessionLifecycleState::Active => "Đang làm",
-        SessionLifecycleState::OnHold => "Tạm dừng",
-        SessionLifecycleState::Complete => "Hoàn tất",
-        SessionLifecycleState::Dropped => "Đã hủy",
+        SessionLifecycleState::Active => "Active",
+        SessionLifecycleState::OnHold => "On Hold",
+        SessionLifecycleState::Complete => "Complete",
+        SessionLifecycleState::Dropped => "Dropped",
     }
 }
 
@@ -1666,7 +1666,7 @@ pub struct AgentDeskView {
     pub(crate) tunnel_state: TunnelState,
     pub(crate) keep_awake_enabled: bool,
     pub(crate) keep_awake_pending: bool,
-    auto_approve_pending: bool,
+    pub(crate) auto_approve_pending: bool,
     pub(crate) copied_url: Option<String>,
     pub(crate) composer: Entity<ComposerView>,
     pub(crate) wizard_input: Entity<ComposerView>,
@@ -1761,14 +1761,14 @@ pub struct AgentDeskView {
     pub(crate) column_drag: Option<ColumnResizeDrag>,
     /// Open project `…` context menu popover (spec §4.6), rendered at root.
     pub(crate) sidebar_popover: Option<SidebarPopoverState>,
-    inbox_list: ListState,
+    pub(crate) inbox_list: ListState,
     chat_list: ListState,
     diff_list: ListState,
-    inbox_rows: Vec<InboxRow>,
+    pub(crate) inbox_rows: Vec<InboxRow>,
     chat_rows: Vec<ChatRow>,
     diff_rows: Vec<DiffRow>,
-    labels_by_id: HashMap<String, SessionLabel>,
-    groups_by_id: HashMap<String, SessionGroup>,
+    pub(crate) labels_by_id: HashMap<String, SessionLabel>,
+    pub(crate) groups_by_id: HashMap<String, SessionGroup>,
     skills_generation: u64,
     subagent_load_generation: u64,
     subagent_load_in_flight: bool,
@@ -3925,7 +3925,7 @@ impl AgentDeskView {
         self.mutate_session_pin(session_id, pinned, existing_pinned_at, true, window, cx);
     }
 
-    fn mutate_session_pin(
+    pub(crate) fn mutate_session_pin(
         &mut self,
         session_id: String,
         pinned: bool,
@@ -4279,7 +4279,7 @@ impl AgentDeskView {
         );
     }
 
-    fn open_attach_parent_modal(
+    pub(crate) fn open_attach_parent_modal(
         &mut self,
         session_id: String,
         window: &mut Window,
@@ -4292,7 +4292,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn mutate_session_parent(
+    pub(crate) fn mutate_session_parent(
         &mut self,
         child_id: String,
         parent_id: Option<String>,
@@ -4324,6 +4324,18 @@ impl AgentDeskView {
             window,
             cx,
         );
+    }
+
+    pub(crate) fn open_session_and_start_rename(
+        &mut self,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_selection_and_notify(cx, move |state| {
+            state.select_session(session_id);
+        });
+        self.start_inline_rename(window, cx);
     }
 
     fn start_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4474,7 +4486,7 @@ impl AgentDeskView {
         );
     }
 
-    fn open_move_project_modal(
+    pub(crate) fn open_move_project_modal(
         &mut self,
         session_id: String,
         window: &mut Window,
@@ -4552,7 +4564,7 @@ impl AgentDeskView {
         );
     }
 
-    fn open_delete_session_modal(
+    pub(crate) fn open_delete_session_modal(
         &mut self,
         session_id: String,
         window: &mut Window,
@@ -19302,12 +19314,12 @@ mod tests {
     }
 
     #[test]
-    fn status_badge_meta_returns_vietnamese_labels_and_distinct_colors() {
+    fn status_badge_meta_returns_english_labels_and_distinct_colors() {
         let cases = [
-            (SessionStatus::Running, "Đang chạy"),
-            (SessionStatus::WaitingPermission, "Cần duyệt"),
-            (SessionStatus::Idle, "Sẵn sàng"),
-            (SessionStatus::Error, "Lỗi"),
+            (SessionStatus::Running, "Running"),
+            (SessionStatus::WaitingPermission, "Approval"),
+            (SessionStatus::Idle, "Ready"),
+            (SessionStatus::Error, "Error"),
         ];
         let mut colors = HashSet::new();
         for (status, expected_label) in cases {
@@ -19320,11 +19332,11 @@ mod tests {
     }
 
     #[test]
-    fn lifecycle_label_returns_all_four_vietnamese_labels() {
-        assert_eq!(lifecycle_label(SessionLifecycleState::Active), "Đang làm");
-        assert_eq!(lifecycle_label(SessionLifecycleState::OnHold), "Tạm dừng");
-        assert_eq!(lifecycle_label(SessionLifecycleState::Complete), "Hoàn tất");
-        assert_eq!(lifecycle_label(SessionLifecycleState::Dropped), "Đã hủy");
+    fn lifecycle_label_returns_all_four_english_labels() {
+        assert_eq!(lifecycle_label(SessionLifecycleState::Active), "Active");
+        assert_eq!(lifecycle_label(SessionLifecycleState::OnHold), "On Hold");
+        assert_eq!(lifecycle_label(SessionLifecycleState::Complete), "Complete");
+        assert_eq!(lifecycle_label(SessionLifecycleState::Dropped), "Dropped");
     }
 
     #[test]
@@ -19975,20 +19987,19 @@ mod tests {
 
         assert_eq!(
             project_auto_approve_label("agent-desk", true),
-            "Tự duyệt agent-desk: Bật"
+            "agent-desk: Auto-Approve On"
         );
         assert_eq!(
             project_auto_approve_label("agent-desk", false),
-            "Tự duyệt agent-desk: Tắt"
+            "agent-desk: Auto-Approve Off"
         );
         assert_eq!(
             project_auto_approve_label("   ", true),
-            "Tự duyệt dự án: Bật"
+            "Auto-Approve: On"
         );
         let long_vn = "Dự án rất dài tiếng Việt có dấu ă â đ ê ô ơ ư";
         let compact = project_auto_approve_label(long_vn, true);
-        assert!(compact.starts_with("Tự duyệt "));
-        assert!(compact.ends_with("…: Bật"));
+        assert!(compact.ends_with("…: Auto-Approve On"));
 
         assert_eq!(
             session_auto_approve_badge(true, Some(AutoApproveScope::Session)),
@@ -20806,12 +20817,12 @@ mod tests {
         let (waiting_label, waiting_color) = inbox_status_badge_meta(&SessionStatus::Running, true);
         let (running_label, running_color) =
             inbox_status_badge_meta(&SessionStatus::Running, false);
-        assert_eq!(waiting_label, "Chờ subagent");
-        assert_eq!(running_label, "Đang chạy");
+        assert_eq!(waiting_label, "Subagents");
+        assert_eq!(running_label, "Running");
         assert_ne!(waiting_color, running_color);
         assert_eq!(
             inbox_status_badge_meta(&SessionStatus::WaitingPermission, true).0,
-            "Cần duyệt"
+            "Approval"
         );
 
         assert_eq!(inbox_active_subagents_summary(&[]), None);
@@ -20840,7 +20851,7 @@ mod tests {
         ];
         assert_eq!(
             inbox_active_subagents_summary(&running_two),
-            Some(("Subagent: Kiểm thử, Đọc mã".to_string(), false))
+            Some(("Working: Kiểm thử, Đọc mã".to_string(), false))
         );
 
         let three_with_perm = vec![
@@ -20866,7 +20877,7 @@ mod tests {
         ];
         assert_eq!(
             inbox_active_subagents_summary(&three_with_perm),
-            Some(("Subagent: Cấp quyền, Phân tích (+1)".to_string(), true))
+            Some(("Working: Cấp quyền, Phân tích (+1)".to_string(), true))
         );
     }
 
