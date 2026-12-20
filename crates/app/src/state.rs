@@ -2247,51 +2247,47 @@ impl WorkspaceState {
 
         let (pinned, active, recent) = self.partitioned_threads_at(now_ms);
         let selected_id = self.selected_session_id.as_deref();
-        let push_thread = |rows: &mut Vec<InboxRow>,
-                           section_prefix: &'static str,
-                           thread: &InboxThread<'_>| {
-            let Some(&root_index) = index_by_id.get(thread.root.id.as_str()) else {
-                return;
-            };
-            let child_count = thread.children.len();
-            let has_selected_child = selected_id
-                .is_some_and(|sel| thread.children.iter().any(|child| child.id == sel));
-            let children_collapsed = child_count > 0
-                && self.collapsed_parent_ids.contains(&thread.root.id)
-                && !has_selected_child;
+        let push_thread =
+            |rows: &mut Vec<InboxRow>, section_prefix: &'static str, thread: &InboxThread<'_>| {
+                let Some(&root_index) = index_by_id.get(thread.root.id.as_str()) else {
+                    return;
+                };
+                let child_count = thread.children.len();
+                let has_selected_child = selected_id
+                    .is_some_and(|sel| thread.children.iter().any(|child| child.id == sel));
+                let children_collapsed = child_count > 0
+                    && self.collapsed_parent_ids.contains(&thread.root.id)
+                    && !has_selected_child;
 
-            rows.push(InboxRow::Session {
-                section_prefix,
-                session_index: root_index,
-                is_child: false,
-                child_count,
-                children_collapsed,
-            });
+                rows.push(InboxRow::Session {
+                    section_prefix,
+                    session_index: root_index,
+                    is_child: false,
+                    child_count,
+                    children_collapsed,
+                });
 
-            if !children_collapsed {
-                for child in &thread.children {
-                    if let Some(&child_index) = index_by_id.get(child.id.as_str()) {
-                        rows.push(InboxRow::Session {
-                            section_prefix,
-                            session_index: child_index,
-                            is_child: true,
-                            child_count: 0,
-                            children_collapsed: false,
-                        });
+                if !children_collapsed {
+                    for child in &thread.children {
+                        if let Some(&child_index) = index_by_id.get(child.id.as_str()) {
+                            rows.push(InboxRow::Session {
+                                section_prefix,
+                                session_index: child_index,
+                                is_child: true,
+                                child_count: 0,
+                                children_collapsed: false,
+                            });
+                        }
                     }
                 }
-            }
-        };
+            };
 
         let mut rows = Vec::new();
         let max_visible = self.visible_recent_count;
 
         if self.finished_only {
-            let mut flat: Vec<InboxThread<'_>> = pinned
-                .into_iter()
-                .chain(active)
-                .chain(recent)
-                .collect();
+            let mut flat: Vec<InboxThread<'_>> =
+                pinned.into_iter().chain(active).chain(recent).collect();
             let latest_completed = |thread: &InboxThread<'_>| -> i64 {
                 let mut best = if is_recently_finished_session(
                     self.effective_session_status(thread.root),

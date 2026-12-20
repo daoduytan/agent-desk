@@ -710,9 +710,21 @@ mod tests {
         for scheme in ColorSchemeId::ALL {
             let light_p = palette(scheme, ThemeMode::Light);
             let light = content_surfaces(ThemeMode::Light, light_p);
-            assert_eq!(to_hex8(light.root_bg), to_hex8(light_p.bg_deep), "{scheme:?} root");
-            assert_eq!(to_hex8(light.col2_bg), to_hex8(light_p.bg_session_list), "{scheme:?} col2");
-            assert_eq!(to_hex8(light.col2_border), to_hex8(light_p.border_hairline), "{scheme:?} border");
+            assert_eq!(
+                to_hex8(light.root_bg),
+                to_hex8(light_p.bg_deep),
+                "{scheme:?} root"
+            );
+            assert_eq!(
+                to_hex8(light.col2_bg),
+                to_hex8(light_p.bg_session_list),
+                "{scheme:?} col2"
+            );
+            assert_eq!(
+                to_hex8(light.col2_border),
+                to_hex8(light_p.border_hairline),
+                "{scheme:?} border"
+            );
             assert_eq!(to_hex8(light.col3_bg), 0x09090bff, "{scheme:?} col3");
         }
     }
@@ -765,9 +777,18 @@ mod tests {
         for name in names {
             let dark = label_color_tokens(name, ThemeMode::Dark);
             let light = label_color_tokens(name, ThemeMode::Light);
-            assert_ne!(dark.bg, light.bg, "{name} bg must differ between dark/light");
-            assert_ne!(dark.ink, light.ink, "{name} ink must differ between dark/light");
-            assert_ne!(dark.dot, light.dot, "{name} dot must differ between dark/light");
+            assert_ne!(
+                dark.bg, light.bg,
+                "{name} bg must differ between dark/light"
+            );
+            assert_ne!(
+                dark.ink, light.ink,
+                "{name} ink must differ between dark/light"
+            );
+            assert_ne!(
+                dark.dot, light.dot,
+                "{name} dot must differ between dark/light"
+            );
         }
         assert_eq!(
             label_color_tokens(" Blue ", ThemeMode::Dark),
