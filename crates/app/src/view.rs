@@ -1677,6 +1677,12 @@ pub struct AgentDeskView {
     pub(crate) inbox_filter_scroll: ScrollHandle,
     /// Open right-click / `⋯` Session Context Menu popover (rendered at root).
     pub(crate) session_context_menu: Option<SessionContextMenuState>,
+    /// Whether the compact Composer `+` menu popover is currently open.
+    pub(crate) composer_plus_menu_open: bool,
+    /// Active or completed drag-to-select text state inside chat message bubbles.
+    pub(crate) chat_selection: Option<crate::text_select::ChatTextSelection>,
+    /// Prepainted `TextLayout` registry backing drag-to-select hit-testing.
+    pub(crate) text_layouts: crate::text_select::TextLayoutRegistry,
     pub(crate) inbox_list: ListState,
     pub(crate) chat_list: ListState,
     pub(crate) diff_list: ListState,
@@ -2662,6 +2668,9 @@ impl AgentDeskView {
             inbox_filter_anchor: Point::default(),
             inbox_filter_scroll: ScrollHandle::new(),
             session_context_menu: None,
+            composer_plus_menu_open: false,
+            chat_selection: None,
+            text_layouts: crate::text_select::TextLayoutRegistry::default(),
             inbox_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             chat_list: ListState::new(0, ListAlignment::Bottom, px(320.0)),
             diff_list: ListState::new(0, ListAlignment::Top, px(240.0)),
@@ -4731,6 +4740,20 @@ impl AgentDeskView {
             view.focus_handle().is_focused(window) && view.is_composing_ime()
         });
         let mods = event.keystroke.modifiers;
+        // Cmd+C copies active chat text selection when no text input is focused.
+        if mods.platform
+            && !mods.control
+            && !mods.alt
+            && !mods.shift
+            && event.keystroke.key.eq_ignore_ascii_case("c")
+            && !focused_composing
+            && self.chat_selection.as_ref().is_some_and(|s| !s.is_empty())
+            && !self.composer.read(cx).focus_handle().is_focused(window)
+            && self.copy_active_chat_selection(cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.key == "escape"
             && !mods.platform
             && !mods.shift
@@ -4760,8 +4783,19 @@ impl AgentDeskView {
                 return;
             }
             // Floating overlays close on Escape BEFORE any modal in strict order:
-            // session context menu -> inbox filter popover -> sidebar project menu.
+            // composer plus menu -> session context menu -> inbox filter popover -> sidebar project menu.
             if !focused_composing {
+                if self.chat_selection.is_some() {
+                    self.clear_chat_text_selection(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if self.composer_plus_menu_open {
+                    self.composer_plus_menu_open = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 match resolve_overlay_escape(
                     self.session_context_menu.is_some(),
                     self.inbox_filter_open,
@@ -8055,6 +8089,7 @@ impl AgentDeskView {
         {
             return;
         }
+        self.composer_plus_menu_open = false;
         self.state.toggle_agent_picker();
         cx.notify();
     }
@@ -8074,6 +8109,7 @@ impl AgentDeskView {
         {
             return;
         }
+        self.composer_plus_menu_open = false;
         self.state.toggle_model_picker();
         cx.notify();
     }
@@ -8162,6 +8198,7 @@ impl AgentDeskView {
     }
 
     fn handle_close_composer_pickers(&mut self, cx: &mut Context<Self>) {
+        self.composer_plus_menu_open = false;
         self.state.close_composer_pickers();
         cx.notify();
     }
@@ -8170,6 +8207,7 @@ impl AgentDeskView {
         if is_workflow_attach_disabled(&self.state) {
             return;
         }
+        self.composer_plus_menu_open = false;
         self.state.toggle_workflow_attach_popover();
         cx.notify();
     }
@@ -9043,8 +9081,399 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let align_right = matches!(
+            self.state.active_header_popover,
+            ActiveHeaderPopover::SessionMenu | ActiveHeaderPopover::EditorPicker
+        );
         let card: Div = match self.state.active_header_popover {
             ActiveHeaderPopover::None => return None,
+            ActiveHeaderPopover::SessionMenu => {
+                use crate::icons::IconName;
+                use crate::ui_kit::{menu_divider, menu_item_row};
+
+                let is_pinned = sess.pinned_at_ms.is_some();
+                let pin_sid = sess.id.clone();
+                let existing_pin = sess.pinned_at_ms;
+
+                let session_direct = self
+                    .state
+                    .auto_approve
+                    .sessions
+                    .iter()
+                    .any(|(k, &v)| v && k.trim() == sess.id.trim());
+                let session_project =
+                    (!sess.project_name.trim().is_empty()).then_some(sess.project_name.as_str());
+                let auto_source = self
+                    .state
+                    .effective_auto_approve_source(&sess.id, session_project);
+                let aa_label = if self.auto_approve_pending {
+                    "Auto-Approve: Updating..."
+                } else {
+                    session_auto_approve_badge(session_direct, auto_source)
+                };
+                let aa_sid = sess.id.clone();
+
+                let is_child = !sess.parent_session_id.trim().is_empty();
+                let can_create_sub = sess.agent_type == AgentType::Antigravity
+                    && (!sess.workspace_path.trim().is_empty()
+                        || agent_desk_core::metadata::resolve_root_session_id(
+                            &self.state.snapshot.sessions,
+                            &sess.id,
+                        )
+                        .and_then(|rid| {
+                            self.state
+                                .snapshot
+                                .sessions
+                                .iter()
+                                .find(|candidate| candidate.id == rid)
+                        })
+                        .is_some_and(|root| !root.workspace_path.trim().is_empty()));
+
+                let mut menu = div()
+                    .w(px(236.0))
+                    .p(px(5.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(p.menu_border)
+                    .bg(p.menu_bg)
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        menu_item_row(
+                            "hdr-menu-pin",
+                            Some(IconName::Pin),
+                            if is_pinned {
+                                "Unpin session"
+                            } else {
+                                "Pin session"
+                            },
+                            false,
+                            is_pinned,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, window, cx| {
+                                this.state.close_header_popover();
+                                this.mutate_session_pin(
+                                    pin_sid.clone(),
+                                    !is_pinned,
+                                    existing_pin,
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                    .child(
+                        menu_item_row(
+                            "hdr-menu-auto-approve",
+                            Some(IconName::ShieldCheck),
+                            aa_label,
+                            false,
+                            session_direct,
+                            false,
+                            p,
+                        )
+                        .when(!self.auto_approve_pending, |row| {
+                            row.on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.state.close_header_popover();
+                                this.toggle_auto_approve(
+                                    AutoApproveScope::Session,
+                                    Some(aa_sid.clone()),
+                                    !session_direct,
+                                    cx,
+                                );
+                            }))
+                        }),
+                    )
+                    .child(
+                        menu_item_row(
+                            "hdr-menu-thinking",
+                            Some(IconName::Eye),
+                            if self.state.show_all_thinking {
+                                "Hide thinking"
+                            } else {
+                                "Show thinking"
+                            },
+                            false,
+                            self.state.show_all_thinking,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.state.close_header_popover();
+                                this.handle_toggle_all_thinking(cx);
+                            },
+                        )),
+                    )
+                    .child(menu_divider(p));
+
+                if !is_child {
+                    let group_label = (!sess.group_id.trim().is_empty())
+                        .then(|| self.groups_by_id.get(sess.group_id.trim()))
+                        .flatten()
+                        .map(|grp| format!("Group: {}", truncate_chars(&grp.name, 16)))
+                        .unwrap_or_else(|| "Group...".to_string());
+                    menu = menu.child(
+                        menu_item_row(
+                            "hdr-menu-group",
+                            Some(IconName::Layers),
+                            group_label,
+                            false,
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.state.active_header_popover = ActiveHeaderPopover::Group;
+                                cx.notify();
+                            },
+                        )),
+                    );
+                }
+
+                if can_create_sub {
+                    let sub_sid = sess.id.clone();
+                    menu = menu.child(
+                        menu_item_row(
+                            "hdr-menu-sub-session",
+                            Some(IconName::GitBranchPlus),
+                            "New sub-session",
+                            false,
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, window, cx| {
+                                this.state.close_header_popover();
+                                this.handle_begin_sub_session_draft(sub_sid.clone(), window, cx);
+                            },
+                        )),
+                    );
+                }
+
+                if is_child {
+                    let jump_pid = sess.parent_session_id.trim().to_string();
+                    let detach_cid = sess.id.clone();
+                    menu = menu
+                        .child(
+                            menu_item_row(
+                                "hdr-menu-open-parent",
+                                Some(IconName::ArrowLeft),
+                                "Open parent session",
+                                false,
+                                false,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _event, _window, cx| {
+                                    let target_pid = jump_pid.clone();
+                                    this.state.close_header_popover();
+                                    this.update_selection_and_notify(cx, move |state| {
+                                        state.select_session_from_spotlight(&target_pid);
+                                    });
+                                },
+                            )),
+                        )
+                        .child(
+                            menu_item_row(
+                                "hdr-menu-detach-parent",
+                                Some(IconName::Link),
+                                "Detach from parent",
+                                false,
+                                false,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _event, window, cx| {
+                                    this.state.close_header_popover();
+                                    this.mutate_session_parent(
+                                        detach_cid.clone(),
+                                        None,
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        );
+                } else if self.state.can_attach_parent(&sess.id) {
+                    let attach_sid = sess.id.clone();
+                    menu = menu.child(
+                        menu_item_row(
+                            "hdr-menu-attach-parent",
+                            Some(IconName::Link),
+                            "Attach parent...",
+                            false,
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, window, cx| {
+                                this.state.close_header_popover();
+                                this.open_attach_parent_modal(attach_sid.clone(), window, cx);
+                            },
+                        )),
+                    );
+                }
+
+                let voice_on = self.state.voice.settings.enabled;
+                menu = menu
+                    .child(menu_divider(p))
+                    .child(
+                        menu_item_row(
+                            "hdr-menu-voice-toggle",
+                            Some(IconName::Bell),
+                            if voice_on {
+                                "Voice announcements (on)"
+                            } else {
+                                "Voice announcements"
+                            },
+                            false,
+                            voice_on,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.state.close_header_popover();
+                                this.handle_toggle_voice_enabled(cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        menu_item_row(
+                            "hdr-menu-voice-settings",
+                            Some(IconName::Settings),
+                            "Voice settings...",
+                            false,
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, window, cx| {
+                                this.state.close_header_popover();
+                                this.open_voice_settings_modal(window, cx);
+                            },
+                        )),
+                    );
+
+                if !sess.workspace_path.trim().is_empty() {
+                    let ws_for_ed = sess.workspace_path.clone();
+                    let ws_for_fd = sess.workspace_path.clone();
+                    menu = menu.child(menu_divider(p));
+                    if !self.state.editors.editors.is_empty() {
+                        let default_ed_name =
+                            crate::project_manager_state::ProjectManagerState::resolve_default_editor(
+                                &self.state.editors,
+                            )
+                                .map(|e| e.name.as_str())
+                                .unwrap_or("Editor");
+                        menu = menu.child(
+                            menu_item_row(
+                                "hdr-menu-open-editor",
+                                Some(IconName::ExternalLink),
+                                format!("Open in {default_ed_name}"),
+                                false,
+                                false,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _event, _window, cx| {
+                                    this.state.close_header_popover();
+                                    this.handle_open_project_in_editor(ws_for_ed.clone(), None, cx);
+                                },
+                            )),
+                        );
+                        if self.state.editors.editors.len() > 1 {
+                            menu = menu.child(
+                                menu_item_row(
+                                    "hdr-menu-choose-editor",
+                                    Some(IconName::Code),
+                                    "Open with editor...",
+                                    false,
+                                    false,
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _event, _window, cx| {
+                                        this.state.active_header_popover =
+                                            ActiveHeaderPopover::EditorPicker;
+                                        cx.notify();
+                                    },
+                                )),
+                            );
+                        }
+                    }
+                    menu = menu.child(
+                        menu_item_row(
+                            "hdr-menu-open-finder",
+                            Some(IconName::FolderOpen),
+                            "Open in Finder",
+                            false,
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, _window, cx| {
+                                this.state.close_header_popover();
+                                this.handle_open_folder(ws_for_fd.clone(), cx);
+                            },
+                        )),
+                    );
+                }
+
+                let move_sid = sess.id.clone();
+                let delete_sid = sess.id.clone();
+                menu.child(menu_divider(p))
+                    .child(
+                        menu_item_row(
+                            "hdr-menu-move-project",
+                            Some(IconName::Folder),
+                            "Move to project...",
+                            false,
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, window, cx| {
+                                this.state.close_header_popover();
+                                this.open_move_project_modal(move_sid.clone(), window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        menu_item_row(
+                            "hdr-menu-delete-session",
+                            Some(IconName::Trash),
+                            "Delete session...",
+                            true,
+                            false,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _event, window, cx| {
+                                this.state.close_header_popover();
+                                this.open_delete_session_modal(delete_sid.clone(), window, cx);
+                            },
+                        )),
+                    )
+            }
             ActiveHeaderPopover::EditorPicker => {
                 let ws_path = sess.workspace_path.clone();
                 let mut col = div().flex().flex_col().gap(px(4.0));
@@ -9650,7 +10079,8 @@ impl AgentDeskView {
                         .id("header-popover-card")
                         .absolute()
                         .top(px(6.0))
-                        .left(px(16.0))
+                        .when(align_right, |el| el.right(px(16.0)))
+                        .when(!align_right, |el| el.left(px(16.0)))
                         .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
                             cx.stop_propagation();
                         })
@@ -12325,419 +12755,297 @@ impl AgentDeskView {
         };
         let model_open = editable && !is_cline_target && self.state.model_picker_open;
         let skill_open = editable && self.state.skill_picker_open;
-        let chip_hover = p.bg_hover;
-
-        let model_chip: AnyElement = if editable && !is_cline_target {
-            let idle_bg = if model_open {
-                tinted(p.accent_primary, 0.16)
-            } else {
-                p.bg_raised
-            };
-            let hover_bg = if model_open {
-                tinted(p.accent_primary, 0.24)
-            } else {
-                chip_hover
-            };
-            div()
-                .id("composer-model-picker-btn")
-                .max_w(px(240.0))
-                .px(px(8.0))
-                .py(px(3.5))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(if model_open {
-                    p.accent_primary
-                } else {
-                    p.border_hairline
-                })
-                .bg(idle_bg)
-                .hover(move |style| style.bg(hover_bg))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if model_open {
-                    p.text_primary
-                } else {
-                    p.text_secondary
-                })
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.handle_toggle_model_picker(cx);
-                }))
-                .child(div().min_w(px(0.0)).truncate().child(model_label))
-                .child(crate::icons::icon(
-                    crate::icons::IconName::ChevronDown,
-                    p.text_muted,
-                    px(11.0),
-                ))
-                .into_any_element()
-        } else {
-            div()
-                .id("composer-model-picker-btn-disabled")
-                .max_w(px(240.0))
-                .px(px(8.0))
-                .py(px(3.5))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(p.border_hairline)
-                .bg(p.bg_card)
-                .truncate()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text_muted)
-                .child(model_label)
-                .into_any_element()
-        };
-
-        let skill_btn: AnyElement = if editable {
-            let idle_bg = if skill_open {
-                tinted(p.accent_primary, 0.16)
-            } else {
-                p.bg_raised
-            };
-            let hover_bg = if skill_open {
-                tinted(p.accent_primary, 0.24)
-            } else {
-                chip_hover
-            };
-            div()
-                .id("composer-skill-picker-btn")
-                .flex_shrink_0()
-                .px(px(8.0))
-                .py(px(3.5))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(if skill_open {
-                    p.accent_primary
-                } else {
-                    p.border_hairline
-                })
-                .bg(idle_bg)
-                .hover(move |style| style.bg(hover_bg))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if skill_open {
-                    p.text_primary
-                } else {
-                    p.text_secondary
-                })
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.handle_toggle_skill_picker(cx);
-                }))
-                .child("/ Skill")
-                .child(crate::icons::icon(
-                    crate::icons::IconName::ChevronDown,
-                    p.text_muted,
-                    px(11.0),
-                ))
-                .into_any_element()
-        } else {
-            div()
-                .id("composer-skill-picker-btn-disabled")
-                .flex_shrink_0()
-                .px(px(8.0))
-                .py(px(3.5))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(p.border_hairline)
-                .bg(p.bg_card)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text_muted)
-                .child("/ Skill")
-                .into_any_element()
-        };
-
         let attach_disabled = is_workflow_attach_disabled(&self.state);
         let attach_open = !attach_disabled && self.state.workflows.attach_popover_open;
         let has_attach = self.state.workflows.attach.is_some();
+        let chip_hover = p.bg_hover;
 
-        let mut attach_btn = div()
-            .id("composer-workflow-attach-btn")
-            .flex_shrink_0()
-            .px(px(8.0))
-            .py(px(3.5))
-            .rounded(px(6.0))
+        // Go-style compact `+` button + upward menu popover.
+        let plus_open = editable && self.composer_plus_menu_open;
+        let plus_active = plus_open || skill_open || attach_open || has_attach;
+        let plus_idle_bg = if plus_active {
+            tinted(p.accent_primary, 0.16)
+        } else {
+            p.bg_raised
+        };
+        let plus_hover_bg = if plus_active {
+            tinted(p.accent_primary, 0.24)
+        } else {
+            chip_hover
+        };
+        let plus_btn = div()
+            .id("composer-plus-menu-btn")
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded_full()
             .border_1()
+            .border_color(if plus_active {
+                p.accent_primary
+            } else {
+                p.border_hairline
+            })
+            .bg(plus_idle_bg)
+            .when(editable, |el| {
+                el.hover(move |style| style.bg(plus_hover_bg))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        let next = !this.composer_plus_menu_open;
+                        this.state.close_composer_pickers();
+                        this.composer_plus_menu_open = next;
+                        cx.notify();
+                    }))
+            })
             .flex()
             .items_center()
-            .gap(px(4.0))
-            .text_size(px(11.5))
-            .font_weight(FontWeight::MEDIUM)
+            .justify_center()
+            .flex_shrink_0()
             .child(crate::icons::icon(
-                crate::icons::IconName::Layers,
-                if attach_disabled {
+                crate::icons::IconName::Plus,
+                if !editable {
                     p.text_muted
-                } else {
-                    p.text_secondary
-                },
-                px(12.0),
-            ))
-            .child("Chain steps")
-            .when(has_attach, |btn| {
-                btn.child(
-                    div()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(p.status_positive_surface)
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if attach_disabled {
-                            p.text_muted
-                        } else {
-                            p.status_positive_ink
-                        })
-                        .child("Attached"),
-                )
-            })
-            .child(crate::icons::icon(
-                crate::icons::IconName::ChevronDown,
-                p.text_muted,
-                px(11.0),
-            ));
-
-        if attach_disabled {
-            attach_btn = attach_btn
-                .border_color(p.border_hairline)
-                .bg(p.bg_card)
-                .text_color(p.text_muted);
-        } else {
-            let idle_bg = if attach_open {
-                tinted(p.accent_primary, 0.16)
-            } else if has_attach {
-                tinted(p.accent_primary, 0.10)
-            } else {
-                p.bg_raised
-            };
-            let hover_bg = if attach_open {
-                tinted(p.accent_primary, 0.24)
-            } else {
-                chip_hover
-            };
-            attach_btn = attach_btn
-                .border_color(if attach_open || has_attach {
-                    p.accent_primary
-                } else {
-                    p.border_hairline
-                })
-                .bg(idle_bg)
-                .hover(move |style| style.bg(hover_bg))
-                .cursor_pointer()
-                .text_color(if attach_open || has_attach {
+                } else if plus_active {
                     p.text_primary
                 } else {
                     p.text_secondary
-                })
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.handle_toggle_workflow_attach_popover(cx);
-                }));
+                },
+                px(15.0),
+            ));
+
+        let plus_wrap = div()
+            .relative()
+            .flex_shrink_0()
+            .child(plus_btn)
+            .when(plus_open, |el| {
+                use crate::icons::IconName;
+                use crate::ui_kit::{menu_divider, menu_item_row};
+
+                let file_disabled = has_attach;
+                let mention_disabled = has_attach;
+                let menu = div()
+                    .id("composer-plus-menu-popover")
+                    .absolute()
+                    .bottom(px(36.0))
+                    .left(px(0.0))
+                    .w(px(248.0))
+                    .p(px(5.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(p.menu_border)
+                    .bg(p.menu_bg)
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        menu_item_row(
+                            "composer-menu-attach-file",
+                            Some(IconName::Paperclip),
+                            if file_disabled {
+                                "Attach file (unavailable)"
+                            } else {
+                                "Attach file or image"
+                            },
+                            false,
+                            false,
+                            false,
+                            p,
+                        )
+                        .when(!file_disabled, |row| {
+                            row.on_click(cx.listener(|this, _event, window, cx| {
+                                this.composer_plus_menu_open = false;
+                                this.handle_pick_attachment_files(window, cx);
+                            }))
+                        })
+                        .when(file_disabled, |row| row.opacity(0.45)),
+                    )
+                    .child(
+                        menu_item_row(
+                            "composer-menu-reference-file",
+                            Some(IconName::Search),
+                            if mention_disabled {
+                                "Reference file (@ unavailable)"
+                            } else {
+                                "Reference project file (@)"
+                            },
+                            false,
+                            false,
+                            false,
+                            p,
+                        )
+                        .when(!mention_disabled, |row| {
+                            row.on_click(cx.listener(|this, _event, window, cx| {
+                                this.composer_plus_menu_open = false;
+                                this.handle_insert_at_mention_trigger(window, cx);
+                            }))
+                        })
+                        .when(mention_disabled, |row| row.opacity(0.45)),
+                    )
+                    .child(
+                        menu_item_row(
+                            "composer-menu-skill",
+                            Some(IconName::Command),
+                            "Insert Skill (/)",
+                            false,
+                            skill_open,
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(
+                            |this, _event, _window, cx| {
+                                this.composer_plus_menu_open = false;
+                                this.handle_toggle_skill_picker(cx);
+                            },
+                        )),
+                    )
+                    .child(menu_divider(p))
+                    .child(
+                        menu_item_row(
+                            "composer-menu-workflow",
+                            Some(IconName::Layers),
+                            if has_attach {
+                                "Chain steps (attached)"
+                            } else {
+                                "Chain steps / Workflow"
+                            },
+                            false,
+                            has_attach,
+                            false,
+                            p,
+                        )
+                        .when(!attach_disabled, |row| {
+                            row.on_click(cx.listener(|this, _event, _window, cx| {
+                                this.composer_plus_menu_open = false;
+                                this.handle_toggle_workflow_attach_popover(cx);
+                            }))
+                        })
+                        .when(attach_disabled, |row| row.opacity(0.45)),
+                    );
+                el.child(menu)
+            });
+
+        // Go-style single compact `Agent · Model ▾` capsule pill.
+        let show_agent_segment =
+            self.state.new_session_draft.is_none() && self.state.active_session().is_some();
+        let is_handoff = self
+            .state
+            .active_session()
+            .is_some_and(|sess| active_agent != sess.agent_type);
+        let agent_open = editable && show_agent_segment && self.state.agent_picker_open;
+        let pill_active = agent_open || model_open || is_handoff;
+        let pill_border = if is_handoff {
+            p.accent_amber_border
+        } else if agent_open || model_open {
+            p.accent_primary
+        } else {
+            p.border_hairline
+        };
+        let pill_bg = if is_handoff {
+            p.accent_amber_surface
+        } else if agent_open || model_open {
+            tinted(p.accent_primary, 0.12)
+        } else {
+            p.bg_raised
+        };
+
+        let mut agent_model_pill = div()
+            .id("composer-agent-model-pill")
+            .max_w(px(320.0))
+            .h(px(28.0))
+            .px(px(4.0))
+            .rounded_full()
+            .border_1()
+            .border_color(pill_border)
+            .bg(pill_bg)
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .min_w(px(0.0));
+
+        if show_agent_segment {
+            let agent_label = active_agent.display_name().to_string();
+            let agent_color = if !editable {
+                p.text_muted
+            } else if is_handoff || agent_open {
+                p.accent_amber_ink
+            } else {
+                p.text_secondary
+            };
+            agent_model_pill = agent_model_pill
+                .child(
+                    div()
+                        .id("composer-agent-picker-btn")
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(2.5))
+                        .rounded_full()
+                        .when(editable, |el| {
+                            el.hover(move |style| style.bg(chip_hover))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _event, _window, cx| {
+                                    this.handle_toggle_agent_picker(cx);
+                                }))
+                        })
+                        .text_color(agent_color)
+                        .child(agent_label),
+                )
+                .child(div().flex_shrink_0().text_color(p.text_muted).child("·"));
         }
 
-        let file_btn: AnyElement = if editable {
-            let file_disabled = has_attach;
-            let mut btn = div()
-                .id("composer-attach-file-btn")
-                .flex_shrink_0()
-                .px(px(8.0))
-                .py(px(3.5))
-                .rounded(px(6.0))
-                .border_1()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .child(crate::icons::icon(
-                    crate::icons::IconName::Paperclip,
-                    p.text_muted,
-                    px(12.0),
-                ))
-                .child("File");
-            if file_disabled {
-                btn = btn
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_card)
-                    .text_color(p.text_muted);
-            } else {
-                btn = btn
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_raised)
-                    .hover(move |style| style.bg(chip_hover))
-                    .cursor_pointer()
-                    .text_color(p.text_secondary)
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.handle_pick_attachment_files(window, cx);
-                    }));
-            }
-            btn.into_any_element()
+        let model_can_open = editable && !is_cline_target;
+        let model_text_color = if !model_can_open {
+            p.text_muted
+        } else if pill_active {
+            p.text_primary
         } else {
-            div()
-                .id("composer-attach-file-btn-disabled")
-                .flex_shrink_0()
-                .px(px(8.0))
-                .py(px(3.5))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(p.border_hairline)
-                .bg(p.bg_card)
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text_muted)
-                .child(crate::icons::icon(
-                    crate::icons::IconName::Paperclip,
-                    p.text_muted,
-                    px(12.0),
-                ))
-                .child("File")
-                .into_any_element()
+            p.text_secondary
         };
-
-        let mention_disabled = !editable || has_attach;
-        let mention_btn: AnyElement = if mention_disabled {
-            let mut btn = div()
-                .id("composer-at-mention-btn-disabled")
-                .flex_shrink_0()
-                .px(px(8.0))
-                .py(px(3.5))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(p.border_hairline)
-                .bg(p.bg_card)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text_muted)
-                .child("@ File");
-            if has_attach {
-                btn = btn.tooltip(|_window, cx| {
-                    cx.new(|_| ComposerToolbarTooltip {
-                        text: "File mentions are unavailable while chaining workflow steps.".into(),
-                    })
-                    .into()
-                });
-            }
-            btn.into_any_element()
-        } else {
+        agent_model_pill = agent_model_pill.child(
             div()
-                .id("composer-at-mention-btn")
-                .flex_shrink_0()
-                .px(px(8.0))
-                .py(px(3.5))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(p.border_hairline)
-                .bg(p.bg_raised)
-                .hover(move |style| style.bg(chip_hover))
-                .cursor_pointer()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text_secondary)
-                .tooltip(|_window, cx| {
-                    cx.new(|_| ComposerToolbarTooltip {
-                        text: "Insert @ to search workspace files".into(),
-                    })
-                    .into()
+                .id("composer-model-picker-btn")
+                .flex_1()
+                .min_w(px(0.0))
+                .px(px(6.0))
+                .py(px(2.5))
+                .rounded_full()
+                .when(model_can_open, |el| {
+                    el.hover(move |style| style.bg(chip_hover))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.handle_toggle_model_picker(cx);
+                        }))
                 })
-                .on_click(cx.listener(|this, _event, window, cx| {
-                    this.handle_insert_at_mention_trigger(window, cx);
-                }))
-                .child("@ File")
-                .into_any_element()
-        };
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_color(model_text_color)
+                .child(div().min_w(px(0.0)).truncate().child(model_label))
+                .when(model_can_open, |el| {
+                    el.child(
+                        crate::icons::icon(
+                            crate::icons::IconName::ChevronDown,
+                            p.text_muted,
+                            px(11.0),
+                        )
+                        .flex_shrink_0(),
+                    )
+                }),
+        );
 
-        let mut toolbar_row = div()
+        let toolbar_row = div()
             .w_full()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap(px(6.0));
-        if self.state.new_session_draft.is_none()
-            && let Some(sess) = self.state.active_session()
-        {
-            let is_handoff = active_agent != sess.agent_type;
-            let agent_open = editable && self.state.agent_picker_open;
-            let agent_label = active_agent.display_name().to_string();
-            let agent_chip: AnyElement = if editable {
-                let idle_bg = if agent_open {
-                    tinted(p.accent_amber, 0.22)
-                } else if is_handoff {
-                    p.accent_amber_surface
-                } else {
-                    p.bg_raised
-                };
-                let hover_bg = if agent_open {
-                    tinted(p.accent_amber, 0.30)
-                } else {
-                    chip_hover
-                };
-                div()
-                    .id("composer-agent-picker-btn")
-                    .flex_shrink_0()
-                    .px(px(8.0))
-                    .py(px(3.5))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(if agent_open || is_handoff {
-                        p.accent_amber_border
-                    } else {
-                        p.border_hairline
-                    })
-                    .bg(idle_bg)
-                    .hover(move |style| style.bg(hover_bg))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if agent_open || is_handoff {
-                        p.accent_amber_ink
-                    } else {
-                        p.text_secondary
-                    })
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.handle_toggle_agent_picker(cx);
-                    }))
-                    .child(agent_label)
-                    .child(crate::icons::icon(
-                        crate::icons::IconName::ChevronDown,
-                        p.text_muted,
-                        px(11.0),
-                    ))
-                    .into_any_element()
-            } else {
-                div()
-                    .id("composer-agent-picker-btn-disabled")
-                    .flex_shrink_0()
-                    .px(px(8.0))
-                    .py(px(3.5))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_card)
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text_muted)
-                    .child(agent_label)
-                    .into_any_element()
-            };
-            toolbar_row = toolbar_row.child(agent_chip);
-        }
-        toolbar_row = toolbar_row
-            .child(model_chip)
-            .child(skill_btn)
-            .child(file_btn)
-            .child(mention_btn)
-            .child(attach_btn);
+            .gap(px(6.0))
+            .min_w(px(0.0))
+            .child(plus_wrap)
+            .child(agent_model_pill);
 
         let attach_send_enabled = composer_attach_send_enabled(
             eligibility,
@@ -13030,7 +13338,6 @@ impl AgentDeskView {
             .border_1()
             .border_color(p.border_strong)
             .bg(p.bg_card)
-            .overflow_hidden()
             .flex()
             .flex_col();
 
@@ -15200,26 +15507,6 @@ impl AgentDeskView {
     }
 }
 
-/// Minimal hover tooltip label for composer toolbar buttons.
-struct ComposerToolbarTooltip {
-    text: SharedString,
-}
-
-impl Render for ComposerToolbarTooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(rgb(0x3f3f46))
-            .bg(rgb(0x1f1f23))
-            .text_xs()
-            .text_color(rgb(0xe4e4e7))
-            .child(self.text.clone())
-    }
-}
-
 impl AgentDeskView {
     fn sync_all_input_themes(&self, p: &theme::ThemeTokens, cx: &mut Context<Self>) {
         let input_theme = crate::composer::ComposerTheme::from_tokens(p);
@@ -15315,6 +15602,16 @@ impl Render for AgentDeskView {
             .track_focus(self.focus_handle())
             .on_key_down(cx.listener(Self::on_root_key_down))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _event, _window, cx| {
+                    this.clear_chat_text_selection(cx);
+                    if this.composer_plus_menu_open {
+                        this.composer_plus_menu_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .on_action(cx.listener(|this, _: &ReloadWorkspace, _, cx| this.reload(cx)))
@@ -15432,6 +15729,11 @@ impl Render for AgentDeskView {
             }
             if let Some(menu) = self.session_context_menu.clone() {
                 root = root.child(self.render_session_context_menu(&menu, window, cx));
+            }
+            if let Some(sel) = self.chat_selection.clone()
+                && let Some(sel_popover) = self.render_chat_selection_popover(&sel, window, cx)
+            {
+                root = root.child(sel_popover);
             }
         }
 

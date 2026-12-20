@@ -24,6 +24,7 @@ mod shortcuts;
 mod sidebar_view;
 mod split_layout;
 mod state;
+mod text_select;
 mod theme;
 mod ui_kit;
 mod view;
