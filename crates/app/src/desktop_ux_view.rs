@@ -1586,7 +1586,7 @@ impl AgentDeskView {
 
     pub(crate) fn render_split_header_controls(
         &self,
-        _session_id: &str,
+        session_id: &str,
         cx: &mut Context<Self>,
     ) -> Div {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
@@ -1596,12 +1596,36 @@ impl AgentDeskView {
         let focused_pane_id = self
             .current_active_split_layout()
             .map(|l| l.focused_pane_id.clone());
+        let sub_sid = session_id.to_string();
+        let win_sid = session_id.to_string();
+        let can_sub_split = self.state.snapshot.sessions.iter().any(|s| {
+            s.id == session_id
+                && s.agent_type == AgentType::Antigravity
+                && !s.workspace_path.trim().is_empty()
+        });
 
         let mut row = div()
             .flex()
             .items_center()
             .gap(px(3.0))
             .flex_shrink_0()
+            .when(can_sub_split, |el| {
+                el.child(
+                    crate::ui_kit::icon_button(
+                        "new-sub-in-split-btn",
+                        crate::icons::IconName::GitBranchPlus,
+                        px(26.0),
+                        px(14.0),
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        let parent_id = sub_sid.clone();
+                        this.handle_split_focused_pane(SplitDirection::Column, None, cx);
+                        this.handle_begin_sub_session_draft(parent_id, window, cx);
+                    })),
+                )
+            })
             .child(
                 crate::ui_kit::icon_button(
                     "split-right-btn",
@@ -1626,6 +1650,19 @@ impl AgentDeskView {
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.handle_split_focused_pane(SplitDirection::Row, None, cx);
+                })),
+            )
+            .child(
+                crate::ui_kit::icon_button(
+                    "open-session-new-window-btn",
+                    crate::icons::IconName::ExternalLink,
+                    px(26.0),
+                    px(14.0),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.open_session_in_new_window(win_sid.clone(), cx);
                 })),
             );
 

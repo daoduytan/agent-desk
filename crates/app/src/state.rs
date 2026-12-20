@@ -3535,6 +3535,7 @@ impl WorkspaceState {
     }
 
     /// Returns `Some(total_files)` for the active session when its cached diff summary is a Git repo.
+    #[allow(dead_code)]
     pub fn active_diff_file_count(&self) -> Option<usize> {
         let summary = self.active_diff_state()?.summary.as_ref()?;
         summary.is_git_repo.then_some(summary.total_files)

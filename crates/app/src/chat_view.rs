@@ -30,8 +30,8 @@ use crate::theme::{ThemeMode, ThemeTokens};
 use crate::view::{
     AgentDeskView, attachment_display_name, branch_origin_banner_text, branch_preview_snippet,
     chat_empty_state_text, find_session_workspace_path, is_subagent_active, lifecycle_label,
-    new_session_header_subtitle, role_display_name, session_subtitle, status_badge_meta,
-    subagent_display_name, subagent_status_badge_meta, truncate_chars,
+    new_session_header_subtitle, role_display_name, status_badge_meta, subagent_display_name,
+    subagent_status_badge_meta, truncate_chars,
 };
 
 const THINKING_PREVIEW_MAX_CHARS: usize = 80;
@@ -51,6 +51,82 @@ fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
     }
     let prefix: String = text.chars().take(max_chars).collect();
     format!("{prefix}...")
+}
+
+/// One bookmark tick on the right-edge user-message Table of Contents rail
+/// (matching Go `ChatTableOfContents.tsx`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TocEntry {
+    pub row_ix: usize,
+    pub preview: String,
+}
+
+fn format_toc_preview(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut in_fence = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            if in_fence {
+                cleaned.push_str(" [code] ");
+            }
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let stripped = trimmed
+            .trim_start_matches('#')
+            .trim_start_matches('>')
+            .trim_start_matches(['-', '*', '+'])
+            .trim();
+        if !stripped.is_empty() {
+            if !cleaned.is_empty() {
+                cleaned.push(' ');
+            }
+            cleaned.push_str(stripped);
+        }
+    }
+    let normalized = collapse_one_line(&cleaned.replace('`', ""));
+    if normalized.is_empty() {
+        "Message".to_string()
+    } else {
+        truncate_with_ellipsis(&normalized, 84)
+    }
+}
+
+/// Builds ordered bookmark entries for user messages currently present in `chat_rows`.
+pub fn build_chat_toc_entries(chat_rows: &[ChatRow], messages: &[ChatMessage]) -> Vec<TocEntry> {
+    let mut out = Vec::new();
+    for (row_ix, row) in chat_rows.iter().enumerate() {
+        let ChatRow::Message { message_index } = row else {
+            continue;
+        };
+        let Some(msg) = messages.get(*message_index) else {
+            continue;
+        };
+        if !msg.role.trim().eq_ignore_ascii_case("user") {
+            continue;
+        }
+        let trimmed = msg.content.trim();
+        let entry_text = if !trimmed.is_empty() {
+            format_toc_preview(trimmed)
+        } else if !msg.attachments.is_empty() {
+            if msg.attachments.len() == 1 {
+                format!("Attachment: {}", msg.attachments[0].name)
+            } else {
+                format!("{} attachments", msg.attachments.len())
+            }
+        } else {
+            continue;
+        };
+        out.push(TocEntry {
+            row_ix,
+            preview: entry_text,
+        });
+    }
+    out
 }
 
 /// Smart one-line tool step label ported from
@@ -612,18 +688,17 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .child(body);
+
         if draft.is_none()
-            && !matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. })
+            && self.state.chat_view_mode == ChatViewMode::Chat
             && let Some(sess) = active_session
-            && let Some(popover) = self.render_header_popover(sess, cx)
+            && let Some(messages) = self.state.messages_by_session.get(&sess.id)
         {
-            body_container = body_container.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .text_color(p.text_primary)
-                    .child(popover),
-            );
+            let toc_entries = build_chat_toc_entries(&self.chat_rows, messages);
+            if toc_entries.len() >= 2 {
+                body_container =
+                    body_container.child(self.render_chat_toc_rail(toc_entries, p, cx));
+            }
         }
 
         col = col.child(body_container);
@@ -684,6 +759,102 @@ impl AgentDeskView {
                 this.handle_external_file_drop(paths.paths(), cx);
             }))
         }
+    }
+
+    fn render_chat_toc_rail(
+        &self,
+        entries: Vec<TocEntry>,
+        p: &'static ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let hovered = self.toc_hovered_index;
+        let last_idx = entries.len().saturating_sub(1);
+        let mut ticks = div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(5.0))
+            .py(px(8.0))
+            .px(px(6.0));
+
+        let mut hovered_preview: Option<String> = None;
+        for (idx, entry) in entries.iter().enumerate() {
+            let is_hovered = hovered == Some(idx);
+            let is_latest = idx == last_idx && hovered.is_none();
+            if is_hovered {
+                hovered_preview = Some(entry.preview.clone());
+            }
+            let tick_w = if is_hovered {
+                px(18.0)
+            } else if is_latest {
+                px(14.0)
+            } else {
+                px(10.0)
+            };
+            let tick_color = if is_hovered {
+                p.accent_primary
+            } else if is_latest {
+                p.text_secondary
+            } else {
+                tinted(p.text_muted, 0.55)
+            };
+            let row_ix = entry.row_ix;
+            ticks = ticks.child(
+                div()
+                    .id(SharedString::from(format!("chat-toc-tick-{idx}")))
+                    .w(px(22.0))
+                    .h(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .cursor_pointer()
+                    .on_hover(cx.listener(move |this, is_over: &bool, _window, cx| {
+                        if *is_over {
+                            if this.toc_hovered_index != Some(idx) {
+                                this.toc_hovered_index = Some(idx);
+                                cx.notify();
+                            }
+                        } else if this.toc_hovered_index == Some(idx) {
+                            this.toc_hovered_index = None;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.chat_list.scroll_to_reveal_item(row_ix);
+                        cx.notify();
+                    }))
+                    .child(div().w(tick_w).h(px(2.5)).rounded_full().bg(tick_color)),
+            );
+        }
+
+        let mut rail = div()
+            .absolute()
+            .right(px(4.0))
+            .top(px(0.0))
+            .bottom(px(0.0))
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(6.0));
+
+        if let Some(preview) = hovered_preview {
+            rail = rail.child(
+                div()
+                    .max_w(px(260.0))
+                    .px(px(9.0))
+                    .py(px(5.0))
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(p.menu_border)
+                    .bg(p.menu_bg)
+                    .text_size(px(11.5))
+                    .text_color(p.text_primary)
+                    .truncate()
+                    .child(preview),
+            );
+        }
+
+        rail.child(ticks)
     }
 
     fn render_chat_bottom_bar(
@@ -869,29 +1040,13 @@ impl AgentDeskView {
             );
         }
 
-        let thinking_color = if self.state.show_all_thinking {
+        let is_diff_mode = self.state.chat_view_mode == ChatViewMode::Diff;
+        let diff_color = if is_diff_mode {
             p.text_primary
         } else {
             p.text_secondary
         };
         right = right
-            .child(sep())
-            .child(
-                flat_btn("bottom-bar-thinking-toggle", thinking_color)
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.handle_toggle_all_thinking(cx);
-                    }))
-                    .child(icon(
-                        IconName::Eye,
-                        if self.state.show_all_thinking {
-                            p.accent_primary
-                        } else {
-                            p.text_muted
-                        },
-                        px(12.0),
-                    ))
-                    .child("Thinking"),
-            )
             .child(sep())
             .child(
                 flat_btn("bottom-bar-auto-approve-toggle", aa_color)
@@ -916,6 +1071,33 @@ impl AgentDeskView {
                         px(12.0),
                     ))
                     .child(aa_label),
+            )
+            .child(sep())
+            .child(
+                flat_btn("bottom-bar-diff-toggle", diff_color)
+                    .when(is_diff_mode, |el| el.bg(p.bg_raised))
+                    .on_click(cx.listener(|this, _event, _window, cx| {
+                        let next = if this.state.chat_view_mode == ChatViewMode::Diff {
+                            ChatViewMode::Chat
+                        } else {
+                            ChatViewMode::Diff
+                        };
+                        this.handle_set_chat_view_mode(next, cx);
+                    }))
+                    .child(icon(
+                        if is_diff_mode {
+                            IconName::MessageSquare
+                        } else {
+                            IconName::FileDiff
+                        },
+                        if is_diff_mode {
+                            p.accent_primary
+                        } else {
+                            p.text_muted
+                        },
+                        px(12.0),
+                    ))
+                    .child(if is_diff_mode { "Chat" } else { "Diff" }),
             );
 
         div()
@@ -1692,7 +1874,6 @@ impl AgentDeskView {
             } else {
                 sess.title.clone()
             };
-            let subtitle = session_subtitle(sess);
             let active_rename = self
                 .state
                 .inline_rename
@@ -1800,13 +1981,7 @@ impl AgentDeskView {
                     )
             };
 
-            header_left = header_left.child(title_row).child(
-                div()
-                    .truncate()
-                    .text_size(px(11.5))
-                    .text_color(p.text_muted)
-                    .child(subtitle),
-            );
+            header_left = header_left.child(title_row);
         } else {
             header_left = header_left.child(
                 div()
@@ -1971,7 +2146,8 @@ impl AgentDeskView {
                 p,
             )
             .child(icon(IconName::ChevronDown, p.text_muted, px(11.0)))
-            .on_click(cx.listener(|this, _event, _window, cx| {
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
+                this.header_popover_anchor = Some(event.position());
                 this.state
                     .toggle_header_popover(ActiveHeaderPopover::Lifecycle);
                 cx.notify();
@@ -1999,123 +2175,14 @@ impl AgentDeskView {
                 p,
             )
             .child(icon(IconName::ChevronDown, p.text_muted, px(11.0)))
-            .on_click(cx.listener(|this, _event, _window, cx| {
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
+                this.header_popover_anchor = Some(event.position());
                 this.state
                     .toggle_header_popover(ActiveHeaderPopover::Labels);
                 cx.notify();
             }));
 
-            let is_chat_mode = self.state.chat_view_mode == ChatViewMode::Chat;
             let is_diff_mode = self.state.chat_view_mode == ChatViewMode::Diff;
-            let diff_count = self.state.active_diff_file_count().filter(|&n| n > 0);
-            let seg_hover = p.bg_hover;
-            let active_hover = p.btn_primary_hover;
-
-            let chat_tab = div()
-                .id("mode-toggle-chat-btn")
-                .px(px(9.0))
-                .py(px(3.0))
-                .rounded(px(5.0))
-                .bg(if is_chat_mode {
-                    p.btn_primary_bg
-                } else {
-                    p.bg_card
-                })
-                .hover(move |style| {
-                    style.bg(if is_chat_mode {
-                        active_hover
-                    } else {
-                        seg_hover
-                    })
-                })
-                .cursor_pointer()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if is_chat_mode {
-                    p.btn_primary_ink
-                } else {
-                    p.text_secondary
-                })
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
-                }))
-                .child("Chat");
-
-            let mut diff_tab = div()
-                .id("mode-toggle-diff-btn")
-                .px(px(9.0))
-                .py(px(3.0))
-                .rounded(px(5.0))
-                .bg(if is_diff_mode {
-                    p.btn_primary_bg
-                } else {
-                    p.bg_card
-                })
-                .hover(move |style| {
-                    style.bg(if is_diff_mode {
-                        active_hover
-                    } else {
-                        seg_hover
-                    })
-                })
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if is_diff_mode {
-                    p.btn_primary_ink
-                } else {
-                    p.text_secondary
-                })
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.handle_set_chat_view_mode(ChatViewMode::Diff, cx);
-                }))
-                .child(icon(
-                    IconName::FileDiff,
-                    if is_diff_mode {
-                        p.btn_primary_ink
-                    } else {
-                        p.text_muted
-                    },
-                    px(12.0),
-                ))
-                .child("Diff");
-
-            if let Some(count) = diff_count {
-                diff_tab = diff_tab.child(
-                    div()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(999.0))
-                        .bg(if is_diff_mode {
-                            tinted(p.btn_primary_ink, 0.22)
-                        } else {
-                            p.bg_raised
-                        })
-                        .text_size(px(10.5))
-                        .text_color(if is_diff_mode {
-                            p.btn_primary_ink
-                        } else {
-                            p.text_secondary
-                        })
-                        .child(count.to_string()),
-                );
-            }
-
-            let mode_segment = div()
-                .flex()
-                .items_center()
-                .gap(px(2.0))
-                .p(px(2.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(p.border_hairline)
-                .bg(p.bg_card)
-                .child(chat_tab)
-                .child(diff_tab);
-
             let menu_open = self.state.active_header_popover == ActiveHeaderPopover::SessionMenu;
             let actions_menu_btn = crate::ui_kit::icon_button(
                 "chat-header-actions-menu-btn",
@@ -2125,16 +2192,14 @@ impl AgentDeskView {
                 menu_open,
                 p,
             )
-            .on_click(cx.listener(|this, _event, _window, cx| {
+            .on_click(cx.listener(|this, event: &gpui::ClickEvent, _window, cx| {
+                this.header_popover_anchor = Some(event.position());
                 this.state
                     .toggle_header_popover(ActiveHeaderPopover::SessionMenu);
                 cx.notify();
             }));
 
-            header_right = header_right
-                .child(lifecycle_btn)
-                .child(labels_btn)
-                .child(mode_segment);
+            header_right = header_right.child(lifecycle_btn).child(labels_btn);
 
             if is_diff_mode {
                 let refresh_session_id = sess.id.clone();
@@ -3088,5 +3153,42 @@ mod tests {
             "first line"
         );
         assert_eq!(format_tool_step_label("", "", "   "), "Tool step");
+    }
+
+    #[test]
+    fn build_chat_toc_entries_filters_user_messages_and_cleans_markdown() {
+        let msgs = vec![
+            ChatMessage {
+                id: "m1".into(),
+                role: "user".into(),
+                content: "# First question\n```rust\nfn main() {}\n```".into(),
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "m2".into(),
+                role: "assistant".into(),
+                content: "Some answer".into(),
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "m3".into(),
+                role: "user".into(),
+                content: "Follow up `inline` question".into(),
+                ..Default::default()
+            },
+        ];
+        let rows = vec![
+            ChatRow::LoadMore { hidden_older: 2 },
+            ChatRow::Message { message_index: 0 },
+            ChatRow::Message { message_index: 1 },
+            ChatRow::Message { message_index: 2 },
+        ];
+        let entries = build_chat_toc_entries(&rows, &msgs);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].row_ix, 1);
+        assert!(entries[0].preview.contains("First question"));
+        assert!(entries[0].preview.contains("[code]"));
+        assert_eq!(entries[1].row_ix, 3);
+        assert_eq!(entries[1].preview, "Follow up inline question");
     }
 }
