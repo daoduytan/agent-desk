@@ -6,7 +6,7 @@
 mod palettes;
 
 use agent_desk_core::settings_store::SettingsStore;
-use gpui::{Rgba, rgb};
+use gpui::Rgba;
 use serde::{Deserialize, Serialize};
 
 pub const THEME_SETTING_BUCKET: &str = "setting";
@@ -198,17 +198,12 @@ pub fn palette(scheme: ColorSchemeId, mode: ThemeMode) -> &'static ThemeTokens {
     palettes::palette(scheme, mode)
 }
 
-// Legacy dark content surface kept for Column 3 (Chat) while Columns 1/2
-// (Sidebar, Inbox, titlebar band, resize handles, popovers, modals) follow
-// the active theme. Part 3 removes this exception.
-const LEGACY_CONTENT_BG: u32 = 0x09090b;
-
-/// Surface colors for the 3-column shell (spec §4.5 `content_surfaces`).
+/// Surface colors for the 3-column shell (Part 3: all columns follow the
+/// active theme palette in both Dark and Light modes).
 ///
-/// `Dark`: every column follows the active palette. `Light`: Columns 1/2
-/// (Sidebar, Inbox), titlebar band, handles, popovers and modals use the light
-/// palette, while Column 3 (Chat) keeps its legacy dark surface so the
-/// not-yet-retokenized content stays readable until Part 3.
+/// Unmigrated sub-surfaces inside Column 3 (Composer, Workflows, PRs,
+/// Extensions, Split Panes) carry their own explicit dark wrapper until
+/// Parts 4–5.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContentSurfaces {
     /// Root background behind the whole column row.
@@ -223,17 +218,12 @@ pub struct ContentSurfaces {
 
 /// Resolves the column content surfaces for a theme mode. `p` must be the
 /// palette for the same mode (i.e. `palette(sel.scheme, sel.mode)`).
-pub fn content_surfaces(mode: ThemeMode, p: &'static ThemeTokens) -> ContentSurfaces {
-    match mode {
-        ThemeMode::Dark | ThemeMode::Light => ContentSurfaces {
-            root_bg: p.bg_deep,
-            col2_bg: p.bg_session_list,
-            col2_border: p.border_hairline,
-            col3_bg: match mode {
-                ThemeMode::Dark => p.bg_session_detail,
-                ThemeMode::Light => rgb(LEGACY_CONTENT_BG),
-            },
-        },
+pub fn content_surfaces(_mode: ThemeMode, p: &'static ThemeTokens) -> ContentSurfaces {
+    ContentSurfaces {
+        root_bg: p.bg_deep,
+        col2_bg: p.bg_session_list,
+        col2_border: p.border_hairline,
+        col3_bg: p.bg_session_detail,
     }
 }
 
@@ -697,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn content_surfaces_dark_follows_palette_and_light_keeps_dark_content() {
+    fn content_surfaces_follow_palette_in_both_dark_and_light() {
         // Dark: every column tracks the palette tokens.
         let dark_p = palette(ColorSchemeId::Gruvbox, ThemeMode::Dark);
         let dark = content_surfaces(ThemeMode::Dark, dark_p);
@@ -706,7 +696,7 @@ mod tests {
         assert_eq!(to_hex8(dark.col2_border), to_hex8(dark_p.border_hairline));
         assert_eq!(to_hex8(dark.col3_bg), to_hex8(dark_p.bg_session_detail));
 
-        // Light: Columns 1 & 2 follow the light palette; Column 3 stays legacy dark until Part 3.
+        // Light: Part 3 enables theme surfaces for all three columns.
         for scheme in ColorSchemeId::ALL {
             let light_p = palette(scheme, ThemeMode::Light);
             let light = content_surfaces(ThemeMode::Light, light_p);
@@ -725,7 +715,11 @@ mod tests {
                 to_hex8(light_p.border_hairline),
                 "{scheme:?} border"
             );
-            assert_eq!(to_hex8(light.col3_bg), 0x09090bff, "{scheme:?} col3");
+            assert_eq!(
+                to_hex8(light.col3_bg),
+                to_hex8(light_p.bg_session_detail),
+                "{scheme:?} col3"
+            );
         }
     }
 
@@ -805,13 +799,13 @@ mod tests {
     }
 
     #[test]
-    fn content_surfaces_light_mode_uses_theme_for_col2_and_legacy_dark_for_col3() {
+    fn content_surfaces_light_mode_uses_theme_for_col2_and_col3() {
         let p = palette(ColorSchemeId::Default, ThemeMode::Light);
         let s = content_surfaces(ThemeMode::Light, p);
         assert_eq!(s.root_bg, p.bg_deep);
         assert_eq!(s.col2_bg, p.bg_session_list);
         assert_eq!(s.col2_border, p.border_hairline);
-        assert_eq!(s.col3_bg, rgb(0x09090b));
+        assert_eq!(s.col3_bg, p.bg_session_detail);
     }
 
     #[test]

@@ -85,10 +85,16 @@ pub enum IconName {
     Lock,
     ArrowRight,
     GitBranchPlus,
+    // Part 3 chat / diff
+    FileDiff,
+    Eye,
+    Square,
+    Paperclip,
+    ArrowLeft,
 }
 
 impl IconName {
-    pub const ALL: [Self; 59] = [
+    pub const ALL: [Self; 64] = [
         Self::Terminal,
         Self::Settings,
         Self::Search,
@@ -148,6 +154,11 @@ impl IconName {
         Self::Lock,
         Self::ArrowRight,
         Self::GitBranchPlus,
+        Self::FileDiff,
+        Self::Eye,
+        Self::Square,
+        Self::Paperclip,
+        Self::ArrowLeft,
     ];
 
     /// Asset path looked up by [`AgentDeskAssets`], e.g. `"icons/terminal.svg"`.
@@ -212,6 +223,11 @@ impl IconName {
             Self::Lock => "icons/lock.svg",
             Self::ArrowRight => "icons/arrow-right.svg",
             Self::GitBranchPlus => "icons/git-branch-plus.svg",
+            Self::FileDiff => "icons/file-diff.svg",
+            Self::Eye => "icons/eye.svg",
+            Self::Square => "icons/square.svg",
+            Self::Paperclip => "icons/paperclip.svg",
+            Self::ArrowLeft => "icons/arrow-left.svg",
         }
     }
 
@@ -282,6 +298,11 @@ fn icon_bytes(name: IconName) -> &'static [u8] {
         IconName::Lock => include_bytes!("../assets/icons/lock.svg"),
         IconName::ArrowRight => include_bytes!("../assets/icons/arrow-right.svg"),
         IconName::GitBranchPlus => include_bytes!("../assets/icons/git-branch-plus.svg"),
+        IconName::FileDiff => include_bytes!("../assets/icons/file-diff.svg"),
+        IconName::Eye => include_bytes!("../assets/icons/eye.svg"),
+        IconName::Square => include_bytes!("../assets/icons/square.svg"),
+        IconName::Paperclip => include_bytes!("../assets/icons/paperclip.svg"),
+        IconName::ArrowLeft => include_bytes!("../assets/icons/arrow-left.svg"),
     }
 }
 
@@ -368,6 +389,27 @@ mod tests {
             IconName::Lock,
             IconName::ArrowRight,
             IconName::GitBranchPlus,
+        ];
+        for name in required {
+            assert!(IconName::ALL.contains(&name));
+            let bytes = assets
+                .load(name.asset_path())
+                .expect("load")
+                .expect("asset bytes");
+            let svg = std::str::from_utf8(&bytes).expect("utf8");
+            assert!(svg.contains("stroke=\"currentColor\""));
+        }
+    }
+
+    #[test]
+    fn part3_chat_diff_icons_present_and_loadable() {
+        let assets = AgentDeskAssets;
+        let required = [
+            IconName::FileDiff,
+            IconName::Eye,
+            IconName::Square,
+            IconName::Paperclip,
+            IconName::ArrowLeft,
         ];
         for name in required {
             assert!(IconName::ALL.contains(&name));

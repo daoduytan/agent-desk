@@ -22,8 +22,7 @@ use agent_desk_core::branch::{
     build_branch_handoff_prompt, filter_messages_up_to_step, strip_nested_handoff_blocks,
 };
 use agent_desk_core::gitdiff::{
-    DiffFileStatus, DiffLineType, DiffSource, collect_session_diff_scope,
-    compute_workspace_diff_summary, compute_workspace_file_diff,
+    collect_session_diff_scope, compute_workspace_diff_summary, compute_workspace_file_diff,
 };
 use agent_desk_core::handoff::{
     HandoffDispatchRequest, delete_multi_agent_session_data, dispatch_session_prompt,
@@ -50,7 +49,7 @@ use agent_desk_core::skills::discover_installed_skills;
 use agent_desk_core::tunnel::TunnelState;
 use agent_desk_core::voice::engine::{DesktopVoiceRuntime, MacOsSayBackend};
 use agent_desk_core::workflow::{
-    MAX_FINISHED_WORKFLOW_RUNS_IN_STATE, StartRunInput, WorkflowError, WorkflowRunStatus,
+    MAX_FINISHED_WORKFLOW_RUNS_IN_STATE, StartRunInput, WorkflowError,
 };
 use agent_desk_core::workspace::{
     SUBAGENT_STOP_GUARD_MS, WorkspacePaths, WorkspaceSnapshotWithMeta,
@@ -66,11 +65,10 @@ use agent_desk_server::{
     StopSubagentOutcome, is_external_permission_id, is_ls_permission_id,
 };
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, ExternalPaths, FocusHandle,
-    FontWeight, Image, ImageFormat, IntoElement, KeyDownEvent, ListAlignment, ListState,
-    MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, Pixels, Point, Render, Rgba,
-    ScrollHandle, SharedString, Stateful, Subscription, Task, Window, div, img, list, prelude::*,
-    px, rgb, rgba,
+    AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, FontWeight,
+    Image, ImageFormat, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton,
+    MouseDownEvent, ObjectFit, PathPromptOptions, Pixels, Point, Render, Rgba, ScrollHandle,
+    SharedString, Stateful, Subscription, Task, Window, div, img, prelude::*, px, rgb, rgba,
 };
 
 use crate::attachment_state::{
@@ -86,15 +84,11 @@ use crate::automation_state::{
 };
 use crate::composer::ComposerView;
 use crate::desktop_ux_view::{
-    ActiveSplitDrag, composer_allows_empty_submit, render_quote_action_chip,
-    resolve_shortcut_dispatch,
+    ActiveSplitDrag, composer_allows_empty_submit, resolve_shortcut_dispatch,
 };
 use crate::inbox_state::{OverlayEscapeTarget, SessionContextMenuState, resolve_overlay_escape};
-use crate::project_manager_state::{ProjectManagerState, ProjectManagerTab};
-use crate::quote_reply::{
-    compose_prompt_with_quote, detect_leading_skill_token, quote_from_chat_message,
-    quote_from_tool_output,
-};
+use crate::project_manager_state::ProjectManagerTab;
+use crate::quote_reply::{compose_prompt_with_quote, detect_leading_skill_token};
 use crate::shell_layout::{self, ColumnResizeDrag, ResizeColumn};
 use crate::shortcuts::{ShortcutsModalTab, load_shortcut_overrides, resolve_effective_bindings};
 use crate::sidebar_view::SidebarPopoverState;
@@ -133,7 +127,6 @@ gpui::actions!(
 );
 
 const TOOL_SUMMARY_MAX_CHARS: usize = 80;
-const THINKING_PREVIEW_MAX_CHARS: usize = 96;
 const BRANCH_PREVIEW_MAX_CHARS: usize = 72;
 const PROJECT_AUTO_APPROVE_MAX_CHARS: usize = 20;
 const MAX_DISPLAYED_WARNINGS: usize = 3;
@@ -156,89 +149,15 @@ pub fn project_auto_approve_label(project: &str, enabled: bool) -> String {
 /// Formats the Session header Auto-Approve badge distinguishing direct override vs inherited scope.
 pub fn session_auto_approve_badge(direct: bool, source: Option<AutoApproveScope>) -> &'static str {
     if direct {
-        "Tự duyệt: Bật"
+        "Auto-Approve: On"
     } else {
         match source {
-            Some(AutoApproveScope::Session) => "Tự duyệt: Bật",
-            Some(AutoApproveScope::Project) => "Tự duyệt · Dự án",
-            Some(AutoApproveScope::Global) => "Tự duyệt · Toàn cục",
-            None => "Tự duyệt: Tắt",
+            Some(AutoApproveScope::Session) => "Auto-Approve: On",
+            Some(AutoApproveScope::Project) => "Auto-Approve · Project",
+            Some(AutoApproveScope::Global) => "Auto-Approve · Global",
+            None => "Auto-Approve: Off",
         }
     }
-}
-
-fn auto_approve_pill_colors(
-    pending: bool,
-    direct_on: bool,
-    inherited_on: bool,
-) -> (Rgba, Rgba, Rgba, u32) {
-    if pending {
-        (rgb(0x3f3f46), rgb(0x27272a), rgb(0xa1a1aa), 0x71717a)
-    } else if direct_on {
-        (
-            rgb_alpha(0x22c55e, 0x66),
-            rgb_alpha(0x22c55e, 0x22),
-            rgb(0x4ade80),
-            0x22c55e,
-        )
-    } else if inherited_on {
-        (
-            rgb_alpha(0x22c55e, 0x44),
-            rgb_alpha(0x22c55e, 0x16),
-            rgb(0x86efac),
-            0x4ade80,
-        )
-    } else {
-        (rgb(0x3f3f46), rgb(0x27272a), rgb(0xa1a1aa), 0x52525b)
-    }
-}
-
-fn auto_approve_pill_base(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    pending: bool,
-    direct_on: bool,
-    inherited_on: bool,
-) -> Stateful<Div> {
-    let (aa_border, aa_bg, aa_text, aa_dot) =
-        auto_approve_pill_colors(pending, direct_on, inherited_on);
-    let mut pill = div()
-        .id(id)
-        .flex_shrink_0()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(5.0))
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(999.0))
-        .border_1()
-        .border_color(aa_border)
-        .bg(aa_bg)
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(aa_text)
-        .child(
-            div()
-                .w(px(6.0))
-                .h(px(6.0))
-                .rounded_full()
-                .flex_shrink_0()
-                .bg(rgb(aa_dot)),
-        )
-        .child(label.into());
-    if !pending {
-        pill = pill.cursor_pointer().hover(move |style| {
-            if direct_on {
-                style.bg(rgb_alpha(0x22c55e, 0x33))
-            } else if inherited_on {
-                style.bg(rgb_alpha(0x22c55e, 0x28))
-            } else {
-                style.bg(rgb(0x3f3f46))
-            }
-        });
-    }
-    pill
 }
 
 fn collect_session_projects(state: &WorkspaceState) -> HashMap<String, String> {
@@ -298,13 +217,13 @@ pub fn inbox_status_badge_meta(
 
 pub(crate) fn subagent_status_badge_meta(sub: &SubagentInfo) -> (&'static str, u32) {
     if sub.has_pending_permission || sub.status == SessionStatus::WaitingPermission {
-        ("Cần duyệt", 0xf59e0b)
+        ("Approval", 0xf59e0b)
     } else if sub.status == SessionStatus::Running {
-        ("Đang chạy", 0x22c55e)
+        ("Running", 0x22c55e)
     } else if sub.status == SessionStatus::Error {
-        ("Lỗi", 0xef4444)
+        ("Error", 0xef4444)
     } else {
-        ("Rảnh", 0x71717a)
+        ("Idle", 0x71717a)
     }
 }
 
@@ -400,17 +319,6 @@ fn permission_view_subagent_target(
         return None;
     }
     Some((parent_id.to_string(), sub_id.to_string()))
-}
-
-/// Returns the short status badge code and accent RGB color for a Git diff file status.
-pub fn diff_status_badge_meta(status: &DiffFileStatus) -> (&'static str, u32) {
-    match status {
-        DiffFileStatus::Modified => ("M", 0xf59e0b),
-        DiffFileStatus::Added => ("A", 0x22c55e),
-        DiffFileStatus::Deleted => ("D", 0xef4444),
-        DiffFileStatus::Renamed => ("R", 0x3b82f6),
-        DiffFileStatus::Untracked => ("?", 0x94a3b8),
-    }
 }
 
 /// Splits a repository-relative path into `(directory_prefix_with_slash, filename)`.
@@ -758,7 +666,7 @@ pub(crate) fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn session_subtitle(session: &Session) -> String {
+pub(crate) fn session_subtitle(session: &Session) -> String {
     let mut parts = Vec::new();
     let project = session.project_name.trim();
     if !project.is_empty() {
@@ -774,7 +682,7 @@ fn session_subtitle(session: &Session) -> String {
 
 pub(crate) fn role_display_name(role: &str) -> &str {
     match role.trim().to_ascii_lowercase().as_str() {
-        "user" => "Bạn",
+        "user" => "You",
         "assistant" => "Assistant",
         "system" => "System",
         other if !other.is_empty() => role.trim(),
@@ -1087,11 +995,11 @@ pub(crate) fn header_button(
         .child(label.into())
 }
 
-fn chat_empty_state_text(load_error: Option<&str>) -> &'static str {
+pub(crate) fn chat_empty_state_text(load_error: Option<&str>) -> &'static str {
     if load_error.is_some_and(|err| err.starts_with(MSG_LOAD_ERR_PREFIX)) {
-        "Không thể tải lịch sử tin nhắn."
+        "Failed to load message history."
     } else {
-        "Phiên này chưa có tin nhắn."
+        "No messages in this session yet."
     }
 }
 
@@ -1200,7 +1108,7 @@ pub(crate) fn group_usage_counts(state: &WorkspaceState) -> HashMap<String, usiz
     counts
 }
 
-fn branch_preview_snippet(msg: &ChatMessage) -> String {
+pub(crate) fn branch_preview_snippet(msg: &ChatMessage) -> String {
     let clean_content = strip_nested_handoff_blocks(&msg.content);
     let raw = if !clean_content.trim().is_empty() {
         clean_content
@@ -1216,22 +1124,27 @@ fn branch_preview_snippet(msg: &ChatMessage) -> String {
 
     let compact = truncate_chars(&raw, BRANCH_PREVIEW_MAX_CHARS);
     if compact.is_empty() {
-        "(tin nhắn trống)".to_string()
+        "(empty message)".to_string()
     } else {
         compact
     }
 }
 
-fn branch_origin_banner_text(origin: &SessionBranchOrigin) -> String {
+pub(crate) fn branch_origin_banner_text(origin: &SessionBranchOrigin) -> String {
     let source_title = if !origin.source_session_title.trim().is_empty() {
         origin.source_session_title.trim()
     } else if !origin.source_session_id.trim().is_empty() {
         origin.source_session_id.trim()
     } else {
-        "phiên nguồn"
+        "source session"
+    };
+    let msg_noun = if origin.snapshot_count == 1 {
+        "message"
+    } else {
+        "messages"
     };
     format!(
-        "Nhánh từ {} (bước #{}, {} tin nhắn)",
+        "Branched from {} (step #{}, {} {msg_noun})",
         source_title, origin.source_step_index, origin.snapshot_count
     )
 }
@@ -1345,30 +1258,6 @@ fn lifecycle_api_value(state: SessionLifecycleState) -> &'static str {
         SessionLifecycleState::Complete => "complete",
         SessionLifecycleState::Dropped => "dropped",
     }
-}
-
-fn render_label_chip(label: &SessionLabel) -> Div {
-    let chip_color = label_color_rgb(&label.color);
-    div()
-        .px(px(6.0))
-        .py(px(1.0))
-        .rounded(px(999.0))
-        .border_1()
-        .border_color(rgb_alpha(chip_color, 0x50))
-        .bg(rgb_alpha(chip_color, 0x20))
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .text_xs()
-        .text_color(rgb(0xe4e4e7))
-        .child(
-            div()
-                .w(px(6.0))
-                .h(px(6.0))
-                .rounded_full()
-                .bg(rgb(chip_color)),
-        )
-        .child(label.name.clone())
 }
 
 fn render_group_pill(name: &str) -> Div {
@@ -1769,11 +1658,11 @@ pub struct AgentDeskView {
     /// Open right-click / `⋯` Session Context Menu popover (rendered at root).
     pub(crate) session_context_menu: Option<SessionContextMenuState>,
     pub(crate) inbox_list: ListState,
-    chat_list: ListState,
-    diff_list: ListState,
+    pub(crate) chat_list: ListState,
+    pub(crate) diff_list: ListState,
     pub(crate) inbox_rows: Vec<InboxRow>,
-    chat_rows: Vec<ChatRow>,
-    diff_rows: Vec<DiffRow>,
+    pub(crate) chat_rows: Vec<ChatRow>,
+    pub(crate) diff_rows: Vec<DiffRow>,
     pub(crate) labels_by_id: HashMap<String, SessionLabel>,
     pub(crate) groups_by_id: HashMap<String, SessionGroup>,
     skills_generation: u64,
@@ -1782,8 +1671,8 @@ pub struct AgentDeskView {
     pub(crate) subagent_info_cache: HashMap<String, SubagentInfo>,
     subagent_error_is_stop_warning: bool,
     subagent_error_from_stop: bool,
-    expanded_idle_subagents_sessions: HashSet<String>,
-    expanded_finished_subagents_sessions: HashSet<String>,
+    pub(crate) expanded_idle_subagents_sessions: HashSet<String>,
+    pub(crate) expanded_finished_subagents_sessions: HashSet<String>,
     reload_in_flight: bool,
     reload_queued: bool,
     reload_clear_errors_pending: bool,
@@ -4352,7 +4241,7 @@ impl AgentDeskView {
         self.start_inline_rename(window, cx);
     }
 
-    fn start_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.new_session_draft.is_some() {
             return;
         }
@@ -4376,7 +4265,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn cancel_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.inline_rename.is_none() {
             return;
         }
@@ -4389,7 +4278,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn submit_inline_rename(
+    pub(crate) fn submit_inline_rename(
         &mut self,
         raw_title: String,
         window: &mut Window,
@@ -4955,7 +4844,7 @@ impl AgentDeskView {
         }
     }
 
-    fn request_diff_summary_load(
+    pub(crate) fn request_diff_summary_load(
         &mut self,
         session_id: String,
         force: bool,
@@ -5162,14 +5051,14 @@ impl AgentDeskView {
         }
     }
 
-    fn handle_set_diff_filter(&mut self, filter: DiffFilter, cx: &mut Context<Self>) {
+    pub(crate) fn handle_set_diff_filter(&mut self, filter: DiffFilter, cx: &mut Context<Self>) {
         if self.state.set_diff_filter(filter) {
             self.sync_diff_list(true);
             cx.notify();
         }
     }
 
-    fn handle_toggle_diff_file(&mut self, path: String, cx: &mut Context<Self>) {
+    pub(crate) fn handle_toggle_diff_file(&mut self, path: String, cx: &mut Context<Self>) {
         if self.state.new_session_draft.is_some() {
             return;
         }
@@ -5185,7 +5074,7 @@ impl AgentDeskView {
         }
     }
 
-    fn handle_retry_diff_file(&mut self, path: String, cx: &mut Context<Self>) {
+    pub(crate) fn handle_retry_diff_file(&mut self, path: String, cx: &mut Context<Self>) {
         if self.state.new_session_draft.is_some() {
             return;
         }
@@ -5573,7 +5462,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn handle_set_draft_agent_type(&mut self, agent: AgentType, cx: &mut Context<Self>) {
+    pub(crate) fn handle_set_draft_agent_type(&mut self, agent: AgentType, cx: &mut Context<Self>) {
         let supported = agent_supports_images(&agent);
         let model_locked = agent_model_locked(&agent);
         self.state.set_draft_agent_type(agent);
@@ -5667,7 +5556,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn handle_begin_branch_session_draft(
+    pub(crate) fn handle_begin_branch_session_draft(
         &mut self,
         source_session_id: String,
         step_index: i64,
@@ -5706,7 +5595,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn handle_cancel_new_session_draft(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn handle_cancel_new_session_draft(&mut self, cx: &mut Context<Self>) {
         if self
             .state
             .new_session_draft
@@ -7863,7 +7752,7 @@ impl AgentDeskView {
     }
 
     /// Drag-and-drop of files onto Column 3.
-    fn handle_external_file_drop(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+    pub(crate) fn handle_external_file_drop(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         self.queue_local_file_uploads(paths.to_vec(), cx);
     }
 
@@ -8331,7 +8220,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn handle_close_subagent(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn handle_close_subagent(&mut self, cx: &mut Context<Self>) {
         self.subagent_load_generation = self.subagent_load_generation.saturating_add(1);
         self.subagent_load_in_flight = false;
         self.subagent_error_is_stop_warning = false;
@@ -8565,7 +8454,7 @@ impl AgentDeskView {
         .detach();
     }
 
-    fn toggle_idle_subagents_card(&mut self, session_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_idle_subagents_card(&mut self, session_id: &str, cx: &mut Context<Self>) {
         if !self.expanded_idle_subagents_sessions.remove(session_id) {
             self.expanded_idle_subagents_sessions
                 .insert(session_id.to_string());
@@ -8573,7 +8462,11 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn toggle_finished_subagents_fold(&mut self, session_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_finished_subagents_fold(
+        &mut self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         if !self.expanded_finished_subagents_sessions.remove(session_id) {
             self.expanded_finished_subagents_sessions
                 .insert(session_id.to_string());
@@ -8924,7 +8817,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn handle_load_more_messages(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn handle_load_more_messages(&mut self, cx: &mut Context<Self>) {
         let old_len = self.chat_rows.len();
         self.state.load_more_messages();
         let next_rows = self.state.build_chat_rows();
@@ -8938,7 +8831,12 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn handle_toggle_thinking(&mut self, row_ix: usize, msg_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn handle_toggle_thinking(
+        &mut self,
+        row_ix: usize,
+        msg_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         self.state.toggle_thinking(msg_id);
         if row_ix < self.chat_rows.len() {
             self.chat_list.splice(row_ix..row_ix + 1, 1);
@@ -8946,7 +8844,12 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn handle_toggle_tool(&mut self, row_ix: usize, msg_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn handle_toggle_tool(
+        &mut self,
+        row_ix: usize,
+        msg_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         self.state.toggle_tool(msg_id);
         if row_ix < self.chat_rows.len() {
             self.chat_list.splice(row_ix..row_ix + 1, 1);
@@ -8954,7 +8857,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn handle_toggle_all_thinking(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn handle_toggle_all_thinking(&mut self, cx: &mut Context<Self>) {
         self.state.toggle_all_thinking();
         let count = self.chat_rows.len();
         if count > 0 {
@@ -9010,781 +8913,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    pub(crate) fn render_chat(&self, now_ms: i64, cx: &mut Context<Self>) -> Div {
-        let draft = self.state.new_session_draft.as_ref();
-        let active_session = if draft.is_some() {
-            None
-        } else {
-            self.state.active_session()
-        };
-
-        let body: AnyElement = if let Some(draft) = draft {
-            self.render_draft_empty_state(draft).into_any_element()
-        } else if active_session.is_none() {
-            let empty_text = if self.state.snapshot.sessions.is_empty() {
-                "Không có phiên nào khả dụng trong workspace."
-            } else {
-                "Chọn một phiên ở danh sách bên trái để xem nội dung hội thoại."
-            };
-            div()
-                .flex_1()
-                .min_h(px(0.0))
-                .p(px(16.0))
-                .child(empty_state_card(empty_text))
-                .into_any_element()
-        } else if self.state.chat_view_mode == ChatViewMode::Diff {
-            self.render_diff_body(cx)
-        } else if self.chat_rows.is_empty() {
-            let empty_msg = match &self.state.chat_view_mode {
-                ChatViewMode::Subagent { subagent_id, .. } => {
-                    if self.state.subagent_loading.as_deref() == Some(subagent_id.as_str()) {
-                        "Đang tải tiến độ subagent..."
-                    } else if self.state.subagent_error.is_some() {
-                        "Không thể tải lịch sử subagent."
-                    } else {
-                        "Subagent này chưa ghi nhận tin nhắn nào."
-                    }
-                }
-                ChatViewMode::Chat
-                | ChatViewMode::Diff
-                | ChatViewMode::Workflows
-                | ChatViewMode::PullRequests
-                | ChatViewMode::Extensions => {
-                    chat_empty_state_text(self.state.load_error.as_deref())
-                }
-            };
-            div()
-                .flex_1()
-                .min_h(px(0.0))
-                .p(px(16.0))
-                .child(empty_state_card(empty_msg))
-                .into_any_element()
-        } else {
-            let view_entity = cx.entity().clone();
-            list(self.chat_list.clone(), move |ix, _window, cx| {
-                let view = view_entity.read(cx);
-                let Some(row) = view.chat_rows.get(ix) else {
-                    return div().into_any_element();
-                };
-                match row {
-                    ChatRow::LoadMore { hidden_older } => {
-                        let entity = view_entity.clone();
-                        div()
-                            .w_full()
-                            .pb(px(12.0))
-                            .flex()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .id("load-more-messages-btn")
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(8.0))
-                                    .border_1()
-                                    .border_color(rgb(0x3f3f46))
-                                    .bg(rgb(0x18181b))
-                                    .hover(|style| style.bg(rgb(0x27272a)))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0xe4e4e7))
-                                    .on_click(move |_event, _window, cx| {
-                                        entity.update(cx, |this, cx| {
-                                            this.handle_load_more_messages(cx);
-                                        });
-                                    })
-                                    .child(format!("Tải thêm tin nhắn cũ ({hidden_older})")),
-                            )
-                            .into_any_element()
-                    }
-                    ChatRow::Message { message_index } => {
-                        let msg = match &view.state.chat_view_mode {
-                            ChatViewMode::Subagent { subagent_id, .. } => view
-                                .state
-                                .subagent_messages
-                                .get(subagent_id)
-                                .and_then(|msgs| msgs.get(*message_index)),
-                            ChatViewMode::Chat
-                            | ChatViewMode::Diff
-                            | ChatViewMode::Workflows
-                            | ChatViewMode::PullRequests
-                            | ChatViewMode::Extensions => view
-                                .state
-                                .selected_session_id
-                                .as_deref()
-                                .and_then(|session_id| {
-                                    view.state
-                                        .messages_by_session
-                                        .get(session_id)
-                                        .and_then(|msgs| msgs.get(*message_index))
-                                }),
-                        };
-                        let Some(msg) = msg else {
-                            return div().into_any_element();
-                        };
-                        div()
-                            .w_full()
-                            .pb(px(12.0))
-                            .child(view.render_message_item(ix, msg, now_ms, view_entity.clone()))
-                            .into_any_element()
-                    }
-                    ChatRow::StreamingTurn => {
-                        let Some(turn) = view.state.active_streaming_turn() else {
-                            return div().into_any_element();
-                        };
-                        div()
-                            .w_full()
-                            .pb(px(12.0))
-                            .child(view.render_streaming_turn(turn, now_ms, &view_entity))
-                            .into_any_element()
-                    }
-                }
-            })
-            .flex_1()
-            .min_h(px(0.0))
-            .size_full()
-            .px(px(16.0))
-            .py(px(14.0))
-            .into_any_element()
-        };
-
-        let mut col = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .h_full()
-            .bg(rgb(0x09090b))
-            .flex()
-            .flex_col()
-            .child(self.render_chat_header(draft, active_session, cx));
-
-        if let Some(banner) = self.render_status_banners(cx) {
-            col = col.child(banner);
-        }
-        if let Some(voice_strip) = self.render_voice_status_strip(false, cx) {
-            col = col.child(voice_strip);
-        }
-
-        if draft.is_none()
-            && self.state.chat_view_mode == ChatViewMode::Chat
-            && let Some(origin) = active_session.and_then(|sess| sess.branch_origin.as_ref())
-        {
-            let source_sid = origin.source_session_id.trim().to_string();
-            let source_exists = !source_sid.is_empty()
-                && self
-                    .state
-                    .snapshot
-                    .sessions
-                    .iter()
-                    .any(|sess| sess.id == source_sid);
-            let mut branch_banner = div()
-                .w_full()
-                .flex_shrink_0()
-                .px(px(16.0))
-                .py(px(7.0))
-                .border_b_1()
-                .border_color(rgb_alpha(0x06b6d4, 0x40))
-                .bg(rgb_alpha(0x06b6d4, 0x12))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_xs()
-                        .text_color(rgb(0xa5f3fc))
-                        .child(branch_origin_banner_text(origin)),
-                );
-            if source_exists {
-                branch_banner = branch_banner.child(
-                    div()
-                        .id("chat-branch-source-jump-btn")
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .border_1()
-                        .border_color(rgb_alpha(0x06b6d4, 0x66))
-                        .bg(rgb_alpha(0x06b6d4, 0x22))
-                        .hover(|style| style.bg(rgb_alpha(0x06b6d4, 0x38)))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0x67e8f9))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            let target_sid = source_sid.clone();
-                            this.update_selection_and_notify(cx, move |state| {
-                                state.select_session_from_spotlight(&target_sid);
-                            });
-                        }))
-                        .child("Mở phiên nguồn"),
-                );
-            }
-            col = col.child(branch_banner);
-        }
-
-        if draft.is_none()
-            && self.state.chat_view_mode == ChatViewMode::Chat
-            && let Some(sess) = active_session
-            && let Some(wf_strip) = self.render_chat_workflow_strip(&sess.id, cx)
-        {
-            col = col.child(wf_strip);
-        }
-
-        if draft.is_none()
-            && self.state.chat_view_mode == ChatViewMode::Chat
-            && let Some(sess) = active_session
-            && let Some(subagents_card) = self.render_subagents_card(sess, cx)
-        {
-            col = col.child(subagents_card);
-        }
-
-        let mut body_container = div()
-            .relative()
-            .flex_1()
-            .min_h(px(0.0))
-            .flex()
-            .flex_col()
-            .child(body);
-        if draft.is_none()
-            && !matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. })
-            && let Some(sess) = active_session
-            && let Some(popover) = self.render_header_popover(sess, cx)
-        {
-            body_container = body_container.child(popover);
-        }
-
-        col = col.child(body_container);
-
-        if let Some(perms_panel) = self.render_pending_permissions(now_ms, cx) {
-            col = col.child(perms_panel);
-        }
-
-        if draft.is_none()
-            && self.state.chat_view_mode == ChatViewMode::Chat
-            && let Some(sess) = active_session
-            && let Some(wf_run) = self.state.active_workflow_for_session(&sess.id)
-            && wf_run.status == WorkflowRunStatus::WaitingCheckpoint
-        {
-            col = col.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px(px(16.0))
-                    .pt(px(8.0))
-                    .pb(px(4.0))
-                    .border_t_1()
-                    .border_color(rgb(0x27272a))
-                    .bg(rgb(0x0b0b0e))
-                    .child(self.render_workflow_checkpoint_card(wf_run, true, cx)),
-            );
-        }
-
-        if matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. }) {
-            col.child(self.render_subagent_readonly_footer(cx))
-        } else {
-            if let Some(queue_strip) = self.render_composer_queue_strip(cx) {
-                col = col.child(queue_strip);
-            }
-
-            if let Some(picker_popover) = self.render_composer_picker_popover(cx) {
-                col = col.child(picker_popover);
-            }
-
-            if let Some(popup) = self.render_at_mention_popup(cx) {
-                col = col.child(popup);
-            }
-
-            if draft.is_none()
-                && self.state.composer_eligibility() == ComposerEligibility::DisabledWorkflowLocked
-                && let Some(sess) = active_session
-                && let Some(lock_notice) = self.render_workflow_locked_notice(&sess.id, cx)
-            {
-                col = col.child(lock_notice);
-            } else if let Some(notice) = self.render_external_running_notice(active_session) {
-                col = col.child(notice);
-            }
-
-            col.child(self.render_composer_bar(cx)).on_drop(cx.listener(
-                |this, paths: &ExternalPaths, _window, cx| {
-                    this.handle_external_file_drop(paths.paths(), cx);
-                },
-            ))
-        }
-    }
-
-    fn render_subagent_readonly_footer(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .w_full()
-            .flex_shrink_0()
-            .px(px(16.0))
-            .py(px(10.0))
-            .border_t_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x0d0d10))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .min_w(px(0.0))
-                    .child(
-                        div()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .rounded_full()
-                            .flex_shrink_0()
-                            .bg(rgb(0x06b6d4)),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(0xa1a1aa))
-                            .child("Đang xem tiến độ Subagent (chỉ đọc)"),
-                    ),
-            )
-            .child(
-                div()
-                    .id("subagent-footer-back-btn")
-                    .flex_shrink_0()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x18181b))
-                    .hover(|style| style.bg(rgb(0x27272a)))
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xe4e4e7))
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.handle_close_subagent(cx);
-                    }))
-                    .child("Quay về phiên cha"),
-            )
-    }
-
-    fn render_subagents_card(
-        &self,
-        sess: &Session,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        if sess.subagents.is_empty() {
-            return None;
-        }
-        let active: Vec<&SubagentInfo> = sess
-            .subagents
-            .iter()
-            .filter(|sub| is_subagent_active(sub))
-            .collect();
-        let finished: Vec<&SubagentInfo> = sess
-            .subagents
-            .iter()
-            .filter(|sub| !is_subagent_active(sub))
-            .collect();
-
-        if active.is_empty() {
-            let expanded = self.expanded_idle_subagents_sessions.contains(&sess.id);
-            let toggle_sid = sess.id.clone();
-            let toggle_glyph = if expanded { "▾" } else { "▸" };
-            let mut card = div()
-                .id("subagents-card")
-                .w_full()
-                .flex_shrink_0()
-                .px(px(16.0))
-                .py(px(8.0))
-                .border_b_1()
-                .border_color(rgb(0x27272a))
-                .bg(rgb(0x0d0d10))
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "subagents-idle-toggle-{}",
-                            sess.id
-                        )))
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(rgb(0x27272a))
-                        .bg(rgb(0x141417))
-                        .hover(|style| style.bg(rgb(0x1c1c21)))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.toggle_idle_subagents_card(&toggle_sid, cx);
-                        }))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xd4d4d8))
-                                .child(format!(
-                                    "Subagents · {} đã xong {toggle_glyph}",
-                                    finished.len()
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0x71717a))
-                                .child(if expanded { "Thu gọn" } else { "Mở xem" }),
-                        ),
-                );
-            if expanded {
-                let mut rows = div()
-                    .id("subagents-idle-rows-scroll")
-                    .w_full()
-                    .max_h(px(200.0))
-                    .overflow_y_scroll()
-                    .overflow_x_hidden()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0));
-                for sub in finished {
-                    rows = rows.child(self.render_subagent_row(&sess.id, sub, cx));
-                }
-                card = card.child(rows);
-            }
-            return Some(card);
-        }
-
-        let has_waiting_perm = active.iter().any(|sub| {
-            sub.has_pending_permission || sub.status == SessionStatus::WaitingPermission
-        });
-        let dot_color = if has_waiting_perm { 0xf59e0b } else { 0x22c55e };
-        let heading = if self.state.effective_waiting_subagents(sess) {
-            "Đang chờ subagent"
-        } else {
-            "Subagents đang chạy"
-        };
-        let finished_expanded = self.expanded_finished_subagents_sessions.contains(&sess.id);
-
-        let mut active_rows = div()
-            .id("subagents-active-rows-scroll")
-            .w_full()
-            .max_h(px(200.0))
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .flex()
-            .flex_col()
-            .gap(px(4.0));
-        for sub in &active {
-            active_rows = active_rows.child(self.render_subagent_row(&sess.id, sub, cx));
-        }
-
-        let mut card = div()
-            .id("subagents-card")
-            .w_full()
-            .flex_shrink_0()
-            .px(px(16.0))
-            .py(px(8.0))
-            .border_b_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x0d0d10))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .w(px(7.0))
-                                    .h(px(7.0))
-                                    .rounded_full()
-                                    .flex_shrink_0()
-                                    .bg(rgb(dot_color)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xf4f4f5))
-                                    .child(heading),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(7.0))
-                            .py(px(1.0))
-                            .rounded(px(999.0))
-                            .border_1()
-                            .border_color(rgb_alpha(dot_color, 0x55))
-                            .bg(rgb_alpha(dot_color, 0x1c))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(dot_color))
-                            .child(format!("{} đang chạy", active.len())),
-                    ),
-            )
-            .child(active_rows);
-
-        if !finished.is_empty() {
-            let toggle_sid = sess.id.clone();
-            let toggle_glyph = if finished_expanded { "▾" } else { "▸" };
-            card = card.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "subagents-finished-toggle-{}",
-                        sess.id
-                    )))
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(0x141417))
-                    .hover(|style| style.bg(rgb(0x1c1c21)))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.toggle_finished_subagents_fold(&toggle_sid, cx);
-                    }))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0xa1a1aa))
-                            .child(format!("Đã hoàn tất ({}) {toggle_glyph}", finished.len())),
-                    ),
-            );
-            if finished_expanded {
-                let mut fin_rows = div()
-                    .id("subagents-finished-rows-scroll")
-                    .w_full()
-                    .max_h(px(160.0))
-                    .overflow_y_scroll()
-                    .overflow_x_hidden()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0));
-                for sub in finished {
-                    fin_rows = fin_rows.child(self.render_subagent_row(&sess.id, sub, cx));
-                }
-                card = card.child(fin_rows);
-            }
-        }
-
-        Some(card)
-    }
-
-    fn render_subagent_row(
-        &self,
-        parent_id: &str,
-        sub: &SubagentInfo,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let active = is_subagent_active(sub);
-        let is_stopping = self.state.subagent_stopping_ids.contains(&sub.id);
-        let (status_label, status_color) = subagent_status_badge_meta(sub);
-        let dot_color = status_color;
-        let detail_raw = if sub.status == SessionStatus::Running && !sub.activity.trim().is_empty()
-        {
-            sub.activity.trim()
-        } else if !sub.summary.trim().is_empty() {
-            sub.summary.trim()
-        } else {
-            sub.activity.trim()
-        };
-        let detail = truncate_chars(detail_raw, 72);
-        let display_name = subagent_display_name(&sub.id, Some(sub));
-
-        let open_pid = parent_id.to_string();
-        let open_sid = sub.id.clone();
-        let view_pid = parent_id.to_string();
-        let view_sid = sub.id.clone();
-
-        let mut left = div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(2.0));
-        let mut title_line = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .min_w(px(0.0))
-            .child(
-                div()
-                    .truncate()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xf4f4f5))
-                    .child(display_name),
-            );
-        if !sub.role.trim().is_empty() {
-            title_line = title_line.child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(0x27272a))
-                    .text_size(px(10.0))
-                    .text_color(rgb(0xa1a1aa))
-                    .child(sub.role.trim().to_string()),
-            );
-        }
-        left = left.child(title_line);
-        if !detail.is_empty() {
-            left = left.child(
-                div()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgb(0xa1a1aa))
-                    .child(detail),
-            );
-        }
-
-        let mut right = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .flex_shrink_0()
-            .child(
-                div()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(999.0))
-                    .border_1()
-                    .border_color(rgb_alpha(status_color, 0x55))
-                    .bg(rgb_alpha(status_color, 0x20))
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(status_color))
-                    .child(status_label),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("subagent-view-{}", sub.id)))
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
-                    .border_1()
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x18181b))
-                    .hover(|style| style.bg(rgb(0x27272a)))
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xe4e4e7))
-                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(cx.listener(move |this, _event, window, cx| {
-                        cx.stop_propagation();
-                        this.handle_open_subagent_in_split(
-                            view_pid.clone(),
-                            view_sid.clone(),
-                            window,
-                            cx,
-                        );
-                    }))
-                    .child("Xem"),
-            );
-
-        if active {
-            let stop_pid = parent_id.to_string();
-            let stop_sid = sub.id.clone();
-            let mut stop_btn = div()
-                .id(SharedString::from(format!("subagent-stop-{}", sub.id)))
-                .px(px(7.0))
-                .py(px(2.0))
-                .rounded(px(5.0))
-                .border_1()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                    cx.stop_propagation();
-                });
-            if is_stopping {
-                stop_btn = stop_btn
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x27272a))
-                    .text_color(rgb(0x71717a))
-                    .on_click(|_event, _window, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child("Đang dừng...");
-            } else {
-                stop_btn = stop_btn
-                    .border_color(rgb(0x991b1b))
-                    .bg(rgb(0x7f1d1d))
-                    .hover(|style| style.bg(rgb(0x991b1b)))
-                    .cursor_pointer()
-                    .text_color(rgb(0xfecaca))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        cx.stop_propagation();
-                        this.handle_stop_subagent(stop_pid.clone(), stop_sid.clone(), cx);
-                    }))
-                    .child("■ Dừng");
-            }
-            right = right.child(stop_btn);
-        }
-
-        div()
-            .id(SharedString::from(format!("subagent-row-{}", sub.id)))
-            .w_full()
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(7.0))
-            .border_1()
-            .border_color(if active {
-                rgb_alpha(status_color, 0x44)
-            } else {
-                rgb(0x27272a)
-            })
-            .bg(rgb(0x141417))
-            .hover(|style| style.bg(rgb(0x1e1e24)))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .on_click(cx.listener(move |this, _event, window, cx| {
-                this.handle_open_subagent_in_split(open_pid.clone(), open_sid.clone(), window, cx);
-            }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .rounded_full()
-                            .flex_shrink_0()
-                            .bg(rgb(dot_color)),
-                    )
-                    .child(left),
-            )
-            .child(right)
-    }
-
-    fn render_draft_empty_state(&self, draft: &NewSessionDraft) -> Div {
+    pub(crate) fn render_draft_empty_state(&self, draft: &NewSessionDraft) -> Div {
         let subtitle = new_session_header_subtitle(draft);
         let agent_name = draft.agent_type.display_name();
         let heading = if draft.branch_source.is_some() {
@@ -9887,1196 +9016,7 @@ impl AgentDeskView {
             .child(card.child(div().text_sm().text_color(rgb(0xa1a1aa)).child(status_note)))
     }
 
-    fn render_chat_header(
-        &self,
-        draft: Option<&NewSessionDraft>,
-        active_session: Option<&Session>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let mut header_left = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(2.0));
-
-        if let Some(draft) = draft {
-            let draft_heading = if draft.branch_source.is_some() {
-                "Rẽ nhánh hội thoại mới".to_string()
-            } else if draft.parent_session_id.is_some() {
-                "Phiên con Antigravity mới".to_string()
-            } else {
-                format!("Phiên {} mới", draft.agent_type.display_name())
-            };
-            header_left = header_left
-                .child(
-                    div()
-                        .truncate()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(draft_heading),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(rgb(0xa1a1aa))
-                        .child(new_session_header_subtitle(draft)),
-                );
-            if draft.branch_source.is_none() && draft.parent_session_id.is_none() {
-                let entity = cx.entity().clone();
-                let make_btn = |label: &'static str, agent: AgentType, active: bool| {
-                    let entity = entity.clone();
-                    let element_id = match agent {
-                        AgentType::Cline => "new-session-agent-cline",
-                        AgentType::Cursor => "new-session-agent-cursor",
-                        AgentType::Devin => "new-session-agent-devin",
-                        AgentType::OpenCode => "new-session-agent-opencode",
-                        AgentType::Codex => "new-session-agent-codex",
-                        _ => "new-session-agent-antigravity",
-                    };
-                    div()
-                        .id(element_id)
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(rgb(if active { 0x3b82f6 } else { 0x3f3f46 }))
-                        .bg(rgb(if active { 0x1e3a8a } else { 0x18181b }))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(rgb(if active { 0xdbeafe } else { 0xd4d4d8 }))
-                        .child(label)
-                        .on_click(move |_event, _window, cx| {
-                            entity.update(cx, |this, cx| {
-                                this.handle_set_draft_agent_type(agent.clone(), cx);
-                            });
-                        })
-                };
-                header_left = header_left.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .mt(px(2.0))
-                        .child(make_btn(
-                            "Antigravity",
-                            AgentType::Antigravity,
-                            draft.agent_type == AgentType::Antigravity,
-                        ))
-                        .child(make_btn(
-                            "Cline",
-                            AgentType::Cline,
-                            draft.agent_type == AgentType::Cline,
-                        ))
-                        .child(make_btn(
-                            "Grok Build",
-                            AgentType::Cursor,
-                            draft.agent_type == AgentType::Cursor,
-                        ))
-                        .child(make_btn(
-                            "Devin",
-                            AgentType::Devin,
-                            draft.agent_type == AgentType::Devin,
-                        ))
-                        .child(make_btn(
-                            "OpenCode",
-                            AgentType::OpenCode,
-                            draft.agent_type == AgentType::OpenCode,
-                        ))
-                        .child(make_btn(
-                            "Codex",
-                            AgentType::Codex,
-                            draft.agent_type == AgentType::Codex,
-                        )),
-                );
-            }
-        } else if let ChatViewMode::Subagent {
-            parent_session_id,
-            subagent_id,
-        } = &self.state.chat_view_mode
-        {
-            let parent_opt = self
-                .state
-                .active_subagent_info()
-                .map(|(p, _)| p)
-                .or(active_session);
-            let sub_info = self
-                .state
-                .active_subagent_info()
-                .and_then(|(_, s)| s)
-                .or_else(|| {
-                    self.subagent_info_cache
-                        .get(subagent_id)
-                        .filter(|cached| cached.parent_id == *parent_session_id)
-                });
-            let sub_name = subagent_display_name(subagent_id, sub_info);
-            let sub_role = sub_info
-                .map(|s| s.role.trim())
-                .filter(|r| !r.is_empty())
-                .map(str::to_string);
-            let parent_title = parent_opt
-                .map(|p| {
-                    let t = p.title.trim();
-                    if t.is_empty() {
-                        p.id.clone()
-                    } else {
-                        t.to_string()
-                    }
-                })
-                .unwrap_or_else(|| parent_session_id.clone());
-            let sub_activity = sub_info
-                .map(|s| s.activity.trim())
-                .filter(|a| !a.is_empty())
-                .map(str::to_string);
-            let subtitle = match sub_activity {
-                Some(act) => format!("Subagent của \"{parent_title}\" · {act}"),
-                None => format!("Subagent của \"{parent_title}\""),
-            };
-
-            let mut title_row = div()
-                .w_full()
-                .min_w(px(0.0))
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .id("subagent-back-btn")
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(rgb(0x3f3f46))
-                        .bg(rgb(0x18181b))
-                        .hover(|style| style.bg(rgb(0x27272a)))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xe4e4e7))
-                        .on_click(cx.listener(|this, _event, _window, cx| {
-                            this.handle_close_subagent(cx);
-                        }))
-                        .child("← Phiên cha"),
-                )
-                .child(
-                    div()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(sub_name),
-                );
-            if let Some(role) = sub_role {
-                title_row = title_row.child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .border_1()
-                        .border_color(rgb_alpha(0x06b6d4, 0x55))
-                        .bg(rgb_alpha(0x06b6d4, 0x1a))
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0x67e8f9))
-                        .child(role),
-                );
-            }
-            header_left = header_left.child(title_row).child(
-                div()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgb(0xa1a1aa))
-                    .child(subtitle),
-            );
-        } else if let Some(sess) = active_session {
-            let title = if sess.title.trim().is_empty() {
-                sess.id.clone()
-            } else {
-                sess.title.clone()
-            };
-            let subtitle = {
-                let base = session_subtitle(sess);
-                let ws = sess.workspace_path.trim();
-                if ws.is_empty() {
-                    base
-                } else {
-                    format!("{base} · {ws}")
-                }
-            };
-            let active_rename = self
-                .state
-                .inline_rename
-                .as_ref()
-                .filter(|r| r.session_id == sess.id);
-
-            let title_row = if let Some(rename) = active_rename {
-                let submitting = rename.submitting || self.state.metadata_pending;
-                let mut row = div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(140.0))
-                            .max_w(px(380.0))
-                            .child(self.rename_input.clone()),
-                    );
-                let mut save_btn = div()
-                    .id("chat-rename-save-btn")
-                    .flex_shrink_0()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD);
-                if submitting {
-                    save_btn = save_btn
-                        .bg(rgb(0x27272a))
-                        .text_color(rgb(0x71717a))
-                        .child("Đang lưu...");
-                } else {
-                    save_btn = save_btn
-                        .bg(rgb(0x2563eb))
-                        .hover(|style| style.bg(rgb(0x1d4ed8)))
-                        .cursor_pointer()
-                        .text_color(rgb(0xffffff))
-                        .on_click(cx.listener(|this, _event, window, cx| {
-                            let next_title = this.rename_input.read(cx).content().to_string();
-                            this.submit_inline_rename(next_title, window, cx);
-                        }))
-                        .child("Lưu");
-                }
-                let cancel_btn = div()
-                    .id("chat-rename-cancel-btn")
-                    .flex_shrink_0()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(0x27272a))
-                    .hover(|style| style.bg(rgb(0x3f3f46)))
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xe4e4e7))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        this.cancel_inline_rename(window, cx);
-                    }))
-                    .child("Hủy");
-                row = row.child(save_btn).child(cancel_btn);
-                row
-            } else {
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .id("chat-rename-edit-btn")
-                            .flex_shrink_0()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .border_1()
-                            .border_color(rgb(0x3f3f46))
-                            .bg(rgb(0x18181b))
-                            .hover(|style| style.bg(rgb(0x27272a)))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(rgb(0xd4d4d8))
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                this.start_inline_rename(window, cx);
-                            }))
-                            .child("Sửa"),
-                    )
-            };
-
-            header_left = header_left.child(title_row).child(
-                div()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgb(0xa1a1aa))
-                    .child(subtitle),
-            );
-        } else {
-            header_left = header_left.child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xa1a1aa))
-                    .child("Chưa chọn phiên"),
-            );
-        }
-
-        let mut header_right = div().flex().items_center().gap(px(8.0)).flex_shrink_0();
-        if let Some(draft) = draft {
-            let mut cancel_btn = header_button("cancel-new-session-btn", "Hủy", false);
-            if !draft.submitting {
-                cancel_btn = cancel_btn.on_click(cx.listener(|this, _event, _window, cx| {
-                    this.handle_cancel_new_session_draft(cx);
-                }));
-            }
-            header_right = header_right.child(cancel_btn);
-        } else if let ChatViewMode::Subagent {
-            parent_session_id,
-            subagent_id,
-        } = &self.state.chat_view_mode
-        {
-            let sub_info = self
-                .state
-                .active_subagent_info()
-                .and_then(|(_, s)| s)
-                .or_else(|| {
-                    self.subagent_info_cache
-                        .get(subagent_id)
-                        .filter(|cached| cached.parent_id == *parent_session_id)
-                });
-            let has_live_perm = self
-                .state
-                .pending_permissions
-                .values()
-                .any(|perm| perm.session_id == *subagent_id);
-            let (status_text, status_color) = if has_live_perm {
-                ("Cần duyệt", 0xf59e0b)
-            } else if let Some(sub) = sub_info {
-                subagent_status_badge_meta(sub)
-            } else {
-                ("Rảnh", 0x71717a)
-            };
-            let can_stop = has_live_perm || sub_info.is_some_and(is_subagent_active);
-            let is_stopping = self.state.subagent_stopping_ids.contains(subagent_id);
-            let thinking_label = if self.state.show_all_thinking {
-                "Thinking: Hiện"
-            } else {
-                "Thinking: Ẩn"
-            };
-            let refresh_pid = parent_session_id.clone();
-            let refresh_sid = subagent_id.clone();
-            let stop_pid = parent_session_id.clone();
-            let stop_sid = subagent_id.clone();
-
-            header_right = header_right
-                .child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(999.0))
-                        .border_1()
-                        .border_color(rgb_alpha(status_color, 0x55))
-                        .bg(rgb_alpha(status_color, 0x26))
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(status_color))
-                        .child(status_text),
-                )
-                .child(
-                    header_button(
-                        "toggle-all-thinking-btn",
-                        thinking_label,
-                        self.state.show_all_thinking,
-                    )
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.handle_toggle_all_thinking(cx);
-                    })),
-                )
-                .child(
-                    header_button("subagent-refresh-btn", "Làm mới", false).on_click(cx.listener(
-                        move |this, _event, _window, cx| {
-                            this.request_subagent_messages_load(
-                                refresh_pid.clone(),
-                                refresh_sid.clone(),
-                                true,
-                                cx,
-                            );
-                            this.trigger_background_reload(false, cx);
-                        },
-                    )),
-                );
-
-            if can_stop {
-                let mut stop_btn = div()
-                    .id("subagent-stop-header-btn")
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .flex_shrink_0();
-                if is_stopping {
-                    stop_btn = stop_btn
-                        .border_color(rgb(0x3f3f46))
-                        .bg(rgb(0x27272a))
-                        .text_color(rgb(0x71717a))
-                        .child("Đang dừng...");
-                } else {
-                    stop_btn = stop_btn
-                        .border_color(rgb(0x991b1b))
-                        .bg(rgb(0xdc2626))
-                        .hover(|style| style.bg(rgb(0xb91c1c)))
-                        .cursor_pointer()
-                        .text_color(rgb(0xffffff))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.handle_stop_subagent(stop_pid.clone(), stop_sid.clone(), cx);
-                        }))
-                        .child("■ Dừng Subagent");
-                }
-                header_right = header_right.child(stop_btn);
-            }
-        } else {
-            if let Some(sess) = active_session {
-                let effective_status = self.state.effective_session_status(sess);
-                let (status_text, status_color) = status_badge_meta(&effective_status);
-                header_right = header_right
-                    .child(
-                        div()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(rgb(0x27272a))
-                            .text_xs()
-                            .text_color(rgb(0xd4d4d8))
-                            .child(sess.agent_type.display_name().to_string()),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(999.0))
-                            .border_1()
-                            .border_color(rgb_alpha(status_color, 0x55))
-                            .bg(rgb_alpha(status_color, 0x26))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(status_color))
-                            .child(status_text),
-                    );
-
-                let session_direct = self
-                    .state
-                    .auto_approve
-                    .sessions
-                    .iter()
-                    .any(|(k, &v)| v && k.trim() == sess.id.trim());
-                let session_project =
-                    (!sess.project_name.trim().is_empty()).then_some(sess.project_name.as_str());
-                let auto_source = self
-                    .state
-                    .effective_auto_approve_source(&sess.id, session_project);
-                let inherited_on = !session_direct && auto_source.is_some();
-                let aa_label = if self.auto_approve_pending {
-                    "Đang đổi..."
-                } else {
-                    session_auto_approve_badge(session_direct, auto_source)
-                };
-                let toggle_session_id = sess.id.clone();
-                let session_aa_pill = auto_approve_pill_base(
-                    "chat-session-auto-approve-toggle",
-                    aa_label,
-                    self.auto_approve_pending,
-                    session_direct,
-                    inherited_on,
-                )
-                .when(!self.auto_approve_pending, |pill| {
-                    pill.on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.toggle_auto_approve(
-                            AutoApproveScope::Session,
-                            Some(toggle_session_id.clone()),
-                            !session_direct,
-                            cx,
-                        );
-                    }))
-                });
-                header_right = header_right.child(session_aa_pill);
-
-                if self.state.chat_view_mode == ChatViewMode::Chat {
-                    let thinking_label = if self.state.show_all_thinking {
-                        "Thinking: Hiện"
-                    } else {
-                        "Thinking: Ẩn"
-                    };
-                    header_right = header_right.child(
-                        header_button(
-                            "toggle-all-thinking-btn",
-                            thinking_label,
-                            self.state.show_all_thinking,
-                        )
-                        .on_click(cx.listener(
-                            |this, _event, _window, cx| {
-                                this.handle_toggle_all_thinking(cx);
-                            },
-                        )),
-                    );
-                }
-
-                let is_chat_mode = self.state.chat_view_mode == ChatViewMode::Chat;
-                let is_diff_mode = self.state.chat_view_mode == ChatViewMode::Diff;
-                let diff_count = self.state.active_diff_file_count().filter(|&n| n > 0);
-
-                let chat_tab = div()
-                    .id("mode-toggle-chat-btn")
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(5.0))
-                    .bg(if is_chat_mode {
-                        rgb(0x2563eb)
-                    } else {
-                        rgb(0x18181b)
-                    })
-                    .hover(move |style| {
-                        style.bg(if is_chat_mode {
-                            rgb(0x1d4ed8)
-                        } else {
-                            rgb(0x27272a)
-                        })
-                    })
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if is_chat_mode {
-                        rgb(0xffffff)
-                    } else {
-                        rgb(0xd4d4d8)
-                    })
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
-                    }))
-                    .child("Chat");
-
-                let mut diff_tab = div()
-                    .id("mode-toggle-diff-btn")
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(5.0))
-                    .bg(if is_diff_mode {
-                        rgb(0x2563eb)
-                    } else {
-                        rgb(0x18181b)
-                    })
-                    .hover(move |style| {
-                        style.bg(if is_diff_mode {
-                            rgb(0x1d4ed8)
-                        } else {
-                            rgb(0x27272a)
-                        })
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if is_diff_mode {
-                        rgb(0xffffff)
-                    } else {
-                        rgb(0xd4d4d8)
-                    })
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.handle_set_chat_view_mode(ChatViewMode::Diff, cx);
-                    }))
-                    .child("Diff");
-
-                if let Some(count) = diff_count {
-                    diff_tab = diff_tab.child(
-                        div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(999.0))
-                            .bg(if is_diff_mode {
-                                rgb_alpha(0xffffff, 0x2a)
-                            } else {
-                                rgb(0x27272a)
-                            })
-                            .text_xs()
-                            .text_color(if is_diff_mode {
-                                rgb(0xffffff)
-                            } else {
-                                rgb(0xe4e4e7)
-                            })
-                            .child(count.to_string()),
-                    );
-                }
-
-                let mode_segment = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .p(px(2.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x18181b))
-                    .child(chat_tab)
-                    .child(diff_tab);
-
-                header_right = header_right.child(mode_segment);
-                if !sess.workspace_path.trim().is_empty() {
-                    let ws_for_ed = sess.workspace_path.clone();
-                    let ws_for_fd = sess.workspace_path.clone();
-                    if !self.state.editors.editors.is_empty() {
-                        let default_ed_name =
-                            ProjectManagerState::resolve_default_editor(&self.state.editors)
-                                .map(|e| e.name.as_str())
-                                .unwrap_or("Editor");
-                        header_right = header_right.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(2.0))
-                                .child(
-                                    header_button(
-                                        "chat-open-editor-btn",
-                                        format!("↗ {default_ed_name}"),
-                                        false,
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _event, _window, cx| {
-                                            this.handle_open_project_in_editor(
-                                                ws_for_ed.clone(),
-                                                None,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                )
-                                .when(self.state.editors.editors.len() > 1, |el| {
-                                    let picker_open = self.state.active_header_popover
-                                        == ActiveHeaderPopover::EditorPicker;
-                                    el.child(
-                                        header_button(
-                                            "chat-open-editor-picker-btn",
-                                            "▾",
-                                            picker_open,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _event, _window, cx| {
-                                                this.state.toggle_header_popover(
-                                                    ActiveHeaderPopover::EditorPicker,
-                                                );
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                }),
-                        );
-                    }
-                    header_right = header_right.child(
-                        header_button("chat-open-finder-btn", "Finder", false).on_click(
-                            cx.listener(move |this, _event, _window, cx| {
-                                this.handle_open_folder(ws_for_fd.clone(), cx);
-                            }),
-                        ),
-                    );
-                }
-                header_right = header_right.child(self.render_split_header_controls(&sess.id, cx));
-
-                if is_diff_mode {
-                    let refresh_session_id = sess.id.clone();
-                    header_right = header_right.child(
-                        header_button("diff-refresh-btn", "Làm mới", false).on_click(cx.listener(
-                            move |this, _event, _window, cx| {
-                                this.request_diff_summary_load(
-                                    refresh_session_id.clone(),
-                                    true,
-                                    cx,
-                                );
-                            },
-                        )),
-                    );
-                }
-            } else {
-                let thinking_label = if self.state.show_all_thinking {
-                    "Thinking: Hiện"
-                } else {
-                    "Thinking: Ẩn"
-                };
-                header_right = header_right.child(
-                    header_button(
-                        "toggle-all-thinking-btn",
-                        thinking_label,
-                        self.state.show_all_thinking,
-                    )
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.handle_toggle_all_thinking(cx);
-                    })),
-                );
-            }
-        }
-
-        let top_bar = div()
-            .min_h(px(52.0))
-            .px(px(16.0))
-            .py(px(8.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(header_left)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .flex_shrink_0()
-                    .child(self.render_voice_header_controls("chat-header", cx))
-                    .child(header_right),
-            );
-
-        let mut header_wrap = div()
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(rgb(0x27272a))
-            .flex()
-            .flex_col()
-            .child(top_bar);
-
-        if draft.is_none()
-            && !matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. })
-            && let Some(sess) = active_session
-        {
-            let is_pinned = sess.pinned_at_ms.is_some();
-            let pin_sid = sess.id.clone();
-            let existing_pin = sess.pinned_at_ms;
-            let pin_btn = div()
-                .id("chat-header-pin-btn")
-                .flex_shrink_0()
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(999.0))
-                .border_1()
-                .border_color(if is_pinned {
-                    rgb_alpha(0xf59e0b, 0x66)
-                } else {
-                    rgb(0x3f3f46)
-                })
-                .bg(if is_pinned {
-                    rgb_alpha(0xf59e0b, 0x22)
-                } else {
-                    rgb(0x18181b)
-                })
-                .hover(move |style| {
-                    style.bg(if is_pinned {
-                        rgb_alpha(0xf59e0b, 0x33)
-                    } else {
-                        rgb(0x27272a)
-                    })
-                })
-                .cursor_pointer()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if is_pinned {
-                    rgb(0xfcd34d)
-                } else {
-                    rgb(0xd4d4d8)
-                })
-                .on_click(cx.listener(move |this, _event, window, cx| {
-                    this.mutate_session_pin(
-                        pin_sid.clone(),
-                        !is_pinned,
-                        existing_pin,
-                        false,
-                        window,
-                        cx,
-                    );
-                }))
-                .child(if is_pinned { "Bỏ ghim" } else { "Ghim" });
-
-            let lifecycle_open = self.state.active_header_popover == ActiveHeaderPopover::Lifecycle;
-            let lifecycle_btn = div()
-                .id("chat-header-lifecycle-btn")
-                .flex_shrink_0()
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(999.0))
-                .border_1()
-                .border_color(if lifecycle_open {
-                    rgb(0x3b82f6)
-                } else {
-                    rgb(0x3f3f46)
-                })
-                .bg(if lifecycle_open {
-                    rgb_alpha(0x2563eb, 0x33)
-                } else {
-                    rgb(0x18181b)
-                })
-                .hover(move |style| {
-                    style.bg(if lifecycle_open {
-                        rgb_alpha(0x2563eb, 0x44)
-                    } else {
-                        rgb(0x27272a)
-                    })
-                })
-                .cursor_pointer()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if lifecycle_open {
-                    rgb(0xbfdbfe)
-                } else {
-                    rgb(0xd4d4d8)
-                })
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.state
-                        .toggle_header_popover(ActiveHeaderPopover::Lifecycle);
-                    cx.notify();
-                }))
-                .child(format!("{} ▾", lifecycle_label(sess.lifecycle_state)));
-
-            let labels_open = self.state.active_header_popover == ActiveHeaderPopover::Labels;
-            let mut seen_labels = HashSet::new();
-            let assigned_labels: Vec<&SessionLabel> = sess
-                .label_ids
-                .iter()
-                .filter(|id| seen_labels.insert(id.as_str()))
-                .filter_map(|id| self.labels_by_id.get(id.as_str()))
-                .collect();
-            let labels_btn_text = if assigned_labels.is_empty() {
-                "Nhãn ▾".to_string()
-            } else {
-                format!("Nhãn ({}) ▾", assigned_labels.len())
-            };
-            let labels_btn = div()
-                .id("chat-header-labels-btn")
-                .flex_shrink_0()
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(999.0))
-                .border_1()
-                .border_color(if labels_open {
-                    rgb(0x3b82f6)
-                } else {
-                    rgb(0x3f3f46)
-                })
-                .bg(if labels_open {
-                    rgb_alpha(0x2563eb, 0x33)
-                } else {
-                    rgb(0x18181b)
-                })
-                .hover(move |style| {
-                    style.bg(if labels_open {
-                        rgb_alpha(0x2563eb, 0x44)
-                    } else {
-                        rgb(0x27272a)
-                    })
-                })
-                .cursor_pointer()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if labels_open {
-                    rgb(0xbfdbfe)
-                } else {
-                    rgb(0xd4d4d8)
-                })
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.state
-                        .toggle_header_popover(ActiveHeaderPopover::Labels);
-                    cx.notify();
-                }))
-                .child(labels_btn_text);
-
-            let is_child = !sess.parent_session_id.trim().is_empty();
-            let mut left_meta = div()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .child(pin_btn)
-                .child(lifecycle_btn)
-                .child(labels_btn);
-
-            if !is_child {
-                let group_open = self.state.active_header_popover == ActiveHeaderPopover::Group;
-                let assigned_group = (!sess.group_id.trim().is_empty())
-                    .then(|| self.groups_by_id.get(sess.group_id.trim()))
-                    .flatten();
-                let group_btn_text = match assigned_group {
-                    Some(grp) => format!("Nhóm: {} ▾", truncate_chars(&grp.name, 20)),
-                    None => "Nhóm ▾".to_string(),
-                };
-                let group_btn = div()
-                    .id("chat-header-group-btn")
-                    .flex_shrink_0()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(999.0))
-                    .border_1()
-                    .border_color(if group_open {
-                        rgb(0x06b6d4)
-                    } else if assigned_group.is_some() {
-                        rgb_alpha(0x06b6d4, 0x66)
-                    } else {
-                        rgb(0x3f3f46)
-                    })
-                    .bg(if group_open {
-                        rgb_alpha(0x06b6d4, 0x2e)
-                    } else if assigned_group.is_some() {
-                        rgb_alpha(0x06b6d4, 0x1a)
-                    } else {
-                        rgb(0x18181b)
-                    })
-                    .hover(move |style| {
-                        style.bg(if group_open {
-                            rgb_alpha(0x06b6d4, 0x3e)
-                        } else {
-                            rgb(0x27272a)
-                        })
-                    })
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if group_open || assigned_group.is_some() {
-                        rgb(0x67e8f9)
-                    } else {
-                        rgb(0xd4d4d8)
-                    })
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.state.toggle_header_popover(ActiveHeaderPopover::Group);
-                        cx.notify();
-                    }))
-                    .child(group_btn_text);
-                left_meta = left_meta.child(group_btn);
-            }
-
-            let can_create_sub = sess.agent_type == AgentType::Antigravity
-                && (!sess.workspace_path.trim().is_empty()
-                    || resolve_root_session_id(&self.state.snapshot.sessions, &sess.id)
-                        .and_then(|rid| {
-                            self.state
-                                .snapshot
-                                .sessions
-                                .iter()
-                                .find(|candidate| candidate.id == rid)
-                        })
-                        .is_some_and(|root| !root.workspace_path.trim().is_empty()));
-            if can_create_sub {
-                let sub_sid = sess.id.clone();
-                left_meta = left_meta.child(
-                    div()
-                        .id("chat-header-sub-session-btn")
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(999.0))
-                        .border_1()
-                        .border_color(rgb(0x3f3f46))
-                        .bg(rgb(0x18181b))
-                        .hover(|style| style.bg(rgb(0x27272a)))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xd4d4d8))
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.handle_begin_sub_session_draft(sub_sid.clone(), window, cx);
-                        }))
-                        .child("Phiên con"),
-                );
-            }
-
-            if is_child {
-                let parent_id = sess.parent_session_id.trim().to_string();
-                let parent_title = self
-                    .state
-                    .snapshot
-                    .sessions
-                    .iter()
-                    .find(|candidate| candidate.id == parent_id)
-                    .map(|p| {
-                        if p.title.trim().is_empty() {
-                            p.id.clone()
-                        } else {
-                            p.title.clone()
-                        }
-                    })
-                    .unwrap_or_else(|| parent_id.clone());
-                let jump_pid = parent_id.clone();
-                let detach_cid = sess.id.clone();
-                left_meta = left_meta
-                    .child(
-                        div()
-                            .id("chat-header-parent-jump-btn")
-                            .flex_shrink_0()
-                            .max_w(px(220.0))
-                            .truncate()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(999.0))
-                            .border_1()
-                            .border_color(rgb_alpha(0x3b82f6, 0x55))
-                            .bg(rgb_alpha(0x2563eb, 0x20))
-                            .hover(|style| style.bg(rgb_alpha(0x2563eb, 0x33)))
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0x93c5fd))
-                            .on_click(cx.listener(move |this, _event, _window, cx| {
-                                let target_pid = jump_pid.clone();
-                                this.update_selection_and_notify(cx, move |state| {
-                                    state.select_session_from_spotlight(&target_pid);
-                                });
-                            }))
-                            .child(format!("Cha: {}", truncate_chars(&parent_title, 20))),
-                    )
-                    .child(
-                        div()
-                            .id("chat-header-detach-parent-btn")
-                            .flex_shrink_0()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(999.0))
-                            .border_1()
-                            .border_color(rgb(0x3f3f46))
-                            .bg(rgb(0x18181b))
-                            .hover(|style| style.bg(rgb(0x27272a)))
-                            .cursor_pointer()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xd4d4d8))
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                this.mutate_session_parent(
-                                    detach_cid.clone(),
-                                    None,
-                                    false,
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            .child("Tách cha"),
-                    );
-            } else if self.state.can_attach_parent(&sess.id) {
-                let attach_sid = sess.id.clone();
-                left_meta = left_meta.child(
-                    div()
-                        .id("chat-header-attach-parent-btn")
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(999.0))
-                        .border_1()
-                        .border_color(rgb(0x3f3f46))
-                        .bg(rgb(0x18181b))
-                        .hover(|style| style.bg(rgb(0x27272a)))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xd4d4d8))
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.open_attach_parent_modal(attach_sid.clone(), window, cx);
-                        }))
-                        .child("Gắn cha"),
-                );
-            } else {
-                let child_count = self.state.child_sessions_of(&sess.id).len();
-                if child_count > 0 {
-                    left_meta = left_meta.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(999.0))
-                            .border_1()
-                            .border_color(rgb(0x27272a))
-                            .bg(rgb(0x18181b))
-                            .text_xs()
-                            .text_color(rgb(0xa1a1aa))
-                            .child(format!("{child_count} phiên con")),
-                    );
-                }
-            }
-
-            for label in assigned_labels {
-                left_meta = left_meta.child(render_label_chip(label));
-            }
-
-            let move_sid = sess.id.clone();
-            let delete_sid = sess.id.clone();
-            let right_meta = div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .id("chat-header-move-project-btn")
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(rgb(0x3f3f46))
-                        .bg(rgb(0x18181b))
-                        .hover(|style| style.bg(rgb(0x27272a)))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xd4d4d8))
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.open_move_project_modal(move_sid.clone(), window, cx);
-                        }))
-                        .child("Đổi dự án"),
-                )
-                .child(
-                    div()
-                        .id("chat-header-delete-session-btn")
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(rgb(0x7f1d1d))
-                        .bg(rgb(0x2a1215))
-                        .hover(|style| style.bg(rgb(0x450a0a)))
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xfca5a5))
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.open_delete_session_modal(delete_sid.clone(), window, cx);
-                        }))
-                        .child("Xóa"),
-                );
-
-            header_wrap = header_wrap.child(
-                div()
-                    .w_full()
-                    .px(px(16.0))
-                    .py(px(6.0))
-                    .border_t_1()
-                    .border_color(rgb(0x1f1f23))
-                    .bg(rgb(0x0d0d10))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(left_meta)
-                    .child(right_meta),
-            );
-        }
-
-        header_wrap
-    }
-
-    fn render_header_popover(
+    pub(crate) fn render_header_popover(
         &self,
         sess: &Session,
         cx: &mut Context<Self>,
@@ -11692,821 +9632,7 @@ impl AgentDeskView {
         )
     }
 
-    fn render_diff_body(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.diff_rows.is_empty() {
-            return div()
-                .flex_1()
-                .min_h(px(0.0))
-                .p(px(16.0))
-                .child(empty_state_card("Đang chuẩn bị dữ liệu Git diff..."))
-                .into_any_element();
-        }
-
-        let view_entity = cx.entity().clone();
-        list(self.diff_list.clone(), move |ix, _window, cx| {
-            let view = view_entity.read(cx);
-            let Some(row) = view.diff_rows.get(ix) else {
-                return div().into_any_element();
-            };
-            match row {
-                DiffRow::SummaryBar => view.render_diff_summary_bar().into_any_element(),
-                DiffRow::InlineError(err) => view
-                    .render_diff_inline_error(ix, err, view_entity.clone())
-                    .into_any_element(),
-                DiffRow::TruncatedSummary { shown, total } => view
-                    .render_diff_truncated_summary(*shown, *total)
-                    .into_any_element(),
-                DiffRow::FilterBar {
-                    task_count,
-                    all_count,
-                    active_filter,
-                } => view
-                    .render_diff_filter_bar(
-                        *task_count,
-                        *all_count,
-                        *active_filter,
-                        view_entity.clone(),
-                    )
-                    .into_any_element(),
-                DiffRow::EmptyState(msg) => view.render_diff_empty_state(msg).into_any_element(),
-                DiffRow::FileHeader { path } => view
-                    .render_diff_file_header(ix, path, view_entity.clone())
-                    .into_any_element(),
-                DiffRow::FileStatus {
-                    path,
-                    message,
-                    is_error,
-                } => {
-                    let is_last = view.is_last_row_for_diff_file(ix, path);
-                    view.render_diff_file_status(
-                        ix,
-                        path,
-                        message,
-                        *is_error,
-                        is_last,
-                        view_entity.clone(),
-                    )
-                    .into_any_element()
-                }
-                DiffRow::HunkHeader { path, header } => {
-                    let is_last = view.is_last_row_for_diff_file(ix, path);
-                    view.render_diff_hunk_header(header, is_last)
-                        .into_any_element()
-                }
-                DiffRow::DiffLine {
-                    path,
-                    hunk_idx,
-                    line_idx,
-                } => {
-                    let is_last = view.is_last_row_for_diff_file(ix, path);
-                    view.render_diff_line(path, *hunk_idx, *line_idx, is_last, view_entity.clone())
-                        .into_any_element()
-                }
-                DiffRow::FileTruncated { path } => {
-                    let is_last = view.is_last_row_for_diff_file(ix, path);
-                    view.render_diff_file_truncated(is_last).into_any_element()
-                }
-            }
-        })
-        .flex_1()
-        .min_h(px(0.0))
-        .size_full()
-        .px(px(16.0))
-        .py(px(12.0))
-        .into_any_element()
-    }
-
-    fn is_last_row_for_diff_file(&self, ix: usize, path: &str) -> bool {
-        match self.diff_rows.get(ix.saturating_add(1)) {
-            Some(
-                DiffRow::FileStatus { path: next, .. }
-                | DiffRow::HunkHeader { path: next, .. }
-                | DiffRow::DiffLine { path: next, .. }
-                | DiffRow::FileTruncated { path: next },
-            ) => next != path,
-            _ => true,
-        }
-    }
-
-    fn render_diff_summary_bar(&self) -> Div {
-        let Some(diff) = self.state.active_diff_state() else {
-            return div();
-        };
-        let Some(summary) = &diff.summary else {
-            return div();
-        };
-
-        let branch_name = if summary.branch.trim().is_empty() {
-            "HEAD"
-        } else {
-            summary.branch.as_str()
-        };
-
-        let mut left = div()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(8.0))
-            .min_w(px(0.0))
-            .child(
-                div()
-                    .px(px(8.0))
-                    .py(px(2.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x18181b))
-                    .font_family("Menlo")
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xe4e4e7))
-                    .child(branch_name.to_string()),
-            );
-
-        if summary.source == DiffSource::Committed {
-            left = left.child(
-                div()
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(999.0))
-                    .border_1()
-                    .border_color(rgb_alpha(0x3b82f6, 0x66))
-                    .bg(rgb_alpha(0x3b82f6, 0x22))
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0x93c5fd))
-                    .child("Committed"),
-            );
-        }
-
-        left = left
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0xa1a1aa))
-                    .child(format!("{} tệp", summary.total_files)),
-            )
-            .child(
-                div()
-                    .font_family("Menlo")
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0x4ade80))
-                    .child(format!("+{}", summary.total_additions)),
-            )
-            .child(
-                div()
-                    .font_family("Menlo")
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xf87171))
-                    .child(format!("-{}", summary.total_deletions)),
-            );
-
-        let mut bar = div()
-            .w_full()
-            .px(px(12.0))
-            .py(px(8.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x111113))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(left);
-
-        if diff.loading {
-            bar = bar.child(
-                div()
-                    .flex_shrink_0()
-                    .text_xs()
-                    .text_color(rgb(0x93c5fd))
-                    .child("Đang làm mới..."),
-            );
-        }
-
-        div().w_full().pb(px(8.0)).child(bar)
-    }
-
-    fn render_diff_inline_error(&self, ix: usize, err: &str, view_entity: Entity<Self>) -> Div {
-        let active_id = self.state.selected_session_id.clone();
-        let retry_btn = div()
-            .id(SharedString::from(format!("diff-inline-retry-{ix}")))
-            .flex_shrink_0()
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(rgb(0x991b1b))
-            .bg(rgb(0x450a0a))
-            .hover(|style| style.bg(rgb(0x7f1d1d)))
-            .cursor_pointer()
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(0xfecaca))
-            .on_click(move |_event, _window, cx| {
-                if let Some(session_id) = active_id.clone() {
-                    view_entity.update(cx, |this, cx| {
-                        this.request_diff_summary_load(session_id, true, cx);
-                    });
-                }
-            })
-            .child("Thử lại");
-
-        div().w_full().pb(px(8.0)).child(
-            div()
-                .w_full()
-                .min_w(px(0.0))
-                .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(rgb(0x7f1d1d))
-                .bg(rgb(0x2a1215))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .text_xs()
-                        .text_color(rgb(0xfca5a5))
-                        .child(err.to_string()),
-                )
-                .child(retry_btn),
-        )
-    }
-
-    fn render_diff_truncated_summary(&self, shown: usize, total: usize) -> Div {
-        div().w_full().pb(px(8.0)).child(
-            div()
-                .w_full()
-                .min_w(px(0.0))
-                .px(px(12.0))
-                .py(px(7.0))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(rgb(0x78350f))
-                .bg(rgb(0x271c0c))
-                .text_xs()
-                .text_color(rgb(0xfcd34d))
-                .child(format!(
-                    "Hiển thị {shown} / {total} tệp thay đổi (đã giới hạn để giữ mượt)."
-                )),
-        )
-    }
-
-    fn render_diff_filter_bar(
-        &self,
-        task_count: usize,
-        all_count: usize,
-        active_filter: DiffFilter,
-        view_entity: Entity<Self>,
-    ) -> Div {
-        let task_active = active_filter == DiffFilter::Task;
-        let all_active = active_filter == DiffFilter::All;
-
-        let entity_task = view_entity.clone();
-        let task_chip = div()
-            .id("diff-filter-task-btn")
-            .px(px(10.0))
-            .py(px(4.0))
-            .rounded(px(999.0))
-            .border_1()
-            .border_color(if task_active {
-                rgb(0x3b82f6)
-            } else {
-                rgb(0x3f3f46)
-            })
-            .bg(if task_active {
-                rgb_alpha(0x2563eb, 0x33)
-            } else {
-                rgb(0x18181b)
-            })
-            .hover(move |style| {
-                style.bg(if task_active {
-                    rgb_alpha(0x2563eb, 0x44)
-                } else {
-                    rgb(0x27272a)
-                })
-            })
-            .cursor_pointer()
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if task_active {
-                rgb(0xbfdbfe)
-            } else {
-                rgb(0xd4d4d8)
-            })
-            .on_click(move |_event, _window, cx| {
-                entity_task.update(cx, |this, cx| {
-                    this.handle_set_diff_filter(DiffFilter::Task, cx);
-                });
-            })
-            .child(format!("Phiên này ({task_count})"));
-
-        let all_chip = div()
-            .id("diff-filter-all-btn")
-            .px(px(10.0))
-            .py(px(4.0))
-            .rounded(px(999.0))
-            .border_1()
-            .border_color(if all_active {
-                rgb(0x3b82f6)
-            } else {
-                rgb(0x3f3f46)
-            })
-            .bg(if all_active {
-                rgb_alpha(0x2563eb, 0x33)
-            } else {
-                rgb(0x18181b)
-            })
-            .hover(move |style| {
-                style.bg(if all_active {
-                    rgb_alpha(0x2563eb, 0x44)
-                } else {
-                    rgb(0x27272a)
-                })
-            })
-            .cursor_pointer()
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if all_active {
-                rgb(0xbfdbfe)
-            } else {
-                rgb(0xd4d4d8)
-            })
-            .on_click(move |_event, _window, cx| {
-                view_entity.update(cx, |this, cx| {
-                    this.handle_set_diff_filter(DiffFilter::All, cx);
-                });
-            })
-            .child(format!("Toàn repo ({all_count})"));
-
-        div()
-            .w_full()
-            .pb(px(4.0))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(task_chip)
-            .child(all_chip)
-    }
-
-    fn render_diff_empty_state(&self, msg: &'static str) -> Div {
-        div()
-            .w_full()
-            .py(px(28.0))
-            .px(px(16.0))
-            .flex()
-            .justify_center()
-            .items_center()
-            .child(div().text_sm().text_color(rgb(0xa1a1aa)).child(msg))
-    }
-
-    fn render_diff_file_header(&self, ix: usize, path: &str, view_entity: Entity<Self>) -> Div {
-        let Some(diff) = self.state.active_diff_state() else {
-            return div();
-        };
-        let Some(summary) = &diff.summary else {
-            return div();
-        };
-        let Some(file) = summary.files.iter().find(|item| item.path == path) else {
-            return div();
-        };
-
-        let expanded = diff.expanded_files.contains(path);
-        let (status_code, status_color) = diff_status_badge_meta(&file.status);
-        let (dir_prefix, file_name) = split_diff_path(&file.path);
-        let show_task_chip = summary.has_task_filter
-            && WorkspaceState::effective_diff_filter(summary, diff.filter) == DiffFilter::All
-            && file.touched_by_task;
-
-        let mut path_row = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .overflow_x_hidden()
-            .flex()
-            .items_center()
-            .gap(px(0.0))
-            .font_family("Menlo")
-            .text_xs();
-
-        if file.status == DiffFileStatus::Renamed && !file.old_path.is_empty() {
-            path_row = path_row.child(
-                div()
-                    .text_color(rgb(0x71717a))
-                    .child(format!("{} -> ", file.old_path)),
-            );
-        }
-        if !dir_prefix.is_empty() {
-            path_row = path_row.child(
-                div()
-                    .text_color(rgb(0xa1a1aa))
-                    .child(dir_prefix.to_string()),
-            );
-        }
-        path_row = path_row.child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0xf4f4f5))
-                .child(file_name.to_string()),
-        );
-
-        let mut left = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .w(px(20.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(rgb_alpha(status_color, 0x66))
-                    .bg(rgb_alpha(status_color, 0x22))
-                    .flex()
-                    .justify_center()
-                    .font_family("Menlo")
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(status_color))
-                    .child(status_code),
-            )
-            .child(path_row);
-
-        if show_task_chip {
-            left = left.child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(999.0))
-                    .border_1()
-                    .border_color(rgb_alpha(0x3b82f6, 0x55))
-                    .bg(rgb_alpha(0x3b82f6, 0x22))
-                    .text_xs()
-                    .text_color(rgb(0x93c5fd))
-                    .child("Phiên này"),
-            );
-        }
-
-        let mut right = div().flex().items_center().gap(px(8.0)).flex_shrink_0();
-        if file.is_binary {
-            right = right.child(
-                div()
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(0x27272a))
-                    .text_xs()
-                    .text_color(rgb(0xa1a1aa))
-                    .child("Binary"),
-            );
-        } else {
-            right = right
-                .child(
-                    div()
-                        .font_family("Menlo")
-                        .text_xs()
-                        .text_color(rgb(0x4ade80))
-                        .child(format!("+{}", file.additions)),
-                )
-                .child(
-                    div()
-                        .font_family("Menlo")
-                        .text_xs()
-                        .text_color(rgb(0xf87171))
-                        .child(format!("-{}", file.deletions)),
-                );
-        }
-        if file.status != DiffFileStatus::Deleted
-            && !self.state.editors.editors.is_empty()
-            && let Some(ws) = self
-                .state
-                .active_session()
-                .map(|s| s.workspace_path.clone())
-                .filter(|p| !p.trim().is_empty())
-        {
-            let open_rel = path.to_string();
-            let open_entity = view_entity.clone();
-            right = right.child(
-                div()
-                    .id(SharedString::from(format!("diff-file-open-{ix}")))
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x27272a))
-                    .hover(|s| s.bg(rgb(0x3f3f46)))
-                    .cursor_pointer()
-                    .text_size(px(11.0))
-                    .text_color(rgb(0xe4e4e7))
-                    .on_click(move |_event, _window, cx| {
-                        cx.stop_propagation();
-                        let ws_c = ws.clone();
-                        let rel_c = open_rel.clone();
-                        open_entity.update(cx, |this, cx| {
-                            this.handle_open_file_in_editor(ws_c, rel_c, None, None, cx);
-                        });
-                    })
-                    .child("Mở"),
-            );
-        }
-        right = right.child(
-            div()
-                .w(px(14.0))
-                .flex()
-                .justify_center()
-                .text_xs()
-                .text_color(rgb(0xa1a1aa))
-                .child(if expanded { "▾" } else { "▸" }),
-        );
-
-        let toggle_path = path.to_string();
-        let header_card = div()
-            .id(SharedString::from(format!("diff-file-hdr-{ix}-{path}")))
-            .w_full()
-            .min_w(px(0.0))
-            .px(px(10.0))
-            .py(px(8.0))
-            .border_1()
-            .border_color(if expanded {
-                rgb(0x3f3f46)
-            } else {
-                rgb(0x27272a)
-            })
-            .bg(rgb(0x18181b))
-            .hover(|style| style.bg(rgb(0x222226)))
-            .cursor_pointer()
-            .when(expanded, |el| el.rounded_t(px(6.0)))
-            .when(!expanded, |el| el.rounded(px(6.0)))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .on_click(move |_event, _window, cx| {
-                let target = toggle_path.clone();
-                view_entity.update(cx, |this, cx| {
-                    this.handle_toggle_diff_file(target, cx);
-                });
-            })
-            .child(left)
-            .child(right);
-
-        div().w_full().pt(px(8.0)).child(header_card)
-    }
-
-    fn render_diff_file_status(
-        &self,
-        ix: usize,
-        path: &str,
-        message: &str,
-        is_error: bool,
-        is_last: bool,
-        view_entity: Entity<Self>,
-    ) -> Div {
-        let mut row = div()
-            .w_full()
-            .min_w(px(0.0))
-            .px(px(14.0))
-            .py(px(8.0))
-            .border_x_1()
-            .border_color(rgb(0x27272a))
-            .bg(if is_error {
-                rgb(0x2a1215)
-            } else {
-                rgb(0x111113)
-            })
-            .when(is_last, |el| el.border_b_1().rounded_b(px(6.0)))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_xs()
-                    .text_color(if is_error {
-                        rgb(0xfca5a5)
-                    } else {
-                        rgb(0xa1a1aa)
-                    })
-                    .child(message.to_string()),
-            );
-
-        if is_error {
-            let retry_path = path.to_string();
-            row = row.child(
-                div()
-                    .id(SharedString::from(format!("diff-file-retry-{ix}-{path}")))
-                    .flex_shrink_0()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(5.0))
-                    .border_1()
-                    .border_color(rgb(0x991b1b))
-                    .bg(rgb(0x450a0a))
-                    .hover(|style| style.bg(rgb(0x7f1d1d)))
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xfecaca))
-                    .on_click(move |_event, _window, cx| {
-                        let target = retry_path.clone();
-                        view_entity.update(cx, |this, cx| {
-                            this.handle_retry_diff_file(target, cx);
-                        });
-                    })
-                    .child("Thử lại"),
-            );
-        }
-
-        row
-    }
-
-    fn render_diff_hunk_header(&self, header: &str, is_last: bool) -> Div {
-        div()
-            .w_full()
-            .min_w(px(0.0))
-            .overflow_x_hidden()
-            .px(px(10.0))
-            .py(px(4.0))
-            .border_x_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgba(0x1d4ed826))
-            .when(is_last, |el| el.border_b_1().rounded_b(px(6.0)))
-            .font_family("Menlo")
-            .text_xs()
-            .text_color(rgb(0x93c5fd))
-            .child(header.to_string())
-    }
-
-    fn render_diff_line(
-        &self,
-        path: &str,
-        hunk_idx: usize,
-        line_idx: usize,
-        is_last: bool,
-        view_entity: Entity<Self>,
-    ) -> Div {
-        let Some(line) = self
-            .state
-            .active_diff_state()
-            .and_then(|diff| diff.file_patches.get(path))
-            .and_then(|patch| patch.hunks.get(hunk_idx))
-            .and_then(|hunk| hunk.lines.get(line_idx))
-        else {
-            return div();
-        };
-        let is_deleted = self
-            .state
-            .active_diff_state()
-            .and_then(|diff| diff.summary.as_ref())
-            .and_then(|sum| sum.files.iter().find(|f| f.path == path))
-            .is_some_and(|f| f.status == DiffFileStatus::Deleted);
-        let can_jump_line = !is_deleted
-            && line.new_line > 0
-            && ProjectManagerState::resolve_default_editor(&self.state.editors)
-                .is_some_and(|e| e.supports_line_jump);
-        let jump_ws = self
-            .state
-            .active_session()
-            .map(|s| s.workspace_path.clone())
-            .filter(|p| !p.trim().is_empty());
-
-        let (row_bg, sign, sign_color, content_color) = match line.line_type {
-            DiffLineType::Add => (rgba(0x16a34a26), "+", rgb(0x4ade80), rgb(0xdcfce7)),
-            DiffLineType::Del => (rgba(0xdc262626), "-", rgb(0xf87171), rgb(0xfee2e2)),
-            DiffLineType::Context => (rgba(0x111113ff), " ", rgb(0x71717a), rgb(0xd4d4d8)),
-        };
-
-        let old_num = if line.old_line > 0 {
-            line.old_line.to_string()
-        } else {
-            String::new()
-        };
-        let new_num = if line.new_line > 0 {
-            line.new_line.to_string()
-        } else {
-            String::new()
-        };
-        let content_text = if line.content.is_empty() {
-            " ".to_string()
-        } else {
-            line.content.clone()
-        };
-
-        div()
-            .w_full()
-            .min_w(px(0.0))
-            .min_h(px(18.0))
-            .px(px(6.0))
-            .py(px(1.0))
-            .border_x_1()
-            .border_color(rgb(0x27272a))
-            .bg(row_bg)
-            .when(is_last, |el| el.border_b_1().rounded_b(px(6.0)))
-            .flex()
-            .items_start()
-            .font_family("Menlo")
-            .text_xs()
-            .child(
-                div()
-                    .w(px(40.0))
-                    .flex_shrink_0()
-                    .pr(px(6.0))
-                    .flex()
-                    .justify_end()
-                    .text_color(rgb(0x71717a))
-                    .child(old_num),
-            )
-            .child(if let Some(ws) = jump_ws.filter(|_| can_jump_line) {
-                let rel = path.to_string();
-                let line_no = line.new_line;
-                div()
-                    .id(SharedString::from(format!(
-                        "diff-ln-{hunk_idx}-{line_idx}-{line_no}"
-                    )))
-                    .w(px(40.0))
-                    .flex_shrink_0()
-                    .pr(px(6.0))
-                    .flex()
-                    .justify_end()
-                    .cursor_pointer()
-                    .text_color(rgb(0x93c5fd))
-                    .hover(|s| s.underline())
-                    .on_click(move |_event, _window, cx| {
-                        cx.stop_propagation();
-                        let ws_c = ws.clone();
-                        let rel_c = rel.clone();
-                        view_entity.update(cx, |this, cx| {
-                            this.handle_open_file_in_editor(
-                                ws_c,
-                                rel_c,
-                                usize::try_from(line_no).ok(),
-                                None,
-                                cx,
-                            );
-                        });
-                    })
-                    .child(new_num)
-                    .into_any_element()
-            } else {
-                div()
-                    .w(px(40.0))
-                    .flex_shrink_0()
-                    .pr(px(6.0))
-                    .flex()
-                    .justify_end()
-                    .text_color(rgb(0x71717a))
-                    .child(new_num)
-                    .into_any_element()
-            })
-            .child(
-                div()
-                    .w(px(16.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .justify_center()
-                    .text_color(sign_color)
-                    .child(sign),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .overflow_x_hidden()
-                    .text_color(content_color)
-                    .child(content_text),
-            )
-    }
-
-    fn render_diff_file_truncated(&self, is_last: bool) -> Div {
-        div()
-            .w_full()
-            .min_w(px(0.0))
-            .px(px(12.0))
-            .py(px(6.0))
-            .border_x_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x271c0c))
-            .when(is_last, |el| el.border_b_1().rounded_b(px(6.0)))
-            .text_xs()
-            .text_color(rgb(0xfcd34d))
-            .child("Nội dung diff đã được rút gọn do kích thước tệp lớn.")
-    }
-
-    fn render_status_banners(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(crate) fn render_status_banners(&self, cx: &mut Context<Self>) -> Option<Div> {
         let error = self.state.load_error.as_deref();
         let session_error = self
             .state
@@ -12703,186 +9829,7 @@ impl AgentDeskView {
         Some(strip)
     }
 
-    fn render_streaming_turn(
-        &self,
-        turn: &StreamingTurn,
-        now_ms: i64,
-        view_entity: &Entity<Self>,
-    ) -> Div {
-        let rel_time = format_relative_time(turn.started_at_ms, now_ms);
-
-        let mut user_prompt_area = div()
-            .w_full()
-            .min_w(px(0.0))
-            .text_sm()
-            .text_color(rgb(0xf4f4f5))
-            .child(turn.user_prompt.clone());
-        if !turn.attachments.is_empty() {
-            let ws_path = self
-                .state
-                .selected_session_id
-                .as_deref()
-                .and_then(|sid| find_session_workspace_path(&self.state, sid));
-            user_prompt_area = user_prompt_area.child(self.render_message_attachments(
-                &turn.attachments,
-                ws_path.as_deref(),
-                view_entity,
-            ));
-        }
-
-        let user_bubble = div().w_full().flex().justify_end().child(
-            div()
-                .w_full()
-                .max_w(px(720.0))
-                .p(px(12.0))
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(rgb(0x1e40af))
-                .bg(rgb(0x172554))
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .w_full()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0x93c5fd))
-                                .child("Bạn"),
-                        )
-                        .when(!rel_time.is_empty(), |el| {
-                            el.child(div().text_xs().text_color(rgb(0x71717a)).child(rel_time))
-                        }),
-                )
-                .child(user_prompt_area),
-        );
-
-        let mut assistant_meta = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .w_full()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xa1a1aa))
-                            .child("Antigravity"),
-                    )
-                    .child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(999.0))
-                            .border_1()
-                            .border_color(rgb_alpha(0x22c55e, 0x55))
-                            .bg(rgb_alpha(0x22c55e, 0x22))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0x22c55e))
-                            .child("Đang chạy"),
-                    ),
-            );
-
-        if !turn.activity.trim().is_empty() {
-            assistant_meta = assistant_meta.child(
-                div()
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(0x27272a))
-                    .text_xs()
-                    .text_color(rgb(0x93c5fd))
-                    .child(truncate_chars(&turn.activity, TOOL_SUMMARY_MAX_CHARS)),
-            );
-        }
-
-        let mut assistant_bubble = div()
-            .w_full()
-            .max_w(px(860.0))
-            .p(px(12.0))
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(rgb_alpha(0x22c55e, 0x55))
-            .bg(rgb(0x18181b))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(assistant_meta);
-
-        if !turn.thinking_text.trim().is_empty() {
-            assistant_bubble = assistant_bubble.child(
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .p(px(8.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(rgb(0x27272a))
-                    .bg(rgb(0x111113))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xa1a1aa))
-                            .child("Thinking"),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w(px(0.0))
-                            .text_xs()
-                            .text_color(rgb(0xd4d4d8))
-                            .child(turn.thinking_text.clone()),
-                    ),
-            );
-        }
-
-        if !turn.assistant_text.is_empty() {
-            assistant_bubble = assistant_bubble.child(
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .text_sm()
-                    .text_color(rgb(0xf4f4f5))
-                    .child(turn.assistant_text.clone()),
-            );
-        } else if turn.thinking_text.trim().is_empty() {
-            assistant_bubble = assistant_bubble.child(
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .text_sm()
-                    .text_color(rgb(0xa1a1aa))
-                    .child("Đang suy nghĩ..."),
-            );
-        }
-
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(user_bubble)
-            .child(div().w_full().flex().child(assistant_bubble))
-    }
-
-    fn render_pending_permissions(
+    pub(crate) fn render_pending_permissions(
         &self,
         now_ms: i64,
         cx: &mut Context<Self>,
@@ -13500,7 +10447,10 @@ impl AgentDeskView {
         card.child(actions)
     }
 
-    fn render_external_running_notice(&self, active_session: Option<&Session>) -> Option<Div> {
+    pub(crate) fn render_external_running_notice(
+        &self,
+        active_session: Option<&Session>,
+    ) -> Option<Div> {
         if !should_show_external_running_notice(&self.state, active_session) {
             return None;
         }
@@ -13521,7 +10471,7 @@ impl AgentDeskView {
         )
     }
 
-    fn render_composer_queue_strip(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(crate) fn render_composer_queue_strip(&self, cx: &mut Context<Self>) -> Option<Div> {
         if self.state.new_session_draft.is_some() {
             return None;
         }
@@ -13754,7 +10704,7 @@ impl AgentDeskView {
         )
     }
 
-    fn render_composer_picker_popover(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(crate) fn render_composer_picker_popover(&self, cx: &mut Context<Self>) -> Option<Div> {
         if !self.state.composer_eligibility().is_editable() {
             return None;
         }
@@ -15177,7 +12127,7 @@ impl AgentDeskView {
     }
 
     /// `@` mention popup listing workspace files for the active query.
-    fn render_at_mention_popup(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub(crate) fn render_at_mention_popup(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let popup = &self.state.attachments.at_mention;
         if !popup.should_capture_keys() {
             return None;
@@ -15283,75 +12233,7 @@ impl AgentDeskView {
         Some(box_el)
     }
 
-    /// Message/streaming attachment row: 96×96 image thumbnails that open the
-    /// lightbox, or `[file] name` chips for non-images.
-    pub(crate) fn render_message_attachments(
-        &self,
-        attachments: &[PromptAttachment],
-        workspace_path: Option<&str>,
-        view_entity: &Entity<Self>,
-    ) -> Div {
-        let mut wrap = div().flex().flex_wrap().gap(px(6.0));
-        for (ix, att) in attachments.iter().enumerate() {
-            wrap = wrap.child(self.render_message_attachment(ix, att, workspace_path, view_entity));
-        }
-        wrap
-    }
-
-    fn render_message_attachment(
-        &self,
-        ix: usize,
-        att: &PromptAttachment,
-        workspace_path: Option<&str>,
-        view_entity: &Entity<Self>,
-    ) -> AnyElement {
-        let name = attachment_display_name(att).to_string();
-        if att.is_image
-            && let Some(path) = self.local_image_path_for(att, workspace_path)
-        {
-            let lightbox_path = path.clone();
-            let lightbox_name = name.clone();
-            let entity = view_entity.clone();
-            return div()
-                .id(SharedString::from(format!("msg-att-thumb-{ix}")))
-                .w(px(96.0))
-                .h(px(96.0))
-                .flex_shrink_0()
-                .rounded(px(8.0))
-                .overflow_hidden()
-                .border_1()
-                .border_color(rgb(0x3f3f46))
-                .cursor_pointer()
-                .child(
-                    img(path)
-                        .w(px(96.0))
-                        .h(px(96.0))
-                        .object_fit(ObjectFit::Contain),
-                )
-                .on_click(move |_event, window, cx| {
-                    let path = lightbox_path.clone();
-                    let name = lightbox_name.clone();
-                    let entity = entity.clone();
-                    entity.update(cx, |this, cx| {
-                        this.open_image_lightbox(path, name, window, cx);
-                    });
-                })
-                .into_any_element();
-        }
-        div()
-            .px(px(7.0))
-            .py(px(2.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(rgb(0x3f3f46))
-            .bg(rgb(0x27272a))
-            .text_xs()
-            .text_color(rgb(0xd4d4d8))
-            .child(format!("[file] {name}"))
-            .into_any_element()
-    }
-
-    fn render_composer_bar(&self, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_composer_bar(&self, cx: &mut Context<Self>) -> Div {
         let eligibility = self.state.composer_eligibility();
         let editable = eligibility.is_editable();
         let active_local_turn = self.state.new_session_draft.is_none()
@@ -16004,416 +12886,6 @@ impl AgentDeskView {
         }
 
         bar
-    }
-
-    fn render_message_item(
-        &self,
-        row_ix: usize,
-        msg: &ChatMessage,
-        now_ms: i64,
-        view_entity: Entity<Self>,
-    ) -> Div {
-        let role_key = msg.role.trim().to_ascii_lowercase();
-        let is_user = role_key == "user";
-        let is_system = role_key == "system";
-        let is_subagent_mode = matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. });
-        let is_subagent_task_card = is_subagent_mode && is_system;
-
-        let (bubble_bg, bubble_border, role_color) = if is_user {
-            (rgb(0x172554), rgb(0x1e40af), rgb(0x93c5fd))
-        } else if is_subagent_task_card {
-            (rgb(0x101820), rgb_alpha(0x06b6d4, 0x55), rgb(0x67e8f9))
-        } else if is_system {
-            (rgb(0x111113), rgb(0x27272a), rgb(0x71717a))
-        } else {
-            (rgb(0x18181b), rgb(0x27272a), rgb(0xa1a1aa))
-        };
-
-        let rel_time = format_relative_time(msg.created_at_ms, now_ms);
-        let role_label = if is_subagent_task_card {
-            "Nhiệm vụ giao cho Subagent".to_string()
-        } else {
-            role_display_name(&msg.role).to_string()
-        };
-        let mut meta_left = div().flex().items_center().gap(px(8.0)).child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(role_color)
-                .child(role_label),
-        );
-        if is_subagent_task_card {
-            meta_left = meta_left.child(
-                div()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(rgb_alpha(0x06b6d4, 0x44))
-                    .bg(rgb_alpha(0x06b6d4, 0x18))
-                    .text_size(px(10.0))
-                    .text_color(rgb(0xa5f3fc))
-                    .child("Nhiệm vụ hệ thống"),
-            );
-        }
-        let show_agent_badge = msg.agent_type.as_ref().is_some_and(|msg_agent| {
-            self.state
-                .active_session()
-                .is_some_and(|sess| sess.is_multi_agent || *msg_agent != sess.agent_type)
-        });
-        if show_agent_badge && let Some(msg_agent) = &msg.agent_type {
-            meta_left = meta_left.child(
-                div()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(rgb_alpha(0xf59e0b, 0x44))
-                    .bg(rgb_alpha(0xf59e0b, 0x18))
-                    .text_size(px(10.0))
-                    .text_color(rgb(0xfde68a))
-                    .child(msg_agent.display_name().to_string()),
-            );
-        }
-        if !msg.model.trim().is_empty() {
-            meta_left = meta_left.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(0x71717a))
-                    .child(msg.model.clone()),
-            );
-        }
-        if msg.is_branch_context {
-            meta_left = meta_left.child(
-                div()
-                    .px(px(5.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(0x27272a))
-                    .text_xs()
-                    .text_color(rgb(0xa1a1aa))
-                    .child("Nhánh cha"),
-            );
-        }
-
-        let source_session_id = self
-            .state
-            .selected_session_id
-            .clone()
-            .unwrap_or_else(|| msg.session_id.clone());
-        let can_branch_workspace = !is_subagent_mode
-            && self.state.active_session().is_some_and(|sess| {
-                if sess.agent_type != AgentType::Antigravity || sess.is_multi_agent {
-                    return false;
-                }
-                let ws = sess.workspace_path.trim();
-                !ws.is_empty() && !ws.contains('\0') && Path::new(ws).is_dir()
-            });
-        let snapshot_count = if can_branch_workspace {
-            self.state
-                .messages_by_session
-                .get(&source_session_id)
-                .map(|msgs| {
-                    msgs.iter()
-                        .filter(|m| m.step_index <= msg.step_index)
-                        .count()
-                })
-                .unwrap_or(0)
-        } else {
-            0
-        };
-
-        let mut meta_right = div().flex().items_center().gap(px(8.0)).flex_shrink_0();
-        if !rel_time.is_empty() {
-            meta_right =
-                meta_right.child(div().text_xs().text_color(rgb(0x71717a)).child(rel_time));
-        }
-        if let Some(quote) = quote_from_chat_message(msg, &source_session_id) {
-            let quote_entity = view_entity.clone();
-            meta_right = meta_right.child(
-                render_quote_action_chip(
-                    SharedString::from(format!("msg-quote-btn-{row_ix}-{}", msg.id)),
-                    "Trích dẫn",
-                )
-                .on_click(move |_event, window, cx| {
-                    let q = quote.clone();
-                    quote_entity.update(cx, |this, cx| {
-                        this.handle_set_quote_reply(q, window, cx);
-                    });
-                }),
-            );
-        }
-        if can_branch_workspace && snapshot_count > 0 {
-            let branch_sid = source_session_id.clone();
-            let branch_step = msg.step_index;
-            let branch_preview = branch_preview_snippet(msg);
-            let branch_entity = view_entity.clone();
-            meta_right = meta_right.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "msg-branch-btn-{row_ix}-{}",
-                        msg.id
-                    )))
-                    .px(px(6.0))
-                    .py(px(1.0))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(rgb_alpha(0x06b6d4, 0x44))
-                    .bg(rgb_alpha(0x06b6d4, 0x16))
-                    .hover(|style| style.bg(rgb_alpha(0x06b6d4, 0x2e)))
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0x67e8f9))
-                    .on_click(move |_event, window, cx| {
-                        let sid = branch_sid.clone();
-                        let preview = branch_preview.clone();
-                        branch_entity.update(cx, |this, cx| {
-                            this.handle_begin_branch_session_draft(
-                                sid,
-                                branch_step,
-                                preview,
-                                snapshot_count,
-                                window,
-                                cx,
-                            );
-                        });
-                    })
-                    .child("Rẽ nhánh"),
-            );
-        }
-        if self.state.voice.can_speak_message(msg) {
-            let msg_key = if msg.id.trim().is_empty() {
-                format!("{row_ix}-{}", msg.step_index)
-            } else {
-                msg.id.clone()
-            };
-            meta_right = meta_right.child(self.render_message_speak_button(
-                row_ix,
-                msg_key,
-                msg.content.clone(),
-                view_entity.clone(),
-            ));
-        }
-
-        let meta_row = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .w_full()
-            .child(meta_left)
-            .child(meta_right);
-
-        let mut bubble = div()
-            .w_full()
-            .max_w(px(if is_user { 720.0 } else { 860.0 }))
-            .p(px(12.0))
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(bubble_border)
-            .bg(bubble_bg)
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(meta_row);
-
-        if !msg.attachments.is_empty() {
-            let ws_path = find_session_workspace_path(&self.state, &source_session_id);
-            bubble = bubble.child(self.render_message_attachments(
-                &msg.attachments,
-                ws_path.as_deref(),
-                &view_entity,
-            ));
-        }
-
-        if !msg.thinking.trim().is_empty() {
-            bubble = bubble.child(self.render_message_thinking(row_ix, msg, view_entity.clone()));
-        }
-
-        if !msg.content.trim().is_empty() {
-            bubble = bubble.child(
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .text_sm()
-                    .text_color(if is_system && !is_subagent_task_card {
-                        rgb(0xa1a1aa)
-                    } else {
-                        rgb(0xf4f4f5)
-                    })
-                    .child(msg.content.clone()),
-            );
-        }
-
-        if !msg.tool_name.trim().is_empty() {
-            bubble = bubble.child(self.render_message_tool(row_ix, msg, view_entity));
-        }
-
-        div()
-            .w_full()
-            .flex()
-            .when(is_user, |el| el.justify_end())
-            .child(bubble)
-    }
-
-    fn render_message_thinking(
-        &self,
-        row_ix: usize,
-        msg: &ChatMessage,
-        view_entity: Entity<Self>,
-    ) -> Stateful<Div> {
-        let expanded = self.state.is_thinking_expanded(&msg.id);
-        let msg_id = msg.id.clone();
-        let header_text = if expanded {
-            "Thinking ▾".to_string()
-        } else {
-            format!(
-                "Thinking ▸ {}",
-                truncate_chars(&msg.thinking, THINKING_PREVIEW_MAX_CHARS)
-            )
-        };
-
-        let mut box_el = div()
-            .id(SharedString::from(format!("think-{row_ix}-{}", msg.id)))
-            .w_full()
-            .p(px(8.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x111113))
-            .hover(|style| style.bg(rgb(0x1f1f23)))
-            .cursor_pointer()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .on_click(move |_event, _window, cx| {
-                let id = msg_id.clone();
-                view_entity.update(cx, |this, cx| {
-                    this.handle_toggle_thinking(row_ix, &id, cx);
-                });
-            })
-            .child(
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .text_xs()
-                    .text_color(rgb(0xa1a1aa))
-                    .child(header_text),
-            );
-
-        if expanded {
-            box_el = box_el.child(
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .text_xs()
-                    .text_color(rgb(0xd4d4d8))
-                    .child(msg.thinking.clone()),
-            );
-        }
-        box_el
-    }
-
-    fn render_message_tool(
-        &self,
-        row_ix: usize,
-        msg: &ChatMessage,
-        view_entity: Entity<Self>,
-    ) -> Stateful<Div> {
-        let expanded = self.state.is_tool_expanded(&msg.id);
-        let msg_id = msg.id.clone();
-        let summary = tool_summary_text(&msg.tool_name, &msg.tool_args);
-        let indicator = if expanded { "▾" } else { "▸" };
-        let tool_quote = quote_from_tool_output(msg, &msg.session_id);
-        let quote_entity = view_entity.clone();
-
-        let mut header_right = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
-        if let Some(quote) = tool_quote {
-            header_right = header_right.child(
-                render_quote_action_chip(
-                    SharedString::from(format!("tool-quote-btn-{row_ix}-{}", msg.id)),
-                    "Trích dẫn",
-                )
-                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(move |_event, window, cx| {
-                    cx.stop_propagation();
-                    let q = quote.clone();
-                    quote_entity.update(cx, |this, cx| {
-                        this.handle_set_quote_reply(q, window, cx);
-                    });
-                }),
-            );
-        }
-        header_right = header_right.child(
-            div()
-                .flex_shrink_0()
-                .text_xs()
-                .text_color(rgb(0x71717a))
-                .child(indicator),
-        );
-
-        let mut tool_card = div()
-            .id(SharedString::from(format!("tool-{row_ix}-{}", msg.id)))
-            .w_full()
-            .p(px(8.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(rgb(0x3f3f46))
-            .bg(rgb(0x111113))
-            .hover(|style| style.bg(rgb(0x1f1f23)))
-            .cursor_pointer()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .on_click(move |_event, _window, cx| {
-                let id = msg_id.clone();
-                view_entity.update(cx, |this, cx| {
-                    this.handle_toggle_tool(row_ix, &id, cx);
-                });
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0x93c5fd))
-                            .child(summary),
-                    )
-                    .child(header_right),
-            );
-
-        if expanded {
-            let args_text = if msg.tool_args.trim().is_empty() {
-                "(không có đối số)".to_string()
-            } else {
-                msg.tool_args.clone()
-            };
-            tool_card = tool_card.child(
-                div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .p(px(8.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(0x09090b))
-                    .border_1()
-                    .border_color(rgb(0x27272a))
-                    .text_xs()
-                    .text_color(rgb(0xd4d4d8))
-                    .child(args_text),
-            );
-        }
-        tool_card
     }
 
     fn render_active_modal(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
@@ -18598,13 +15070,19 @@ impl Render for AgentDeskView {
             ),
         );
 
-        // Column 3 — fills the remaining width. Keep explicit light text here
-        // while Column 3 stays on its legacy dark surface in Light mode (Part 3).
-        let show_voice_strip = matches!(
+        // Column 3 — fills the remaining width. Chat/Diff/Subagent follow the
+        // active theme palette (Part 3); unmigrated secondary views and split
+        // panes keep an explicit legacy dark background + light text until Parts 4–5.
+        let col3_is_legacy_dark = matches!(
             self.state.chat_view_mode,
             ChatViewMode::Workflows | ChatViewMode::PullRequests | ChatViewMode::Extensions
-        ) || is_split_active
-            || self.state.new_session_draft.is_some();
+        ) || is_split_active;
+        let (col3_bg, col3_fg) = if col3_is_legacy_dark {
+            (rgb(0x09090b), rgb(0xf4f4f5))
+        } else {
+            (surfaces.col3_bg, p.text_primary)
+        };
+        let show_voice_strip = col3_is_legacy_dark || self.state.new_session_draft.is_some();
         let col3_wrapped = if show_voice_strip {
             if let Some(strip) = self.render_voice_status_strip(true, cx) {
                 div()
@@ -18613,17 +15091,17 @@ impl Render for AgentDeskView {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .bg(surfaces.col3_bg)
-                    .text_color(rgb(0xf4f4f5))
-                    .child(strip)
+                    .bg(col3_bg)
+                    .text_color(col3_fg)
+                    .child(div().w_full().text_color(rgb(0xf4f4f5)).child(strip))
                     .child(col3)
             } else {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
                     .h_full()
-                    .bg(surfaces.col3_bg)
-                    .text_color(rgb(0xf4f4f5))
+                    .bg(col3_bg)
+                    .text_color(col3_fg)
                     .child(col3)
             }
         } else {
@@ -18631,8 +15109,8 @@ impl Render for AgentDeskView {
                 .flex_1()
                 .min_w(px(0.0))
                 .h_full()
-                .bg(surfaces.col3_bg)
-                .text_color(rgb(0xf4f4f5))
+                .bg(col3_bg)
+                .text_color(col3_fg)
                 .child(col3)
         };
         root = root.child(col3_wrapped);
@@ -18776,7 +15254,7 @@ mod tests {
         };
         assert_eq!(session_subtitle(&minimal), "Antigravity");
 
-        assert_eq!(role_display_name("USER"), "Bạn");
+        assert_eq!(role_display_name("USER"), "You");
         assert_eq!(role_display_name("assistant"), "Assistant");
         assert_eq!(role_display_name("system"), "System");
         assert_eq!(role_display_name(""), "Message");
@@ -18825,16 +15303,19 @@ mod tests {
 
     #[test]
     fn chat_empty_state_text_distinguishes_message_load_errors() {
-        assert_eq!(chat_empty_state_text(None), "Phiên này chưa có tin nhắn.");
+        assert_eq!(
+            chat_empty_state_text(None),
+            "No messages in this session yet."
+        );
         assert_eq!(
             chat_empty_state_text(Some("Không thể tải workspace: SQLite error: corrupt")),
-            "Phiên này chưa có tin nhắn."
+            "No messages in this session yet."
         );
         assert_eq!(
             chat_empty_state_text(Some(
                 "Không thể tải tin nhắn: SQLite error: database is malformed"
             )),
-            "Không thể tải lịch sử tin nhắn."
+            "Failed to load message history."
         );
     }
 
@@ -19270,32 +15751,6 @@ mod tests {
     }
 
     #[test]
-    fn diff_status_badge_meta_returns_expected_codes_and_colors() {
-        use agent_desk_core::gitdiff::DiffFileStatus;
-
-        assert_eq!(
-            diff_status_badge_meta(&DiffFileStatus::Modified),
-            ("M", 0xf59e0b)
-        );
-        assert_eq!(
-            diff_status_badge_meta(&DiffFileStatus::Added),
-            ("A", 0x22c55e)
-        );
-        assert_eq!(
-            diff_status_badge_meta(&DiffFileStatus::Deleted),
-            ("D", 0xef4444)
-        );
-        assert_eq!(
-            diff_status_badge_meta(&DiffFileStatus::Renamed),
-            ("R", 0x3b82f6)
-        );
-        assert_eq!(
-            diff_status_badge_meta(&DiffFileStatus::Untracked),
-            ("?", 0x94a3b8)
-        );
-    }
-
-    #[test]
     fn split_diff_path_splits_directory_prefix_and_filename() {
         assert_eq!(
             split_diff_path("crates/app/src/view.rs"),
@@ -19388,21 +15843,21 @@ mod tests {
 
         assert_eq!(
             session_auto_approve_badge(true, Some(AutoApproveScope::Session)),
-            "Tự duyệt: Bật"
+            "Auto-Approve: On"
         );
         assert_eq!(
             session_auto_approve_badge(true, Some(AutoApproveScope::Global)),
-            "Tự duyệt: Bật"
+            "Auto-Approve: On"
         );
         assert_eq!(
             session_auto_approve_badge(false, Some(AutoApproveScope::Global)),
-            "Tự duyệt · Toàn cục"
+            "Auto-Approve · Global"
         );
         assert_eq!(
             session_auto_approve_badge(false, Some(AutoApproveScope::Project)),
-            "Tự duyệt · Dự án"
+            "Auto-Approve · Project"
         );
-        assert_eq!(session_auto_approve_badge(false, None), "Tự duyệt: Tắt");
+        assert_eq!(session_auto_approve_badge(false, None), "Auto-Approve: Off");
     }
 
     #[test]
@@ -19877,7 +16332,7 @@ mod tests {
             id: "m3".into(),
             ..Default::default()
         };
-        assert_eq!(branch_preview_snippet(&empty_msg), "(tin nhắn trống)");
+        assert_eq!(branch_preview_snippet(&empty_msg), "(empty message)");
     }
 
     #[test]
@@ -19891,7 +16346,7 @@ mod tests {
         };
         assert_eq!(
             branch_origin_banner_text(&origin),
-            "Nhánh từ Thiết kế giao diện (bước #4, 5 tin nhắn)"
+            "Branched from Thiết kế giao diện (step #4, 5 messages)"
         );
 
         let fallback_origin = SessionBranchOrigin {
@@ -19903,7 +16358,7 @@ mod tests {
         };
         assert_eq!(
             branch_origin_banner_text(&fallback_origin),
-            "Nhánh từ src-fallback (bước #-1, 2 tin nhắn)"
+            "Branched from src-fallback (step #-1, 2 messages)"
         );
     }
 
@@ -20000,7 +16455,7 @@ mod tests {
             .expect("branch_origin hydrated");
         assert_eq!(
             branch_origin_banner_text(origin),
-            "Nhánh từ Phiên gốc (bước #2, 2 tin nhắn)"
+            "Branched from Phiên gốc (step #2, 2 messages)"
         );
 
         let hydrated_msgs = state
@@ -20404,7 +16859,7 @@ mod tests {
                 ..Default::default()
             })
             .0,
-            "Rảnh"
+            "Idle"
         );
     }
 
@@ -20656,6 +17111,7 @@ mod tests {
         state.new_session_draft = None;
 
         // 4. Workflow-locked session rejects attach submit cleanly.
+        use agent_desk_core::workflow::WorkflowRunStatus;
         state.replace_workflows(
             vec![tpl.clone()],
             vec![WorkflowRun {
