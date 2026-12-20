@@ -24,7 +24,7 @@ use crate::inbox_state::{
     session_menu_height_px, strip_markdown_summary,
 };
 use crate::shell_layout::{TITLEBAR_BAND_HEIGHT, TRAFFIC_LIGHT_RESERVED_WIDTH};
-use crate::sidebar_view::{LifecycleColor, lifecycle_meta_en, project_color_name};
+use crate::sidebar_view::{LifecycleColor, lifecycle_meta_en, project_color_name, project_icon_name};
 use crate::split_layout::SplitDirection;
 use crate::state::{InboxRow, SessionStatusFilter, format_relative_time};
 use crate::theme::{self, ContentSurfaces, ThemeTokens, label_color_tokens};
@@ -37,9 +37,97 @@ use crate::workflow_state::WorkflowTab;
 
 const FILTER_POPOVER_WIDTH_PX: f32 = 304.0;
 const FILTER_POPOVER_MAX_HEIGHT_PX: f32 = 460.0;
+const SESSION_MENU_WIDTH_PX: f32 = 228.0;
 
 fn tinted(color: Rgba, alpha: f32) -> Rgba {
     Rgba { a: alpha, ..color }
+}
+
+/// Computes `(bg, border, hover_bg)` for a session card from theme tokens only.
+pub(crate) fn session_card_palette(
+    status: SessionStatus,
+    is_selected: bool,
+    p: &ThemeTokens,
+) -> (Rgba, Rgba, Rgba) {
+    if is_selected {
+        return (
+            tinted(p.accent_primary, 0.12),
+            p.accent_primary,
+            tinted(p.accent_primary, 0.16),
+        );
+    }
+    match status {
+        SessionStatus::WaitingPermission => (
+            p.accent_amber_surface,
+            p.accent_amber_border,
+            p.accent_amber_hover,
+        ),
+        SessionStatus::Error => (
+            p.status_negative_surface,
+            p.status_negative_border,
+            tinted(p.status_negative, 0.22),
+        ),
+        SessionStatus::Running => (
+            p.bg_card,
+            p.status_positive_border,
+            p.bg_session_hover,
+        ),
+        SessionStatus::Idle => (p.bg_card, p.border_hairline, p.bg_session_hover),
+    }
+}
+
+/// Computes `(bg, border, ink)` for an inbox status badge pill.
+fn status_pill_colors(
+    status: SessionStatus,
+    waiting_subagents: bool,
+    p: &ThemeTokens,
+) -> (Rgba, Rgba, Rgba) {
+    if status == SessionStatus::Running && waiting_subagents {
+        (
+            tinted(p.accent_primary, 0.14),
+            tinted(p.accent_primary, 0.42),
+            p.accent_primary,
+        )
+    } else {
+        match status {
+            SessionStatus::Running => (
+                p.status_positive_surface,
+                p.status_positive_border,
+                p.status_positive_ink,
+            ),
+            SessionStatus::WaitingPermission => (
+                p.accent_amber_surface,
+                p.accent_amber_border,
+                p.accent_amber_ink,
+            ),
+            SessionStatus::Error => (
+                p.status_negative_surface,
+                p.status_negative_border,
+                p.status_negative_ink,
+            ),
+            SessionStatus::Idle => (p.bg_raised, p.border_hairline, p.text_muted),
+        }
+    }
+}
+
+fn render_themed_label_chip(label: &SessionLabel, mode: theme::ThemeMode) -> Div {
+    let tok = label_color_tokens(&label.color, mode);
+    div()
+        .flex_shrink_0()
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded_full()
+        .border_1()
+        .border_color(tok.border)
+        .bg(tok.bg)
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .text_size(px(10.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(tok.ink)
+        .child(ui_kit::status_dot(tok.dot, px(5.0)))
+        .child(label.name.clone())
 }
 
 fn lifecycle_ink(key: LifecycleColor, p: &ThemeTokens) -> Rgba {
@@ -1395,83 +1483,981 @@ impl AgentDeskView {
             .child(card)
     }
 
-    // ---- Stubs completed in Task 6 ----
+    // ---- Task 6: Session cards, sub-sessions, ShowMore & context menu ----
+
+    pub(crate) fn open_session_context_menu(
+        &mut self,
+        session_id: String,
+        position: Point<Pixels>,
+        source: SessionMenuSource,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_sidebar_popover(cx);
+        self.inbox_filter_open = false;
+        self.session_context_menu = Some(SessionContextMenuState {
+            session_id,
+            position,
+            source,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_session_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.session_context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_inbox_overlays(&mut self, cx: &mut Context<Self>) {
+        let had_filter = self.inbox_filter_open;
+        self.inbox_filter_open = false;
+        let had_menu = self.session_context_menu.take().is_some();
+        if had_filter || had_menu {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_session_menu_action(
+        &mut self,
+        session_id: String,
+        action: SessionMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_context_menu = None;
+        match action {
+            SessionMenuAction::Open => {
+                self.update_selection_and_notify(cx, move |state| {
+                    state.select_session(session_id);
+                });
+            }
+            SessionMenuAction::CreateSubSession => {
+                self.handle_begin_sub_session_draft(session_id, window, cx);
+            }
+            SessionMenuAction::DetachFromParent => {
+                self.mutate_session_parent(session_id, None, false, window, cx);
+            }
+            SessionMenuAction::SplitRight => {
+                self.handle_open_session_in_split(session_id, SplitDirection::Column, cx);
+            }
+            SessionMenuAction::SplitDown => {
+                self.handle_open_session_in_split(session_id, SplitDirection::Row, cx);
+            }
+            SessionMenuAction::TogglePin => {
+                if let Some(sess) = self
+                    .state
+                    .snapshot
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == session_id)
+                {
+                    let existing_pin = sess.pinned_at_ms;
+                    let next_pinned = existing_pin.is_none();
+                    self.mutate_session_pin(session_id, next_pinned, existing_pin, false, window, cx);
+                }
+            }
+            SessionMenuAction::Rename => {
+                self.open_session_and_start_rename(session_id, window, cx);
+            }
+            SessionMenuAction::MoveProject => {
+                self.open_move_project_modal(session_id, window, cx);
+            }
+            SessionMenuAction::AttachParent => {
+                self.open_attach_parent_modal(session_id, window, cx);
+            }
+            SessionMenuAction::DeleteSession => {
+                self.open_delete_session_modal(session_id, window, cx);
+            }
+        }
+    }
+
+    /// Renders the root-overlay right-click / `⋯` Session Context Menu.
+    pub(crate) fn render_session_context_menu(
+        &self,
+        menu_state: &SessionContextMenuState,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let items = build_session_context_menu_items(&self.state, &menu_state.session_id);
+        let menu_size = size(px(SESSION_MENU_WIDTH_PX), px(session_menu_height_px(&items)));
+        let (x, y) =
+            ui_kit::clamp_menu_position(menu_state.position, window.viewport_size(), menu_size);
+        let sid = menu_state.session_id.clone();
+
+        let mut card = div()
+            .id("session-context-menu-card")
+            .absolute()
+            .left(x)
+            .top(y)
+            .w(px(SESSION_MENU_WIDTH_PX))
+            .flex()
+            .flex_col()
+            .p(px(4.0))
+            .rounded(px(10.0))
+            .border_1()
+            .border_color(p.menu_border)
+            .bg(ui_kit::popover_menu_bg(p))
+            .text_color(p.text_primary)
+            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(|_event, _window, cx| {
+                cx.stop_propagation();
+            });
+
+        for (idx, item) in items.iter().enumerate() {
+            match item {
+                SessionMenuItem::Divider => {
+                    card = card.child(ui_kit::menu_divider(p));
+                }
+                SessionMenuItem::Action {
+                    action,
+                    icon: icon_name,
+                    label,
+                    danger,
+                    disabled,
+                    locked_reason,
+                } => {
+                    if *disabled {
+                        let row = div()
+                            .id(ElementId::named_usize("session-menu-item-disabled", idx))
+                            .w_full()
+                            .h(px(30.0))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .rounded(px(6.0))
+                            .opacity(0.55)
+                            .child(icon(*icon_name, p.text_muted, px(15.0)).flex_shrink_0())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .text_color(p.text_muted)
+                                    .child(match locked_reason {
+                                        Some(reason) => format!("{label} ({reason})"),
+                                        None => (*label).to_string(),
+                                    }),
+                            )
+                            .child(icon(IconName::Lock, p.text_muted, px(13.0)).flex_shrink_0());
+                        card = card.child(row);
+                    } else {
+                        let action = *action;
+                        let target_sid = sid.clone();
+                        card = card.child(
+                            ui_kit::menu_item_row(
+                                ElementId::named_usize("session-menu-item", idx),
+                                Some(*icon_name),
+                                *label,
+                                *danger,
+                                false,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.handle_session_menu_action(
+                                    target_sid.clone(),
+                                    action,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                        );
+                    }
+                }
+            }
+        }
+
+        div()
+            .id("session-context-menu-overlay")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, _event, _window, cx| {
+                this.close_session_context_menu(cx);
+            }))
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.close_session_context_menu(cx);
+            }))
+            .child(card)
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn render_session_card_v2(
         &self,
-        _section_prefix: &'static str,
-        _idx: usize,
+        section_prefix: &'static str,
+        idx: usize,
         sess: &Session,
-        _child_count: usize,
-        _children_collapsed: bool,
-        _now_ms: i64,
+        child_count: usize,
+        children_collapsed: bool,
+        now_ms: i64,
         p: &ThemeTokens,
-        _mode: theme::ThemeMode,
-        _view_entity: Entity<Self>,
+        mode: theme::ThemeMode,
+        view_entity: Entity<Self>,
     ) -> Stateful<Div> {
-        let _ = (
-            strip_markdown_summary,
-            inbox_active_subagents_summary,
-            inbox_status_badge_meta,
-            format_relative_time,
-            HashSet::<&str>::new(),
-            SessionLabel::default(),
-            AgentType::Antigravity,
-            now_epoch_ms,
-            SplitDirection::Column,
-            SessionMenuSource::Button,
-            SessionMenuAction::Open,
-            SessionMenuItem::Divider,
-            build_session_context_menu_items,
-            session_menu_height_px,
-            SessionContextMenuState {
-                session_id: String::new(),
-                position: Point::default(),
-                source: SessionMenuSource::Button,
-            },
+        let is_selected = self.state.new_session_draft.is_none()
+            && self.state.selected_session_id.as_deref() == Some(sess.id.as_str());
+        let effective_status = self.state.effective_session_status(sess);
+        let waiting_subagents = self.state.effective_waiting_subagents(sess);
+        let is_unread = effective_status == SessionStatus::Idle
+            && self.state.is_session_unread_completed(&sess.id);
+        let (card_bg, card_border, hover_bg) =
+            session_card_palette(effective_status, is_selected, p);
+
+        let title = if sess.title.trim().is_empty() {
+            sess.id.clone()
+        } else {
+            sess.title.clone()
+        };
+        let rel_time = format_relative_time(sess.updated_at_ms, now_ms);
+        let (status_text, _) = inbox_status_badge_meta(&effective_status, waiting_subagents);
+        let active_subagents_summary = inbox_active_subagents_summary(&sess.subagents);
+        let lc_meta = lifecycle_meta_en(sess.lifecycle_state);
+        let lc_color = lifecycle_ink(lc_meta.color_key, p);
+
+        let mut top_left = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0));
+        if sess.lifecycle_state != SessionLifecycleState::Active {
+            top_left = top_left.child(icon(lc_meta.icon, lc_color, px(13.0)).flex_shrink_0());
+        }
+        if is_unread {
+            top_left = top_left.child(ui_kit::status_dot(p.accent_primary, px(6.5)));
+        }
+        top_left = top_left.child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(13.0))
+                .font_weight(if is_selected || is_unread {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(p.text_primary)
+                .child(title),
         );
-        div()
-            .id(SharedString::from(format!("stub-card-{}", sess.id)))
-            .text_color(p.text_primary)
-            .child(sess.title.clone())
+
+        let menu_btn_sid = sess.id.clone();
+        let menu_btn_entity = view_entity.clone();
+        let menu_btn = div()
+            .id(SharedString::from(format!(
+                "session-menu-btn-{section_prefix}-{idx}-{}",
+                sess.id
+            )))
+            .flex_shrink_0()
+            .w(px(22.0))
+            .h(px(20.0))
+            .rounded(px(5.0))
+            .hover(|s| s.bg(tinted(p.text_primary, 0.10)))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |event: &gpui::ClickEvent, _window, cx| {
+                cx.stop_propagation();
+                let sid = menu_btn_sid.clone();
+                let pos = event.position();
+                menu_btn_entity.update(cx, |this, cx| {
+                    this.open_session_context_menu(sid, pos, SessionMenuSource::Button, cx);
+                });
+            })
+            .child(icon(IconName::MoreHorizontal, p.text_muted, px(14.0)));
+
+        let mut top_trailing = div()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .flex_shrink_0()
+            .child(menu_btn);
+        if !rel_time.is_empty() {
+            top_trailing = top_trailing.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(p.text_muted)
+                    .child(rel_time),
+            );
+        }
+
+        let top_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .w_full()
+            .child(top_left)
+            .child(top_trailing);
+
+        let activity_text = if effective_status == SessionStatus::Running {
+            sess.activity.trim()
+        } else {
+            ""
+        };
+        let summary_text = if activity_text.is_empty() {
+            let cleaned = strip_markdown_summary(&sess.summary);
+            if !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case(sess.title.trim()) {
+                Some(cleaned)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut meta_left = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0));
+
+        // Agent badge
+        meta_left = meta_left.child(
+            div()
+                .flex_shrink_0()
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(p.bg_raised)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_secondary)
+                .child(sess.agent_type.display_name().to_string()),
+        );
+
+        if sess.pinned_at_ms.is_some() {
+            let unpin_sid = sess.id.clone();
+            let existing_pin = sess.pinned_at_ms;
+            let unpin_entity = view_entity.clone();
+            meta_left = meta_left.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "inbox-unpin-{section_prefix}-{idx}-{}",
+                        sess.id
+                    )))
+                    .flex_shrink_0()
+                    .p(px(2.5))
+                    .rounded(px(4.0))
+                    .bg(p.accent_amber_surface)
+                    .hover(|s| s.bg(p.accent_amber_hover))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_event, window, cx| {
+                        cx.stop_propagation();
+                        let sid = unpin_sid.clone();
+                        unpin_entity.update(cx, |this, cx| {
+                            this.mutate_session_pin(sid, false, existing_pin, false, window, cx);
+                        });
+                    })
+                    .child(icon(IconName::Pin, p.accent_amber_ink, px(11.0))),
+            );
+        }
+
+        let proj = sess.project_name.trim();
+        if self.state.selected_project.is_none() && !proj.is_empty() {
+            let proj_icon = project_icon_name(&self.state.project_appearance, proj);
+            let (p_bg, p_border, p_ink, p_dot) =
+                match project_color_name(&self.state.project_appearance, proj) {
+                    Some(c) => {
+                        let tok = label_color_tokens(c, mode);
+                        (tok.bg, tok.border, tok.ink, tok.dot)
+                    }
+                    None => (p.bg_raised, p.border_hairline, p.text_secondary, p.text_muted),
+                };
+            meta_left = meta_left.child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(140.0))
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p_border)
+                    .bg(p_bg)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(icon(proj_icon, p_dot, px(11.0)).flex_shrink_0())
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(10.0))
+                            .text_color(p_ink)
+                            .child(proj.to_string()),
+                    ),
+            );
+        }
+
+        if let Some(grp) = (!sess.group_id.trim().is_empty())
+            .then(|| self.groups_by_id.get(sess.group_id.trim()))
+            .flatten()
+        {
+            meta_left = meta_left.child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(px(120.0))
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(icon(IconName::Layers, p.text_muted, px(10.5)).flex_shrink_0())
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(10.0))
+                            .text_color(p.text_secondary)
+                            .child(grp.name.clone()),
+                    ),
+            );
+        }
+
+        let mut seen_labels = HashSet::new();
+        for label in sess
+            .label_ids
+            .iter()
+            .filter(|id| seen_labels.insert(id.as_str()))
+            .filter_map(|id| self.labels_by_id.get(id.as_str()))
+            .take(3)
+        {
+            meta_left = meta_left.child(render_themed_label_chip(label, mode));
+        }
+
+        let mut meta_trailing = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
+        if effective_status != SessionStatus::Idle {
+            let (pill_bg, pill_border, pill_ink) =
+                status_pill_colors(effective_status, waiting_subagents, p);
+            meta_trailing = meta_trailing.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(pill_border)
+                    .bg(pill_bg)
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pill_ink)
+                    .child(status_text),
+            );
+        } else if is_unread {
+            meta_trailing = meta_trailing.child(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(p.status_positive_border)
+                    .bg(p.status_positive_surface)
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.status_positive_ink)
+                    .child("Just now"),
+            );
+        }
+
+        if child_count > 0 {
+            let collapse_sid = sess.id.clone();
+            let collapse_entity = view_entity.clone();
+            let chevron_icon = if children_collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            };
+            meta_trailing = meta_trailing.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "inbox-collapse-{section_prefix}-{idx}-{}",
+                        sess.id
+                    )))
+                    .flex_shrink_0()
+                    .px(px(5.0))
+                    .py(px(1.5))
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .hover(|s| s.bg(p.bg_hover))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        let pid = collapse_sid.clone();
+                        collapse_entity.update(cx, |this, cx| {
+                            this.update_selection_and_notify(cx, move |state| {
+                                state.toggle_parent_collapsed(&pid);
+                            });
+                        });
+                    })
+                    .child(icon(chevron_icon, p.text_muted, px(11.0)))
+                    .child(child_count.to_string()),
+            );
+        }
+
+        let meta_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .w_full()
+            .child(meta_left)
+            .child(meta_trailing);
+
+        let select_sid = sess.id.clone();
+        let select_entity = view_entity.clone();
+        let ctx_sid = sess.id.clone();
+        let ctx_entity = view_entity;
+
+        let mut card = div()
+            .id(SharedString::from(format!(
+                "session-{section_prefix}-{idx}-{}",
+                sess.id
+            )))
+            .w_full()
+            .px(px(10.0))
+            .py(px(9.0))
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(card_border)
+            .bg(card_bg)
+            .when(
+                sess.lifecycle_state == SessionLifecycleState::Dropped,
+                |el| el.opacity(0.65),
+            )
+            .hover(move |style| style.bg(hover_bg))
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                let sid = ctx_sid.clone();
+                let pos = event.position;
+                ctx_entity.update(cx, |this, cx| {
+                    this.open_session_context_menu(sid, pos, SessionMenuSource::Context, cx);
+                });
+            })
+            .on_click(move |_event, _window, cx| {
+                let target_id = select_sid.clone();
+                select_entity.update(cx, |this, cx| {
+                    this.update_selection_and_notify(cx, move |state| {
+                        state.select_session(target_id);
+                    });
+                });
+            })
+            .child(top_row);
+
+        if !activity_text.is_empty() {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w(px(0.0))
+                    .child(ui_kit::status_dot(p.status_positive, px(6.0)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(p.text_secondary)
+                            .child(activity_text.to_string()),
+                    ),
+            );
+        } else if let Some(summary) = summary_text {
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(p.text_muted)
+                    .child(summary),
+            );
+        }
+
+        if let Some((sub_summary, has_waiting_perm)) = active_subagents_summary {
+            let dot_color = if has_waiting_perm {
+                p.accent_amber
+            } else {
+                p.status_positive
+            };
+            let text_color = if has_waiting_perm {
+                p.accent_amber_ink
+            } else {
+                p.status_positive_ink
+            };
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w(px(0.0))
+                    .child(ui_kit::status_dot(dot_color, px(6.0)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(text_color)
+                            .child(sub_summary),
+                    ),
+            );
+        }
+
+        card.child(meta_row)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn render_sub_session_row(
         &self,
-        _section_prefix: &'static str,
-        _idx: usize,
+        section_prefix: &'static str,
+        idx: usize,
         sess: &Session,
-        _now_ms: i64,
+        now_ms: i64,
         p: &ThemeTokens,
-        _mode: theme::ThemeMode,
-        _view_entity: Entity<Self>,
+        mode: theme::ThemeMode,
+        view_entity: Entity<Self>,
     ) -> Div {
-        div()
-            .pl(px(14.0))
-            .text_color(p.text_secondary)
-            .child(sess.title.clone())
+        let is_branch = sess.branch_origin.is_some();
+        let is_selected = self.state.new_session_draft.is_none()
+            && self.state.selected_session_id.as_deref() == Some(sess.id.as_str());
+        let effective_status = self.state.effective_session_status(sess);
+        let waiting_subagents = self.state.effective_waiting_subagents(sess);
+        let is_unread = effective_status == SessionStatus::Idle
+            && self.state.is_session_unread_completed(&sess.id);
+        let (card_bg, card_border, hover_bg) =
+            session_card_palette(effective_status, is_selected, p);
+        let title = if sess.title.trim().is_empty() {
+            sess.id.clone()
+        } else {
+            sess.title.clone()
+        };
+        let rel_time = format_relative_time(sess.updated_at_ms, now_ms);
+        let (status_text, _) = inbox_status_badge_meta(&effective_status, waiting_subagents);
+
+        let mut top_left = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                icon(
+                    IconName::GitBranch,
+                    if is_branch {
+                        p.accent_primary
+                    } else {
+                        p.text_muted
+                    },
+                    px(12.5),
+                )
+                .flex_shrink_0(),
+            );
+        if sess.lifecycle_state != SessionLifecycleState::Active {
+            let lc_meta = lifecycle_meta_en(sess.lifecycle_state);
+            top_left = top_left
+                .child(icon(lc_meta.icon, lifecycle_ink(lc_meta.color_key, p), px(12.0)).flex_shrink_0());
+        }
+        if is_unread {
+            top_left = top_left.child(ui_kit::status_dot(p.accent_primary, px(6.0)));
+        }
+        top_left = top_left.child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(12.5))
+                .font_weight(if is_selected || is_unread {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(p.text_primary)
+                .child(title),
+        );
+
+        let menu_btn_sid = sess.id.clone();
+        let menu_btn_entity = view_entity.clone();
+        let menu_btn = div()
+            .id(SharedString::from(format!(
+                "sub-menu-btn-{section_prefix}-{idx}-{}",
+                sess.id
+            )))
+            .flex_shrink_0()
+            .w(px(20.0))
+            .h(px(18.0))
+            .rounded(px(4.0))
+            .hover(|s| s.bg(tinted(p.text_primary, 0.10)))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |event: &gpui::ClickEvent, _window, cx| {
+                cx.stop_propagation();
+                let sid = menu_btn_sid.clone();
+                let pos = event.position();
+                menu_btn_entity.update(cx, |this, cx| {
+                    this.open_session_context_menu(sid, pos, SessionMenuSource::Button, cx);
+                });
+            })
+            .child(icon(IconName::MoreHorizontal, p.text_muted, px(13.0)));
+
+        let mut top_trailing = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0()
+            .child(menu_btn);
+        if !rel_time.is_empty() {
+            top_trailing = top_trailing.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(p.text_muted)
+                    .child(rel_time),
+            );
+        }
+
+        let mut meta_left = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(4.5))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(p.bg_raised)
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_secondary)
+                    .child(sess.agent_type.display_name().to_string()),
+            );
+
+        if sess.pinned_at_ms.is_some() {
+            let unpin_sid = sess.id.clone();
+            let existing_pin = sess.pinned_at_ms;
+            let unpin_entity = view_entity.clone();
+            meta_left = meta_left.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "sub-unpin-{section_prefix}-{idx}-{}",
+                        sess.id
+                    )))
+                    .flex_shrink_0()
+                    .p(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(p.accent_amber_surface)
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_event, window, cx| {
+                        cx.stop_propagation();
+                        let sid = unpin_sid.clone();
+                        unpin_entity.update(cx, |this, cx| {
+                            this.mutate_session_pin(sid, false, existing_pin, false, window, cx);
+                        });
+                    })
+                    .child(icon(IconName::Pin, p.accent_amber_ink, px(10.0))),
+            );
+        }
+
+        let mut seen_labels = HashSet::new();
+        for label in sess
+            .label_ids
+            .iter()
+            .filter(|id| seen_labels.insert(id.as_str()))
+            .filter_map(|id| self.labels_by_id.get(id.as_str()))
+            .take(2)
+        {
+            meta_left = meta_left.child(render_themed_label_chip(label, mode));
+        }
+
+        let mut meta_trailing = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+        if effective_status != SessionStatus::Idle {
+            let (pill_bg, pill_border, pill_ink) =
+                status_pill_colors(effective_status, waiting_subagents, p);
+            meta_trailing = meta_trailing.child(
+                div()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(pill_border)
+                    .bg(pill_bg)
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pill_ink)
+                    .child(status_text),
+            );
+        } else if is_unread {
+            meta_trailing = meta_trailing.child(
+                div()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(p.status_positive_border)
+                    .bg(p.status_positive_surface)
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.status_positive_ink)
+                    .child("Just now"),
+            );
+        }
+
+        let select_sid = sess.id.clone();
+        let select_entity = view_entity.clone();
+        let ctx_sid = sess.id.clone();
+        let ctx_entity = view_entity;
+
+        let card = div()
+            .id(SharedString::from(format!(
+                "sub-session-{section_prefix}-{idx}-{}",
+                sess.id
+            )))
+            .w_full()
+            .px(px(9.0))
+            .py(px(7.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(card_border)
+            .bg(card_bg)
+            .when(
+                sess.lifecycle_state == SessionLifecycleState::Dropped,
+                |el| el.opacity(0.65),
+            )
+            .hover(move |style| style.bg(hover_bg))
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                let sid = ctx_sid.clone();
+                let pos = event.position;
+                ctx_entity.update(cx, |this, cx| {
+                    this.open_session_context_menu(sid, pos, SessionMenuSource::Context, cx);
+                });
+            })
+            .on_click(move |_event, _window, cx| {
+                let target_id = select_sid.clone();
+                select_entity.update(cx, |this, cx| {
+                    this.update_selection_and_notify(cx, move |state| {
+                        state.select_session(target_id);
+                    });
+                });
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(5.0))
+                    .w_full()
+                    .child(top_left)
+                    .child(top_trailing),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(5.0))
+                    .w_full()
+                    .child(meta_left)
+                    .child(meta_trailing),
+            );
+
+        div().w_full().pb(px(5.0)).pl(px(12.0)).child(
+            div()
+                .w_full()
+                .pl(px(8.0))
+                .border_l_2()
+                .border_color(if is_branch {
+                    tinted(p.accent_primary, 0.45)
+                } else {
+                    p.border_hairline
+                })
+                .child(card),
+        )
     }
 
     fn render_show_more_row(
         &self,
         remaining: usize,
         p: &ThemeTokens,
-        _view_entity: Entity<Self>,
+        view_entity: Entity<Self>,
     ) -> Div {
-        div()
-            .text_color(p.text_muted)
-            .child(format!("Show more ({remaining} remaining)"))
+        div().w_full().pt(px(2.0)).pb(px(10.0)).child(
+            div()
+                .id("inbox-show-more-btn")
+                .w_full()
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_card)
+                .hover(|s| s.bg(p.bg_hover))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_secondary)
+                .on_click(move |_event, _window, cx| {
+                    view_entity.update(cx, |this, cx| {
+                        this.handle_show_more_sessions(cx);
+                    });
+                })
+                .child(format!("Show more ({remaining} remaining)")),
+        )
     }
-
-    #[allow(dead_code)]
-    fn _unused_mouse_down(_e: &MouseDownEvent) {}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::{ColorSchemeId, ThemeMode, palette};
 
     #[test]
     fn inbox_filter_popover_height_and_empty_copy() {
@@ -1484,5 +2470,29 @@ mod tests {
         let h_large = filter_popover_estimate_height(30, 30);
         assert!(h_small >= 240.0);
         assert_eq!(h_large, FILTER_POPOVER_MAX_HEIGHT_PX);
+    }
+
+    #[test]
+    fn session_card_palette_respects_status_and_selection() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let p = palette(ColorSchemeId::Default, mode);
+            let (idle_bg, idle_border, idle_hover) =
+                session_card_palette(SessionStatus::Idle, false, p);
+            let (sel_bg, sel_border, _) = session_card_palette(SessionStatus::Idle, true, p);
+            let (wait_bg, wait_border, _) =
+                session_card_palette(SessionStatus::WaitingPermission, false, p);
+            let (err_bg, err_border, _) = session_card_palette(SessionStatus::Error, false, p);
+            let (_, run_border, _) = session_card_palette(SessionStatus::Running, false, p);
+
+            assert_ne!(idle_bg, idle_hover, "{mode:?} idle hover must differ");
+            assert_eq!(sel_border, p.accent_primary, "{mode:?} selected border");
+            assert_ne!(sel_bg, idle_bg, "{mode:?} selected bg must differ");
+            assert_eq!(wait_bg, p.accent_amber_surface);
+            assert_eq!(wait_border, p.accent_amber_border);
+            assert_eq!(err_bg, p.status_negative_surface);
+            assert_eq!(err_border, p.status_negative_border);
+            assert_eq!(run_border, p.status_positive_border);
+            assert_ne!(idle_border, wait_border);
+        }
     }
 }
