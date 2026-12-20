@@ -351,9 +351,11 @@ impl AgentDeskView {
                     } => {
                         let mut hdr = div()
                             .w_full()
-                            .pt(px(if *is_first { 2.0 } else { 10.0 }))
-                            .pb(px(5.0))
-                            .px(px(4.0))
+                            .pt(px(if *is_first { 6.0 } else { 14.0 }))
+                            .pb(px(6.0))
+                            .px(px(14.0))
+                            .border_b_1()
+                            .border_color(palette.border_hairline)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -402,7 +404,6 @@ impl AgentDeskView {
                         } else {
                             div()
                                 .w_full()
-                                .pb(px(6.0))
                                 .child(view.render_session_card_v2(
                                     section_prefix,
                                     ix,
@@ -425,8 +426,8 @@ impl AgentDeskView {
             .flex_1()
             .min_h(px(0.0))
             .size_full()
-            .px(px(10.0))
-            .py(px(8.0))
+            .px(px(0.0))
+            .py(px(0.0))
             .into_any_element()
         };
 
@@ -1725,7 +1726,7 @@ impl AgentDeskView {
         let waiting_subagents = self.state.effective_waiting_subagents(sess);
         let is_unread = effective_status == SessionStatus::Idle
             && self.state.is_session_unread_completed(&sess.id);
-        let (card_bg, card_border, hover_bg) =
+        let (card_bg, _card_border, hover_bg) =
             if is_unread && effective_status == SessionStatus::Idle {
                 if is_selected {
                     (
@@ -1735,13 +1736,24 @@ impl AgentDeskView {
                     )
                 } else {
                     (
-                        tinted(p.status_positive_surface, 0.78),
+                        tinted(p.status_positive_surface, 0.74),
                         tinted(p.status_positive_border, 0.65),
                         p.status_positive_surface,
                     )
                 }
             } else {
-                session_card_palette(effective_status, is_selected, p)
+                let (bg, border, hover) = session_card_palette(effective_status, is_selected, p);
+                // Full-width editorial list items sit flush on the inbox surface at rest.
+                let flat_bg = if !is_selected
+                    && matches!(
+                        effective_status,
+                        SessionStatus::Idle | SessionStatus::Running
+                    ) {
+                    gpui::Rgba { a: 0.0, ..bg }
+                } else {
+                    bg
+                };
+                (flat_bg, border, hover)
             };
         let accent_bar_color = if is_selected {
             Some(match effective_status {
@@ -2106,9 +2118,8 @@ impl AgentDeskView {
             .w_full()
             .px(px(14.0))
             .py(px(12.0))
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(card_border)
+            .border_b_1()
+            .border_color(p.border_hairline)
             .bg(card_bg)
             .when_some(accent_bar_color, |el, bar_color| {
                 el.child(
@@ -2129,7 +2140,7 @@ impl AgentDeskView {
             .cursor_pointer()
             .flex()
             .flex_col()
-            .gap(px(5.0))
+            .gap(px(4.0))
             .on_mouse_down(
                 MouseButton::Right,
                 move |event: &MouseDownEvent, _window, cx| {
@@ -2232,7 +2243,7 @@ impl AgentDeskView {
         let waiting_subagents = self.state.effective_waiting_subagents(sess);
         let is_unread = effective_status == SessionStatus::Idle
             && self.state.is_session_unread_completed(&sess.id);
-        let (card_bg, card_border, hover_bg) =
+        let (card_bg, _card_border, hover_bg) =
             if is_unread && effective_status == SessionStatus::Idle {
                 if is_selected {
                     (
@@ -2242,13 +2253,24 @@ impl AgentDeskView {
                     )
                 } else {
                     (
-                        tinted(p.status_positive_surface, 0.78),
+                        tinted(p.status_positive_surface, 0.74),
                         tinted(p.status_positive_border, 0.65),
                         p.status_positive_surface,
                     )
                 }
             } else {
-                session_card_palette(effective_status, is_selected, p)
+                let (bg, border, hover) = session_card_palette(effective_status, is_selected, p);
+                // Full-width editorial list items sit flush on the inbox surface at rest.
+                let flat_bg = if !is_selected
+                    && matches!(
+                        effective_status,
+                        SessionStatus::Idle | SessionStatus::Running
+                    ) {
+                    gpui::Rgba { a: 0.0, ..bg }
+                } else {
+                    bg
+                };
+                (flat_bg, border, hover)
             };
         let accent_bar_color = is_selected.then_some(match effective_status {
             SessionStatus::WaitingPermission => p.accent_amber_ink,
@@ -2449,12 +2471,25 @@ impl AgentDeskView {
             .relative()
             .overflow_hidden()
             .w_full()
-            .px(px(10.0))
-            .py(px(8.0))
-            .rounded(px(10.0))
-            .border_1()
-            .border_color(card_border)
+            .pl(px(26.0))
+            .pr(px(14.0))
+            .py(px(9.0))
+            .border_b_1()
+            .border_color(p.border_hairline)
             .bg(card_bg)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .left(px(14.0))
+                    .w(px(2.0))
+                    .bg(if is_branch {
+                        tinted(p.accent_primary, 0.45)
+                    } else {
+                        p.border_hairline
+                    }),
+            )
             .when_some(accent_bar_color, |el, bar_color| {
                 el.child(
                     div()
@@ -2515,18 +2550,7 @@ impl AgentDeskView {
                     .child(meta_trailing),
             );
 
-        div().w_full().pb(px(5.0)).pl(px(12.0)).child(
-            div()
-                .w_full()
-                .pl(px(8.0))
-                .border_l_2()
-                .border_color(if is_branch {
-                    tinted(p.accent_primary, 0.45)
-                } else {
-                    p.border_hairline
-                })
-                .child(card),
-        )
+        div().w_full().child(card)
     }
 
     fn render_show_more_row(
@@ -2535,7 +2559,7 @@ impl AgentDeskView {
         p: &ThemeTokens,
         view_entity: Entity<Self>,
     ) -> Div {
-        div().w_full().pt(px(2.0)).pb(px(10.0)).child(
+        div().w_full().px(px(14.0)).py(px(10.0)).child(
             div()
                 .id("inbox-show-more-btn")
                 .w_full()
