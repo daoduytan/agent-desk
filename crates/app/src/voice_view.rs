@@ -3,10 +3,10 @@ use agent_desk_core::voice::sanitizer::test_voice_sample;
 use agent_desk_core::voice::settings::{
     VoiceAnnounceScope, VoiceCompletionVerbosity, VoiceInputMode, VoiceLang, VoiceSettingsPatch,
 };
-use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, SharedString, Stateful, Window, div, prelude::*, px};
 
 use crate::state::ActiveModal;
-use crate::view::{AgentDeskView, rgb_alpha};
+use crate::view::AgentDeskView;
 use crate::voice_state::{PlannedSpeech, resolve_active_voice_target};
 
 fn format_voice_rate(rate: f32) -> String {
@@ -19,7 +19,24 @@ fn voice_pill_button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     active: bool,
+    p: &'static crate::theme::ThemeTokens,
 ) -> Stateful<Div> {
+    let idle_bg = if active {
+        gpui::Rgba {
+            a: 0.16,
+            ..p.accent_primary
+        }
+    } else {
+        p.bg_raised
+    };
+    let hover_bg = if active {
+        gpui::Rgba {
+            a: 0.24,
+            ..p.accent_primary
+        }
+    } else {
+        p.bg_hover
+    };
     div()
         .id(id.into())
         .flex_shrink_0()
@@ -27,19 +44,13 @@ fn voice_pill_button(
         .py(px(4.0))
         .rounded(px(6.0))
         .border_1()
-        .border_color(if active { rgb(0x3b82f6) } else { rgb(0x3f3f46) })
-        .bg(if active {
-            rgb_alpha(0x2563eb, 0x33)
+        .border_color(if active {
+            p.accent_primary
         } else {
-            rgb(0x18181b)
+            p.border_hairline
         })
-        .hover(move |style| {
-            style.bg(if active {
-                rgb_alpha(0x2563eb, 0x44)
-            } else {
-                rgb(0x27272a)
-            })
-        })
+        .bg(idle_bg)
+        .hover(move |style| style.bg(hover_bg))
         .cursor_pointer()
         .text_xs()
         .font_weight(if active {
@@ -47,27 +58,36 @@ fn voice_pill_button(
         } else {
             FontWeight::MEDIUM
         })
-        .text_color(if active { rgb(0xdbeafe) } else { rgb(0xd4d4d8) })
+        .text_color(if active {
+            p.text_primary
+        } else {
+            p.text_secondary
+        })
         .child(label.into())
 }
 
-fn voice_section_label(text: &'static str) -> Div {
+fn voice_section_label(text: &'static str, p: &'static crate::theme::ThemeTokens) -> Div {
     div()
         .text_size(px(10.0))
         .font_weight(FontWeight::BOLD)
-        .text_color(rgb(0xa1a1aa))
+        .text_color(p.text_muted)
         .child(text)
 }
 
-fn voice_setting_row(title: &'static str, desc: &'static str, control: Div) -> Div {
+fn voice_setting_row(
+    title: &'static str,
+    desc: &'static str,
+    control: Div,
+    p: &'static crate::theme::ThemeTokens,
+) -> Div {
     div()
         .w_full()
         .px(px(12.0))
         .py(px(10.0))
         .rounded(px(8.0))
         .border_1()
-        .border_color(rgb(0x27272a))
-        .bg(rgb(0x18181b))
+        .border_color(p.border_hairline)
+        .bg(p.bg_card)
         .flex()
         .items_center()
         .justify_between()
@@ -83,13 +103,13 @@ fn voice_setting_row(title: &'static str, desc: &'static str, control: Div) -> D
                     div()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xf4f4f5))
+                        .text_color(p.text_primary)
                         .child(title),
                 )
                 .child(
                     div()
                         .text_size(px(11.0))
-                        .text_color(rgb(0xa1a1aa))
+                        .text_color(p.text_muted)
                         .child(desc),
                 ),
         )
@@ -277,6 +297,7 @@ impl AgentDeskView {
         id_prefix: &'static str,
         cx: &mut Context<Self>,
     ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let enabled = self.state.voice.settings.enabled;
         div()
             .flex()
@@ -288,6 +309,7 @@ impl AgentDeskView {
                     format!("{id_prefix}-voice-toggle"),
                     if enabled { "Voice: Bật" } else { "Voice" },
                     enabled,
+                    p,
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.handle_toggle_voice_enabled(cx);
@@ -298,6 +320,7 @@ impl AgentDeskView {
                     format!("{id_prefix}-voice-settings"),
                     "⚙",
                     self.state.active_modal == ActiveModal::VoiceSettings,
+                    p,
                 )
                 .on_click(cx.listener(|this, _event, window, cx| {
                     this.open_voice_settings_modal(window, cx);
@@ -310,6 +333,7 @@ impl AgentDeskView {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let speaking = self.state.voice.speaking;
         let hint = self.state.voice.status_hint.clone();
         if !speaking && hint.is_none() {
@@ -322,8 +346,8 @@ impl AgentDeskView {
             .px(px(if compact { 12.0 } else { 16.0 }))
             .py(px(6.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x111113))
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
             .flex()
             .flex_wrap()
             .items_center()
@@ -336,8 +360,8 @@ impl AgentDeskView {
                     .py(px(4.0))
                     .rounded(px(999.0))
                     .border_1()
-                    .border_color(rgb_alpha(0x3b82f6, 0x66))
-                    .bg(rgb_alpha(0x2563eb, 0x22))
+                    .border_color(crate::theme::status_tint_for_hex(0x3b82f6, 0.400, p))
+                    .bg(crate::theme::status_tint_for_hex(0x2563eb, 0.133, p))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -345,11 +369,11 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xbfdbfe))
+                            .text_color(crate::theme::status_ink_for_hex(0xbfdbfe, p))
                             .child("Đang đọc..."),
                     )
                     .child(
-                        voice_pill_button("voice-strip-stop", "Dừng đọc", false).on_click(
+                        voice_pill_button("voice-strip-stop", "Dừng đọc", false, p).on_click(
                             cx.listener(|this, _event, _window, cx| {
                                 this.handle_stop_voice_speaking(cx);
                             }),
@@ -365,18 +389,23 @@ impl AgentDeskView {
                     .py(px(4.0))
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(rgb_alpha(0xf59e0b, 0x55))
-                    .bg(rgb_alpha(0xf59e0b, 0x18))
+                    .border_color(crate::theme::status_tint_for_hex(0xf59e0b, 0.333, p))
+                    .bg(crate::theme::status_tint_for_hex(0xf59e0b, 0.094, p))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(div().text_xs().text_color(rgb(0xfde68a)).child(hint_text))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(crate::theme::status_ink_for_hex(0xfde68a, p))
+                            .child(hint_text),
+                    )
                     .child(
                         div()
                             .id("voice-strip-dismiss-hint")
                             .cursor_pointer()
                             .text_xs()
-                            .text_color(rgb(0xfcd34d))
+                            .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.state.voice.set_status_hint(None);
                                 cx.notify();
@@ -388,7 +417,7 @@ impl AgentDeskView {
 
         if !speaking && self.state.voice.last_announcement.is_some() {
             bar = bar.child(
-                voice_pill_button("voice-strip-replay", "Đọc lại", false).on_click(cx.listener(
+                voice_pill_button("voice-strip-replay", "Đọc lại", false, p).on_click(cx.listener(
                     |this, _event, _window, cx| {
                         this.handle_replay_voice_announcement(cx);
                     },
@@ -406,6 +435,7 @@ impl AgentDeskView {
         content: String,
         view_entity: gpui::Entity<Self>,
     ) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let is_this_speaking = self.state.voice.speaking
             && self.state.voice.speaking_message_key.as_deref() == Some(msg_key.as_str());
         div()
@@ -415,22 +445,22 @@ impl AgentDeskView {
             .rounded(px(4.0))
             .border_1()
             .border_color(if is_this_speaking {
-                rgb_alpha(0x3b82f6, 0x66)
+                crate::theme::status_tint_for_hex(0x3b82f6, 0.400, p)
             } else {
-                rgb(0x3f3f46)
+                p.border_strong
             })
             .bg(if is_this_speaking {
-                rgb_alpha(0x2563eb, 0x22)
+                crate::theme::status_tint_for_hex(0x2563eb, 0.133, p)
             } else {
-                rgb(0x18181b)
+                p.bg_raised
             })
-            .hover(|style| style.bg(rgb(0x27272a)))
+            .hover(|style| style.bg(p.bg_hover))
             .cursor_pointer()
             .text_xs()
             .text_color(if is_this_speaking {
-                rgb(0xbfdbfe)
+                crate::theme::status_ink_for_hex(0xbfdbfe, p)
             } else {
-                rgb(0xd4d4d8)
+                p.text_secondary
             })
             .on_click(move |_event, _window, cx| {
                 let key = msg_key.clone();
@@ -443,6 +473,7 @@ impl AgentDeskView {
     }
 
     pub(crate) fn render_voice_settings_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let s = &self.state.voice.settings;
         let target_prefix = match s.lang {
             VoiceLang::ViVn => "vi",
@@ -462,7 +493,7 @@ impl AgentDeskView {
         filtered_voices.truncate(14);
 
         let mut voice_chips = div().flex().flex_wrap().gap(px(4.0)).child(
-            voice_pill_button("voice-uri-default", "Mặc định", s.voice_uri.is_empty()).on_click(
+            voice_pill_button("voice-uri-default", "Mặc định", s.voice_uri.is_empty(), p).on_click(
                 cx.listener(|this, _event, _window, cx| {
                     this.handle_update_voice_settings(
                         VoiceSettingsPatch {
@@ -479,8 +510,8 @@ impl AgentDeskView {
             let active = s.voice_uri == vid;
             let label = format!("{} ({})", v.name, v.locale);
             voice_chips = voice_chips.child(
-                voice_pill_button(format!("voice-uri-{idx}"), label, active).on_click(cx.listener(
-                    move |this, _event, _window, cx| {
+                voice_pill_button(format!("voice-uri-{idx}"), label, active, p).on_click(
+                    cx.listener(move |this, _event, _window, cx| {
                         this.handle_update_voice_settings(
                             VoiceSettingsPatch {
                                 voice_uri: Some(vid.clone()),
@@ -488,8 +519,8 @@ impl AgentDeskView {
                             },
                             cx,
                         );
-                    },
-                )),
+                    }),
+                ),
             );
         }
 
@@ -502,21 +533,16 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(voice_section_label("CHUNG"))
+            .child(voice_section_label("CHUNG", p))
             .child(voice_setting_row(
                 "Chế độ Voice",
                 "Bật để đọc thông báo agent và hiện nút Đọc trên tin nhắn assistant.",
                 div().child(
-                    voice_pill_button(
-                        "voice-modal-enabled",
-                        if s.enabled { "Đang bật" } else { "Đang tắt" },
-                        s.enabled,
-                    )
+                    voice_pill_button("voice-modal-enabled", if s.enabled { "Đang bật" } else { "Đang tắt" }, s.enabled, p)
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.handle_toggle_voice_enabled(cx);
                     })),
-                ),
-            ))
+                ), p))
             .child(voice_setting_row(
                 "Ngôn ngữ lời đọc",
                 "Chọn tiếng Việt (vi-VN) hoặc tiếng Anh (en-US) cho macOS say.",
@@ -524,11 +550,7 @@ impl AgentDeskView {
                     .flex()
                     .gap(px(4.0))
                     .child(
-                        voice_pill_button(
-                            "voice-lang-vi",
-                            "vi-VN",
-                            s.lang == VoiceLang::ViVn,
-                        )
+                        voice_pill_button("voice-lang-vi", "vi-VN", s.lang == VoiceLang::ViVn, p)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.handle_update_voice_settings(
                                 VoiceSettingsPatch {
@@ -541,11 +563,7 @@ impl AgentDeskView {
                         })),
                     )
                     .child(
-                        voice_pill_button(
-                            "voice-lang-en",
-                            "en-US",
-                            s.lang == VoiceLang::EnUs,
-                        )
+                        voice_pill_button("voice-lang-en", "en-US", s.lang == VoiceLang::EnUs, p)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.handle_update_voice_settings(
                                 VoiceSettingsPatch {
@@ -556,18 +574,13 @@ impl AgentDeskView {
                                 cx,
                             );
                         })),
-                    ),
-            ))
-            .child(voice_section_label("ĐỌC VĂN BẢN (TTS — macOS say)"))
+                    ), p))
+            .child(voice_section_label("ĐỌC VĂN BẢN (TTS — macOS say)", p))
             .child(voice_setting_row(
                 "Tự động đọc thông báo",
                 "Đọc khi phiên xong, lỗi, cần duyệt lệnh hoặc có câu hỏi mới.",
                 div().child(
-                    voice_pill_button(
-                        "voice-auto-speak",
-                        if s.auto_speak { "Bật" } else { "Tắt" },
-                        s.auto_speak,
-                    )
+                    voice_pill_button("voice-auto-speak", if s.auto_speak { "Bật" } else { "Tắt" }, s.auto_speak, p)
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         let next = !this.state.voice.settings.auto_speak;
                         this.handle_update_voice_settings(
@@ -578,8 +591,7 @@ impl AgentDeskView {
                             cx,
                         );
                     })),
-                ),
-            ))
+                ), p))
             .child(voice_setting_row(
                 "Mức độ đọc khi hoàn tất",
                 "Chỉ báo xong, tóm tắt (~160 ký tự), hoặc đầy đủ (~450 ký tự).",
@@ -587,11 +599,7 @@ impl AgentDeskView {
                     .flex()
                     .gap(px(4.0))
                     .child(
-                        voice_pill_button(
-                            "voice-verb-short",
-                            "Chỉ xong",
-                            s.completion_verbosity == VoiceCompletionVerbosity::Short,
-                        )
+                        voice_pill_button("voice-verb-short", "Chỉ xong", s.completion_verbosity == VoiceCompletionVerbosity::Short, p)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.handle_update_voice_settings(
                                 VoiceSettingsPatch {
@@ -603,11 +611,7 @@ impl AgentDeskView {
                         })),
                     )
                     .child(
-                        voice_pill_button(
-                            "voice-verb-brief",
-                            "Tóm tắt",
-                            s.completion_verbosity == VoiceCompletionVerbosity::Brief,
-                        )
+                        voice_pill_button("voice-verb-brief", "Tóm tắt", s.completion_verbosity == VoiceCompletionVerbosity::Brief, p)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.handle_update_voice_settings(
                                 VoiceSettingsPatch {
@@ -619,11 +623,7 @@ impl AgentDeskView {
                         })),
                     )
                     .child(
-                        voice_pill_button(
-                            "voice-verb-full",
-                            "Đầy đủ",
-                            s.completion_verbosity == VoiceCompletionVerbosity::Full,
-                        )
+                        voice_pill_button("voice-verb-full", "Đầy đủ", s.completion_verbosity == VoiceCompletionVerbosity::Full, p)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.handle_update_voice_settings(
                                 VoiceSettingsPatch {
@@ -633,8 +633,7 @@ impl AgentDeskView {
                                 cx,
                             );
                         })),
-                    ),
-            ))
+                    ), p))
             .child(voice_setting_row(
                 "Phạm vi thông báo",
                 "Tôn trọng pane đang focus khi chia Split Panes.",
@@ -642,11 +641,7 @@ impl AgentDeskView {
                     .flex()
                     .gap(px(4.0))
                     .child(
-                        voice_pill_button(
-                            "voice-scope-active",
-                            "Phiên mở",
-                            s.announce_scope == VoiceAnnounceScope::ActiveChat,
-                        )
+                        voice_pill_button("voice-scope-active", "Phiên mở", s.announce_scope == VoiceAnnounceScope::ActiveChat, p)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.handle_update_voice_settings(
                                 VoiceSettingsPatch {
@@ -658,11 +653,7 @@ impl AgentDeskView {
                         })),
                     )
                     .child(
-                        voice_pill_button(
-                            "voice-scope-all",
-                            "Tất cả",
-                            s.announce_scope == VoiceAnnounceScope::AllSessions,
-                        )
+                        voice_pill_button("voice-scope-all", "Tất cả", s.announce_scope == VoiceAnnounceScope::AllSessions, p)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.handle_update_voice_settings(
                                 VoiceSettingsPatch {
@@ -672,8 +663,7 @@ impl AgentDeskView {
                                 cx,
                             );
                         })),
-                    ),
-            ))
+                    ), p))
             .child(
                 div()
                     .w_full()
@@ -681,8 +671,8 @@ impl AgentDeskView {
                     .py(px(10.0))
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(rgb(0x27272a))
-                    .bg(rgb(0x18181b))
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -695,19 +685,15 @@ impl AgentDeskView {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xf4f4f5))
+                                    .text_color(p.text_primary)
                                     .child("Giọng đọc hệ thống (macOS say)"),
                             )
                             .child(
-                                voice_pill_button(
-                                    "voice-refresh-list",
-                                    if self.state.voice.voices_loading {
+                                voice_pill_button("voice-refresh-list", if self.state.voice.voices_loading {
                                         "Đang tải..."
                                     } else {
                                         "Làm mới"
-                                    },
-                                    false,
-                                )
+                                    }, false, p)
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.handle_refresh_voice_list(cx);
                                 })),
@@ -723,7 +709,7 @@ impl AgentDeskView {
                     .items_center()
                     .gap(px(6.0))
                     .child(
-                        voice_pill_button("voice-rate-down", "-", false).on_click(cx.listener(
+                        voice_pill_button("voice-rate-down", "-", false, p).on_click(cx.listener(
                             |this, _event, _window, cx| {
                                 let next = (this.state.voice.settings.rate - 0.05).max(0.8);
                                 this.handle_update_voice_settings(
@@ -740,11 +726,11 @@ impl AgentDeskView {
                         div()
                             .min_w(px(42.0))
                             .text_xs()
-                            .text_color(rgb(0xf4f4f5))
+                            .text_color(p.text_primary)
                             .child(format_voice_rate(s.rate)),
                     )
                     .child(
-                        voice_pill_button("voice-rate-up", "+", false).on_click(cx.listener(
+                        voice_pill_button("voice-rate-up", "+", false, p).on_click(cx.listener(
                             |this, _event, _window, cx| {
                                 let next = (this.state.voice.settings.rate + 0.05).min(1.5);
                                 this.handle_update_voice_settings(
@@ -758,21 +744,20 @@ impl AgentDeskView {
                         )),
                     )
                     .child(
-                        voice_pill_button("voice-test-btn", "Nghe thử", false).on_click(
+                        voice_pill_button("voice-test-btn", "Nghe thử", false, p).on_click(
                             cx.listener(|this, _event, _window, cx| {
                                 this.handle_test_voice(cx);
                             }),
                         ),
                     )
                     .child(
-                        voice_pill_button("voice-stop-btn", "Dừng", false).on_click(cx.listener(
+                        voice_pill_button("voice-stop-btn", "Dừng", false, p).on_click(cx.listener(
                             |this, _event, _window, cx| {
                                 this.handle_stop_voice_speaking(cx);
                             },
                         )),
-                    ),
-            ))
-            .child(voice_section_label("NHẬP GIỌNG NÓI (STT — Nhịp 5D-2)"))
+                    ), p))
+            .child(voice_section_label("NHẬP GIỌNG NÓI (STT — Nhịp 5D-2)", p))
             .child(
                 div()
                     .w_full()
@@ -780,10 +765,10 @@ impl AgentDeskView {
                     .py(px(8.0))
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(rgb_alpha(0xf59e0b, 0x44))
-                    .bg(rgb_alpha(0xf59e0b, 0x14))
+                    .border_color(crate::theme::status_tint_for_hex(0xf59e0b, 0.267, p))
+                    .bg(crate::theme::status_tint_for_hex(0xf59e0b, 0.078, p))
                     .text_size(px(11.0))
-                    .text_color(rgb(0xfde68a))
+                    .text_color(crate::theme::status_ink_for_hex(0xfde68a, p))
                     .child("Micro native (macOS Speech.framework) sẽ được kích hoạt ở nhịp 5D-2. Hiện tại bạn có thể dùng macOS Dictation (nhấn Fn × 2) để đọc trực tiếp vào khung nhập prompt, hoặc dùng đầy đủ 2 chiều trên Mobile PWA."),
             )
             .child(voice_setting_row(
@@ -793,11 +778,7 @@ impl AgentDeskView {
                     .flex()
                     .gap(px(4.0))
                     .child(
-                        voice_pill_button(
-                            "voice-input-tap",
-                            "Chạm nói",
-                            s.input_mode == VoiceInputMode::TapToTalk,
-                        )
+                        voice_pill_button("voice-input-tap", "Chạm nói", s.input_mode == VoiceInputMode::TapToTalk, p)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.handle_update_voice_settings(
                                 VoiceSettingsPatch {
@@ -809,11 +790,7 @@ impl AgentDeskView {
                         })),
                     )
                     .child(
-                        voice_pill_button(
-                            "voice-input-auto",
-                            "Tự nghe",
-                            s.input_mode == VoiceInputMode::AutoListen,
-                        )
+                        voice_pill_button("voice-input-auto", "Tự nghe", s.input_mode == VoiceInputMode::AutoListen, p)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.handle_update_voice_settings(
                                 VoiceSettingsPatch {
@@ -823,17 +800,12 @@ impl AgentDeskView {
                                 cx,
                             );
                         })),
-                    ),
-            ))
+                    ), p))
             .child(voice_setting_row(
                 "Tự gửi sau khi nói (lưu sẵn)",
                 "Tự gửi prompt khi bật STT native ở nhịp 5D-2.",
                 div().child(
-                    voice_pill_button(
-                        "voice-auto-send",
-                        if s.auto_send { "Bật" } else { "Tắt" },
-                        s.auto_send,
-                    )
+                    voice_pill_button("voice-auto-send", if s.auto_send { "Bật" } else { "Tắt" }, s.auto_send, p)
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         let next = !this.state.voice.settings.auto_send;
                         this.handle_update_voice_settings(
@@ -844,17 +816,12 @@ impl AgentDeskView {
                             cx,
                         );
                     })),
-                ),
-            ))
+                ), p))
             .child(voice_setting_row(
                 "Lệnh thoại duyệt & trả lời (lưu sẵn)",
                 "Hỗ trợ duyệt/bỏ qua/chọn phương án khi bật STT native ở nhịp 5D-2.",
                 div().child(
-                    voice_pill_button(
-                        "voice-commands-toggle",
-                        if s.voice_commands { "Bật" } else { "Tắt" },
-                        s.voice_commands,
-                    )
+                    voice_pill_button("voice-commands-toggle", if s.voice_commands { "Bật" } else { "Tắt" }, s.voice_commands, p)
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         let next = !this.state.voice.settings.voice_commands;
                         this.handle_update_voice_settings(
@@ -865,8 +832,7 @@ impl AgentDeskView {
                             cx,
                         );
                     })),
-                ),
-            ));
+                ), p));
 
         div()
             .id("voice-settings-modal")
@@ -874,8 +840,8 @@ impl AgentDeskView {
             .max_w_full()
             .rounded(px(12.0))
             .border_1()
-            .border_color(rgb(0x3f3f46))
-            .bg(rgb(0x111113))
+            .border_color(p.border_strong)
+            .bg(p.bg_card)
             .p(px(16.0))
             .flex()
             .flex_col()
@@ -889,11 +855,11 @@ impl AgentDeskView {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf4f4f5))
+                            .text_color(p.text_primary)
                             .child("Cài đặt Voice (Desktop macOS)"),
                     )
                     .child(
-                        voice_pill_button("voice-modal-close", "Đóng", false).on_click(
+                        voice_pill_button("voice-modal-close", "Đóng", false, p).on_click(
                             cx.listener(|this, _event, window, cx| {
                                 this.close_active_modal(window, cx);
                             }),

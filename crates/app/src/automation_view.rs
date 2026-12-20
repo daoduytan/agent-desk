@@ -13,7 +13,7 @@ use agent_desk_core::automation::{
 use agent_desk_core::models::AgentType;
 use agent_desk_core::workflow::WorkflowTemplate;
 use gpui::{
-    Context, Div, ElementId, FontWeight, SharedString, Stateful, Window, div, prelude::*, px, rgb,
+    Context, Div, ElementId, FontWeight, SharedString, Stateful, Window, div, prelude::*, px,
 };
 
 use crate::automation_state::{
@@ -78,8 +78,9 @@ fn automation_chip_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     picked: bool,
+    p: &'static crate::theme::ThemeTokens,
 ) -> Stateful<Div> {
-    header_button(id, label, picked)
+    header_button(id, label, picked, p)
 }
 
 const WEEKDAY_CHIP_LABELS: [&str; 7] = ["CN", "T2", "T3", "T4", "T5", "T6", "T7"];
@@ -682,6 +683,7 @@ impl AgentDeskView {
 
     /// Renders the Schedules tab body (engine state, Keep-Awake banner, job cards).
     pub(crate) fn render_automation_schedules_tab(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let ui = &self.state.automations;
         let calendar = SystemLocalCalendar;
 
@@ -717,19 +719,19 @@ impl AgentDeskView {
                             .p(px(24.0))
                             .rounded(px(10.0))
                             .border_1()
-                            .border_color(rgb(0x27272a))
-                            .bg(rgb(0x111113))
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_card)
                             .child(
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xf4f4f5))
+                                    .text_color(p.text_primary)
                                     .child("Bộ lập lịch chưa khả dụng"),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(0xa1a1aa))
+                                    .text_color(p.text_muted)
                                     .child(
                                         "Máy chủ nội bộ chưa khởi tạo AutomationEngine. Các lịch đã tạo trước đó vẫn được lưu trong cơ sở dữ liệu và sẽ chạy lại khi engine được bật.",
                                     ),
@@ -742,7 +744,7 @@ impl AgentDeskView {
                                     0x1d4ed8,
                                     0xffffff,
                                     false,
-                                )
+                                 p,)
                                 .on_click(cx.listener(|this, _event, _window, cx| {
                                     this.refresh_automations_from_engine(cx);
                                 })),
@@ -760,8 +762,8 @@ impl AgentDeskView {
                     .py(px(8.0))
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(rgb(0x78350f))
-                    .bg(rgb(0x271c0c))
+                    .border_color(p.accent_amber_border)
+                    .bg(p.accent_amber_surface)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -770,7 +772,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xfcd34d))
+                            .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
                             .child(format!(
                                 "{} lịch đang bật nhưng Keep-Awake đang tắt — máy có thể ngủ và làm trễ các lần chạy theo lịch.",
                                 ui.enabled_count()
@@ -784,7 +786,7 @@ impl AgentDeskView {
                             0x1d4ed8,
                             0xffffff,
                             self.keep_awake_pending,
-                        )
+                         p,)
                         .when(!self.keep_awake_pending, |btn| {
                             btn.on_click(cx.listener(|this, _event, _window, cx| {
                                 this.toggle_keep_awake(cx);
@@ -803,7 +805,7 @@ impl AgentDeskView {
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .child(metadata_error_banner(err))
+                    .child(metadata_error_banner(err, p))
                     .child(
                         div()
                             .id("aut-dismiss-error")
@@ -811,10 +813,10 @@ impl AgentDeskView {
                             .px(px(6.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
-                            .hover(|style| style.bg(rgb(0x450a0a)))
+                            .hover(|style| style.bg(p.status_negative_surface))
                             .cursor_pointer()
                             .text_xs()
-                            .text_color(rgb(0xfca5a5))
+                            .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
                             .on_click(cx.listener(|this, _event, _window, cx| {
                                 this.state.automations.error = None;
                                 cx.notify();
@@ -839,6 +841,7 @@ impl AgentDeskView {
                     0x1d4ed8,
                     0xffffff,
                     ui.loading,
+                    p,
                 )
                 .when(!ui.loading, |btn| {
                     btn.on_click(cx.listener(|this, _event, window, cx| {
@@ -854,6 +857,7 @@ impl AgentDeskView {
                     0x3f3f46,
                     0xe4e4e7,
                     ui.loading,
+                    p,
                 )
                 .when(!ui.loading, |btn| {
                     btn.on_click(cx.listener(|this, _event, _window, cx| {
@@ -884,6 +888,7 @@ impl AgentDeskView {
         calendar: &SystemLocalCalendar,
         cx: &mut Context<Self>,
     ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let ui = &self.state.automations;
         let job_id = job.id.clone();
         let is_focused = ui.focused_job_id.as_deref() == Some(job.id.as_str());
@@ -893,15 +898,15 @@ impl AgentDeskView {
 
         let mut badges = div().flex().flex_wrap().items_center().gap(px(6.0));
         if job.enabled {
-            badges = badges.child(workflow_badge("Đang bật", 0x22c55e));
+            badges = badges.child(workflow_badge("Đang bật", 0x22c55e, p));
         } else {
-            badges = badges.child(workflow_badge("Đang tắt", 0x71717a));
+            badges = badges.child(workflow_badge("Đang tắt", 0x71717a, p));
             if job.imported_from_hub {
-                badges = badges.child(workflow_badge("Từ hub.db — bật để kích hoạt", 0xf59e0b));
+                badges = badges.child(workflow_badge("Từ hub.db — bật để kích hoạt", 0xf59e0b, p));
             }
         }
         if job.auto_approve {
-            badges = badges.child(workflow_badge("Auto-Approve", 0x3b82f6));
+            badges = badges.child(workflow_badge("Auto-Approve", 0x3b82f6, p));
         }
 
         let schedule_label = format_automation_schedule_summary(&job.schedule, calendar);
@@ -911,7 +916,7 @@ impl AgentDeskView {
             .items_center()
             .gap(px(6.0))
             .text_xs()
-            .text_color(rgb(0xa1a1aa))
+            .text_color(p.text_muted)
             .child(automation_action_summary(job));
         if !job.action.project_name.trim().is_empty() {
             meta = meta.child(format!("· {}", job.action.project_name));
@@ -925,18 +930,19 @@ impl AgentDeskView {
             .text_xs()
             .child(
                 div()
-                    .text_color(rgb(0xd4d4d8))
+                    .text_color(p.text_secondary)
                     .child(automation_next_run_label(job, calendar)),
             );
         if let Some(last_status) = job.last_run_status {
             status_line = status_line.child(workflow_badge(
                 automation_run_status_label(last_status),
                 run_status_badge_color(last_status),
+                p,
             ));
             if let Some(last_ms) = job.last_run_at_ms.filter(|ms| *ms > 0) {
                 status_line = status_line.child(
                     div()
-                        .text_color(rgb(0x71717a))
+                        .text_color(p.text_muted)
                         .child(format_local_datetime_short(last_ms, calendar)),
                 );
             }
@@ -949,14 +955,17 @@ impl AgentDeskView {
             .rounded(px(8.0))
             .border_1()
             .border_color(if is_focused {
-                rgb(0x14b8a6)
+                gpui::Rgba {
+                    a: 0.42,
+                    ..crate::theme::status_ink_for_hex(0x14b8a6, p)
+                }
             } else {
-                rgb(0x27272a)
+                p.border_hairline
             })
             .bg(if is_focused {
-                rgb(0x0f1a19)
+                crate::theme::status_tint_for_hex(0x0f1a19, 0.16, p)
             } else {
-                rgb(0x111113)
+                p.bg_card
             })
             .flex()
             .flex_col()
@@ -984,7 +993,7 @@ impl AgentDeskView {
                                         div()
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xf4f4f5))
+                                            .text_color(p.text_primary)
                                             .child(job.name.clone()),
                                     )
                                     .child(badges),
@@ -992,7 +1001,7 @@ impl AgentDeskView {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(0xa1a1aa))
+                                    .text_color(p.text_muted)
                                     .child(schedule_label),
                             )
                             .child(meta)
@@ -1004,7 +1013,7 @@ impl AgentDeskView {
             card = card.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x71717a))
+                    .text_color(p.text_muted)
                     .child(truncate_chars(job.last_run_message.trim(), 200)),
             );
         }
@@ -1020,8 +1029,8 @@ impl AgentDeskView {
                 .p(px(8.0))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(0x27272a))
-                .bg(rgb(0x0d0d10));
+                .border_color(p.border_hairline)
+                .bg(p.bg_card);
             let mut shown = 0usize;
             for run in ui.runs_for_job(&job.id) {
                 if shown >= AUTOMATION_HISTORY_PREVIEW_LIMIT {
@@ -1062,6 +1071,7 @@ impl AgentDeskView {
                 if job.enabled { 0x3f3f46 } else { 0x15803d },
                 0xe4e4e7,
                 card_busy,
+                p,
             )
             .when(!card_busy, |btn| {
                 btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -1081,6 +1091,7 @@ impl AgentDeskView {
                 0x1d4ed8,
                 0xffffff,
                 card_busy,
+                p,
             )
             .when(!card_busy, |btn| {
                 btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -1096,6 +1107,7 @@ impl AgentDeskView {
                 0x3f3f46,
                 0xe4e4e7,
                 card_busy,
+                p,
             )
             .when(!card_busy, |btn| {
                 btn.on_click(cx.listener(move |this, _event, window, cx| {
@@ -1111,6 +1123,7 @@ impl AgentDeskView {
                 0xb91c1c,
                 0xffffff,
                 card_busy,
+                p,
             )
             .when(!card_busy, |btn| {
                 btn.on_click(cx.listener(move |this, _event, window, cx| {
@@ -1126,6 +1139,7 @@ impl AgentDeskView {
                 0x3f3f46,
                 0xa1a1aa,
                 false,
+                p,
             )
             .on_click(cx.listener(move |this, _event, _window, cx| {
                 this.handle_automation_toggle_history(hist_id.clone(), cx);
@@ -1143,6 +1157,7 @@ impl AgentDeskView {
         row_idx: usize,
         cx: &mut Context<Self>,
     ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let calendar = SystemLocalCalendar;
         let mut row = div()
             .w_full()
@@ -1152,8 +1167,8 @@ impl AgentDeskView {
             .p(px(6.0))
             .rounded(px(5.0))
             .border_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x111113))
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
             .child(
                 div()
                     .flex()
@@ -1163,8 +1178,9 @@ impl AgentDeskView {
                     .child(workflow_badge(
                         automation_run_status_label(run.status),
                         run_status_badge_color(run.status),
+                        p,
                     ))
-                    .child(div().text_xs().text_color(rgb(0x71717a)).child(format!(
+                    .child(div().text_xs().text_color(p.text_muted).child(format!(
                         "{} · {}",
                         automation_trigger_source_label(run.trigger_source),
                         format_local_datetime_short(run.started_at_ms, &calendar)
@@ -1175,7 +1191,7 @@ impl AgentDeskView {
             row = row.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0xfcd34d))
+                    .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
                     .child(format!("Bỏ qua: {}", run.skip_reason.trim())),
             );
         }
@@ -1183,7 +1199,7 @@ impl AgentDeskView {
             row = row.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x71717a))
+                    .text_color(p.text_muted)
                     .child(truncate_chars(run.message.trim(), 200)),
             );
         }
@@ -1201,9 +1217,9 @@ impl AgentDeskView {
                     .py(px(1.0))
                     .rounded(px(4.0))
                     .text_xs()
-                    .text_color(rgb(0x60a5fa))
+                    .text_color(crate::theme::status_ink_for_hex(0x60a5fa, p))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x1c1c22)))
+                    .hover(|style| style.bg(crate::theme::status_tint_for_hex(0x1c1c22, 0.16, p)))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.handle_automation_open_session(sid.clone(), window, cx);
                     }))
@@ -1221,9 +1237,9 @@ impl AgentDeskView {
                     .py(px(1.0))
                     .rounded(px(4.0))
                     .text_xs()
-                    .text_color(rgb(0x60a5fa))
+                    .text_color(crate::theme::status_ink_for_hex(0x60a5fa, p))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x1c1c22)))
+                    .hover(|style| style.bg(crate::theme::status_tint_for_hex(0x1c1c22, 0.16, p)))
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.handle_automation_open_workflow_run(rid.clone(), window, cx);
                     }))
@@ -1234,7 +1250,7 @@ impl AgentDeskView {
             links = links.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x71717a))
+                    .text_color(p.text_muted)
                     .child("Không có chi tiết bổ sung."),
             );
         }
@@ -1243,6 +1259,7 @@ impl AgentDeskView {
 
     /// Renders the Create/Edit automation job modal (IME-safe `ComposerView` inputs).
     pub(crate) fn render_automation_job_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let draft = match self.state.automations.editor.as_ref() {
             Some(draft) => draft,
             None => {
@@ -1252,8 +1269,8 @@ impl AgentDeskView {
                     .max_w_full()
                     .rounded(px(12.0))
                     .border_1()
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x111113))
+                    .border_color(p.border_strong)
+                    .bg(p.bg_card)
                     .p(px(16.0));
             }
         };
@@ -1265,7 +1282,7 @@ impl AgentDeskView {
             .px(px(14.0))
             .py(px(10.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
+            .border_color(p.border_hairline)
             .flex()
             .items_center()
             .justify_between()
@@ -1273,7 +1290,7 @@ impl AgentDeskView {
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xf4f4f5))
+                    .text_color(p.text_primary)
                     .child(if is_editing {
                         "Sửa Lịch tự động"
                     } else {
@@ -1286,10 +1303,10 @@ impl AgentDeskView {
                     .px(px(6.0))
                     .py(px(2.0))
                     .rounded(px(5.0))
-                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .hover(|style| style.bg(p.bg_hover))
                     .cursor_pointer()
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.close_active_modal(window, cx);
                     }))
@@ -1309,7 +1326,7 @@ impl AgentDeskView {
             .gap(px(12.0));
 
         if let Some(err) = draft.error.as_deref() {
-            body = body.child(metadata_error_banner(err));
+            body = body.child(metadata_error_banner(err, p));
         }
 
         // -- Name & enabled -------------------------------------------------
@@ -1323,7 +1340,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xd4d4d8))
+                            .text_color(p.text_secondary)
                             .child("Tên lịch *"),
                     )
                     .child(self.aut_name_input.clone()),
@@ -1338,6 +1355,7 @@ impl AgentDeskView {
                             "☐ Lịch đang tắt"
                         },
                         draft.enabled,
+                        p,
                     )
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         if let Some(ed) = this.state.automations.editor.as_mut() {
@@ -1354,7 +1372,7 @@ impl AgentDeskView {
             let picked = draft.schedule_kind == *kind;
             let kind_val = *kind;
             kind_row = kind_row.child(
-                automation_chip_button(("aut-kind", kidx), schedule_kind_label(*kind), picked)
+                automation_chip_button(("aut-kind", kidx), schedule_kind_label(*kind), picked, p)
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         if let Some(ed) = this.state.automations.editor.as_mut() {
                             ed.schedule_kind = kind_val;
@@ -1373,7 +1391,7 @@ impl AgentDeskView {
                     div()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xd4d4d8))
+                        .text_color(p.text_secondary)
                         .child("Lịch chạy"),
                 )
                 .child(kind_row),
@@ -1401,7 +1419,7 @@ impl AgentDeskView {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xd4d4d8))
+                                .text_color(p.text_secondary)
                                 .child("Ngày trong tháng (phân tách bởi dấu phẩy, VD: 1, 15)"),
                         )
                         .child(self.aut_days_of_month_input.clone()),
@@ -1417,7 +1435,7 @@ impl AgentDeskView {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xd4d4d8))
+                                .text_color(p.text_secondary)
                                 .child("Khoảng cách (số phút, 1–43200)"),
                         )
                         .child(self.aut_interval_minutes_input.clone()),
@@ -1436,8 +1454,8 @@ impl AgentDeskView {
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(match &preview {
-                    Ok(_) => rgb(0x4ade80),
-                    Err(_) => rgb(0xfca5a5),
+                    Ok(_) => crate::theme::status_ink_for_hex(0x4ade80, p),
+                    Err(_) => crate::theme::status_ink_for_hex(0xfca5a5, p),
                 })
                 .child(match preview {
                     Ok(label) => label,
@@ -1455,6 +1473,7 @@ impl AgentDeskView {
                     "aut-action-session",
                     "Phiên làm việc",
                     draft.action_kind == AutomationActionKind::Session,
+                    p,
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     if let Some(ed) = this.state.automations.editor.as_mut() {
@@ -1468,6 +1487,7 @@ impl AgentDeskView {
                     "aut-action-workflow",
                     "Workflow",
                     draft.action_kind == AutomationActionKind::Workflow,
+                    p,
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     if let Some(ed) = this.state.automations.editor.as_mut() {
@@ -1485,7 +1505,7 @@ impl AgentDeskView {
                     div()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xd4d4d8))
+                        .text_color(p.text_secondary)
                         .child("Hành động khi đến giờ"),
                 )
                 .child(action_kind_row),
@@ -1501,6 +1521,7 @@ impl AgentDeskView {
                         "aut-mode-new",
                         "Phiên mới",
                         draft.session_mode == AutomationSessionMode::New,
+                        p,
                     )
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         if let Some(ed) = this.state.automations.editor.as_mut() {
@@ -1514,6 +1535,7 @@ impl AgentDeskView {
                         "aut-mode-existing",
                         "Phiên có sẵn",
                         draft.session_mode == AutomationSessionMode::Existing,
+                        p,
                     )
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         if let Some(ed) = this.state.automations.editor.as_mut() {
@@ -1531,7 +1553,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xd4d4d8))
+                            .text_color(p.text_secondary)
                             .child("Chế độ phiên"),
                     )
                     .child(mode_row),
@@ -1554,7 +1576,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xd4d4d8))
+                            .text_color(p.text_secondary)
                             .child("Prompt gửi cho agent *"),
                     )
                     .child(self.aut_prompt_input.clone()),
@@ -1573,7 +1595,7 @@ impl AgentDeskView {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xd4d4d8))
+                                .text_color(p.text_secondary)
                                 .child("Tiêu đề workflow ({{title}}, tùy chọn)"),
                         )
                         .child(self.aut_input_title_input.clone()),
@@ -1587,7 +1609,7 @@ impl AgentDeskView {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xd4d4d8))
+                                .text_color(p.text_secondary)
                                 .child("Mô tả workflow ({{description}}, tùy chọn)"),
                         )
                         .child(self.aut_input_desc_input.clone()),
@@ -1606,6 +1628,7 @@ impl AgentDeskView {
                             "☐ Auto-Approve: Tắt"
                         },
                         draft.auto_approve,
+                        p,
                     )
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         if let Some(ed) = this.state.automations.editor.as_mut() {
@@ -1625,6 +1648,7 @@ impl AgentDeskView {
                             "☐ Gắn thời gian vào tiêu đề"
                         },
                         draft.title_timestamp,
+                        p,
                     )
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         if let Some(ed) = this.state.automations.editor.as_mut() {
@@ -1642,8 +1666,8 @@ impl AgentDeskView {
             .px(px(14.0))
             .py(px(10.0))
             .border_t_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x0d0d10))
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
             .flex()
             .items_center()
             .justify_end()
@@ -1656,6 +1680,7 @@ impl AgentDeskView {
                     0x3f3f46,
                     0xe4e4e7,
                     false,
+                    p,
                 )
                 .on_click(cx.listener(|this, _event, window, cx| {
                     this.close_active_modal(window, cx);
@@ -1675,6 +1700,7 @@ impl AgentDeskView {
                     0x1d4ed8,
                     0xffffff,
                     submitting,
+                    p,
                 )
                 .when(!submitting, |btn| {
                     btn.on_click(cx.listener(|this, _event, window, cx| {
@@ -1690,8 +1716,8 @@ impl AgentDeskView {
             .max_h(px(720.0))
             .rounded(px(12.0))
             .border_1()
-            .border_color(rgb(0x3f3f46))
-            .bg(rgb(0x111113))
+            .border_color(p.border_strong)
+            .bg(p.bg_card)
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -1702,6 +1728,7 @@ impl AgentDeskView {
 
     /// Renders the multi-timestamp editor for `Once` schedules.
     fn render_automation_once_inputs(&self, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let slots = self
             .state
             .automations
@@ -1714,7 +1741,7 @@ impl AgentDeskView {
             div()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0xd4d4d8))
+                .text_color(p.text_secondary)
                 .child(format!(
                     "Ngày giờ chạy (YYYY-MM-DD HH:MM, tối đa {MAX_AUTOMATION_RUN_ATS} mốc)"
                 )),
@@ -1723,7 +1750,7 @@ impl AgentDeskView {
             let mut chips = div().flex().flex_wrap().items_center().gap(px(6.0));
             for (sidx, label) in slots.iter().enumerate() {
                 chips = chips.child(
-                    automation_chip_button(("aut-once-chip", sidx), format!("{label} ×"), true)
+                    automation_chip_button(("aut-once-chip", sidx), format!("{label} ×"), true, p)
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             if let Some(ed) = this.state.automations.editor.as_mut() {
                                 ed.remove_once_run_at(sidx);
@@ -1753,6 +1780,7 @@ impl AgentDeskView {
                         0x3f3f46,
                         0xe4e4e7,
                         at_limit,
+                        p,
                     )
                     .when(!at_limit, |btn| {
                         btn.on_click(cx.listener(|this, _event, _window, cx| {
@@ -1783,6 +1811,7 @@ impl AgentDeskView {
 
     /// Renders the multi-slot HH:MM editor shared by Daily/Weekly/Monthly schedules.
     fn render_automation_time_input(&self, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let slots = self
             .state
             .automations
@@ -1795,7 +1824,7 @@ impl AgentDeskView {
             div()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0xd4d4d8))
+                .text_color(p.text_secondary)
                 .child(format!(
                     "Khung giờ chạy (HH:MM, tối đa {MAX_AUTOMATION_TIMES_OF_DAY} khung giờ)"
                 )),
@@ -1804,7 +1833,7 @@ impl AgentDeskView {
             let mut chips = div().flex().flex_wrap().items_center().gap(px(6.0));
             for (tidx, label) in slots.iter().enumerate() {
                 chips = chips.child(
-                    automation_chip_button(("aut-time-chip", tidx), format!("{label} ×"), true)
+                    automation_chip_button(("aut-time-chip", tidx), format!("{label} ×"), true, p)
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             if let Some(ed) = this.state.automations.editor.as_mut() {
                                 ed.remove_time_of_day(tidx);
@@ -1834,6 +1863,7 @@ impl AgentDeskView {
                         0x3f3f46,
                         0xe4e4e7,
                         at_limit,
+                        p,
                     )
                     .when(!at_limit, |btn| {
                         btn.on_click(cx.listener(|this, _event, _window, cx| {
@@ -1867,6 +1897,7 @@ impl AgentDeskView {
         kind: AutomationScheduleKind,
         cx: &mut Context<Self>,
     ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let (skip_weekdays, skip_dates, skip_error) = self
             .state
             .automations
@@ -1892,8 +1923,8 @@ impl AgentDeskView {
             .p(px(10.0))
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x0d0d10))
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -1901,7 +1932,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xe4e4e7))
+                    .text_color(p.text_secondary)
                     .child("Ngày loại trừ (tùy chọn)"),
             );
 
@@ -1911,7 +1942,7 @@ impl AgentDeskView {
                 let day_val = didx as u8;
                 let picked = skip_weekdays.contains(&day_val);
                 wd_chips = wd_chips.child(
-                    automation_chip_button(("aut-skip-wd", didx), *label, picked).on_click(
+                    automation_chip_button(("aut-skip-wd", didx), *label, picked, p).on_click(
                         cx.listener(move |this, _event, _window, cx| {
                             if let Some(ed) = this.state.automations.editor.as_mut() {
                                 ed.toggle_skip_weekday(day_val);
@@ -1929,7 +1960,7 @@ impl AgentDeskView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(0xa1a1aa))
+                            .text_color(p.text_muted)
                             .child("Bỏ qua các thứ"),
                     )
                     .child(wd_chips),
@@ -1945,7 +1976,7 @@ impl AgentDeskView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
+                    .child(div().text_xs().text_color(p.text_muted).child(format!(
                         "Bỏ qua ngày cụ thể ({}/{MAX_AUTOMATION_SKIP_DATES})",
                         skip_dates.len()
                     )))
@@ -1958,6 +1989,7 @@ impl AgentDeskView {
                                 0x3f3f46,
                                 0xfca5a5,
                                 false,
+                                p,
                             )
                             .on_click(cx.listener(
                                 |this, _event, _window, cx| {
@@ -1995,6 +2027,7 @@ impl AgentDeskView {
                             0x3f3f46,
                             0xe4e4e7,
                             at_limit,
+                            p,
                         )
                         .when(!at_limit, |btn| {
                             btn.on_click(cx.listener(|this, _event, _window, cx| {
@@ -2024,7 +2057,12 @@ impl AgentDeskView {
             );
 
         if let Some(err) = skip_error {
-            dates_block = dates_block.child(div().text_xs().text_color(rgb(0xfca5a5)).child(err));
+            dates_block = dates_block.child(
+                div()
+                    .text_xs()
+                    .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
+                    .child(err),
+            );
         }
 
         if !skip_dates.is_empty() {
@@ -2036,6 +2074,7 @@ impl AgentDeskView {
                         ("aut-skip-date-chip", didx),
                         format!("{date_str} ×"),
                         false,
+                        p,
                     )
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         if let Some(ed) = this.state.automations.editor.as_mut() {
@@ -2054,6 +2093,7 @@ impl AgentDeskView {
     /// Renders follow-up workflow templates, custom follow-up steps (reusing workflow step editor),
     /// and the execution chain preview.
     fn render_automation_follow_up_section(&self, submitting: bool, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let (templates, selected_ids, selected_labels, preview) = self
             .state
             .automations
@@ -2076,8 +2116,8 @@ impl AgentDeskView {
             .p(px(10.0))
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x0d0d10))
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -2085,13 +2125,13 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xe4e4e7))
+                    .text_color(p.text_secondary)
                     .child("Chuỗi tiếp nối (Follow-up, tùy chọn)"),
             );
 
         // Selected follow-up workflow templates.
         let mut tpl_block = div().flex().flex_col().gap(px(6.0)).child(
-            div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
+            div().text_xs().text_color(p.text_muted).child(format!(
                 "Workflow templates tiếp nối ({}/{MAX_AUTOMATION_FOLLOW_UP_TEMPLATES})",
                 selected_ids.len()
             )),
@@ -2108,8 +2148,8 @@ impl AgentDeskView {
                         .py(px(6.0))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(rgb(0x27272a))
-                        .bg(rgb(0x141417))
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_raised)
                         .flex()
                         .items_center()
                         .justify_between()
@@ -2117,7 +2157,7 @@ impl AgentDeskView {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(0xe4e4e7))
+                                .text_color(p.text_secondary)
                                 .child(format!("{}. {label}", fidx + 1)),
                         )
                         .child(
@@ -2133,6 +2173,7 @@ impl AgentDeskView {
                                         0x3f3f46,
                                         0xe4e4e7,
                                         up_disabled,
+                                        p,
                                     )
                                     .when(
                                         !up_disabled,
@@ -2158,6 +2199,7 @@ impl AgentDeskView {
                                         0x3f3f46,
                                         0xe4e4e7,
                                         down_disabled,
+                                        p,
                                     )
                                     .when(
                                         !down_disabled,
@@ -2183,6 +2225,7 @@ impl AgentDeskView {
                                         0x991b1b,
                                         0xfecaca,
                                         submitting,
+                                        p,
                                     )
                                     .when(!submitting, |btn| {
                                         btn.on_click(cx.listener(
@@ -2222,7 +2265,7 @@ impl AgentDeskView {
                         }
                     );
                     picker = picker.child(
-                        automation_chip_button(("aut-fu-tpl-add", aidx), label, false).when(
+                        automation_chip_button(("aut-fu-tpl-add", aidx), label, false, p).when(
                             !submitting,
                             |btn| {
                                 btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -2255,10 +2298,13 @@ impl AgentDeskView {
                     .p(px(8.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb(0x1e3a8a))
-                    .bg(rgb(0x0b1526))
+                    .border_color(gpui::Rgba {
+                        a: 0.42,
+                        ..crate::theme::status_ink_for_hex(0x1e3a8a, p)
+                    })
+                    .bg(crate::theme::status_tint_for_hex(0x0b1526, 0.16, p))
                     .text_xs()
-                    .text_color(rgb(0x93c5fd))
+                    .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
                     .child(line),
             );
         }
@@ -2268,6 +2314,7 @@ impl AgentDeskView {
 
     /// Renders the weekday toggle chips (CN, T2..T7) for Weekly schedules.
     fn render_automation_weekday_chips(&self, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let mut chips = div().flex().flex_wrap().items_center().gap(px(6.0));
         for (didx, label) in WEEKDAY_CHIP_LABELS.iter().enumerate() {
             let day_val = didx as u8;
@@ -2278,7 +2325,7 @@ impl AgentDeskView {
                 .as_ref()
                 .is_some_and(|ed| ed.weekdays.contains(&day_val));
             chips = chips.child(
-                automation_chip_button(("aut-weekday", didx), *label, picked).on_click(
+                automation_chip_button(("aut-weekday", didx), *label, picked, p).on_click(
                     cx.listener(move |this, _event, _window, cx| {
                         if let Some(ed) = this.state.automations.editor.as_mut() {
                             ed.toggle_weekday(day_val);
@@ -2296,7 +2343,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xd4d4d8))
+                    .text_color(p.text_secondary)
                     .child("Chạy vào các thứ"),
             )
             .child(chips)
@@ -2304,6 +2351,7 @@ impl AgentDeskView {
 
     /// Renders the project/workspace chip picker for Session-New and Workflow actions.
     fn render_automation_project_picker(&self, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let projects = self
             .state
             .automations
@@ -2325,7 +2373,7 @@ impl AgentDeskView {
             chips = chips.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0xfca5a5))
+                    .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
                     .child("Chưa có thư mục dự án khả dụng."),
             );
         } else {
@@ -2341,7 +2389,7 @@ impl AgentDeskView {
                 let path = proj.path.clone();
                 let node_id = proj.node_id.clone();
                 chips = chips.child(
-                    automation_chip_button(("aut-pick-proj", pidx), proj_name, picked).on_click(
+                    automation_chip_button(("aut-pick-proj", pidx), proj_name, picked, p).on_click(
                         cx.listener(move |this, _event, _window, cx| {
                             if let Some(ed) = this.state.automations.editor.as_mut() {
                                 ed.project_name = name.clone();
@@ -2366,7 +2414,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xd4d4d8))
+                    .text_color(p.text_secondary)
                     .child("Dự án (Workspace) *"),
             )
             .child(chips)
@@ -2375,7 +2423,7 @@ impl AgentDeskView {
                     div()
                         .truncate()
                         .text_xs()
-                        .text_color(rgb(0x71717a))
+                        .text_color(p.text_muted)
                         .child(selected_ws.clone()),
                 )
             })
@@ -2383,6 +2431,7 @@ impl AgentDeskView {
 
     /// Renders the optional session-group chip picker scoped to the selected project.
     fn render_automation_group_picker(&self, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let (groups, selected_project_id) = self
             .state
             .automations
@@ -2415,6 +2464,7 @@ impl AgentDeskView {
                     .editor
                     .as_ref()
                     .is_none_or(|ed| ed.group_id.trim().is_empty()),
+                p,
             )
             .on_click(cx.listener(|this, _event, _window, cx| {
                 if let Some(ed) = this.state.automations.editor.as_mut() {
@@ -2434,7 +2484,7 @@ impl AgentDeskView {
             let gid = group.id.clone();
             let gname = group.name.clone();
             chips = chips.child(
-                automation_chip_button(("aut-pick-group", gidx), group.name.clone(), picked)
+                automation_chip_button(("aut-pick-group", gidx), group.name.clone(), picked, p)
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         if let Some(ed) = this.state.automations.editor.as_mut() {
                             ed.group_id = gid.clone();
@@ -2453,7 +2503,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xd4d4d8))
+                    .text_color(p.text_secondary)
                     .child("Nhóm phiên (tùy chọn)"),
             )
             .child(chips)
@@ -2461,6 +2511,7 @@ impl AgentDeskView {
 
     /// Renders the existing-session picker for `Session (Existing)` actions.
     fn render_automation_session_picker(&self, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let editor_ws = self
             .state
             .automations
@@ -2497,7 +2548,7 @@ impl AgentDeskView {
             chips = chips.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0xfca5a5))
+                    .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
                     .child("Không có phiên Antigravity nào phù hợp."),
             );
         } else {
@@ -2522,6 +2573,7 @@ impl AgentDeskView {
                         if picked { 0x1d4ed8 } else { 0x3f3f46 },
                         if picked { 0xffffff } else { 0xd4d4d8 },
                         false,
+                        p,
                     )
                     .on_click(cx.listener(move |this, _event, _window, cx| {
                         if let Some(ed) = this.state.automations.editor.as_mut() {
@@ -2541,7 +2593,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xd4d4d8))
+                    .text_color(p.text_secondary)
                     .child("Phiên đích *"),
             )
             .child(chips)
@@ -2549,6 +2601,7 @@ impl AgentDeskView {
 
     /// Renders the workflow-template chip picker for `Workflow` actions.
     fn render_automation_template_picker(&self, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let templates = self
             .state
             .automations
@@ -2569,7 +2622,7 @@ impl AgentDeskView {
             chips = chips.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0xfca5a5))
+                    .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
                     .child("Chưa có workflow template nào — hãy tạo Template trước."),
             );
         } else {
@@ -2578,7 +2631,7 @@ impl AgentDeskView {
                 let tid = tpl.id.clone();
                 let tname = tpl.name.clone();
                 chips = chips.child(
-                    automation_chip_button(("aut-pick-tpl", tidx), tpl.name.clone(), picked)
+                    automation_chip_button(("aut-pick-tpl", tidx), tpl.name.clone(), picked, p)
                         .on_click(cx.listener(move |this, _event, _window, cx| {
                             if let Some(ed) = this.state.automations.editor.as_mut() {
                                 ed.template_id = tid.clone();
@@ -2598,7 +2651,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xd4d4d8))
+                    .text_color(p.text_secondary)
                     .child("Workflow Template *"),
             )
             .child(chips)
@@ -2609,6 +2662,7 @@ impl AgentDeskView {
         &self,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let (job_id, job_name) = self
             .state
             .automations
@@ -2621,7 +2675,7 @@ impl AgentDeskView {
             .px(px(14.0))
             .py(px(10.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
+            .border_color(p.border_hairline)
             .flex()
             .items_center()
             .justify_between()
@@ -2629,7 +2683,7 @@ impl AgentDeskView {
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xf4f4f5))
+                    .text_color(p.text_primary)
                     .child("Xóa lịch tự động?"),
             )
             .child(
@@ -2638,10 +2692,10 @@ impl AgentDeskView {
                     .px(px(6.0))
                     .py(px(2.0))
                     .rounded(px(5.0))
-                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .hover(|style| style.bg(p.bg_hover))
                     .cursor_pointer()
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .when(!deleting, |el| {
                         el.on_click(cx.listener(|this, _event, window, cx| {
                             this.close_active_modal(window, cx);
@@ -2659,7 +2713,7 @@ impl AgentDeskView {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0xd4d4d8))
+                    .text_color(p.text_secondary)
                     .child(format!(
                         "Lịch “{job_name}” sẽ bị xóa vĩnh viễn. Các lần chạy đã ghi nhận vẫn được giữ lại trong lịch sử."
                     )),
@@ -2669,8 +2723,8 @@ impl AgentDeskView {
             .px(px(14.0))
             .py(px(10.0))
             .border_t_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x0d0d10))
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
             .flex()
             .items_center()
             .justify_end()
@@ -2683,6 +2737,7 @@ impl AgentDeskView {
                     0x3f3f46,
                     0xe4e4e7,
                     deleting,
+                    p,
                 )
                 .when(!deleting, |btn| {
                     btn.on_click(cx.listener(|this, _event, window, cx| {
@@ -2702,6 +2757,7 @@ impl AgentDeskView {
                     0xb91c1c,
                     0xffffff,
                     deleting,
+                    p,
                 )
                 .when(!deleting && !job_id.is_empty(), |btn| {
                     btn.on_click(cx.listener(|this, _event, window, cx| {
@@ -2716,8 +2772,8 @@ impl AgentDeskView {
             .max_w_full()
             .rounded(px(12.0))
             .border_1()
-            .border_color(rgb(0x3f3f46))
-            .bg(rgb(0x111113))
+            .border_color(p.border_strong)
+            .bg(p.bg_card)
             .flex()
             .flex_col()
             .overflow_hidden()

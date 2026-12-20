@@ -154,6 +154,14 @@ Toàn bộ tính năng của `agent-manager` được chia thành **6 chặng** 
 - [ ] `core` + `app` + `server`: **Error Logs** (`errors.jsonl` có gom nhóm fingerprint, lọc `backend`/`frontend`/`agent`, resolve/resolve-all, nút tạo phiên "Debug with Agent")
 - [ ] **Mục cân nhắc quyết định ở các chặng sau:** đồng bộ nhiều máy (`hub`/`node`), tự rebuild & restart từ UI, và click cửa sổ Antigravity qua macOS Accessibility (**AX**).
 
+### UI — Làm mới giao diện Desktop GPUI (5 phần, đồng bộ tiếng Anh) *(Hoàn thành cả 5 phần trên các nhánh feat/ui-part1..5)*
+- [x] `app`: **Phần 1 — Nền Design System + Khung 3 cột & Sidebar** *(spec `2026-12-19-ui-part1-design-system-and-sidebar-design.md`)* — theme 8 bảng màu × 2 chế độ + persistence, icon SVG nhúng qua `AssetSource`, UI kit thuần + widget, khung 3 cột kéo giãn có min–max/double-click reset, Sidebar mới bằng tiếng Anh (Recently finished, menu dự án `…`, footer `node:port`/`⌘`/sun-moon), modal Settings thống nhất với tab Appearance & General.
+- [x] `app`: **Phần 2 — Session Inbox & `SessionCard` (Cột 2)** *(spec `2026-12-20-ui-part2-session-inbox-design.md`)* — `inbox_state.rs` + `inbox_view.rs` thuần `ThemeTokens`/`label_color_tokens`, header động + Filter Popover + Active Filter Pills + Project Auto-Approve bar + `Needs approval`, `SessionCard` / `SubSessionItem`, Session Context Menu, `Recently finished` sorting + `Show more` pagination, unread dot.
+- [x] `app`: **Phần 3 — Chat Header, Markdown Stream, Thinking/ToolGroup & Diff Viewer (Cột 3)** *(spec `2026-12-20-ui-part3-chat-markdown-diff-design.md`)* — `markdown.rs` thuần Rust (0 crate mới), `diff_view.rs` theo `diff_*`, `chat_view.rs` với Chat Header tiếng Anh + inline rename (`Pencil`) + `Chat`/`Diff` toggle + smart tool summary + `Subagents` card & read-only footer. *Smoke test OK.*
+- [x] `app`: **Phần 4 — Composer, Split Panes & Spotlight** *(spec `2026-12-20-ui-part4-composer-split-spotlight-design.md`)* — `ComposerTheme::from_tokens`, restyle Composer bar/quote bar/external notice/Spotlight modal/Split Panes & header controls sang `ThemeTokens` + Lucide SVGs + Markdown trong split panes + copy tiếng Anh.
+- [x] `app`: **Phần 5 — Các màn phụ, Modal, Popover & đồng bộ toàn bộ 53 input** *(spec `2026-12-20-ui-part5-secondary-screens-modals-design.md`)* — `status_ink_for_hex`/`status_tint_for_hex`, `sync_all_input_themes`, retokenize toàn bộ `view.rs`, `workflow_view.rs`, `gitforge_view.rs`, `extensions_view.rs`, `project_manager_view.rs`, `automation_view.rs`, `desktop_ux_view.rs`, `voice_view.rs` (màu cứng prod `1.503 → 30`), gỡ `col3_is_legacy_dark` và `legacy_dark_guard`, chuyển menu Spotlight sang `"Quick Search (Spotlight)"`.
+- [ ] `web`: **Phần 6 (tùy chọn)** — Mobile PWA.
+
 ---
 
 ## 7. Những điểm để ngỏ cho các chặng sau

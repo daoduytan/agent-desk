@@ -7,18 +7,33 @@ use agent_desk_core::settings_store::{RemoteServerSettings, parse_roots_list};
 use agent_desk_core::tunnel::TunnelState;
 use agent_desk_server::LiveServerSettings;
 
-/// Active tab inside the Desktop Remote Access & Server modal.
+/// Tab inside the unified Settings modal.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum RemoteAccessTab {
+pub enum SettingsTab {
     #[default]
-    Connect,
-    Settings,
+    Appearance,
+    RemoteAccess,
+    Server,
 }
 
-/// Pure UI state for the Remote Access modal (QR code, ngrok tunnel, live settings, hooks).
+impl SettingsTab {
+    pub const ALL: [Self; 3] = [Self::Appearance, Self::RemoteAccess, Self::Server];
+
+    /// English pill label shown in the Settings modal tab bar.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance & General",
+            Self::RemoteAccess => "Remote Access & QR",
+            Self::Server => "Server & Hooks",
+        }
+    }
+}
+
+/// Pure UI state for the Settings modal (remote access QR, ngrok tunnel,
+/// live server settings, Antigravity hooks, appearance placeholders).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteAccessModalState {
-    pub active_tab: RemoteAccessTab,
+    pub active_tab: SettingsTab,
     pub selected_kind: Option<AccessUrlKind>,
     pub embed_token_in_qr: bool,
     pub show_pin: bool,
@@ -39,7 +54,7 @@ pub struct RemoteAccessModalState {
 impl Default for RemoteAccessModalState {
     fn default() -> Self {
         Self {
-            active_tab: RemoteAccessTab::Connect,
+            active_tab: SettingsTab::Appearance,
             selected_kind: None,
             embed_token_in_qr: true,
             show_pin: false,
@@ -144,7 +159,7 @@ impl RemoteAccessModalState {
         let trimmed_port = self.port_draft.trim();
         let port = trimmed_port
             .parse::<u16>()
-            .map_err(|_| format!("Cổng không hợp lệ: '{trimmed_port}' (nhập 1..=65535)."))?;
+            .map_err(|_| format!("Invalid port: '{trimmed_port}' (enter 1..=65535)."))?;
         let raw_settings = RemoteServerSettings {
             port,
             access_token: Some(self.pin_draft.clone()),
@@ -295,11 +310,32 @@ mod tests {
         assert!(state.parse_form_to_settings(&home).is_err());
 
         state.port_draft = "abc".to_string();
-        assert!(state.parse_form_to_settings(&home).is_err());
+        let err = state.parse_form_to_settings(&home).unwrap_err();
+        assert!(err.contains("Invalid port"), "unexpected error: {err}");
 
         state.port_draft = "7420".to_string();
         state.pin_draft = "bad;token".to_string();
         assert!(state.parse_form_to_settings(&home).is_err());
+    }
+
+    #[test]
+    fn settings_tab_defaults_and_labels_cover_three_tabs() {
+        assert_eq!(SettingsTab::default(), SettingsTab::Appearance);
+        assert_eq!(
+            SettingsTab::ALL,
+            [
+                SettingsTab::Appearance,
+                SettingsTab::RemoteAccess,
+                SettingsTab::Server,
+            ]
+        );
+        assert_eq!(SettingsTab::Appearance.label(), "Appearance & General");
+        assert_eq!(SettingsTab::RemoteAccess.label(), "Remote Access & QR");
+        assert_eq!(SettingsTab::Server.label(), "Server & Hooks");
+        assert_eq!(
+            RemoteAccessModalState::default().active_tab,
+            SettingsTab::Appearance
+        );
     }
 
     #[test]

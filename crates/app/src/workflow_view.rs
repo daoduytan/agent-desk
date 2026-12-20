@@ -19,7 +19,7 @@ use agent_desk_core::workflow::{
 use agent_desk_core::workspace_files::list_workspace_files;
 use gpui::{
     AnyElement, Context, Div, ElementId, ExternalPaths, FontWeight, Image, ImageFormat, ObjectFit,
-    PathPromptOptions, SharedString, Stateful, Window, div, img, prelude::*, px, rgb,
+    PathPromptOptions, SharedString, Stateful, Window, div, img, prelude::*, px,
 };
 
 use crate::attachment_state::{
@@ -553,18 +553,23 @@ pub(crate) fn active_attach_workspace_filter(state: &WorkspaceState) -> Option<&
     }
 }
 
-pub(crate) fn workflow_badge(label: impl Into<SharedString>, color_rgb: u32) -> Div {
+pub(crate) fn workflow_badge(
+    label: impl Into<SharedString>,
+    color_rgb: u32,
+    p: &'static crate::theme::ThemeTokens,
+) -> Div {
+    let ink = crate::theme::status_ink_for_hex(color_rgb, p);
     div()
         .flex_shrink_0()
         .px(px(7.0))
         .py(px(2.0))
         .rounded(px(999.0))
         .border_1()
-        .border_color(rgb_alpha(color_rgb, 0x55))
-        .bg(rgb_alpha(color_rgb, 0x20))
+        .border_color(gpui::Rgba { a: 0.38, ..ink })
+        .bg(gpui::Rgba { a: 0.14, ..ink })
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(color_rgb))
+        .text_color(ink)
         .child(label.into())
 }
 
@@ -575,6 +580,7 @@ pub(crate) fn workflow_action_button(
     hover_hex: u32,
     text_hex: u32,
     disabled: bool,
+    p: &'static crate::theme::ThemeTokens,
 ) -> Stateful<Div> {
     let mut btn = div()
         .id(id)
@@ -585,13 +591,58 @@ pub(crate) fn workflow_action_button(
         .text_xs()
         .font_weight(FontWeight::MEDIUM);
     if disabled {
-        btn = btn.bg(rgb(0x27272a)).text_color(rgb(0x71717a));
-    } else {
         btn = btn
-            .bg(rgb(bg_hex))
-            .hover(move |style| style.bg(rgb(hover_hex)))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
+            .text_color(p.text_muted);
+    } else {
+        let is_primary = matches!(bg_hex, 0x2563eb | 0x1d4ed8);
+        let is_danger = matches!(bg_hex, 0xdc2626 | 0xb91c1c | 0x7f1d1d | 0x991b1b);
+        let is_amber = matches!(bg_hex, 0xd97706 | 0xb45309 | 0x78350f);
+        let is_green = matches!(bg_hex, 0x16a34a | 0x15803d | 0x14532d);
+        let (bg, hover, fg, border) = if is_primary {
+            (
+                p.btn_primary_bg,
+                p.btn_primary_hover,
+                p.btn_primary_ink,
+                p.btn_primary_bg,
+            )
+        } else if is_danger {
+            (
+                p.status_negative_surface,
+                gpui::Rgba {
+                    a: 0.28,
+                    ..p.status_negative
+                },
+                p.status_negative_ink,
+                p.status_negative_border,
+            )
+        } else if is_amber {
+            (
+                p.accent_amber_surface,
+                p.accent_amber_hover,
+                p.accent_amber_ink,
+                p.accent_amber_border,
+            )
+        } else if is_green {
+            (
+                p.status_positive_surface,
+                p.status_positive_hover,
+                p.status_positive_ink,
+                p.status_positive_border,
+            )
+        } else {
+            let _ = (hover_hex, text_hex);
+            (p.bg_raised, p.bg_hover, p.text_secondary, p.border_hairline)
+        };
+        btn = btn
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .hover(move |style| style.bg(hover))
             .cursor_pointer()
-            .text_color(rgb(text_hex));
+            .text_color(fg);
     }
     btn.child(label.into())
 }
@@ -3482,6 +3533,7 @@ impl AgentDeskView {
         message: String,
         cx: &mut Context<Self>,
     ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         div()
             .w_full()
             .min_w(px(0.0))
@@ -3489,8 +3541,8 @@ impl AgentDeskView {
             .px(px(16.0))
             .py(px(8.0))
             .border_b_1()
-            .border_color(rgb(0x7f1d1d))
-            .bg(rgb(0x2a1215))
+            .border_color(p.status_negative_border)
+            .bg(p.status_negative_surface)
             .flex()
             .items_center()
             .justify_between()
@@ -3500,7 +3552,7 @@ impl AgentDeskView {
                     .flex_1()
                     .min_w(px(0.0))
                     .text_xs()
-                    .text_color(rgb(0xfca5a5))
+                    .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
                     .child(message),
             )
             .child(
@@ -3510,10 +3562,10 @@ impl AgentDeskView {
                     .px(px(6.0))
                     .py(px(2.0))
                     .rounded(px(4.0))
-                    .hover(|style| style.bg(rgb(0x450a0a)))
+                    .hover(|style| style.bg(p.status_negative_surface))
                     .cursor_pointer()
                     .text_xs()
-                    .text_color(rgb(0xfca5a5))
+                    .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.state.workflows.action_error = None;
                         cx.notify();
@@ -3524,6 +3576,7 @@ impl AgentDeskView {
 
     /// Renders Column 3 when [`ChatViewMode::Workflows`] is active.
     pub(crate) fn render_workflows_view(&self, _now_ms: i64, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let ui = &self.state.workflows;
         let offline = ui.offline_unavailable;
         let active_count = self.state.active_workflow_runs_count();
@@ -3545,7 +3598,7 @@ impl AgentDeskView {
             .gap(px(10.0));
         if self.state.selected_session_id.is_some() {
             header_left = header_left.child(
-                header_button("wf-back-to-chat-btn", "← Chat", false).on_click(cx.listener(
+                header_button("wf-back-to-chat-btn", "← Chat", false, p).on_click(cx.listener(
                     |this, _event, _window, cx| {
                         this.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
                     },
@@ -3568,13 +3621,14 @@ impl AgentDeskView {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xf4f4f5))
+                                .text_color(p.text_primary)
                                 .child("Workflows"),
                         )
                         .when(active_count > 0, |el| {
                             el.child(workflow_badge(
                                 format!("{active_count} đang chạy"),
                                 0x22c55e,
+                                p,
                             ))
                         }),
                 )
@@ -3582,7 +3636,7 @@ impl AgentDeskView {
                     div()
                         .truncate()
                         .text_xs()
-                        .text_color(rgb(0xa1a1aa))
+                        .text_color(p.text_muted)
                         .child(subtitle),
                 ),
         );
@@ -3598,13 +3652,14 @@ impl AgentDeskView {
             .p(px(2.0))
             .rounded(px(6.0))
             .border_1()
-            .border_color(rgb(0x3f3f46))
-            .bg(rgb(0x18181b))
+            .border_color(p.border_strong)
+            .bg(p.bg_raised)
             .child(
                 header_button(
                     "wf-tab-runs",
                     format!("Runs ({})", ui.runs.len()),
                     is_runs_tab,
+                    p,
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.state.workflows.set_tab(WorkflowTab::Runs);
@@ -3617,6 +3672,7 @@ impl AgentDeskView {
                     "wf-tab-templates",
                     format!("Templates ({})", ui.templates.len()),
                     is_templates_tab,
+                    p,
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.state.workflows.set_tab(WorkflowTab::Templates);
@@ -3629,6 +3685,7 @@ impl AgentDeskView {
                     "wf-tab-schedules",
                     format!("Schedules ({automation_enabled_count})"),
                     is_schedules_tab,
+                    p,
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.state.workflows.set_tab(WorkflowTab::Schedules);
@@ -3645,6 +3702,7 @@ impl AgentDeskView {
             0x3f3f46,
             0xe4e4e7,
             header_disabled,
+            p,
         )
         .when(!header_disabled, |btn| {
             btn.on_click(cx.listener(|this, _event, window, cx| {
@@ -3659,6 +3717,7 @@ impl AgentDeskView {
             0x1d4ed8,
             0xffffff,
             header_disabled,
+            p,
         )
         .when(!header_disabled, |btn| {
             btn.on_click(cx.listener(|this, _event, window, cx| {
@@ -3679,7 +3738,7 @@ impl AgentDeskView {
             .px(px(16.0))
             .py(px(8.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
+            .border_color(p.border_hairline)
             .flex()
             .flex_wrap()
             .items_center()
@@ -3702,7 +3761,7 @@ impl AgentDeskView {
             .flex_1()
             .min_w(px(0.0))
             .h_full()
-            .bg(rgb(0x09090b))
+            .bg(p.bg_session_detail)
             .flex()
             .flex_col()
             .child(header);
@@ -3715,11 +3774,11 @@ impl AgentDeskView {
                     .px(px(16.0))
                     .py(px(8.0))
                     .border_b_1()
-                    .border_color(rgb(0x78350f))
-                    .bg(rgb(0x271c0c))
+                    .border_color(p.accent_amber_border)
+                    .bg(p.accent_amber_surface)
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0xfcd34d))
+                    .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
                     .child(workflow_offline_banner_text()),
             );
         }
@@ -3742,6 +3801,7 @@ impl AgentDeskView {
     }
 
     fn render_workflow_runs_tab(&self, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let ui = &self.state.workflows;
         let active_only = ui.filter == WorkflowRunFilter::Active;
         let active_count = self.state.active_workflow_runs_count();
@@ -3751,7 +3811,7 @@ impl AgentDeskView {
         let filter_bar = div()
             .p(px(10.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
+            .border_color(p.border_hairline)
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -3761,6 +3821,7 @@ impl AgentDeskView {
                     "wf-filter-active",
                     format!("Đang chạy ({active_count})"),
                     active_only,
+                    p,
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.state.workflows.set_filter(WorkflowRunFilter::Active);
@@ -3773,6 +3834,7 @@ impl AgentDeskView {
                     "wf-filter-all",
                     format!("Tất cả ({total_count})"),
                     !active_only,
+                    p,
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.state.workflows.set_filter(WorkflowRunFilter::All);
@@ -3829,20 +3891,20 @@ impl AgentDeskView {
                         .rounded(px(8.0))
                         .border_1()
                         .border_color(if is_selected {
-                            rgb(0x3b82f6)
+                            p.focus_ring
                         } else {
-                            rgb(0x27272a)
+                            p.border_hairline
                         })
                         .bg(if is_selected {
-                            rgb_alpha(0x2563eb, 0x1c)
+                            crate::theme::status_tint_for_hex(0x2563eb, 0.110, p)
                         } else {
-                            rgb(0x18181b)
+                            p.bg_raised
                         })
                         .hover(move |style| {
                             style.bg(if is_selected {
-                                rgb_alpha(0x2563eb, 0x26)
+                                crate::theme::status_tint_for_hex(0x2563eb, 0.149, p)
                             } else {
-                                rgb(0x27272a)
+                                p.bg_hover
                             })
                         })
                         .cursor_pointer()
@@ -3867,16 +3929,16 @@ impl AgentDeskView {
                                         .truncate()
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(0xf4f4f5))
+                                        .text_color(p.text_primary)
                                         .child(run_title),
                                 )
-                                .child(workflow_badge(status_label, status_color)),
+                                .child(workflow_badge(status_label, status_color, p)),
                         )
                         .child(
                             div()
                                 .truncate()
                                 .text_xs()
-                                .text_color(rgb(0xa1a1aa))
+                                .text_color(p.text_muted)
                                 .child(meta_parts.join(" · ")),
                         ),
                 );
@@ -3888,8 +3950,8 @@ impl AgentDeskView {
             .h_full()
             .flex_shrink_0()
             .border_r_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x111113))
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
             .flex()
             .flex_col()
             .child(filter_bar)
@@ -3922,6 +3984,7 @@ impl AgentDeskView {
     }
 
     fn render_workflow_run_detail(&self, run: &WorkflowRun, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let ui = &self.state.workflows;
         let disabled = ui.offline_unavailable || ui.action_pending;
         let status_label = workflow_run_status_label(run.status);
@@ -3946,20 +4009,21 @@ impl AgentDeskView {
             .flex_wrap()
             .items_center()
             .gap(px(8.0))
-            .child(workflow_badge(status_label, status_color));
+            .child(workflow_badge(status_label, status_color, p));
         if !run.project_name.trim().is_empty() {
-            header_meta = header_meta.child(workflow_badge(run.project_name.clone(), 0x3b82f6));
+            header_meta = header_meta.child(workflow_badge(run.project_name.clone(), 0x3b82f6, p));
         }
         if !run.template_name.trim().is_empty() {
             header_meta = header_meta.child(workflow_badge(
                 format!("Template: {}", run.template_name),
                 0xa855f7,
+                p,
             ));
         }
         header_meta = header_meta.child(
             div()
                 .text_xs()
-                .text_color(rgb(0xa1a1aa))
+                .text_color(p.text_muted)
                 .child(workflow_run_step_progress_label(run)),
         );
 
@@ -3974,6 +4038,7 @@ impl AgentDeskView {
                     0x1d4ed8,
                     0xdbeafe,
                     false,
+                    p,
                 )
                 .on_click(cx.listener(move |this, _event, window, cx| {
                     this.handle_open_workflow_session(&sid, window, cx);
@@ -3996,6 +4061,7 @@ impl AgentDeskView {
                     if run.auto_approve { 0x15803d } else { 0x3f3f46 },
                     if run.auto_approve { 0xbbf7d0 } else { 0xd4d4d8 },
                     disabled,
+                    p,
                 )
                 .when(!disabled, |btn| {
                     btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -4015,6 +4081,7 @@ impl AgentDeskView {
                     0x3f3f46,
                     0xfcd34d,
                     disabled,
+                    p,
                 )
                 .when(!disabled, |btn| {
                     btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -4033,6 +4100,7 @@ impl AgentDeskView {
                         0x1d4ed8,
                         0xffffff,
                         disabled,
+                        p,
                     )
                     .when(!disabled, |btn| {
                         btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -4058,6 +4126,7 @@ impl AgentDeskView {
                             0x1d4ed8,
                             0xdbeafe,
                             disabled,
+                            p,
                         )
                         .when(!disabled, |btn| {
                             btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -4078,6 +4147,7 @@ impl AgentDeskView {
                             0x3f3f46,
                             0xe4e4e7,
                             disabled,
+                            p,
                         )
                         .when(!disabled, |btn| {
                             btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -4101,6 +4171,7 @@ impl AgentDeskView {
                         0x3f3f46,
                         0xe4e4e7,
                         disabled,
+                        p,
                     )
                     .when(!disabled, |btn| {
                         btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -4127,22 +4198,22 @@ impl AgentDeskView {
                         .rounded(px(6.0))
                         .border_1()
                         .border_color(if stop_on {
-                            rgb(0xef4444)
+                            p.status_negative_border
                         } else {
-                            rgb(0x3f3f46)
+                            p.border_strong
                         })
                         .bg(if stop_on {
-                            rgb_alpha(0xef4444, 0x20)
+                            crate::theme::status_tint_for_hex(0xef4444, 0.125, p)
                         } else {
-                            rgb(0x18181b)
+                            p.bg_raised
                         })
-                        .hover(|style| style.bg(rgb(0x27272a)))
+                        .hover(|style| style.bg(p.bg_hover))
                         .cursor_pointer()
                         .text_xs()
                         .text_color(if stop_on {
-                            rgb(0xfca5a5)
+                            crate::theme::status_ink_for_hex(0xfca5a5, p)
                         } else {
-                            rgb(0xa1a1aa)
+                            p.text_muted
                         })
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.state.workflows.cancel_stop_active_session =
@@ -4166,6 +4237,7 @@ impl AgentDeskView {
                     0x991b1b,
                     0xfecaca,
                     disabled,
+                    p,
                 )
                 .when(!disabled, |btn| {
                     btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -4186,6 +4258,7 @@ impl AgentDeskView {
                             0xb91c1c,
                             0xffffff,
                             disabled,
+                            p,
                         )
                         .when(!disabled, |btn| {
                             btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -4201,6 +4274,7 @@ impl AgentDeskView {
                             0x3f3f46,
                             0xe4e4e7,
                             false,
+                            p,
                         )
                         .on_click(cx.listener(
                             |this, _event, _window, cx| {
@@ -4219,6 +4293,7 @@ impl AgentDeskView {
                         0x7f1d1d,
                         0xfca5a5,
                         disabled,
+                        p,
                     )
                     .when(!disabled, |btn| {
                         btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -4241,6 +4316,7 @@ impl AgentDeskView {
                     if is_editing { 0x1d4ed8 } else { 0x3f3f46 },
                     if is_editing { 0xffffff } else { 0xe4e4e7 },
                     disabled,
+                    p,
                 )
                 .when(!disabled, |btn| {
                     btn.on_click(cx.listener(move |this, _event, window, cx| {
@@ -4255,8 +4331,8 @@ impl AgentDeskView {
             .p(px(14.0))
             .rounded(px(10.0))
             .border_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x111113))
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -4269,7 +4345,7 @@ impl AgentDeskView {
                         div()
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf4f4f5))
+                            .text_color(p.text_primary)
                             .child(run_title),
                     )
                     .when(!run.workspace_path.trim().is_empty(), |el| {
@@ -4277,7 +4353,7 @@ impl AgentDeskView {
                             div()
                                 .truncate()
                                 .text_xs()
-                                .text_color(rgb(0x71717a))
+                                .text_color(p.text_muted)
                                 .child(run.workspace_path.clone()),
                         )
                     }),
@@ -4292,10 +4368,10 @@ impl AgentDeskView {
                     .py(px(6.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb_alpha(0x06b6d4, 0x55))
-                    .bg(rgb_alpha(0x06b6d4, 0x16))
+                    .border_color(crate::theme::status_tint_for_hex(0x06b6d4, 0.333, p))
+                    .bg(crate::theme::status_tint_for_hex(0x06b6d4, 0.086, p))
                     .text_xs()
-                    .text_color(rgb(0xa5f3fc))
+                    .text_color(crate::theme::status_ink_for_hex(0xa5f3fc, p))
                     .child(
                         "Đang chờ lượt hiện tại của phiên gắn kèm kết thúc trước khi chạy Bước 1.",
                     ),
@@ -4308,15 +4384,15 @@ impl AgentDeskView {
                     .py(px(6.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb(0x78350f))
-                    .bg(rgb(0x271c0c))
+                    .border_color(p.accent_amber_border)
+                    .bg(p.accent_amber_surface)
                     .text_xs()
-                    .text_color(rgb(0xfcd34d))
+                    .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
                     .child(format!("Lý do tạm dừng: {}", run.pause_reason)),
             );
         }
         if !run.error_message.trim().is_empty() {
-            header_card = header_card.child(metadata_error_banner(&run.error_message));
+            header_card = header_card.child(metadata_error_banner(&run.error_message, p));
         }
 
         let mut detail = div()
@@ -4340,7 +4416,7 @@ impl AgentDeskView {
             div()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0xa1a1aa))
+                .text_color(p.text_muted)
                 .child(format!("Các bước ({})", run.steps.len())),
         );
 
@@ -4376,15 +4452,18 @@ impl AgentDeskView {
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
-                .child(workflow_badge(st_label, st_color))
-                .child(workflow_badge(kind_tag, 0x64748b));
+                .child(workflow_badge(st_label, st_color, p))
+                .child(workflow_badge(kind_tag, 0x64748b, p));
 
             if step.attempts > 1 {
-                step_meta =
-                    step_meta.child(workflow_badge(format!("Lần {}", step.attempts), 0x3b82f6));
+                step_meta = step_meta.child(workflow_badge(
+                    format!("Lần {}", step.attempts),
+                    0x3b82f6,
+                    p,
+                ));
             }
             if !step.spec.model.trim().is_empty() {
-                step_meta = step_meta.child(workflow_badge(step.spec.model.clone(), 0x71717a));
+                step_meta = step_meta.child(workflow_badge(step.spec.model.clone(), 0x71717a, p));
             }
             let step_sid = step.session_id.trim().to_string();
             if !step_sid.is_empty() && self.session_exists_in_state(&step_sid) {
@@ -4396,6 +4475,7 @@ impl AgentDeskView {
                         0x1d4ed8,
                         0xdbeafe,
                         false,
+                        p,
                     )
                     .on_click(cx.listener(move |this, _event, window, cx| {
                         this.handle_open_workflow_session(&step_sid, window, cx);
@@ -4409,11 +4489,11 @@ impl AgentDeskView {
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(if is_current {
-                    rgb(0x3b82f6)
+                    p.focus_ring
                 } else {
-                    rgb(0x27272a)
+                    p.border_hairline
                 })
-                .bg(rgb(0x111113))
+                .bg(p.bg_card)
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
@@ -4429,7 +4509,7 @@ impl AgentDeskView {
                                 .min_w(px(0.0))
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xf4f4f5))
+                                .text_color(p.text_primary)
                                 .child(step_display_title(&step.spec, idx)),
                         )
                         .child(step_meta),
@@ -4439,12 +4519,12 @@ impl AgentDeskView {
                 step_card = step_card.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0xa5f3fc))
+                        .text_color(crate::theme::status_ink_for_hex(0xa5f3fc, p))
                         .child(format!("Ghi chú: {}", step.note)),
                 );
             }
             if !step.error_message.trim().is_empty() {
-                step_card = step_card.child(metadata_error_banner(&step.error_message));
+                step_card = step_card.child(metadata_error_banner(&step.error_message, p));
             }
             if !step.spec.attachments.is_empty() {
                 // Workspace-kind attachments resolve against the step's
@@ -4460,7 +4540,7 @@ impl AgentDeskView {
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .child(div().text_xs().text_color(rgb(0xa1a1aa)).child("Đính kèm:"))
+                        .child(div().text_xs().text_color(p.text_muted).child("Đính kèm:"))
                         .child(self.render_message_attachments(
                             &step.spec.attachments,
                             step_ws.as_deref(),
@@ -4487,6 +4567,7 @@ impl AgentDeskView {
                             0x27272a,
                             0xd4d4d8,
                             false,
+                            p,
                         )
                         .on_click(cx.listener(
                             move |this, _event, _window, cx| {
@@ -4510,6 +4591,7 @@ impl AgentDeskView {
                             0x27272a,
                             0x93c5fd,
                             false,
+                            p,
                         )
                         .on_click(cx.listener(
                             move |this, _event, _window, cx| {
@@ -4529,10 +4611,10 @@ impl AgentDeskView {
                         .p(px(8.0))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(rgb(0x27272a))
-                        .bg(rgb(0x09090b))
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_session_detail)
                         .text_xs()
-                        .text_color(rgb(0xd4d4d8))
+                        .text_color(p.text_secondary)
                         .child(step.rendered_prompt.clone()),
                 );
             }
@@ -4543,10 +4625,13 @@ impl AgentDeskView {
                         .p(px(8.0))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(rgb(0x1e3a8a))
-                        .bg(rgb(0x0b1220))
+                        .border_color(gpui::Rgba {
+                            a: 0.42,
+                            ..crate::theme::status_ink_for_hex(0x1e3a8a, p)
+                        })
+                        .bg(crate::theme::status_tint_for_hex(0x0b1220, 0.16, p))
                         .text_xs()
-                        .text_color(rgb(0xbfdbfe))
+                        .text_color(crate::theme::status_ink_for_hex(0xbfdbfe, p))
                         .child(step.output_summary.clone()),
                 );
             }
@@ -4558,6 +4643,7 @@ impl AgentDeskView {
     }
 
     fn render_workflow_templates_tab(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let ui = &self.state.workflows;
         let disabled = ui.offline_unavailable || ui.action_pending;
 
@@ -4594,15 +4680,17 @@ impl AgentDeskView {
                     .child(workflow_badge(
                         format!("{} bước", tpl.steps.len()),
                         0x3b82f6,
+                        p,
                     ));
             if !tpl.default_project_name.trim().is_empty() {
                 badges = badges.child(workflow_badge(
                     format!("Dự án: {}", tpl.default_project_name),
                     0x06b6d4,
+                    p,
                 ));
             }
             if tpl.auto_approve {
-                badges = badges.child(workflow_badge("Tự duyệt mặc định", 0x22c55e));
+                badges = badges.child(workflow_badge("Tự duyệt mặc định", 0x22c55e, p));
             }
 
             let mut actions = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
@@ -4617,6 +4705,7 @@ impl AgentDeskView {
                             0xb91c1c,
                             0xffffff,
                             disabled,
+                            p,
                         )
                         .when(!disabled, |btn| {
                             btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -4633,6 +4722,7 @@ impl AgentDeskView {
                             0x3f3f46,
                             0xe4e4e7,
                             false,
+                            p,
                         )
                         .on_click(cx.listener(
                             |this, _event, _window, cx| {
@@ -4656,6 +4746,7 @@ impl AgentDeskView {
                             0x1d4ed8,
                             0xffffff,
                             disabled,
+                            p,
                         )
                         .when(!disabled, |btn| {
                             btn.on_click(cx.listener(move |this, _event, window, cx| {
@@ -4677,6 +4768,7 @@ impl AgentDeskView {
                             0x115e59,
                             0xccfbf1,
                             disabled,
+                            p,
                         )
                         .when(!disabled, |btn| {
                             btn.on_click(cx.listener(move |this, _event, window, cx| {
@@ -4697,6 +4789,7 @@ impl AgentDeskView {
                             0x3f3f46,
                             0xe4e4e7,
                             disabled,
+                            p,
                         )
                         .when(!disabled, |btn| {
                             btn.on_click(cx.listener(move |this, _event, window, cx| {
@@ -4717,6 +4810,7 @@ impl AgentDeskView {
                             0x7f1d1d,
                             0xfca5a5,
                             disabled,
+                            p,
                         )
                         .when(!disabled, |btn| {
                             btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -4743,12 +4837,12 @@ impl AgentDeskView {
                 .rounded(px(10.0))
                 .border_1()
                 .border_color(if is_selected {
-                    rgb(0x3b82f6)
+                    p.focus_ring
                 } else {
-                    rgb(0x27272a)
+                    p.border_hairline
                 })
-                .bg(rgb(0x111113))
-                .hover(|style| style.bg(rgb(0x18181b)))
+                .bg(p.bg_card)
+                .hover(|style| style.bg(p.bg_raised))
                 .cursor_pointer()
                 .flex()
                 .flex_col()
@@ -4774,14 +4868,14 @@ impl AgentDeskView {
                                     div()
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xf4f4f5))
+                                        .text_color(p.text_primary)
                                         .child(tpl.name.clone()),
                                 )
                                 .when(!tpl.description.trim().is_empty(), |el| {
                                     el.child(
                                         div()
                                             .text_xs()
-                                            .text_color(rgb(0xa1a1aa))
+                                            .text_color(p.text_muted)
                                             .child(tpl.description.clone()),
                                     )
                                 }),
@@ -4794,7 +4888,7 @@ impl AgentDeskView {
                 card = card.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0x71717a))
+                        .text_color(p.text_muted)
                         .child(step_chain.join("  →  ")),
                 );
             }
@@ -4812,6 +4906,7 @@ impl AgentDeskView {
         session_id: &str,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let run = self.state.active_workflow_for_session(session_id)?;
         let status_label = workflow_run_status_label(run.status);
         let status_color = workflow_run_status_color(run.status);
@@ -4835,6 +4930,7 @@ impl AgentDeskView {
                     0x1d4ed8,
                     0xdbeafe,
                     false,
+                    p,
                 )
                 .on_click(cx.listener(move |this, _event, window, cx| {
                     this.handle_open_workflow_session(&other_sid, window, cx);
@@ -4852,6 +4948,7 @@ impl AgentDeskView {
                     0x3f3f46,
                     0xfcd34d,
                     disabled,
+                    p,
                 )
                 .when(!disabled, |btn| {
                     btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -4872,6 +4969,7 @@ impl AgentDeskView {
                     0x1d4ed8,
                     0xffffff,
                     disabled,
+                    p,
                 )
                 .when(!disabled, |btn| {
                     btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -4895,6 +4993,7 @@ impl AgentDeskView {
                 0x27272a,
                 0xe4e4e7,
                 false,
+                p,
             )
             .on_click(cx.listener(move |this, _event, window, cx| {
                 this.handle_open_workflows(
@@ -4926,14 +5025,14 @@ impl AgentDeskView {
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(workflow_badge(status_label, status_color))
+                        .child(workflow_badge(status_label, status_color, p))
                         .child(
                             div()
                                 .min_w(px(0.0))
                                 .truncate()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xf4f4f5))
+                                .text_color(p.text_primary)
                                 .child(format!("{} · {progress}", run.name)),
                         ),
                 )
@@ -4947,6 +5046,7 @@ impl AgentDeskView {
         session_id: &str,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let run = self.state.active_workflow_for_session(session_id)?;
         let disabled =
             self.state.workflows.offline_unavailable || self.state.workflows.action_pending;
@@ -4958,8 +5058,8 @@ impl AgentDeskView {
                 .px(px(16.0))
                 .py(px(7.0))
                 .border_t_1()
-                .border_color(rgb(0x78350f))
-                .bg(rgb(0x271c0c))
+                .border_color(p.accent_amber_border)
+                .bg(p.accent_amber_surface)
                 .flex()
                 .items_center()
                 .justify_between()
@@ -4970,7 +5070,7 @@ impl AgentDeskView {
                         .min_w(px(0.0))
                         .truncate()
                         .text_xs()
-                        .text_color(rgb(0xfcd34d))
+                        .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
                         .child("Workflow đang chạy bước trên phiên này — bấm Tạm dừng nếu muốn nhắn tay."),
                 )
                 .child(
@@ -4981,7 +5081,7 @@ impl AgentDeskView {
                         0x92400e,
                         0xfef3c7,
                         disabled,
-                    )
+                     p,)
                     .when(!disabled, |btn| {
                         btn.on_click(cx.listener(move |this, _event, _window, cx| {
                             this.handle_wf_pause_run(run_id.clone(), cx);
@@ -4998,6 +5098,7 @@ impl AgentDeskView {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let ui = &self.state.workflows;
         let disabled = ui.offline_unavailable || ui.action_pending;
         let current_step = usize::try_from(run.current_step_index)
@@ -5033,8 +5134,8 @@ impl AgentDeskView {
             .p(px(if compact { 12.0 } else { 14.0 }))
             .rounded(px(10.0))
             .border_1()
-            .border_color(rgb_alpha(0xf59e0b, 0x88))
-            .bg(rgb(0x1c160b))
+            .border_color(crate::theme::status_tint_for_hex(0xf59e0b, 0.533, p))
+            .bg(p.accent_amber_surface)
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -5050,13 +5151,13 @@ impl AgentDeskView {
                             .items_center()
                             .gap(px(8.0))
                             .min_w(px(0.0))
-                            .child(workflow_badge("Chờ duyệt Checkpoint", 0xf59e0b))
+                            .child(workflow_badge("Chờ duyệt Checkpoint", 0xf59e0b, p))
                             .child(
                                 div()
                                     .truncate()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xfef3c7))
+                                    .text_color(crate::theme::status_ink_for_hex(0xfef3c7, p))
                                     .child(cp_title),
                             ),
                     )
@@ -5064,7 +5165,7 @@ impl AgentDeskView {
                         div()
                             .flex_shrink_0()
                             .text_xs()
-                            .text_color(rgb(0xfcd34d))
+                            .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
                             .child(workflow_run_step_progress_label(run)),
                     ),
             );
@@ -5076,8 +5177,8 @@ impl AgentDeskView {
                     .p(px(8.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x111113))
+                    .border_color(p.border_strong)
+                    .bg(p.bg_card)
                     .flex()
                     .flex_col()
                     .gap(px(3.0))
@@ -5085,13 +5186,13 @@ impl AgentDeskView {
                         div()
                             .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xa1a1aa))
+                            .text_color(p.text_muted)
                             .child("Tóm tắt bước trước"),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(0xe4e4e7))
+                            .text_color(p.text_secondary)
                             .child(truncate_chars(output, if compact { 220 } else { 500 })),
                     ),
             );
@@ -5106,7 +5207,7 @@ impl AgentDeskView {
                     div()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xfde68a))
+                        .text_color(crate::theme::status_ink_for_hex(0xfde68a, p))
                         .child("Ghi chú phản hồi / hướng dẫn thêm cho bước sau (tùy chọn):"),
                 )
                 .child(self.wf_checkpoint_note_input.clone()),
@@ -5118,12 +5219,11 @@ impl AgentDeskView {
                 let is_picked = selected_target == Some(*step_idx);
                 let picked_idx = *step_idx;
                 target_chips = target_chips.child(
-                    header_button(("wf-cp-target", picked_idx), label.clone(), is_picked).on_click(
-                        cx.listener(move |this, _event, _window, cx| {
+                    header_button(("wf-cp-target", picked_idx), label.clone(), is_picked, p)
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
                             this.state.workflows.checkpoint_retry_target_index = Some(picked_idx);
                             cx.notify();
-                        }),
-                    ),
+                        })),
                 );
             }
 
@@ -5135,7 +5235,7 @@ impl AgentDeskView {
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0xa1a1aa))
+                        .text_color(p.text_muted)
                         .child("Chế độ chạy lại:"),
                 )
                 .child(
@@ -5143,6 +5243,7 @@ impl AgentDeskView {
                         "wf-cp-mode-reuse",
                         "Dùng lại phiên",
                         retry_mode == WorkflowRetrySessionMode::Reuse,
+                        p,
                     )
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.state.workflows.checkpoint_retry_mode =
@@ -5155,6 +5256,7 @@ impl AgentDeskView {
                         "wf-cp-mode-new",
                         "Phiên mới",
                         retry_mode == WorkflowRetrySessionMode::New,
+                        p,
                     )
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.state.workflows.checkpoint_retry_mode = WorkflowRetrySessionMode::New;
@@ -5167,15 +5269,15 @@ impl AgentDeskView {
                     .p(px(8.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x141210))
+                    .border_color(p.border_strong)
+                    .bg(crate::theme::status_tint_for_hex(0x141210, 0.16, p))
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(0xa1a1aa))
+                            .text_color(p.text_muted)
                             .child("Nếu cần chạy lại, chọn bước quay lại:"),
                     )
                     .child(target_chips)
@@ -5193,6 +5295,7 @@ impl AgentDeskView {
                 0x15803d,
                 0xffffff,
                 disabled,
+                p,
             )
             .when(!disabled, |btn| {
                 btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -5217,6 +5320,7 @@ impl AgentDeskView {
                     0x1d4ed8,
                     0xffffff,
                     disabled,
+                    p,
                 )
                 .when(!disabled, |btn| {
                     btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -5240,6 +5344,7 @@ impl AgentDeskView {
                 0x991b1b,
                 0xfecaca,
                 disabled,
+                p,
             )
             .when(!disabled, |btn| {
                 btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -5259,6 +5364,7 @@ impl AgentDeskView {
 
     /// Renders the `WorkflowTemplateEditor` modal dialog using IME-safe `ComposerView` inputs.
     pub(crate) fn render_workflow_template_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let draft = &self.state.workflows.template_editor;
         let is_editing = draft.editing_template_id.is_some();
         let submitting = draft.submitting || self.state.workflows.action_pending;
@@ -5269,7 +5375,7 @@ impl AgentDeskView {
             .px(px(14.0))
             .py(px(10.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
+            .border_color(p.border_hairline)
             .flex()
             .items_center()
             .justify_between()
@@ -5277,7 +5383,7 @@ impl AgentDeskView {
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xf4f4f5))
+                    .text_color(p.text_primary)
                     .child(if is_editing {
                         "Sửa Workflow Template"
                     } else {
@@ -5290,10 +5396,10 @@ impl AgentDeskView {
                     .px(px(6.0))
                     .py(px(2.0))
                     .rounded(px(5.0))
-                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .hover(|style| style.bg(p.bg_hover))
                     .cursor_pointer()
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.close_active_modal(window, cx);
                     }))
@@ -5305,6 +5411,7 @@ impl AgentDeskView {
                 "wf-tpl-proj-none",
                 "Không cố định",
                 draft.default_project_name.trim().is_empty(),
+                p,
             )
             .on_click(cx.listener(|this, _event, _window, cx| {
                 this.state
@@ -5326,19 +5433,18 @@ impl AgentDeskView {
             }
             let name = opt.project_name.clone();
             project_chips = project_chips.child(
-                header_button(("wf-tpl-proj", idx), opt.project_name.clone(), is_picked).on_click(
-                    cx.listener(move |this, _event, _window, cx| {
+                header_button(("wf-tpl-proj", idx), opt.project_name.clone(), is_picked, p)
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
                         this.state.workflows.template_editor.default_project_name = name.clone();
                         this.dismiss_wf_step_mention_popup(cx);
                         cx.notify();
-                    }),
-                ),
+                    })),
             );
         }
         if !project_matched && !draft.default_project_name.trim().is_empty() {
             let current_name = draft.default_project_name.clone();
             project_chips = project_chips.child(
-                header_button("wf-tpl-proj-custom", current_name.clone(), true).on_click(
+                header_button("wf-tpl-proj-custom", current_name.clone(), true, p).on_click(
                     cx.listener(move |this, _event, _window, cx| {
                         this.state.workflows.template_editor.default_project_name =
                             current_name.clone();
@@ -5362,7 +5468,7 @@ impl AgentDeskView {
             .gap(px(12.0));
 
         if let Some(err) = draft.error.as_deref() {
-            body = body.child(metadata_error_banner(err));
+            body = body.child(metadata_error_banner(err, p));
         }
 
         body = body
@@ -5375,7 +5481,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xd4d4d8))
+                            .text_color(p.text_secondary)
                             .child("Tên Template *"),
                     )
                     .child(self.wf_tpl_name_input.clone()),
@@ -5389,7 +5495,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xd4d4d8))
+                            .text_color(p.text_secondary)
                             .child("Mô tả (tùy chọn)"),
                     )
                     .child(self.wf_tpl_desc_input.clone()),
@@ -5403,7 +5509,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xd4d4d8))
+                            .text_color(p.text_secondary)
                             .child("Dự án mặc định"),
                     )
                     .child(project_chips),
@@ -5418,6 +5524,7 @@ impl AgentDeskView {
                             "☐ Tự duyệt mặc định: Tắt"
                         },
                         draft.auto_approve,
+                        p,
                     )
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.state.workflows.template_editor.auto_approve =
@@ -5436,8 +5543,8 @@ impl AgentDeskView {
             .px(px(14.0))
             .py(px(10.0))
             .border_t_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x0d0d10))
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
             .flex()
             .items_center()
             .justify_end()
@@ -5450,6 +5557,7 @@ impl AgentDeskView {
                     0x3f3f46,
                     0xe4e4e7,
                     false,
+                    p,
                 )
                 .on_click(cx.listener(|this, _event, window, cx| {
                     this.close_active_modal(window, cx);
@@ -5469,6 +5577,7 @@ impl AgentDeskView {
                     0x1d4ed8,
                     0xffffff,
                     submitting,
+                    p,
                 )
                 .when(!submitting, |btn| {
                     btn.on_click(cx.listener(|this, _event, window, cx| {
@@ -5484,8 +5593,8 @@ impl AgentDeskView {
             .max_h(px(720.0))
             .rounded(px(12.0))
             .border_1()
-            .border_color(rgb(0x3f3f46))
-            .bg(rgb(0x111113))
+            .border_color(p.border_strong)
+            .bg(p.bg_card)
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -5496,6 +5605,7 @@ impl AgentDeskView {
 
     /// Renders the `WorkflowRunLauncher` modal dialog using IME-safe `ComposerView` inputs.
     pub(crate) fn render_workflow_run_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let draft = &self.state.workflows.run_launcher;
         let templates = &self.state.workflows.templates;
         let submitting = draft.submitting || self.state.workflows.action_pending;
@@ -5512,7 +5622,7 @@ impl AgentDeskView {
             .px(px(14.0))
             .py(px(10.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
+            .border_color(p.border_hairline)
             .flex()
             .items_center()
             .justify_between()
@@ -5520,7 +5630,7 @@ impl AgentDeskView {
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xf4f4f5))
+                    .text_color(p.text_primary)
                     .child("Chạy Workflow"),
             )
             .child(
@@ -5529,10 +5639,10 @@ impl AgentDeskView {
                     .px(px(6.0))
                     .py(px(2.0))
                     .rounded(px(5.0))
-                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .hover(|style| style.bg(p.bg_hover))
                     .cursor_pointer()
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.close_active_modal(window, cx);
                     }))
@@ -5548,6 +5658,7 @@ impl AgentDeskView {
                     "wf-run-mode-tpl",
                     "Từ Template",
                     draft.mode == WorkflowRunLauncherMode::FromTemplate,
+                    p,
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     let first_tpl = this.state.workflows.templates.first().cloned();
@@ -5563,6 +5674,7 @@ impl AgentDeskView {
                     "wf-run-mode-custom",
                     "Tạo bước nhanh",
                     draft.mode == WorkflowRunLauncherMode::Custom,
+                    p,
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.state.workflows.run_launcher.select_template(None);
@@ -5585,7 +5697,7 @@ impl AgentDeskView {
             .child(mode_row);
 
         if let Some(err) = draft.error.as_deref() {
-            body = body.child(metadata_error_banner(err));
+            body = body.child(metadata_error_banner(err, p));
         }
 
         if draft.mode == WorkflowRunLauncherMode::FromTemplate {
@@ -5594,7 +5706,7 @@ impl AgentDeskView {
                 tpl_chips = tpl_chips.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0xa1a1aa))
+                        .text_color(p.text_muted)
                         .child("Chưa có template nào — hãy chuyển sang \"Tạo bước nhanh\" hoặc tạo Template trước."),
                 );
             } else {
@@ -5602,15 +5714,14 @@ impl AgentDeskView {
                     let picked = draft.template_id.as_deref() == Some(tpl.id.as_str());
                     let tpl_clone = tpl.clone();
                     tpl_chips = tpl_chips.child(
-                        header_button(("wf-run-pick-tpl", idx), tpl.name.clone(), picked).on_click(
-                            cx.listener(move |this, _event, _window, cx| {
+                        header_button(("wf-run-pick-tpl", idx), tpl.name.clone(), picked, p)
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
                                 this.state
                                     .workflows
                                     .run_launcher
                                     .select_template(Some(&tpl_clone));
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     );
                 }
             }
@@ -5623,7 +5734,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xd4d4d8))
+                            .text_color(p.text_secondary)
                             .child("Chọn Template"),
                     )
                     .child(tpl_chips),
@@ -5635,7 +5746,7 @@ impl AgentDeskView {
             proj_chips = proj_chips.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0xfca5a5))
+                    .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
                     .child("Chưa có thư mục dự án khả dụng."),
             );
         } else {
@@ -5646,14 +5757,19 @@ impl AgentDeskView {
                 let proj_name = opt.project_name.clone();
                 let ws_path = opt.workspace_path.clone();
                 proj_chips = proj_chips.child(
-                    header_button(("wf-run-pick-proj", idx), opt.project_name.clone(), picked)
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.state
-                                .workflows
-                                .run_launcher
-                                .select_workspace(proj_name.clone(), ws_path.clone());
-                            cx.notify();
-                        })),
+                    header_button(
+                        ("wf-run-pick-proj", idx),
+                        opt.project_name.clone(),
+                        picked,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.state
+                            .workflows
+                            .run_launcher
+                            .select_workspace(proj_name.clone(), ws_path.clone());
+                        cx.notify();
+                    })),
                 );
             }
         }
@@ -5666,7 +5782,7 @@ impl AgentDeskView {
                     div()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xd4d4d8))
+                        .text_color(p.text_secondary)
                         .child("Dự án (Workspace) *"),
                 )
                 .child(proj_chips)
@@ -5675,7 +5791,7 @@ impl AgentDeskView {
                         div()
                             .truncate()
                             .text_xs()
-                            .text_color(rgb(0x71717a))
+                            .text_color(p.text_muted)
                             .child(draft.workspace_path.clone()),
                     )
                 }),
@@ -5686,6 +5802,7 @@ impl AgentDeskView {
                 "wf-run-attach-none",
                 "Không gắn (chạy độc lập)",
                 draft.attach_session_id.is_none(),
+                p,
             )
             .on_click(cx.listener(|this, _event, _window, cx| {
                 this.state.workflows.run_launcher.set_attach_session(None);
@@ -5709,6 +5826,7 @@ impl AgentDeskView {
                     if picked { 0x1d4ed8 } else { 0x3f3f46 },
                     if picked { 0xffffff } else { 0xd4d4d8 },
                     blocked && !picked,
+                    p,
                 )
                 .when(!blocked || picked, |btn| {
                     btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -5740,7 +5858,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xd4d4d8))
+                            .text_color(p.text_secondary)
                             .child("Tên Run (tùy chọn)"),
                     )
                     .child(self.wf_run_name_input.clone()),
@@ -5754,7 +5872,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xd4d4d8))
+                            .text_color(p.text_secondary)
                             .child("Gắn vào phiên hiện có (tùy chọn — tự đợi nếu phiên đang chạy)"),
                     )
                     .child(attach_chips),
@@ -5768,7 +5886,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xd4d4d8))
+                            .text_color(p.text_secondary)
                             .child("Tiêu đề phiên mới (tùy chọn)"),
                     )
                     .child(self.wf_run_session_title_input.clone()),
@@ -5779,11 +5897,11 @@ impl AgentDeskView {
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(if uses_vars {
-                        rgb(0x3b82f6)
+                        p.focus_ring
                     } else {
-                        rgb(0x27272a)
+                        p.border_hairline
                     })
-                    .bg(rgb(0x0d0d10))
+                    .bg(p.bg_card)
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -5797,11 +5915,11 @@ impl AgentDeskView {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0xe4e4e7))
+                                    .text_color(p.text_secondary)
                                     .child("Biến đầu vào {{title}} & {{description}}"),
                             )
                             .when(uses_vars, |el| {
-                                el.child(workflow_badge("Đang dùng trong prompt", 0x3b82f6))
+                                el.child(workflow_badge("Đang dùng trong prompt", 0x3b82f6, p))
                             }),
                     )
                     .child(self.wf_run_input_title_input.clone())
@@ -5817,6 +5935,7 @@ impl AgentDeskView {
                             "☐ Tự duyệt (Auto-Approve): Tắt"
                         },
                         draft.auto_approve,
+                        p,
                     )
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.state.workflows.run_launcher.auto_approve =
@@ -5838,8 +5957,8 @@ impl AgentDeskView {
             .px(px(14.0))
             .py(px(10.0))
             .border_t_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x0d0d10))
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
             .flex()
             .items_center()
             .justify_end()
@@ -5852,6 +5971,7 @@ impl AgentDeskView {
                     0x3f3f46,
                     0xe4e4e7,
                     false,
+                    p,
                 )
                 .on_click(cx.listener(|this, _event, window, cx| {
                     this.close_active_modal(window, cx);
@@ -5869,6 +5989,7 @@ impl AgentDeskView {
                     0x1d4ed8,
                     0xffffff,
                     submitting,
+                    p,
                 )
                 .when(!submitting, |btn| {
                     btn.on_click(cx.listener(|this, _event, window, cx| {
@@ -5884,8 +6005,8 @@ impl AgentDeskView {
             .max_h(px(720.0))
             .rounded(px(12.0))
             .border_1()
-            .border_color(rgb(0x3f3f46))
-            .bg(rgb(0x111113))
+            .border_color(p.border_strong)
+            .bg(p.bg_card)
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -5896,6 +6017,7 @@ impl AgentDeskView {
 
     /// Renders the `WorkflowAttachEditor` modal dialog for editing chained Composer steps.
     pub(crate) fn render_workflow_attach_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let title_label = self
             .state
             .workflows
@@ -5921,7 +6043,7 @@ impl AgentDeskView {
             .px(px(14.0))
             .py(px(10.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
+            .border_color(p.border_hairline)
             .flex()
             .items_center()
             .justify_between()
@@ -5933,7 +6055,7 @@ impl AgentDeskView {
                     .truncate()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xf4f4f5))
+                    .text_color(p.text_primary)
                     .child(format!("Chỉnh sửa chuỗi bước — {title_label}")),
             )
             .child(
@@ -5942,10 +6064,10 @@ impl AgentDeskView {
                     .px(px(6.0))
                     .py(px(2.0))
                     .rounded(px(5.0))
-                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .hover(|style| style.bg(p.bg_hover))
                     .cursor_pointer()
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.close_active_modal(window, cx);
                     }))
@@ -5971,7 +6093,7 @@ impl AgentDeskView {
             .as_ref()
             .and_then(|attach| attach.error.as_deref())
         {
-            body = body.child(metadata_error_banner(err));
+            body = body.child(metadata_error_banner(err, p));
         }
         if let Some(hint) = combine_hint {
             body = body.child(
@@ -5980,10 +6102,10 @@ impl AgentDeskView {
                     .py(px(6.0))
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(rgb(0x27272a))
-                    .bg(rgb(0x0d0d10))
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_card)
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .child(hint),
             );
         }
@@ -5999,8 +6121,8 @@ impl AgentDeskView {
             .px(px(14.0))
             .py(px(10.0))
             .border_t_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x0d0d10))
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
             .flex()
             .items_center()
             .justify_end()
@@ -6013,6 +6135,7 @@ impl AgentDeskView {
                     0x3f3f46,
                     0xe4e4e7,
                     false,
+                    p,
                 )
                 .on_click(cx.listener(|this, _event, window, cx| {
                     this.close_active_modal(window, cx);
@@ -6026,6 +6149,7 @@ impl AgentDeskView {
                     0x1d4ed8,
                     0xffffff,
                     false,
+                    p,
                 )
                 .on_click(cx.listener(|this, _event, window, cx| {
                     this.save_workflow_attach_editor(window, cx);
@@ -6039,8 +6163,8 @@ impl AgentDeskView {
             .max_h(px(720.0))
             .rounded(px(12.0))
             .border_1()
-            .border_color(rgb(0x3f3f46))
-            .bg(rgb(0x111113))
+            .border_color(p.border_strong)
+            .bg(p.bg_card)
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -6050,6 +6174,7 @@ impl AgentDeskView {
     }
 
     fn render_workflow_run_editor_section(&self, run: &WorkflowRun, cx: &mut Context<Self>) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let ui = &self.state.workflows;
         let Some(editor) = ui.run_editor.as_ref().filter(|ed| ed.run_id == run.id) else {
             return div();
@@ -6069,15 +6194,18 @@ impl AgentDeskView {
             let ws_path = opt.workspace_path.clone();
             let chip_id = SharedString::from(format!("wf-run-editor-workspace-{idx}"));
             proj_chips = proj_chips.child(
-                header_button(chip_id, opt.project_name.clone(), picked).when(!submitting, |btn| {
-                    btn.on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.handle_wf_run_editor_select_project(
-                            proj_name.clone(),
-                            ws_path.clone(),
-                            cx,
-                        );
-                    }))
-                }),
+                header_button(chip_id, opt.project_name.clone(), picked, p).when(
+                    !submitting,
+                    |btn| {
+                        btn.on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.handle_wf_run_editor_select_project(
+                                proj_name.clone(),
+                                ws_path.clone(),
+                                cx,
+                            );
+                        }))
+                    },
+                ),
             );
         }
 
@@ -6088,7 +6216,7 @@ impl AgentDeskView {
             locked_list = locked_list.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x71717a))
+                    .text_color(p.text_muted)
                     .child("Chưa có bước nào bị khoá."),
             );
         } else {
@@ -6105,8 +6233,8 @@ impl AgentDeskView {
                         .py(px(6.0))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(rgb(0x27272a))
-                        .bg(rgb(0x141417))
+                        .border_color(p.border_hairline)
+                        .bg(p.bg_raised)
                         .flex()
                         .items_center()
                         .justify_between()
@@ -6122,20 +6250,21 @@ impl AgentDeskView {
                                     div()
                                         .flex_shrink_0()
                                         .text_xs()
-                                        .text_color(rgb(0x71717a))
+                                        .text_color(p.text_muted)
                                         .child(format!("#{}", idx.saturating_add(1))),
                                 )
                                 .child(
                                     div()
                                         .truncate()
                                         .text_xs()
-                                        .text_color(rgb(0xd4d4d8))
+                                        .text_color(p.text_secondary)
                                         .child(title),
                                 ),
                         )
                         .child(workflow_badge(
                             workflow_step_status_label(status),
                             workflow_step_status_color(status),
+                            p,
                         )),
                 );
             }
@@ -6146,8 +6275,8 @@ impl AgentDeskView {
             .p(px(14.0))
             .rounded(px(10.0))
             .border_1()
-            .border_color(rgb(0x3b82f6))
-            .bg(rgb(0x111113))
+            .border_color(p.focus_ring)
+            .bg(p.bg_card)
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -6161,7 +6290,7 @@ impl AgentDeskView {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf4f4f5))
+                            .text_color(p.text_primary)
                             .child("Sửa bước & Dự án thực thi"),
                     )
                     .child(
@@ -6172,6 +6301,7 @@ impl AgentDeskView {
                             0x27272a,
                             0xa1a1aa,
                             submitting,
+                            p,
                         )
                         .when(!submitting, |btn| {
                             btn.on_click(cx.listener(|this, _event, window, cx| {
@@ -6182,7 +6312,7 @@ impl AgentDeskView {
             );
 
         if let Some(err) = editor.error.as_deref() {
-            card = card.child(metadata_error_banner(err));
+            card = card.child(metadata_error_banner(err, p));
         }
 
         let mut project_block = div().flex().flex_col().gap(px(6.0)).child(
@@ -6195,14 +6325,14 @@ impl AgentDeskView {
                     div()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xd4d4d8))
+                        .text_color(p.text_secondary)
                         .child("Execution project"),
                 )
                 .when(editor.is_workspace_dirty(run), |el| {
                     el.child(
                         div()
                             .text_xs()
-                            .text_color(rgb(0x93c5fd))
+                            .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
                             .child("Sẽ cập nhật sau khi lưu bước"),
                     )
                 }),
@@ -6216,8 +6346,8 @@ impl AgentDeskView {
             .p(px(10.0))
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x0d0d10))
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
             .flex()
             .flex_col()
             .gap(px(6.0))
@@ -6225,7 +6355,7 @@ impl AgentDeskView {
                 div()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .child(format!("Locked steps ({})", editor.locked_steps.len())),
             )
             .child(locked_list);
@@ -6244,6 +6374,7 @@ impl AgentDeskView {
                     0x3f3f46,
                     0xe4e4e7,
                     submitting,
+                    p,
                 )
                 .when(!submitting, |btn| {
                     btn.on_click(cx.listener(|this, _event, window, cx| {
@@ -6263,6 +6394,7 @@ impl AgentDeskView {
                     0x1d4ed8,
                     0xffffff,
                     save_disabled,
+                    p,
                 )
                 .when(!save_disabled, |btn| {
                     btn.on_click(cx.listener(|this, _event, window, cx| {
@@ -6287,6 +6419,7 @@ impl AgentDeskView {
         submitting: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let (steps, active_idx, step_number_offset) = self.wf_step_editor_steps(target);
         let can_remove = steps.len() > 1
             || (target == WorkflowStepEditorTarget::RunEditor
@@ -6305,10 +6438,10 @@ impl AgentDeskView {
                     .py(px(8.0))
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(rgb(0x27272a))
-                    .bg(rgb(0x141417))
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .child(
                         "Chưa có bước phía sau — nhấn \"+ Bước Agent\" hoặc \"+ Checkpoint\" để thêm bước mới.",
                     ),
@@ -6340,6 +6473,7 @@ impl AgentDeskView {
                         0x3f3f46,
                         0xe4e4e7,
                         move_up_disabled,
+                        p,
                     )
                     .when(!move_up_disabled, |btn| {
                         btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -6356,6 +6490,7 @@ impl AgentDeskView {
                         0x3f3f46,
                         0xe4e4e7,
                         move_down_disabled,
+                        p,
                     )
                     .when(!move_down_disabled, |btn| {
                         btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -6372,6 +6507,7 @@ impl AgentDeskView {
                         0x7f1d1d,
                         0xfca5a5,
                         remove_disabled,
+                        p,
                     )
                     .when(!remove_disabled, |btn| {
                         btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -6390,14 +6526,14 @@ impl AgentDeskView {
                     .rounded(px(8.0))
                     .border_1()
                     .border_color(if is_active {
-                        rgb(0x3b82f6)
+                        p.focus_ring
                     } else {
-                        rgb(0x27272a)
+                        p.border_hairline
                     })
                     .bg(if is_active {
-                        rgb_alpha(0x2563eb, 0x1c)
+                        crate::theme::status_tint_for_hex(0x2563eb, 0.110, p)
                     } else {
-                        rgb(0x18181b)
+                        p.bg_raised
                     })
                     .cursor_pointer()
                     .flex()
@@ -6419,10 +6555,10 @@ impl AgentDeskView {
                                     .truncate()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0xf4f4f5))
+                                    .text_color(p.text_primary)
                                     .child(title),
                             )
-                            .child(workflow_badge(kind_badge, 0x64748b)),
+                            .child(workflow_badge(kind_badge, 0x64748b, p)),
                     )
                     .child(row_controls),
             );
@@ -6432,8 +6568,8 @@ impl AgentDeskView {
             .p(px(12.0))
             .rounded(px(10.0))
             .border_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x0d0d10))
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -6447,7 +6583,7 @@ impl AgentDeskView {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xe4e4e7))
+                            .text_color(p.text_secondary)
                             .child(if target == WorkflowStepEditorTarget::AutomationFollowUp {
                                 format!(
                                     "Bước tùy chỉnh tiếp nối ({}/{})",
@@ -6471,6 +6607,7 @@ impl AgentDeskView {
                                     0x1d4ed8,
                                     0xdbeafe,
                                     add_disabled,
+                                    p,
                                 )
                                 .when(!add_disabled, |btn| {
                                     btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -6490,6 +6627,7 @@ impl AgentDeskView {
                                     0x92400e,
                                     0xfef3c7,
                                     add_disabled,
+                                    p,
                                 )
                                 .when(!add_disabled, |btn| {
                                     btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -6509,7 +6647,7 @@ impl AgentDeskView {
             let mut inspector = div()
                 .pt(px(8.0))
                 .border_t_1()
-                .border_color(rgb(0x27272a))
+                .border_color(p.border_hairline)
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
@@ -6517,7 +6655,7 @@ impl AgentDeskView {
                     div()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0x93c5fd))
+                        .text_color(crate::theme::status_ink_for_hex(0x93c5fd, p))
                         .child(format!(
                             "Chi tiết Bước {}",
                             step_number_offset
@@ -6533,7 +6671,7 @@ impl AgentDeskView {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(0xa1a1aa))
+                                .text_color(p.text_muted)
                                 .child("Tiêu đề bước (tùy chọn)"),
                         )
                         .child(self.wf_step_title_input.clone()),
@@ -6549,6 +6687,7 @@ impl AgentDeskView {
                             ("wf-step-mode", m_idx),
                             workflow_session_mode_label(mode),
                             picked,
+                            p,
                         )
                         .when(!submitting, |btn| {
                             btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -6616,7 +6755,7 @@ impl AgentDeskView {
                                 .px(px(8.0))
                                 .py(px(6.0))
                                 .text_xs()
-                                .text_color(rgb(0xa1a1aa))
+                                .text_color(p.text_muted)
                                 .child("Không có phiên Antigravity đơn có workspace phù hợp."),
                         );
                     } else {
@@ -6644,11 +6783,11 @@ impl AgentDeskView {
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if row_disabled {
-                                            rgb(0x71717a)
+                                            p.text_muted
                                         } else if picked {
-                                            rgb(0xffffff)
+                                            p.btn_primary_ink
                                         } else {
-                                            rgb(0xe4e4e7)
+                                            p.text_secondary
                                         })
                                         .child(truncate_chars(&sess_opt.title, 34)),
                                 );
@@ -6657,7 +6796,7 @@ impl AgentDeskView {
                                     div()
                                         .flex_shrink_0()
                                         .text_xs()
-                                        .text_color(rgb(0x71717a))
+                                        .text_color(p.text_muted)
                                         .child(format!("· {}", sess_opt.project_name.trim())),
                                 );
                             }
@@ -6674,13 +6813,17 @@ impl AgentDeskView {
                                 .py(px(5.0))
                                 .rounded(px(6.0))
                                 .border_1()
-                                .border_color(if picked { rgb(0x3b82f6) } else { rgb(0x27272a) })
-                                .bg(if picked {
-                                    rgb_alpha(0x2563eb, 0x26)
-                                } else if row_disabled {
-                                    rgb(0x141417)
+                                .border_color(if picked {
+                                    p.focus_ring
                                 } else {
-                                    rgb(0x18181b)
+                                    p.border_hairline
+                                })
+                                .bg(if picked {
+                                    crate::theme::status_tint_for_hex(0x2563eb, 0.149, p)
+                                } else if row_disabled {
+                                    p.bg_card
+                                } else {
+                                    p.bg_raised
                                 })
                                 .flex()
                                 .items_center()
@@ -6697,11 +6840,11 @@ impl AgentDeskView {
                                             div()
                                                 .text_xs()
                                                 .text_color(if blocked {
-                                                    rgb(0xfca5a5)
+                                                    crate::theme::status_ink_for_hex(0xfca5a5, p)
                                                 } else if picked {
-                                                    rgb(0x93c5fd)
+                                                    crate::theme::status_ink_for_hex(0x93c5fd, p)
                                                 } else {
-                                                    rgb(0xa1a1aa)
+                                                    p.text_muted
                                                 })
                                                 .child(status_text),
                                         )
@@ -6710,7 +6853,9 @@ impl AgentDeskView {
                                                 div()
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0x93c5fd))
+                                                    .text_color(crate::theme::status_ink_for_hex(
+                                                        0x93c5fd, p,
+                                                    ))
                                                     .child("✓"),
                                             )
                                         }),
@@ -6720,9 +6865,9 @@ impl AgentDeskView {
                                 row = row
                                     .hover(move |style| {
                                         style.bg(if picked {
-                                            rgb_alpha(0x2563eb, 0x36)
+                                            crate::theme::status_tint_for_hex(0x2563eb, 0.212, p)
                                         } else {
-                                            rgb(0x27272a)
+                                            p.bg_hover
                                         })
                                     })
                                     .cursor_pointer()
@@ -6746,7 +6891,7 @@ impl AgentDeskView {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(0xa1a1aa))
+                                .text_color(p.text_muted)
                                 .child("Chọn phiên đích *"),
                         )
                         .child(list);
@@ -6754,7 +6899,7 @@ impl AgentDeskView {
                         box_div = box_div.child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(0xfcd34d))
+                                .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
                                 .child("Vui lòng chọn một phiên đích cho bước Phiên chỉ định."),
                         );
                     }
@@ -6763,12 +6908,12 @@ impl AgentDeskView {
                     None
                 };
 
-                let mut var_chips = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(0xa1a1aa))
-                        .child("Chèn biến:"),
-                );
+                let mut var_chips = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().text_xs().text_color(p.text_muted).child("Chèn biến:"));
                 for (v_idx, var_token) in WORKFLOW_TEMPLATE_VARIABLES.iter().enumerate() {
                     let token = (*var_token).to_string();
                     var_chips = var_chips.child(
@@ -6779,6 +6924,7 @@ impl AgentDeskView {
                             0x27272a,
                             0x93c5fd,
                             submitting,
+                            p,
                         )
                         .when(!submitting, |btn| {
                             btn.on_click(cx.listener(move |this, _event, window, cx| {
@@ -6798,7 +6944,7 @@ impl AgentDeskView {
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(0xa1a1aa))
+                            .text_color(p.text_muted)
                             .child("Model (tùy chọn):"),
                     )
                     .child(
@@ -6806,6 +6952,7 @@ impl AgentDeskView {
                             "wf-step-model-default",
                             "Mặc định",
                             active_step.model.trim().is_empty(),
+                            p,
                         )
                         .when(!submitting, |btn| {
                             btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -6827,7 +6974,7 @@ impl AgentDeskView {
                     };
                     let picked = active_step.model.trim() == mid.trim();
                     model_chips = model_chips.child(
-                        header_button(("wf-step-model", m_idx), label, picked).when(
+                        header_button(("wf-step-model", m_idx), label, picked, p).when(
                             !submitting,
                             |btn| {
                                 btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -6852,7 +6999,7 @@ impl AgentDeskView {
                 {
                     let preserved = custom_model.to_string();
                     model_chips = model_chips.child(
-                        header_button("wf-step-model-custom", preserved.clone(), true).when(
+                        header_button("wf-step-model-custom", preserved.clone(), true, p).when(
                             !submitting,
                             |btn| {
                                 btn.on_click(cx.listener(move |this, _event, _window, cx| {
@@ -6877,7 +7024,7 @@ impl AgentDeskView {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(0xa1a1aa))
+                                    .text_color(p.text_muted)
                                     .child("Chế độ phiên"),
                             )
                             .child(mode_chips),
@@ -6886,7 +7033,7 @@ impl AgentDeskView {
                     .child(if active_step.session_mode == WorkflowSessionMode::Existing {
                         div()
                             .text_xs()
-                            .text_color(rgb(0x71717a))
+                            .text_color(p.text_muted)
                             .child("Bước Phiên chỉ định sẽ tiếp tục dùng model hiện có của phiên đích.")
                     } else {
                         model_chips
@@ -6900,7 +7047,7 @@ impl AgentDeskView {
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(0xa1a1aa))
+                                    .text_color(p.text_muted)
                                     .child("Prompt cho Agent *"),
                             )
                             .child(self.wf_step_prompt_input.clone());
@@ -6929,7 +7076,7 @@ impl AgentDeskView {
                 inspector = inspector.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(0xfcd34d))
+                        .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
                         .child("Bước Checkpoint sẽ tạm dừng workflow để bạn duyệt hoặc nhập ghi chú cho các bước sau."),
                 );
             }
@@ -6943,6 +7090,7 @@ impl AgentDeskView {
     /// `@` mention popup for the shared step prompt input — mirrors the main
     /// composer popup but reads `step_attachment_ui.mention_popup`.
     fn render_wf_step_mention_popup(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let popup = &self.state.workflows.step_attachment_ui.mention_popup;
         if !popup.should_capture_keys() {
             return None;
@@ -6955,8 +7103,8 @@ impl AgentDeskView {
             .overflow_y_scroll()
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgb(0x3f3f46))
-            .bg(rgb(0x141417))
+            .border_color(p.border_strong)
+            .bg(p.bg_raised)
             .flex()
             .flex_col();
         if popup.loading {
@@ -6965,7 +7113,7 @@ impl AgentDeskView {
                     .px(px(10.0))
                     .py(px(8.0))
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .child("Đang tải tệp…"),
             );
         } else if let Some(err) = &popup.error {
@@ -6974,7 +7122,7 @@ impl AgentDeskView {
                     .px(px(10.0))
                     .py(px(8.0))
                     .text_xs()
-                    .text_color(rgb(0xf87171))
+                    .text_color(crate::theme::status_ink_for_hex(0xf87171, p))
                     .child(err.clone()),
             );
         } else if popup.items.is_empty() {
@@ -6983,7 +7131,7 @@ impl AgentDeskView {
                     .px(px(10.0))
                     .py(px(8.0))
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .child(format!("Không có tệp phù hợp với \"@{}\"", query.query)),
             );
         } else {
@@ -7000,9 +7148,9 @@ impl AgentDeskView {
                         .items_center()
                         .gap(px(8.0))
                         .bg(if selected {
-                            rgb_alpha(0x2563eb, 0x33)
+                            crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
                         } else {
-                            rgb(0x141417)
+                            p.bg_raised
                         })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _event, window, cx| {
@@ -7020,9 +7168,9 @@ impl AgentDeskView {
                                 .truncate()
                                 .text_xs()
                                 .text_color(if selected {
-                                    rgb(0xbfdbfe)
+                                    crate::theme::status_ink_for_hex(0xbfdbfe, p)
                                 } else {
-                                    rgb(0xe4e4e7)
+                                    p.text_secondary
                                 })
                                 .child(name),
                         )
@@ -7032,7 +7180,7 @@ impl AgentDeskView {
                                 .max_w(px(260.0))
                                 .truncate()
                                 .text_xs()
-                                .text_color(rgb(0x71717a))
+                                .text_color(p.text_muted)
                                 .child(rel_path),
                         ),
                 );
@@ -7043,7 +7191,7 @@ impl AgentDeskView {
                         .px(px(10.0))
                         .py(px(4.0))
                         .text_xs()
-                        .text_color(rgb(0x71717a))
+                        .text_color(p.text_muted)
                         .child("Kết quả bị cắt bớt — gõ thêm để lọc."),
                 );
             }
@@ -7058,6 +7206,7 @@ impl AgentDeskView {
         target: WorkflowStepEditorTarget,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let mode = target.attachment_mode();
         if mode == WorkflowStepAttachmentMode::None {
             return None;
@@ -7082,7 +7231,7 @@ impl AgentDeskView {
             .flex_wrap()
             .items_center()
             .gap(px(6.0))
-            .child(div().text_xs().text_color(rgb(0xa1a1aa)).child("Đính kèm:"));
+            .child(div().text_xs().text_color(p.text_muted).child("Đính kèm:"));
         if mode == WorkflowStepAttachmentMode::Full {
             let file_disabled = busy;
             let image_disabled = busy;
@@ -7095,6 +7244,7 @@ impl AgentDeskView {
                         0x1d4ed8,
                         0xdbeafe,
                         file_disabled,
+                        p,
                     )
                     .when(!file_disabled, |btn| {
                         btn.on_click(cx.listener(|this, _event, window, cx| {
@@ -7110,6 +7260,7 @@ impl AgentDeskView {
                         0x1d4ed8,
                         0xdbeafe,
                         image_disabled,
+                        p,
                     )
                     .when(!image_disabled, |btn| {
                         btn.on_click(cx.listener(|this, _event, window, cx| {
@@ -7127,6 +7278,7 @@ impl AgentDeskView {
                 0x166534,
                 0xbbf7d0,
                 at_disabled,
+                p,
             )
             .when(!at_disabled, |btn| {
                 btn.on_click(cx.listener(|this, _event, window, cx| {
@@ -7138,7 +7290,7 @@ impl AgentDeskView {
             buttons = buttons.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x71717a))
+                    .text_color(p.text_muted)
                     .child("Chọn project để gợi ý @ tệp"),
             );
         }
@@ -7148,15 +7300,25 @@ impl AgentDeskView {
             section = section.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .child(format!("Đang tải lên… ({uploading})")),
             );
         }
         if let Some(err) = error {
-            section = section.child(div().text_xs().text_color(rgb(0xfca5a5)).child(err));
+            section = section.child(
+                div()
+                    .text_xs()
+                    .text_color(crate::theme::status_ink_for_hex(0xfca5a5, p))
+                    .child(err),
+            );
         }
         if let Some(note) = notice {
-            section = section.child(div().text_xs().text_color(rgb(0xfbbf24)).child(note));
+            section = section.child(
+                div()
+                    .text_xs()
+                    .text_color(crate::theme::status_ink_for_hex(0xfbbf24, p))
+                    .child(note),
+            );
         }
 
         if !attachments.is_empty() {
@@ -7189,6 +7351,7 @@ impl AgentDeskView {
         busy: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let (target, step_idx) = editor;
         let name = attachment_display_name(att).to_string();
         let size_label = format_attachment_size(att.size_bytes);
@@ -7209,7 +7372,7 @@ impl AgentDeskView {
                 .rounded(px(6.0))
                 .overflow_hidden()
                 .border_1()
-                .border_color(rgb(0x3f3f46))
+                .border_color(p.border_strong)
                 .cursor_pointer()
                 .child(
                     img(path)
@@ -7233,12 +7396,12 @@ impl AgentDeskView {
                 .flex_shrink_0()
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(0x3f3f46))
-                .bg(rgb(0x18181b))
+                .border_color(p.border_strong)
+                .bg(p.bg_raised)
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(0xa1a1aa))
+                .text_color(p.text_muted)
                 .text_size(px(18.0))
                 .child(if att.is_image { "🖼" } else { "📄" })
                 .into_any_element()
@@ -7249,11 +7412,11 @@ impl AgentDeskView {
             div()
                 .truncate()
                 .text_xs()
-                .text_color(rgb(0xe4e4e7))
+                .text_color(p.text_secondary)
                 .child(name),
         );
         if !size_label.is_empty() {
-            name_col = name_col.child(div().text_xs().text_color(rgb(0x71717a)).child(size_label));
+            name_col = name_col.child(div().text_xs().text_color(p.text_muted).child(size_label));
         }
 
         div()
@@ -7265,8 +7428,8 @@ impl AgentDeskView {
             .py(px(4.0))
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgb(0x3f3f46))
-            .bg(rgb(0x18181b))
+            .border_color(p.border_strong)
+            .bg(p.bg_raised)
             .child(thumb)
             .child(name_col)
             .child(
@@ -7280,9 +7443,9 @@ impl AgentDeskView {
                     .items_center()
                     .justify_center()
                     .text_xs()
-                    .text_color(if busy { rgb(0x52525b) } else { rgb(0xa1a1aa) })
+                    .text_color(if busy { p.text_muted } else { p.text_secondary })
                     .when(!busy, |el| {
-                        el.hover(|style| style.bg(rgb(0x3f3f46)).text_color(rgb(0xf4f4f5)))
+                        el.hover(|style| style.bg(p.bg_hover).text_color(p.text_primary))
                             .cursor_pointer()
                     })
                     .on_click(cx.listener(move |this, _event, _window, cx| {

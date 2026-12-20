@@ -9,13 +9,13 @@ use agent_desk_core::models::{AgentType, ChatMessage, SessionStatus};
 use gpui::{
     AnyElement, App, Context, CursorStyle, Div, FontWeight, Keystroke, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, SharedString, Stateful, Window, div, prelude::*, px, relative,
-    rgb,
 };
 
 use crate::attachment_state::{ComposerAttachmentItem, can_submit_composer};
 use crate::quote_reply::{
     QuotedSelection, quote_from_chat_message, quote_from_tool_output, quote_preview_snippet,
 };
+use crate::shell_layout::MIN_CHAT_WIDTH;
 use crate::shortcuts::{
     RecordBindingOutcome, SHORTCUT_CATEGORY_ORDER, SHORTCUT_DEFINITIONS, ShortcutActionId,
     ShortcutsModalTab, binding_requires_non_input_focus, definition_for, format_binding_mac,
@@ -25,14 +25,10 @@ use crate::shortcuts::{
 use crate::split_layout::{SplitDirection, SplitLayoutNode, SplitLeafTarget, SplitWorkspaceLayout};
 use crate::state::{ActiveModal, ChatViewMode, format_relative_time};
 use crate::view::{
-    AgentDeskView, empty_state_card, header_button, is_subagent_active, now_epoch_ms, rgb_alpha,
-    role_display_name, status_badge_meta, subagent_display_name, subagent_status_badge_meta,
-    truncate_chars,
+    AgentDeskView, header_button, is_subagent_active, now_epoch_ms, role_display_name,
+    status_badge_meta, subagent_display_name, subagent_status_badge_meta,
 };
 
-pub(crate) const SIDEBAR_WIDTH_PX: f32 = 240.0;
-pub(crate) const INBOX_WIDTH_PX: f32 = 320.0;
-pub(crate) const MIN_COLUMN3_WIDTH_PX: f32 = 320.0;
 pub(crate) const MIN_COLUMN3_HEIGHT_PX: f32 = 240.0;
 pub(crate) const SPLIT_DIVIDER_SIZE_PX: f32 = 6.0;
 const SECONDARY_PANE_MAX_MESSAGES: usize = 60;
@@ -49,24 +45,19 @@ pub(crate) struct ActiveSplitDrag {
     pub axis_span_px: f32,
 }
 
-/// Computes the pixel span of a split branch along its drag axis, accounting
-/// for sidebar/inbox widths and nested ancestor split fractions.
+/// Computes the pixel span of a split branch along its drag axis. `column3_width_px`
+/// is the effective Column-3 width from `shell_layout::column3_width` (already
+/// accounts for sidebar/inbox widths, collapse state, and resize gutters);
+/// `viewport_h` backs the Row direction. Nested ancestor split fractions scale
+/// the result (spec §4.5).
 pub(crate) fn compute_split_axis_span_px(
-    viewport_w: f32,
     viewport_h: f32,
-    sidebar_collapsed: bool,
+    column3_width_px: f32,
     direction: SplitDirection,
     branch_axis_fraction: f32,
 ) -> f32 {
     let base_span = match direction {
-        SplitDirection::Column => {
-            let sidebar = if sidebar_collapsed {
-                0.0
-            } else {
-                SIDEBAR_WIDTH_PX
-            };
-            (viewport_w - sidebar - INBOX_WIDTH_PX).max(MIN_COLUMN3_WIDTH_PX)
-        }
+        SplitDirection::Column => column3_width_px.max(MIN_CHAT_WIDTH),
         SplitDirection::Row => (viewport_h - 40.0).max(MIN_COLUMN3_HEIGHT_PX),
     };
     let frac = if branch_axis_fraction.is_finite() && branch_axis_fraction > 0.0 {
@@ -131,25 +122,6 @@ pub(crate) fn composer_allows_empty_submit(
     has_pending_quote: bool,
 ) -> bool {
     has_pending_quote || can_submit_composer("", attachment_items, has_attach)
-}
-
-/// Styled compact button used to trigger Quote Reply on chat messages & tool cards.
-pub(crate) fn render_quote_action_chip(id: SharedString, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex_shrink_0()
-        .px(px(6.0))
-        .py(px(1.0))
-        .rounded(px(4.0))
-        .border_1()
-        .border_color(rgb_alpha(0x3b82f6, 0x44))
-        .bg(rgb_alpha(0x3b82f6, 0x14))
-        .hover(|style| style.bg(rgb_alpha(0x3b82f6, 0x2c)))
-        .cursor_pointer()
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(0x93c5fd))
-        .child(label)
 }
 
 fn collect_visible_session_ids(node: &SplitLayoutNode, out: &mut Vec<String>) {
@@ -412,6 +384,7 @@ impl AgentDeskView {
     }
 
     pub(crate) fn render_shortcuts_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let modal_state = &self.state.shortcuts_modal;
         let effective = resolve_effective_bindings(&self.state.shortcut_overrides);
         let override_count = self.state.shortcut_overrides.len();
@@ -420,6 +393,7 @@ impl AgentDeskView {
             "shortcuts-tab-help",
             "Bảng phím tắt",
             modal_state.tab == ShortcutsModalTab::Help,
+            p,
         )
         .on_click(cx.listener(|this, _event, _window, cx| {
             this.state.shortcuts_modal.set_tab(ShortcutsModalTab::Help);
@@ -429,6 +403,7 @@ impl AgentDeskView {
             "shortcuts-tab-customize",
             "Tùy chỉnh",
             modal_state.tab == ShortcutsModalTab::Customize,
+            p,
         )
         .on_click(cx.listener(|this, _event, _window, cx| {
             this.state
@@ -442,7 +417,7 @@ impl AgentDeskView {
             .px(px(16.0))
             .py(px(12.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
+            .border_color(p.border_hairline)
             .flex()
             .items_center()
             .justify_between()
@@ -456,14 +431,14 @@ impl AgentDeskView {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf4f4f5))
+                            .text_color(p.text_primary)
                             .child("Phím tắt Desktop"),
                     )
                     .child(help_tab)
                     .child(customize_tab),
             )
             .child(
-                header_button("shortcuts-modal-close-btn", "Đóng", false).on_click(cx.listener(
+                header_button("shortcuts-modal-close-btn", "Đóng", false, p).on_click(cx.listener(
                     |this, _event, window, cx| {
                         this.close_active_modal(window, cx);
                     },
@@ -480,10 +455,10 @@ impl AgentDeskView {
                     .py(px(7.0))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb(0x27272a))
-                    .bg(rgb(0x111113))
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_card)
                     .text_xs()
-                    .text_color(rgb(0xa1a1aa))
+                    .text_color(p.text_muted)
                     .child("Mẹo: Nhấn Esc khi đang ở ô soạn prompt để thoát focus và dùng các phím tắt đơn."),
             );
 
@@ -502,11 +477,11 @@ impl AgentDeskView {
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .border_1()
-                            .border_color(rgb(0x3f3f46))
-                            .bg(rgb(0x18181b))
+                            .border_color(p.border_strong)
+                            .bg(p.bg_raised)
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf4f4f5))
+                            .text_color(p.text_primary)
                             .child(label)
                     } else {
                         div()
@@ -514,9 +489,9 @@ impl AgentDeskView {
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .border_1()
-                            .border_color(rgb(0x27272a))
+                            .border_color(p.border_hairline)
                             .text_xs()
-                            .text_color(rgb(0x71717a))
+                            .text_color(p.text_muted)
                             .child("Chưa gán")
                     };
                     rows = rows.child(
@@ -526,8 +501,8 @@ impl AgentDeskView {
                             .py(px(7.0))
                             .rounded(px(6.0))
                             .border_1()
-                            .border_color(rgb(0x27272a))
-                            .bg(rgb(0x141417))
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -543,13 +518,13 @@ impl AgentDeskView {
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(0xf4f4f5))
+                                            .text_color(p.text_primary)
                                             .child(def.label),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.0))
-                                            .text_color(rgb(0x71717a))
+                                            .text_color(p.text_muted)
                                             .child(def.description),
                                     ),
                             )
@@ -567,7 +542,7 @@ impl AgentDeskView {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xa1a1aa))
+                                .text_color(p.text_muted)
                                 .child(category.label_vi()),
                         )
                         .child(rows),
@@ -585,17 +560,17 @@ impl AgentDeskView {
                 .font_weight(FontWeight::MEDIUM);
             if override_count == 0 {
                 reset_all_btn = reset_all_btn
-                    .border_color(rgb(0x27272a))
-                    .bg(rgb(0x141417))
-                    .text_color(rgb(0x52525b))
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .text_color(p.text_muted)
                     .child("Khôi phục mặc định");
             } else {
                 reset_all_btn = reset_all_btn
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x18181b))
-                    .hover(|s| s.bg(rgb(0x27272a)))
+                    .border_color(p.border_strong)
+                    .bg(p.bg_raised)
+                    .hover(|s| s.bg(p.bg_hover))
                     .cursor_pointer()
-                    .text_color(rgb(0xe4e4e7))
+                    .text_color(p.text_secondary)
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.state
                             .shortcuts_modal
@@ -618,7 +593,7 @@ impl AgentDeskView {
                             .flex_1()
                             .min_w(px(0.0))
                             .text_xs()
-                            .text_color(rgb(0xa1a1aa))
+                            .text_color(p.text_muted)
                             .child("Nhấn vào ô phím để ghi tổ hợp mới. Nhấn Backspace khi đang ghi để bỏ gán, hoặc Esc để hủy."),
                     )
                     .child(reset_all_btn),
@@ -636,8 +611,8 @@ impl AgentDeskView {
                         .py(px(8.0))
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(rgb(0x92400e))
-                        .bg(rgb(0x271c0c))
+                        .border_color(p.accent_amber_border)
+                        .bg(p.accent_amber_surface)
                         .flex()
                         .items_center()
                         .justify_between()
@@ -647,7 +622,7 @@ impl AgentDeskView {
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .text_xs()
-                                .text_color(rgb(0xfcd34d))
+                                .text_color(crate::theme::status_ink_for_hex(0xfcd34d, p))
                                 .child(format!(
                                     "Phím {key_text} đang được gán cho \"{conflict_label}\". Chuyển sang \"{target_label}\"?"
                                 )),
@@ -664,12 +639,12 @@ impl AgentDeskView {
                                         .px(px(8.0))
                                         .py(px(3.0))
                                         .rounded(px(4.0))
-                                        .bg(rgb(0xd97706))
-                                        .hover(|s| s.bg(rgb(0xb45309)))
+                                        .bg(p.accent_amber)
+                                        .hover(|s| s.bg(p.accent_amber))
                                         .cursor_pointer()
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xffffff))
+                                        .text_color(p.btn_primary_ink)
                                         .on_click(cx.listener(|this, _event, _window, cx| {
                                             if this
                                                 .state
@@ -683,7 +658,7 @@ impl AgentDeskView {
                                         .child("Gán lại"),
                                 )
                                 .child(
-                                    header_button("shortcuts-conflict-cancel-btn", "Hủy", false)
+                                    header_button("shortcuts-conflict-cancel-btn", "Hủy", false, p)
                                         .on_click(cx.listener(|this, _event, _window, cx| {
                                             this.state.shortcuts_modal.cancel_conflict();
                                             cx.notify();
@@ -716,20 +691,20 @@ impl AgentDeskView {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xf4f4f5))
+                                .text_color(p.text_primary)
                                 .child(def.label),
                         )
                         .child(
                             div()
                                 .text_size(px(11.0))
-                                .text_color(rgb(0x71717a))
+                                .text_color(p.text_muted)
                                 .child(def.description),
                         );
                     if sys_warn {
                         info = info.child(
                             div()
                                 .text_size(px(11.0))
-                                .text_color(rgb(0xfbbf24))
+                                .text_color(crate::theme::status_ink_for_hex(0xfbbf24, p))
                                 .child("Cảnh báo: Tổ hợp này trùng phím hệ thống macOS."),
                         );
                     }
@@ -742,27 +717,27 @@ impl AgentDeskView {
                         .rounded(px(5.0))
                         .border_1()
                         .border_color(if is_recording {
-                            rgb(0x3b82f6)
+                            p.focus_ring
                         } else {
-                            rgb(0x3f3f46)
+                            p.border_strong
                         })
                         .bg(if is_recording {
-                            rgb_alpha(0x2563eb, 0x33)
+                            crate::theme::status_tint_for_hex(0x2563eb, 0.200, p)
                         } else {
-                            rgb(0x18181b)
+                            p.bg_raised
                         })
-                        .hover(|s| s.bg(rgb(0x27272a)))
+                        .hover(|s| s.bg(p.bg_hover))
                         .cursor_pointer()
                         .flex()
                         .justify_center()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if is_recording {
-                            rgb(0xbfdbfe)
+                            crate::theme::status_ink_for_hex(0xbfdbfe, p)
                         } else if display.is_some() {
-                            rgb(0xf4f4f5)
+                            p.text_primary
                         } else {
-                            rgb(0x71717a)
+                            p.text_muted
                         })
                         .on_click(cx.listener(move |this, _event, window, cx| {
                             this.state.shortcuts_modal.start_recording(action_id);
@@ -784,11 +759,11 @@ impl AgentDeskView {
                         .text_xs();
                     if is_modified {
                         reset_btn = reset_btn
-                            .border_color(rgb(0x3f3f46))
-                            .bg(rgb(0x18181b))
-                            .hover(|s| s.bg(rgb(0x27272a)))
+                            .border_color(p.border_strong)
+                            .bg(p.bg_raised)
+                            .hover(|s| s.bg(p.bg_hover))
                             .cursor_pointer()
-                            .text_color(rgb(0xd4d4d8))
+                            .text_color(p.text_secondary)
                             .on_click(cx.listener(move |this, _event, _window, cx| {
                                 this.state
                                     .shortcuts_modal
@@ -799,9 +774,9 @@ impl AgentDeskView {
                             .child("↺");
                     } else {
                         reset_btn = reset_btn
-                            .border_color(rgb(0x27272a))
-                            .bg(rgb(0x141417))
-                            .text_color(rgb(0x52525b))
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
+                            .text_color(p.text_muted)
                             .child("↺");
                     }
 
@@ -812,8 +787,8 @@ impl AgentDeskView {
                             .py(px(7.0))
                             .rounded(px(6.0))
                             .border_1()
-                            .border_color(rgb(0x27272a))
-                            .bg(rgb(0x141417))
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -841,7 +816,7 @@ impl AgentDeskView {
                             div()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xa1a1aa))
+                                .text_color(p.text_muted)
                                 .child(category.label_vi()),
                         )
                         .child(rows),
@@ -854,14 +829,14 @@ impl AgentDeskView {
             .px(px(16.0))
             .py(px(10.0))
             .border_t_1()
-            .border_color(rgb(0x27272a))
+            .border_color(p.border_hairline)
             .flex()
             .items_center()
             .justify_between()
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0x71717a))
+                    .text_color(p.text_muted)
                     .child("Esc để đóng · Tự động lưu vào state.db"),
             )
             .when(modal_state.tab == ShortcutsModalTab::Help, |el| {
@@ -871,12 +846,12 @@ impl AgentDeskView {
                         .px(px(10.0))
                         .py(px(4.0))
                         .rounded(px(5.0))
-                        .bg(rgb(0x2563eb))
-                        .hover(|s| s.bg(rgb(0x1d4ed8)))
+                        .bg(p.btn_primary_bg)
+                        .hover(|s| s.bg(p.btn_primary_hover))
                         .cursor_pointer()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xffffff))
+                        .text_color(p.btn_primary_ink)
                         .on_click(cx.listener(|this, _event, _window, cx| {
                             this.state
                                 .shortcuts_modal
@@ -893,8 +868,8 @@ impl AgentDeskView {
             .max_h(px(620.0))
             .rounded(px(12.0))
             .border_1()
-            .border_color(rgb(0x3f3f46))
-            .bg(rgb(0x0d0d10))
+            .border_color(p.border_strong)
+            .bg(p.bg_card)
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -1008,14 +983,17 @@ impl AgentDeskView {
     }
 
     pub(crate) fn render_quote_reply_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let tinted = |color: gpui::Rgba, alpha: f32| gpui::Rgba { a: alpha, ..color };
+        let hover_bg = p.bg_hover;
         let quote = self.state.active_pending_quote()?;
         let is_editing = self.state.quote_reply.is_editing();
         let author_label = quote
             .author
             .as_deref()
             .filter(|a| !a.trim().is_empty())
-            .map(|a| format!("Trích dẫn · {a}"))
-            .unwrap_or_else(|| "Trích dẫn".to_string());
+            .map(|a| format!("Quote · {a}"))
+            .unwrap_or_else(|| "Quote".to_string());
         let can_branch_sub = self.state.new_session_draft.is_none()
             && self.state.active_session().is_some_and(|sess| {
                 sess.agent_type == AgentType::Antigravity
@@ -1030,9 +1008,9 @@ impl AgentDeskView {
             .py(px(7.0))
             .rounded(px(8.0))
             .border_1()
-            .border_color(rgb_alpha(0x3b82f6, 0x44))
+            .border_color(tinted(p.accent_primary, 0.35))
             .border_l_4()
-            .bg(rgb_alpha(0x1d4ed8, 0x16))
+            .bg(tinted(p.accent_primary, 0.10))
             .flex()
             .flex_col()
             .gap(px(6.0));
@@ -1040,7 +1018,7 @@ impl AgentDeskView {
         let mut actions = div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(5.0))
             .flex_shrink_0()
             .child(
                 div()
@@ -1049,22 +1027,19 @@ impl AgentDeskView {
                     .py(px(2.0))
                     .rounded(px(4.0))
                     .border_1()
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x18181b))
-                    .hover(|s| s.bg(rgb(0x27272a)))
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .hover(move |s| s.bg(hover_bg))
                     .cursor_pointer()
                     .text_size(px(11.0))
-                    .text_color(rgb(0xe4e4e7))
+                    .text_color(p.text_secondary)
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.handle_toggle_quote_edit(window, cx);
                     }))
-                    .child(if is_editing {
-                        "Đóng sửa"
-                    } else {
-                        "Sửa đoạn"
-                    }),
+                    .child(if is_editing { "Done" } else { "Edit" }),
             );
         if can_branch_sub && !is_editing {
+            let sub_hover = tinted(p.diff_renamed_ink, 0.24);
             actions = actions.child(
                 div()
                     .id("quote-branch-sub-btn")
@@ -1072,32 +1047,37 @@ impl AgentDeskView {
                     .py(px(2.0))
                     .rounded(px(4.0))
                     .border_1()
-                    .border_color(rgb_alpha(0x06b6d4, 0x55))
-                    .bg(rgb_alpha(0x06b6d4, 0x18))
-                    .hover(|s| s.bg(rgb_alpha(0x06b6d4, 0x30)))
+                    .border_color(tinted(p.diff_renamed_ink, 0.45))
+                    .bg(tinted(p.diff_renamed_ink, 0.14))
+                    .hover(move |s| s.bg(sub_hover))
                     .cursor_pointer()
                     .text_size(px(11.0))
-                    .text_color(rgb(0x67e8f9))
+                    .text_color(p.diff_renamed_ink)
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.handle_branch_quote_to_subsession(window, cx);
                     }))
-                    .child("Tách phiên con"),
+                    .child("Sub-session"),
             );
         }
         actions = actions.child(
             div()
                 .id("quote-clear-btn")
-                .px(px(6.0))
-                .py(px(2.0))
+                .w(px(20.0))
+                .h(px(20.0))
                 .rounded(px(4.0))
-                .hover(|s| s.bg(rgb_alpha(0xffffff, 0x14)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(move |s| s.bg(hover_bg))
                 .cursor_pointer()
-                .text_xs()
-                .text_color(rgb(0xd4d4d8))
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.handle_clear_quote_reply(cx);
                 }))
-                .child("×"),
+                .child(crate::icons::icon(
+                    crate::icons::IconName::X,
+                    p.text_muted,
+                    px(12.0),
+                )),
         );
 
         bar = bar.child(
@@ -1117,9 +1097,9 @@ impl AgentDeskView {
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_xs()
+                                .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0x93c5fd))
+                                .text_color(p.link_ink)
                                 .child(author_label),
                         )
                         .when(!is_editing, |el| {
@@ -1128,8 +1108,8 @@ impl AgentDeskView {
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .truncate()
-                                    .text_xs()
-                                    .text_color(rgb(0xd4d4d8))
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_secondary)
                                     .child(quote_preview_snippet(quote, 140)),
                             )
                         }),
@@ -1138,6 +1118,7 @@ impl AgentDeskView {
         );
 
         if is_editing {
+            let save_hover = p.btn_primary_hover;
             bar = bar.child(
                 div()
                     .w_full()
@@ -1152,11 +1133,22 @@ impl AgentDeskView {
                             .justify_end()
                             .gap(px(6.0))
                             .child(
-                                header_button("quote-edit-cancel-btn", "Hủy", false).on_click(
-                                    cx.listener(|this, _event, window, cx| {
+                                div()
+                                    .id("quote-edit-cancel-btn")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(p.border_hairline)
+                                    .bg(p.bg_raised)
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .cursor_pointer()
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_secondary)
+                                    .on_click(cx.listener(|this, _event, window, cx| {
                                         this.handle_cancel_quote_edit(window, cx);
-                                    }),
-                                ),
+                                    }))
+                                    .child("Cancel"),
                             )
                             .child(
                                 div()
@@ -1164,16 +1156,16 @@ impl AgentDeskView {
                                     .px(px(10.0))
                                     .py(px(3.0))
                                     .rounded(px(5.0))
-                                    .bg(rgb(0x2563eb))
-                                    .hover(|s| s.bg(rgb(0x1d4ed8)))
+                                    .bg(p.btn_primary_bg)
+                                    .hover(move |s| s.bg(save_hover))
                                     .cursor_pointer()
-                                    .text_xs()
+                                    .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xffffff))
+                                    .text_color(p.btn_primary_ink)
                                     .on_click(cx.listener(|this, _event, window, cx| {
                                         this.handle_save_quote_edit(window, cx);
                                     }))
-                                    .child("Lưu"),
+                                    .child("Save"),
                             ),
                     ),
             );
@@ -1306,9 +1298,10 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    pub(crate) fn handle_open_session_in_right_split(
+    pub(crate) fn handle_open_session_in_split(
         &mut self,
         session_id: String,
+        direction: SplitDirection,
         cx: &mut Context<Self>,
     ) {
         let scope = self.state.active_split_scope();
@@ -1334,7 +1327,7 @@ impl AgentDeskView {
             return;
         }
         self.state.sync_split_layout_with_selection(now_ms);
-        self.handle_split_focused_pane(SplitDirection::Column, Some(session_id), cx);
+        self.handle_split_focused_pane(direction, Some(session_id), cx);
     }
 
     pub(crate) fn handle_split_specific_pane(
@@ -1527,6 +1520,16 @@ impl AgentDeskView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Column resize drags take priority over split-pane divider drags
+        // (spec §4.5).
+        if self.column_drag.is_some() {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.finish_column_drag(cx);
+                return;
+            }
+            self.on_column_drag_move(f32::from(event.position.x), cx);
+            return;
+        }
         let Some(drag) = self.active_split_drag.clone() else {
             return;
         };
@@ -1558,6 +1561,11 @@ impl AgentDeskView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Column resize drags finalize before split-pane drags (spec §4.5).
+        if self.column_drag.is_some() {
+            self.finish_column_drag(cx);
+            return;
+        }
         if self.active_split_drag.take().is_some() {
             self.persist_split_layouts();
             cx.notify();
@@ -1569,6 +1577,7 @@ impl AgentDeskView {
         _session_id: &str,
         cx: &mut Context<Self>,
     ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let is_split = self
             .current_active_split_layout()
             .is_some_and(SplitWorkspaceLayout::is_split);
@@ -1579,21 +1588,33 @@ impl AgentDeskView {
         let mut row = div()
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(3.0))
             .flex_shrink_0()
             .child(
-                header_button("split-right-btn", "Chia phải", false).on_click(cx.listener(
-                    |this, _event, _window, cx| {
-                        this.handle_split_focused_pane(SplitDirection::Column, None, cx);
-                    },
-                )),
+                crate::ui_kit::icon_button(
+                    "split-right-btn",
+                    crate::icons::IconName::Columns2,
+                    px(26.0),
+                    px(14.0),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.handle_split_focused_pane(SplitDirection::Column, None, cx);
+                })),
             )
             .child(
-                header_button("split-down-btn", "Chia dưới", false).on_click(cx.listener(
-                    |this, _event, _window, cx| {
-                        this.handle_split_focused_pane(SplitDirection::Row, None, cx);
-                    },
-                )),
+                crate::ui_kit::icon_button(
+                    "split-down-btn",
+                    crate::icons::IconName::Rows2,
+                    px(26.0),
+                    px(14.0),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(|this, _event, _window, cx| {
+                    this.handle_split_focused_pane(SplitDirection::Row, None, cx);
+                })),
             );
 
         if is_split && let Some(pid) = focused_pane_id {
@@ -1601,18 +1622,30 @@ impl AgentDeskView {
             let close_pid = pid;
             row = row
                 .child(
-                    header_button("split-maximize-btn", "Phóng to", false).on_click(cx.listener(
-                        move |this, _event, _window, cx| {
-                            this.handle_maximize_split_pane(max_pid.clone(), cx);
-                        },
-                    )),
+                    crate::ui_kit::icon_button(
+                        "split-maximize-btn",
+                        crate::icons::IconName::Maximize2,
+                        px(26.0),
+                        px(13.0),
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_maximize_split_pane(max_pid.clone(), cx);
+                    })),
                 )
                 .child(
-                    header_button("split-close-btn", "Đóng pane", false).on_click(cx.listener(
-                        move |this, _event, _window, cx| {
-                            this.handle_close_split_pane(close_pid.clone(), cx);
-                        },
-                    )),
+                    crate::ui_kit::icon_button(
+                        "split-close-btn",
+                        crate::icons::IconName::X,
+                        px(26.0),
+                        px(14.0),
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.handle_close_split_pane(close_pid.clone(), cx);
+                    })),
                 );
         }
 
@@ -1624,6 +1657,7 @@ impl AgentDeskView {
         now_ms: i64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let Some(layout) = self.current_active_split_layout().cloned() else {
             return self.render_chat(now_ms, cx).into_any_element();
         };
@@ -1635,7 +1669,8 @@ impl AgentDeskView {
             .min_w(px(0.0))
             .min_h(px(0.0))
             .h_full()
-            .bg(rgb(0x09090b))
+            .bg(p.bg_session_detail)
+            .text_color(p.text_primary)
             .child(self.render_split_node(
                 &layout,
                 &layout.root,
@@ -1656,11 +1691,12 @@ impl AgentDeskView {
     ) -> AnyElement {
         match node {
             SplitLayoutNode::Leaf(leaf) => {
+                let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
                 let is_focused = leaf.id == focused_pane_id;
                 let border_color = if is_focused {
-                    rgb(0x3b82f6)
+                    p.focus_ring
                 } else {
-                    rgb(0x27272a)
+                    p.border_hairline
                 };
                 let body: AnyElement = match &leaf.target {
                     SplitLeafTarget::Session { session_id } => {
@@ -1763,17 +1799,20 @@ impl AgentDeskView {
                         } else {
                             CursorStyle::ResizeUpDown
                         };
+                        let divider_p =
+                            crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+                        let focus_ring = divider_p.focus_ring;
                         let divider = div()
                             .id(divider_id)
                             .flex_shrink_0()
                             .when(is_col, |el| el.w(px(SPLIT_DIVIDER_SIZE_PX)).h_full())
                             .when(!is_col, |el| el.h(px(SPLIT_DIVIDER_SIZE_PX)).w_full())
                             .bg(if is_dragging {
-                                rgb(0x3b82f6)
+                                focus_ring
                             } else {
-                                rgb(0x1f1f23)
+                                divider_p.border_hairline
                             })
-                            .hover(|style| style.bg(rgb(0x3b82f6)))
+                            .hover(move |style| style.bg(focus_ring))
                             .cursor(cursor)
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1793,10 +1832,17 @@ impl AgentDeskView {
                                         return;
                                     }
                                     let vp = window.viewport_size();
-                                    let axis_span_px = compute_split_axis_span_px(
+                                    // Effective Column-3 width honors the
+                                    // persisted shell layout and collapse
+                                    // state (spec §4.5).
+                                    let column3_w = crate::shell_layout::column3_width(
+                                        &this.state.shell_layout,
                                         f32::from(vp.width),
-                                        f32::from(vp.height),
                                         this.state.sidebar_collapsed,
+                                    );
+                                    let axis_span_px = compute_split_axis_span_px(
+                                        f32::from(vp.height),
+                                        column3_w,
                                         direction,
                                         branch_frac,
                                     );
@@ -1832,6 +1878,7 @@ impl AgentDeskView {
         now_ms: i64,
         cx: &mut Context<Self>,
     ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let sess_opt = self
             .state
             .snapshot
@@ -1855,7 +1902,7 @@ impl AgentDeskView {
             .state
             .pending_permissions
             .values()
-            .filter(|p| p.belongs_to_session(session_id))
+            .filter(|perm| perm.belongs_to_session(session_id))
             .count();
 
         let split_col_pid = pane_id.to_string();
@@ -1869,8 +1916,8 @@ impl AgentDeskView {
             .px(px(12.0))
             .py(px(6.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x111113))
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
             .flex()
             .items_center()
             .justify_between()
@@ -1888,9 +1935,9 @@ impl AgentDeskView {
                             .flex_1()
                             .min_w(px(0.0))
                             .truncate()
-                            .text_xs()
+                            .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xe4e4e7))
+                            .text_color(p.text_primary)
                             .child(title),
                     )
                     .when(!agent_label.is_empty(), |el| {
@@ -1900,13 +1947,31 @@ impl AgentDeskView {
                                 .px(px(5.0))
                                 .py(px(1.0))
                                 .rounded(px(4.0))
-                                .bg(rgb(0x27272a))
+                                .bg(p.bg_raised)
                                 .text_size(px(10.0))
-                                .text_color(rgb(0xa1a1aa))
+                                .text_color(p.text_secondary)
                                 .child(agent_label),
                         )
                     })
                     .when_some(status_meta, |el, (label, color)| {
+                        let (ink, bg, border) = match color {
+                            0x22c55e => (
+                                p.status_positive_ink,
+                                p.status_positive_surface,
+                                p.status_positive_border,
+                            ),
+                            0xf59e0b => (
+                                p.accent_amber_ink,
+                                p.accent_amber_surface,
+                                p.accent_amber_border,
+                            ),
+                            0xef4444 => (
+                                p.status_negative_ink,
+                                p.status_negative_surface,
+                                p.status_negative_border,
+                            ),
+                            _ => (p.text_muted, p.bg_raised, p.border_hairline),
+                        };
                         el.child(
                             div()
                                 .flex_shrink_0()
@@ -1914,10 +1979,10 @@ impl AgentDeskView {
                                 .py(px(1.0))
                                 .rounded(px(999.0))
                                 .border_1()
-                                .border_color(rgb_alpha(color, 0x55))
-                                .bg(rgb_alpha(color, 0x20))
+                                .border_color(border)
+                                .bg(bg)
                                 .text_size(px(10.0))
-                                .text_color(rgb(color))
+                                .text_color(ink)
                                 .child(label),
                         )
                     })
@@ -1928,11 +1993,13 @@ impl AgentDeskView {
                                 .px(px(6.0))
                                 .py(px(1.0))
                                 .rounded(px(999.0))
-                                .bg(rgb_alpha(0xf59e0b, 0x28))
+                                .bg(p.accent_amber_surface)
+                                .border_1()
+                                .border_color(p.accent_amber_border)
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0xfcd34d))
-                                .child(format!("{pending_count} chờ duyệt")),
+                                .text_color(p.accent_amber_ink)
+                                .child(format!("{pending_count} pending")),
                         )
                     }),
             );
@@ -1940,13 +2007,16 @@ impl AgentDeskView {
         let pane_controls = div()
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(2.0))
             .flex_shrink_0()
             .child(
-                header_button(
+                crate::ui_kit::icon_button(
                     SharedString::from(format!("sec-split-r-{pane_id}")),
-                    "⊞|",
+                    crate::icons::IconName::Columns2,
+                    px(24.0),
+                    px(13.0),
                     false,
+                    p,
                 )
                 .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -1959,10 +2029,13 @@ impl AgentDeskView {
                 })),
             )
             .child(
-                header_button(
+                crate::ui_kit::icon_button(
                     SharedString::from(format!("sec-split-d-{pane_id}")),
-                    "⊞-",
+                    crate::icons::IconName::Rows2,
+                    px(24.0),
+                    px(13.0),
                     false,
+                    p,
                 )
                 .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -1971,18 +2044,28 @@ impl AgentDeskView {
                 })),
             )
             .child(
-                header_button(SharedString::from(format!("sec-max-{pane_id}")), "□", false)
-                    .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _e, _w, cx| {
-                        cx.stop_propagation();
-                        this.handle_maximize_split_pane(max_pid.clone(), cx);
-                    })),
+                crate::ui_kit::icon_button(
+                    SharedString::from(format!("sec-max-{pane_id}")),
+                    crate::icons::IconName::Maximize2,
+                    px(24.0),
+                    px(12.0),
+                    false,
+                    p,
+                )
+                .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    cx.stop_propagation();
+                    this.handle_maximize_split_pane(max_pid.clone(), cx);
+                })),
             )
             .child(
-                header_button(
+                crate::ui_kit::icon_button(
                     SharedString::from(format!("sec-close-{pane_id}")),
-                    "×",
+                    crate::icons::IconName::X,
+                    px(24.0),
+                    px(13.0),
                     false,
+                    p,
                 )
                 .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -2003,7 +2086,16 @@ impl AgentDeskView {
 
         let mut msg_list = div().w_full().flex().flex_col().gap(px(8.0));
         if visible_msgs.is_empty() {
-            msg_list = msg_list.child(empty_state_card("Chưa có tin nhắn trong phiên này."));
+            msg_list = msg_list.child(
+                div()
+                    .w_full()
+                    .py(px(24.0))
+                    .flex()
+                    .justify_center()
+                    .text_size(px(12.5))
+                    .text_color(p.text_muted)
+                    .child("No messages in this session yet."),
+            );
         } else {
             for (ix, msg) in visible_msgs.iter().enumerate() {
                 msg_list =
@@ -2019,25 +2111,33 @@ impl AgentDeskView {
                     .p(px(10.0))
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(rgb_alpha(0x22c55e, 0x55))
-                    .bg(rgb(0x141417))
+                    .border_color(p.status_positive_border)
+                    .bg(p.bg_card)
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(5.0))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x4ade80))
-                            .child("Đang phản hồi..."),
+                            .text_color(p.status_positive_ink)
+                            .child("Streaming..."),
                     )
-                    .child(div().text_xs().text_color(rgb(0xe4e4e7)).child(
-                        if turn.assistant_text.trim().is_empty() {
-                            "Đang suy nghĩ...".to_string()
-                        } else {
-                            turn.assistant_text.clone()
-                        },
-                    )),
+                    .child(if turn.assistant_text.trim().is_empty() {
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(p.text_muted)
+                            .child("Thinking...")
+                            .into_any_element()
+                    } else {
+                        crate::markdown::render_markdown(
+                            &turn.assistant_text,
+                            &format!("sec-stream-{pane_id}"),
+                            p,
+                            p.text_primary,
+                        )
+                        .into_any_element()
+                    }),
             );
         }
 
@@ -2059,17 +2159,17 @@ impl AgentDeskView {
             .px(px(12.0))
             .py(px(7.0))
             .border_t_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x111113))
-            .text_xs()
-            .text_color(rgb(0x71717a))
-            .child("Nhấp vào pane này để soạn tin nhắn...");
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
+            .text_size(px(11.5))
+            .text_color(p.text_muted)
+            .child("Click this pane to focus and compose...");
 
         div()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
-            .bg(rgb(0x09090b))
+            .bg(p.bg_session_detail)
             .flex()
             .flex_col()
             .child(header)
@@ -2086,6 +2186,8 @@ impl AgentDeskView {
         now_ms: i64,
         cx: &mut Context<Self>,
     ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let tinted = |color: gpui::Rgba, alpha: f32| gpui::Rgba { a: alpha, ..color };
         let sub_info = self
             .subagent_info_cache
             .get(subagent_id)
@@ -2099,13 +2201,31 @@ impl AgentDeskView {
             .state
             .pending_permissions
             .values()
-            .any(|p| p.session_id == subagent_id);
+            .any(|perm| perm.session_id == subagent_id);
         let (status_text, status_color) = if has_perm {
-            ("Cần duyệt", 0xf59e0b)
+            ("Approval", 0xf59e0b)
         } else if let Some(sub) = sub_info {
             subagent_status_badge_meta(sub)
         } else {
-            ("Rảnh", 0x71717a)
+            ("Idle", 0x71717a)
+        };
+        let (s_ink, s_bg, s_border) = match status_color {
+            0x22c55e => (
+                p.status_positive_ink,
+                p.status_positive_surface,
+                p.status_positive_border,
+            ),
+            0xf59e0b => (
+                p.accent_amber_ink,
+                p.accent_amber_surface,
+                p.accent_amber_border,
+            ),
+            0xef4444 => (
+                p.status_negative_ink,
+                p.status_negative_surface,
+                p.status_negative_border,
+            ),
+            _ => (p.text_muted, p.bg_raised, p.border_hairline),
         };
         let can_stop = has_perm || sub_info.is_some_and(is_subagent_active);
         let is_stopping = self.state.subagent_stopping_ids.contains(subagent_id);
@@ -2115,17 +2235,21 @@ impl AgentDeskView {
         let stop_pid = parent_session_id.to_string();
         let stop_sid = subagent_id.to_string();
         let close_pane_id = pane_id.to_string();
+        let hover_bg = p.bg_hover;
 
         let mut controls = div()
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(3.0))
             .flex_shrink_0()
             .child(
-                header_button(
+                crate::ui_kit::icon_button(
                     SharedString::from(format!("sub-split-refresh-{pane_id}")),
-                    "Làm mới",
+                    crate::icons::IconName::RefreshCw,
+                    px(24.0),
+                    px(13.0),
                     false,
+                    p,
                 )
                 .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -2140,29 +2264,61 @@ impl AgentDeskView {
                 })),
             );
         if can_stop {
-            let stop_btn = header_button(
-                SharedString::from(format!("sub-split-stop-{pane_id}")),
-                if is_stopping {
-                    "Đang dừng..."
+            let stop_btn = div()
+                .id(SharedString::from(format!("sub-split-stop-{pane_id}")))
+                .px(px(7.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(if is_stopping {
+                    p.border_hairline
                 } else {
-                    "■ Dừng"
-                },
-                false,
-            )
-            .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _e, _w, cx| {
-                cx.stop_propagation();
-                if !is_stopping {
-                    this.handle_stop_subagent(stop_pid.clone(), stop_sid.clone(), cx);
-                }
-            }));
+                    p.status_negative_border
+                })
+                .bg(if is_stopping {
+                    p.bg_raised
+                } else {
+                    p.status_negative_surface
+                })
+                .hover(move |s| s.bg(if is_stopping { p.bg_raised } else { hover_bg }))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if is_stopping {
+                    p.text_muted
+                } else {
+                    p.status_negative_ink
+                })
+                .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _e, _w, cx| {
+                    cx.stop_propagation();
+                    if !is_stopping {
+                        this.handle_stop_subagent(stop_pid.clone(), stop_sid.clone(), cx);
+                    }
+                }))
+                .child(crate::icons::icon(
+                    crate::icons::IconName::Square,
+                    if is_stopping {
+                        p.text_muted
+                    } else {
+                        p.status_negative_ink
+                    },
+                    px(9.0),
+                ))
+                .child(if is_stopping { "Stopping..." } else { "Stop" });
             controls = controls.child(stop_btn);
         }
         controls = controls.child(
-            header_button(
+            crate::ui_kit::icon_button(
                 SharedString::from(format!("sub-split-close-{pane_id}")),
-                "×",
+                crate::icons::IconName::X,
+                px(24.0),
+                px(13.0),
                 false,
+                p,
             )
             .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _e, _w, cx| {
@@ -2177,12 +2333,8 @@ impl AgentDeskView {
             .px(px(12.0))
             .py(px(6.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
-            .bg(if is_focused {
-                rgb(0x131926)
-            } else {
-                rgb(0x111113)
-            })
+            .border_color(p.border_hairline)
+            .bg(if is_focused { p.bg_raised } else { p.bg_card })
             .flex()
             .items_center()
             .justify_between()
@@ -2201,18 +2353,18 @@ impl AgentDeskView {
                             .px(px(5.0))
                             .py(px(1.0))
                             .rounded(px(4.0))
-                            .bg(rgb_alpha(0x06b6d4, 0x22))
+                            .bg(tinted(p.diff_renamed_ink, 0.14))
                             .text_size(px(10.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x67e8f9))
+                            .text_color(p.diff_renamed_ink)
                             .child("Subagent"),
                     )
                     .child(
                         div()
                             .truncate()
-                            .text_xs()
+                            .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xf4f4f5))
+                            .text_color(p.text_primary)
                             .child(name),
                     )
                     .when_some(role, |el, r| {
@@ -2220,7 +2372,7 @@ impl AgentDeskView {
                             div()
                                 .truncate()
                                 .text_size(px(11.0))
-                                .text_color(rgb(0x71717a))
+                                .text_color(p.text_muted)
                                 .child(r),
                         )
                     })
@@ -2231,10 +2383,10 @@ impl AgentDeskView {
                             .py(px(1.0))
                             .rounded(px(999.0))
                             .border_1()
-                            .border_color(rgb_alpha(status_color, 0x55))
-                            .bg(rgb_alpha(status_color, 0x20))
+                            .border_color(s_border)
+                            .bg(s_bg)
                             .text_size(px(10.0))
-                            .text_color(rgb(status_color))
+                            .text_color(s_ink)
                             .child(status_text),
                     ),
             )
@@ -2249,11 +2401,20 @@ impl AgentDeskView {
         let mut msg_list = div().w_full().flex().flex_col().gap(px(8.0));
         if msgs.is_empty() {
             let empty_msg = if self.state.subagent_loading.as_deref() == Some(subagent_id) {
-                "Đang tải tiến độ subagent..."
+                "Loading subagent progress..."
             } else {
-                "Subagent này chưa ghi nhận tin nhắn nào."
+                "No messages recorded for this subagent yet."
             };
-            msg_list = msg_list.child(empty_state_card(empty_msg));
+            msg_list = msg_list.child(
+                div()
+                    .w_full()
+                    .py(px(24.0))
+                    .flex()
+                    .justify_center()
+                    .text_size(px(12.5))
+                    .text_color(p.text_muted)
+                    .child(empty_msg),
+            );
         } else {
             let start = msgs.len().saturating_sub(SECONDARY_PANE_MAX_MESSAGES);
             for (ix, msg) in msgs[start..].iter().enumerate() {
@@ -2283,16 +2444,16 @@ impl AgentDeskView {
         }
 
         let status_note = if sub_info.is_some_and(|s| s.status == SessionStatus::Running) {
-            "Chế độ chỉ đọc · Đang tự động cập nhật tiến độ"
+            "Read-only · Live progress updates automatically"
         } else {
-            "Chế độ chỉ đọc · Có thể bấm Trích dẫn để hỏi tiếp ở phiên cha"
+            "Read-only · Use Quote to follow up in parent session"
         };
 
         div()
             .flex_1()
             .min_h(px(0.0))
             .w_full()
-            .bg(rgb(0x09090b))
+            .bg(p.bg_session_detail)
             .flex()
             .flex_col()
             .child(header)
@@ -2303,10 +2464,10 @@ impl AgentDeskView {
                     .px(px(12.0))
                     .py(px(6.0))
                     .border_t_1()
-                    .border_color(rgb(0x27272a))
-                    .bg(rgb(0x111113))
-                    .text_xs()
-                    .text_color(rgb(0x71717a))
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_card)
+                    .text_size(px(11.5))
+                    .text_color(p.text_muted)
                     .child(status_note),
             )
     }
@@ -2322,6 +2483,9 @@ impl AgentDeskView {
         is_subagent: bool,
         cx: &mut Context<Self>,
     ) -> Div {
+        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let tinted = |color: gpui::Rgba, alpha: f32| gpui::Rgba { a: alpha, ..color };
+        let hover_bg = p.bg_hover;
         let role_key = msg.role.trim().to_ascii_lowercase();
         let is_user = role_key == "user";
         let rel_time = format_relative_time(msg.created_at_ms, now_ms);
@@ -2333,31 +2497,41 @@ impl AgentDeskView {
             meta_right = meta_right.child(
                 div()
                     .text_size(px(10.0))
-                    .text_color(rgb(0x71717a))
+                    .text_color(p.text_muted)
                     .child(rel_time),
             );
         }
         if let Some(quote) = quote_opt {
-            let btn = render_quote_action_chip(
-                SharedString::from(format!("pane-quote-{pane_id}-{ix}-{}", msg.id)),
-                "Trích dẫn",
-            )
-            .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _e, window, cx| {
-                cx.stop_propagation();
-                this.handle_set_quote_reply(quote.clone(), window, cx);
-            }));
+            let btn = div()
+                .id(SharedString::from(format!(
+                    "pane-quote-{pane_id}-{ix}-{}",
+                    msg.id
+                )))
+                .flex_shrink_0()
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_raised)
+                .hover(move |style| style.bg(hover_bg))
+                .cursor_pointer()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_secondary)
+                .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _e, window, cx| {
+                    cx.stop_propagation();
+                    this.handle_set_quote_reply(quote.clone(), window, cx);
+                }))
+                .child("Quote");
             meta_right = meta_right.child(btn);
         }
 
         let body_text = if !msg.content.trim().is_empty() {
             msg.content.clone()
         } else if !msg.tool_name.trim().is_empty() {
-            format!(
-                "[Tool] {} — {}",
-                msg.tool_name,
-                truncate_chars(&msg.tool_args, 120)
-            )
+            crate::chat_view::format_tool_step_label(&msg.tool_name, &msg.tool_args, "")
         } else {
             String::new()
         };
@@ -2368,17 +2542,13 @@ impl AgentDeskView {
             .rounded(px(8.0))
             .border_1()
             .border_color(if is_user {
-                rgb(0x1e40af)
+                p.msg_user_border
             } else if is_subagent && role_key == "system" {
-                rgb_alpha(0x06b6d4, 0x44)
+                tinted(p.diff_renamed_ink, 0.35)
             } else {
-                rgb(0x27272a)
+                p.border_hairline
             })
-            .bg(if is_user {
-                rgb(0x172554)
-            } else {
-                rgb(0x141417)
-            })
+            .bg(if is_user { p.msg_user_bg } else { p.bg_card })
             .flex()
             .flex_col()
             .gap(px(5.0))
@@ -2390,26 +2560,28 @@ impl AgentDeskView {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if is_user {
-                                rgb(0x93c5fd)
+                                p.msg_user_ink
                             } else {
-                                rgb(0xa1a1aa)
+                                p.text_secondary
                             })
                             .child(role_display_name(&msg.role).to_string()),
                     )
                     .child(meta_right),
             )
             .when(!body_text.is_empty(), |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .text_xs()
-                        .text_color(rgb(0xe4e4e7))
-                        .child(body_text),
-                )
+                el.child(crate::markdown::render_markdown(
+                    &body_text,
+                    &format!("pane-{pane_id}-m{ix}"),
+                    p,
+                    if is_user {
+                        p.msg_user_ink
+                    } else {
+                        p.text_primary
+                    },
+                ))
             })
     }
 }
@@ -2487,12 +2659,12 @@ mod tests {
 
     #[test]
     fn split_drag_span_and_delta_compute_nested_pixels_accurately() {
-        let span = compute_split_axis_span_px(1560.0, 900.0, false, SplitDirection::Column, 0.5);
-        // (1560 - 240 - 320) * 0.5 = 500
+        // Column direction consumes the effective Column-3 width directly;
+        // the caller resolves it via `shell_layout::column3_width`.
+        let span = compute_split_axis_span_px(900.0, 1000.0, SplitDirection::Column, 0.5);
         assert!((span - 500.0).abs() < 0.01);
 
-        let collapsed_span =
-            compute_split_axis_span_px(1560.0, 900.0, true, SplitDirection::Column, 1.0);
+        let collapsed_span = compute_split_axis_span_px(900.0, 1240.0, SplitDirection::Column, 1.0);
         assert!((collapsed_span - 1240.0).abs() < 0.01);
 
         let drag = ActiveSplitDrag {

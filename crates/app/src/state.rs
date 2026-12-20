@@ -2,9 +2,11 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::extensions_state::{ExtensionsTab, ExtensionsUiState, SkillModelHintState};
 use crate::gitforge_state::GitForgeUiState;
+use crate::inbox_state::DEFAULT_VISIBLE_RECENT_THREADS;
 use crate::project_manager_state::ProjectManagerState;
 use crate::remote_access_state::RemoteAccessModalState;
 use crate::voice_state::DesktopVoiceState;
@@ -37,13 +39,22 @@ use agent_desk_server::is_external_permission_id;
 use crate::attachment_state::AttachmentUiState;
 use crate::automation_state::{AutomationUiState, automation_action_summary};
 use crate::quote_reply::{QuoteReplyState, QuotedSelection, quote_target_key_for_session};
+use crate::shell_layout::ShellLayout;
 use crate::shortcuts::{ShortcutOverrides, ShortcutsModalState};
+use crate::sidebar_view::ProjectAppearance;
 use crate::split_layout::{SplitScopeKey, SplitWorkspaceManager};
+use crate::theme::ThemeSelection;
 use crate::workflow_state::{WorkflowTab, WorkflowUiState, workflow_run_status_label};
 
 /// Default number of most recent messages displayed per session before pagination.
 pub const DEFAULT_VISIBLE_MESSAGES: usize = 30;
 const SYNTHETIC_TITLE_MAX_CHARS: usize = 80;
+
+/// Window (10 minutes) in which an idle session counts as "Recently finished",
+/// matching the Go `RECENTLY_FINISHED_WINDOW_MS`.
+pub const RECENTLY_FINISHED_WINDOW_MS: i64 = 10 * 60 * 1000;
+/// Tolerated clock skew (60s) for future `last_completed_at_ms` timestamps.
+pub const RECENTLY_FINISHED_CLOCK_SKEW_MS: i64 = 60 * 1000;
 
 /// Sidebar project row with its total matching session count.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +86,9 @@ pub enum InboxRow {
         child_count: usize,
         children_collapsed: bool,
     },
+    ShowMore {
+        remaining: usize,
+    },
 }
 
 /// Flattened virtualized row entry for the Chat Stream `gpui::list`.
@@ -98,6 +112,16 @@ pub enum ChatViewMode {
     Workflows,
     PullRequests,
     Extensions,
+}
+
+/// Top-nav status filter for the session list. `Running` and `RecentlyFinished`
+/// are mutually exclusive with each other (never both flags set at once).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionStatusFilter {
+    #[default]
+    All,
+    Running,
+    RecentlyFinished,
 }
 
 /// File scope filter for the session Git diff viewer.
@@ -276,7 +300,7 @@ pub enum ActiveModal {
     WorkflowAttachEditor,
     AutomationJobEditor,
     AutomationDeleteConfirm,
-    RemoteAccess,
+    Settings,
     Shortcuts,
     ProjectManager,
     GitForgeAccounts,
@@ -579,7 +603,21 @@ pub struct WorkspaceState {
     pub selected_group_id: Option<String>,
     pub selected_lifecycle: Option<SessionLifecycleState>,
     pub selected_label_id: Option<String>,
+    /// Optional coding-agent filter controlled by the Inbox filter popover.
+    pub selected_agent: Option<AgentType>,
     pub only_active: bool,
+    /// "Recently finished" quick filter; mutually exclusive with `only_active`.
+    pub finished_only: bool,
+    /// In-memory set of sessions that finished in the background and have not been opened yet.
+    pub unread_completed_session_ids: HashSet<String>,
+    /// Number of root threads visible in `Recent` / `Recently finished` before `Show more`.
+    pub visible_recent_count: usize,
+    /// Persisted theme selection (8 schemes × Dark/Light), loaded from `state.db`.
+    pub theme: ThemeSelection,
+    /// Persisted 3-column shell layout (widths + collapsed sidebar sections).
+    pub shell_layout: ShellLayout,
+    /// Per-project color/icon overrides for the Sidebar.
+    pub project_appearance: ProjectAppearance,
     pub collapsed_parent_ids: HashSet<String>,
     pub selected_session_id: Option<String>,
     pub visible_message_limit: usize,
@@ -686,7 +724,14 @@ impl WorkspaceState {
             selected_group_id: None,
             selected_lifecycle: None,
             selected_label_id: None,
+            selected_agent: None,
             only_active: false,
+            finished_only: false,
+            unread_completed_session_ids: HashSet::new(),
+            visible_recent_count: DEFAULT_VISIBLE_RECENT_THREADS,
+            theme: ThemeSelection::default(),
+            shell_layout: ShellLayout::default(),
+            project_appearance: ProjectAppearance::default(),
             collapsed_parent_ids: HashSet::new(),
             selected_session_id: None,
             visible_message_limit: DEFAULT_VISIBLE_MESSAGES,
@@ -856,6 +901,13 @@ impl WorkspaceState {
         overrides: Option<&StateOverrides>,
         now_ms: i64,
     ) {
+        let prev_active_ids: HashSet<String> = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|sess| is_status_active(self.effective_session_status(sess)))
+            .map(|sess| sess.id.clone())
+            .collect();
         self.base_session_statuses = meta.base_statuses;
         self.waiting_subagents_hints = meta.waiting_subagents_hints;
         self.replace_snapshot_inner(meta.snapshot);
@@ -881,6 +933,18 @@ impl WorkspaceState {
         }
         self.refresh_pre_perm_baselines_from_snapshot();
         self.apply_subagent_overlays_to_snapshot(now_ms);
+        for sess in &self.snapshot.sessions {
+            if prev_active_ids.contains(&sess.id)
+                && !self.is_active_chat_session(&sess.id)
+                && is_recently_finished_session(
+                    self.effective_session_status(sess),
+                    sess.last_completed_at_ms,
+                    now_ms,
+                )
+            {
+                self.unread_completed_session_ids.insert(sess.id.clone());
+            }
+        }
     }
 
     /// Applies live pending permissions and active `stopped_subagents` stop guards (`< 8_000` ms)
@@ -1095,6 +1159,8 @@ impl WorkspaceState {
         }
         self.group_form
             .member_session_ids
+            .retain(|id| valid_session_ids.contains(id.as_str()));
+        self.unread_completed_session_ids
             .retain(|id| valid_session_ids.contains(id.as_str()));
         self.collapsed_parent_ids
             .retain(|id| valid_session_ids.contains(id.as_str()));
@@ -1317,7 +1383,9 @@ impl WorkspaceState {
             || self.selected_group_id.is_some()
             || self.selected_lifecycle.is_some()
             || self.selected_label_id.is_some()
+            || self.selected_agent.is_some()
             || self.only_active
+            || self.finished_only
     }
 
     /// Returns all groups belonging to `project_name` (case-insensitively), sorted by name then ID.
@@ -1473,8 +1541,15 @@ impl WorkspaceState {
         !self.valid_parent_candidates_for(sid).is_empty()
     }
 
-    /// Returns sessions matching all active project, group, lifecycle, label, and status filters.
+    /// Returns sessions matching all active project, group, lifecycle, label, and status filters,
+    /// evaluated against the current wall-clock time.
     pub fn filtered_sessions(&self) -> Vec<&Session> {
+        self.filtered_sessions_at(now_epoch_ms())
+    }
+
+    /// Returns sessions matching project, group, lifecycle, label, and agent filters
+    /// while ignoring the top-nav status filter (`only_active`/`finished_only`).
+    pub fn filtered_sessions_without_status(&self) -> Vec<&Session> {
         let session_by_id: Option<HashMap<&str, &Session>> =
             self.selected_group_id.as_ref().map(|_| {
                 self.snapshot
@@ -1502,10 +1577,34 @@ impl WorkspaceState {
                 {
                     return false;
                 }
-                if self.only_active && !is_status_active(self.effective_session_status(session)) {
+                if let Some(agent) = self.selected_agent.as_ref()
+                    && session.agent_type != *agent
+                {
                     return false;
                 }
                 true
+            })
+            .collect()
+    }
+
+    /// [`filtered_sessions`] with an explicit `now_ms` so tests stay deterministic.
+    /// When `finished_only` is set it takes precedence over `only_active` (the two flags are
+    /// mutually exclusive) and still combines with the project/group/lifecycle/label/agent filters.
+    pub fn filtered_sessions_at(&self, now_ms: i64) -> Vec<&Session> {
+        self.filtered_sessions_without_status()
+            .into_iter()
+            .filter(|session| {
+                if self.finished_only {
+                    is_recently_finished_session(
+                        self.effective_session_status(session),
+                        session.last_completed_at_ms,
+                        now_ms,
+                    )
+                } else if self.only_active {
+                    is_status_active(self.effective_session_status(session))
+                } else {
+                    true
+                }
             })
             .collect()
     }
@@ -1517,7 +1616,18 @@ impl WorkspaceState {
         Vec<InboxThread<'_>>,
         Vec<InboxThread<'_>>,
     ) {
-        let filtered = self.filtered_sessions();
+        self.partitioned_threads_at(now_epoch_ms())
+    }
+
+    fn partitioned_threads_at(
+        &self,
+        now_ms: i64,
+    ) -> (
+        Vec<InboxThread<'_>>,
+        Vec<InboxThread<'_>>,
+        Vec<InboxThread<'_>>,
+    ) {
+        let filtered = self.filtered_sessions_at(now_ms);
         let filtered_by_id: HashMap<&str, &Session> = filtered
             .iter()
             .map(|&sess| (sess.id.as_str(), sess))
@@ -1660,6 +1770,7 @@ impl WorkspaceState {
     /// and resets pagination (and attached workflow draft) when changing selection.
     pub fn select_session(&mut self, session_id: String) {
         let exited_new_session_draft = self.new_session_draft.take().is_some();
+        self.acknowledge_completed_session(&session_id);
         self.close_composer_pickers();
         if matches!(
             self.chat_view_mode,
@@ -1866,6 +1977,7 @@ impl WorkspaceState {
     pub fn select_project(&mut self, project: Option<String>) {
         self.selected_project = project;
         self.selected_group_id = None;
+        self.reset_visible_recent_count();
         self.select_default_session();
     }
 
@@ -1874,7 +1986,49 @@ impl WorkspaceState {
         self.selected_group_id = group_id
             .map(|id| id.trim().to_string())
             .filter(|id| !id.is_empty());
+        self.reset_visible_recent_count();
         self.select_default_session();
+    }
+
+    /// Sets or clears the Inbox coding-agent filter and resets pagination.
+    pub fn set_agent_filter(&mut self, agent: Option<AgentType>) {
+        self.selected_agent = agent;
+        self.reset_visible_recent_count();
+        self.select_default_session();
+    }
+
+    /// Expands the visible root-thread window by one page (`VISIBLE_RECENT_STEP`).
+    pub fn load_more_inbox_sessions(&mut self) {
+        self.visible_recent_count = self
+            .visible_recent_count
+            .saturating_add(crate::inbox_state::VISIBLE_RECENT_STEP);
+    }
+
+    /// Resets inbox pagination back to `DEFAULT_VISIBLE_RECENT_THREADS`.
+    pub fn reset_visible_recent_count(&mut self) {
+        self.visible_recent_count = DEFAULT_VISIBLE_RECENT_THREADS;
+    }
+
+    /// Clears the unread-completed marker for `session_id`.
+    pub fn acknowledge_completed_session(&mut self, session_id: &str) {
+        self.unread_completed_session_ids.remove(session_id);
+    }
+
+    /// Returns `true` when `session_id` finished in the background and has not been opened yet.
+    pub fn is_session_unread_completed(&self, session_id: &str) -> bool {
+        self.unread_completed_session_ids.contains(session_id)
+    }
+
+    /// Returns `true` when at least one unread-completed session is inside the 10-minute window.
+    pub fn has_unread_recently_finished(&self, now_ms: i64) -> bool {
+        self.snapshot.sessions.iter().any(|sess| {
+            self.unread_completed_session_ids.contains(&sess.id)
+                && is_recently_finished_session(
+                    self.effective_session_status(sess),
+                    sess.last_completed_at_ms,
+                    now_ms,
+                )
+        })
     }
 
     /// Toggles collapse state for a parent session's sub-conversation rows in Inbox.
@@ -1904,17 +2058,23 @@ impl WorkspaceState {
             self.selected_group_id = None;
             self.selected_lifecycle = None;
             self.selected_label_id = None;
+            self.selected_agent = None;
             self.only_active = false;
+            self.finished_only = false;
+            self.reset_visible_recent_count();
         }
         self.select_session(session_id.to_string());
     }
 
-    /// Selects a project from Spotlight, clearing competing group, lifecycle, label, and status filters.
+    /// Selects a project from Spotlight, clearing competing group, lifecycle, label, agent, and status filters.
     pub fn select_project_from_spotlight(&mut self, project_name: &str) {
         self.selected_group_id = None;
         self.selected_label_id = None;
         self.selected_lifecycle = None;
+        self.selected_agent = None;
         self.only_active = false;
+        self.finished_only = false;
+        self.reset_visible_recent_count();
         self.select_project(Some(project_name.to_string()));
     }
 
@@ -1922,19 +2082,25 @@ impl WorkspaceState {
     pub fn select_group_from_spotlight(&mut self, group_id: &str, project_name: &str) {
         self.selected_label_id = None;
         self.selected_lifecycle = None;
+        self.selected_agent = None;
         self.only_active = false;
+        self.finished_only = false;
+        self.reset_visible_recent_count();
         let clean_project = project_name.trim();
         self.selected_project = (!clean_project.is_empty()).then(|| clean_project.to_string());
         self.selected_group_id = Some(group_id.trim().to_string()).filter(|id| !id.is_empty());
         self.select_default_session();
     }
 
-    /// Selects a label from Spotlight, clearing competing project, group, lifecycle, and status filters.
+    /// Selects a label from Spotlight, clearing competing project, group, lifecycle, agent, and status filters.
     pub fn select_label_from_spotlight(&mut self, label_id: &str) {
         self.selected_project = None;
         self.selected_group_id = None;
         self.selected_lifecycle = None;
+        self.selected_agent = None;
         self.only_active = false;
+        self.finished_only = false;
+        self.reset_visible_recent_count();
         self.select_label(Some(label_id.to_string()));
     }
 
@@ -1945,6 +2111,7 @@ impl WorkspaceState {
         } else {
             self.selected_lifecycle = Some(lc);
         }
+        self.reset_visible_recent_count();
         self.select_default_session();
     }
 
@@ -1955,13 +2122,66 @@ impl WorkspaceState {
         } else {
             self.selected_label_id = Some(label_id);
         }
+        self.reset_visible_recent_count();
         self.select_default_session();
     }
 
     /// Toggles the running/waiting-permission quick filter and reconciles selection.
+    /// Enabling it clears `finished_only` (the two status filters are mutually exclusive).
     pub fn toggle_only_active(&mut self) {
         self.only_active = !self.only_active;
+        if self.only_active {
+            self.finished_only = false;
+        }
+        self.reset_visible_recent_count();
         self.select_default_session();
+    }
+
+    /// Returns the active top-nav status filter derived from `only_active`/`finished_only`.
+    /// Invariant: the two flags are never both `true`, so this is unambiguous.
+    pub fn status_filter(&self) -> SessionStatusFilter {
+        if self.finished_only {
+            SessionStatusFilter::RecentlyFinished
+        } else if self.only_active {
+            SessionStatusFilter::Running
+        } else {
+            SessionStatusFilter::All
+        }
+    }
+
+    /// Sets the top-nav status filter, keeping `only_active`/`finished_only` mutually
+    /// exclusive, and reconciles the default session selection.
+    pub fn set_status_filter(&mut self, filter: SessionStatusFilter) {
+        self.only_active = matches!(filter, SessionStatusFilter::Running);
+        self.finished_only = matches!(filter, SessionStatusFilter::RecentlyFinished);
+        self.reset_visible_recent_count();
+        self.select_default_session();
+    }
+
+    /// Counts sessions whose *effective* status is active (`Running`/`WaitingPermission`),
+    /// matching the `only_active` branch of [`filtered_sessions`].
+    pub fn running_session_count(&self) -> usize {
+        self.snapshot
+            .sessions
+            .iter()
+            .filter(|session| is_status_active(self.effective_session_status(session)))
+            .count()
+    }
+
+    /// Counts sessions matching the "Recently finished" rule at `now_ms`, using the same
+    /// effective-status classification as [`filtered_sessions_at`] so badge and list agree.
+    pub fn recently_finished_count(&self, now_ms: i64) -> usize {
+        self.snapshot
+            .sessions
+            .iter()
+            .filter(|session| {
+                is_recently_finished_session(
+                    self.effective_session_status(session),
+                    session.last_completed_at_ms,
+                    now_ms,
+                )
+            })
+            .count()
     }
 
     /// Toggles sidebar visibility.
@@ -1975,7 +2195,10 @@ impl WorkspaceState {
         self.selected_group_id = None;
         self.selected_lifecycle = None;
         self.selected_label_id = None;
+        self.selected_agent = None;
         self.only_active = false;
+        self.finished_only = false;
+        self.reset_visible_recent_count();
         self.select_default_session();
     }
 
@@ -2007,6 +2230,13 @@ impl WorkspaceState {
 
     /// Flattens the filtered/partitioned 1-level inbox threads into a cached row list for virtualized `gpui::list`.
     pub fn build_inbox_rows(&self) -> Vec<InboxRow> {
+        self.build_inbox_rows_at(now_epoch_ms())
+    }
+
+    /// Deterministic version of [`build_inbox_rows`] taking an explicit `now_ms`.
+    /// When `finished_only` is active, emits a flat thread list sorted by the latest
+    /// `last_completed_at_ms` across each root and its children.
+    pub fn build_inbox_rows_at(&self, now_ms: i64) -> Vec<InboxRow> {
         let index_by_id: HashMap<&str, usize> = self
             .snapshot
             .sessions
@@ -2015,35 +2245,12 @@ impl WorkspaceState {
             .map(|(idx, sess)| (sess.id.as_str(), idx))
             .collect();
 
-        let (pinned, active, recent) = self.partitioned_threads();
-        let sections = [
-            ("Đã ghim", "pin", pinned),
-            ("Đang hoạt động", "act", active),
-            ("Gần đây", "rec", recent),
-        ];
-
-        let mut rows = Vec::new();
-        let mut is_first_section = true;
+        let (pinned, active, recent) = self.partitioned_threads_at(now_ms);
         let selected_id = self.selected_session_id.as_deref();
-
-        for (title, section_prefix, threads) in sections {
-            if threads.is_empty() {
-                continue;
-            }
-            let section_session_count: usize = threads
-                .iter()
-                .map(|thread| 1usize.saturating_add(thread.children.len()))
-                .sum();
-            rows.push(InboxRow::SectionHeader {
-                title,
-                count: section_session_count,
-                is_first: is_first_section,
-            });
-            is_first_section = false;
-
-            for thread in threads {
+        let push_thread =
+            |rows: &mut Vec<InboxRow>, section_prefix: &'static str, thread: &InboxThread<'_>| {
                 let Some(&root_index) = index_by_id.get(thread.root.id.as_str()) else {
-                    continue;
+                    return;
                 };
                 let child_count = thread.children.len();
                 let has_selected_child = selected_id
@@ -2061,7 +2268,7 @@ impl WorkspaceState {
                 });
 
                 if !children_collapsed {
-                    for child in thread.children {
+                    for child in &thread.children {
                         if let Some(&child_index) = index_by_id.get(child.id.as_str()) {
                             rows.push(InboxRow::Session {
                                 section_prefix,
@@ -2073,6 +2280,89 @@ impl WorkspaceState {
                         }
                     }
                 }
+            };
+
+        let mut rows = Vec::new();
+        let max_visible = self.visible_recent_count;
+
+        if self.finished_only {
+            let mut flat: Vec<InboxThread<'_>> =
+                pinned.into_iter().chain(active).chain(recent).collect();
+            let latest_completed = |thread: &InboxThread<'_>| -> i64 {
+                let mut best = if is_recently_finished_session(
+                    self.effective_session_status(thread.root),
+                    thread.root.last_completed_at_ms,
+                    now_ms,
+                ) {
+                    thread.root.last_completed_at_ms.unwrap_or(-1)
+                } else {
+                    -1
+                };
+                for child in &thread.children {
+                    if is_recently_finished_session(
+                        self.effective_session_status(child),
+                        child.last_completed_at_ms,
+                        now_ms,
+                    ) {
+                        best = best.max(child.last_completed_at_ms.unwrap_or(-1));
+                    }
+                }
+                best
+            };
+            flat.sort_by(|a, b| {
+                latest_completed(b)
+                    .cmp(&latest_completed(a))
+                    .then_with(|| b.latest_updated_at.cmp(&a.latest_updated_at))
+                    .then_with(|| a.root.id.cmp(&b.root.id))
+            });
+            let total_roots = flat.len();
+            let shown_roots = total_roots.min(max_visible);
+            for thread in flat.iter().take(shown_roots) {
+                push_thread(&mut rows, "fin", thread);
+            }
+            if total_roots > shown_roots {
+                rows.push(InboxRow::ShowMore {
+                    remaining: total_roots.saturating_sub(shown_roots),
+                });
+            }
+            return rows;
+        }
+
+        let sections = [
+            ("Pinned", "pin", pinned, false),
+            ("Active", "act", active, false),
+            ("Recent", "rec", recent, true),
+        ];
+
+        let mut is_first_section = true;
+        for (title, section_prefix, threads, paginate) in sections {
+            if threads.is_empty() {
+                continue;
+            }
+            let section_session_count: usize = threads
+                .iter()
+                .map(|thread| 1usize.saturating_add(thread.children.len()))
+                .sum();
+            rows.push(InboxRow::SectionHeader {
+                title,
+                count: section_session_count,
+                is_first: is_first_section,
+            });
+            is_first_section = false;
+
+            let total_roots = threads.len();
+            let shown_roots = if paginate {
+                total_roots.min(max_visible)
+            } else {
+                total_roots
+            };
+            for thread in threads.iter().take(shown_roots) {
+                push_thread(&mut rows, section_prefix, thread);
+            }
+            if paginate && total_roots > shown_roots {
+                rows.push(InboxRow::ShowMore {
+                    remaining: total_roots.saturating_sub(shown_roots),
+                });
             }
         }
         rows
@@ -2886,6 +3176,23 @@ impl WorkspaceState {
                     SessionStatus::Idle
                 };
                 self.update_synthetic_session_status(&session_id, final_synth_status, now_ms);
+
+                if !cancelled && !has_error {
+                    if let Some(synth) = self.synthetic_sessions.get_mut(&session_id) {
+                        synth.last_completed_at_ms = Some(now_ms);
+                    }
+                    if let Some(snap_sess) = self
+                        .snapshot
+                        .sessions
+                        .iter_mut()
+                        .find(|session| session.id == session_id)
+                    {
+                        snap_sess.last_completed_at_ms = Some(now_ms);
+                    }
+                    if !self.is_active_chat_session(&session_id) {
+                        self.unread_completed_session_ids.insert(session_id.clone());
+                    }
+                }
 
                 if let Some(err) = error {
                     self.session_errors.insert(session_id.clone(), err);
@@ -5056,21 +5363,21 @@ pub fn chat_load_more_splice(old_len: usize, new_len: usize) -> Option<(Range<us
     Some((0..1, added.saturating_add(1)))
 }
 
-/// Formats a millisecond epoch timestamp relative to `now_ms` in concise Vietnamese units.
+/// Formats a millisecond epoch timestamp relative to `now_ms` in concise English units.
 pub fn format_relative_time(timestamp_ms: i64, now_ms: i64) -> String {
     if timestamp_ms <= 0 {
         return String::new();
     }
-    // Future timestamps clamp to 0 so clock skew renders as "Vừa xong".
+    // Future timestamps clamp to 0 so clock skew renders as "Just now".
     let diff_ms = now_ms.saturating_sub(timestamp_ms).max(0);
     if diff_ms < 60_000 {
-        "Vừa xong".to_string()
+        "Just now".to_string()
     } else if diff_ms < 3_600_000 {
-        format!("{}p", diff_ms / 60_000)
+        format!("{}m", diff_ms / 60_000)
     } else if diff_ms < 86_400_000 {
-        format!("{}g", diff_ms / 3_600_000)
+        format!("{}h", diff_ms / 3_600_000)
     } else {
-        format!("{} ngày", diff_ms / 86_400_000)
+        format!("{}d", diff_ms / 86_400_000)
     }
 }
 
@@ -5156,6 +5463,34 @@ fn is_status_active(status: SessionStatus) -> bool {
         status,
         SessionStatus::Running | SessionStatus::WaitingPermission
     )
+}
+
+/// Returns `true` when a session with `effective_status` finished recently enough to appear
+/// under the "Recently finished" nav filter. Only `Idle` sessions qualify — an in-flight turn
+/// or pending permission promotes the effective status to Running/WaitingPermission, which
+/// keeps the two lists mutually exclusive. `last_completed_at_ms` may be up to
+/// `RECENTLY_FINISHED_CLOCK_SKEW_MS` in the future (clock skew between writers).
+pub fn is_recently_finished_session(
+    effective_status: SessionStatus,
+    last_completed_at_ms: Option<i64>,
+    now_ms: i64,
+) -> bool {
+    if effective_status != SessionStatus::Idle {
+        return false;
+    }
+    let Some(completed_at) = last_completed_at_ms else {
+        return false;
+    };
+    completed_at <= now_ms.saturating_add(RECENTLY_FINISHED_CLOCK_SKEW_MS)
+        && now_ms.saturating_sub(completed_at) < RECENTLY_FINISHED_WINDOW_MS
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 fn title_from_prompt(prompt: &str) -> String {
@@ -5619,11 +5954,11 @@ mod tests {
         let now = 1_700_000_000_000_i64;
         assert_eq!(format_relative_time(0, now), "");
         assert_eq!(format_relative_time(-10, now), "");
-        assert_eq!(format_relative_time(now + 5_000, now), "Vừa xong");
-        assert_eq!(format_relative_time(now - 45_000, now), "Vừa xong");
-        assert_eq!(format_relative_time(now - 5 * 60_000, now), "5p");
-        assert_eq!(format_relative_time(now - 2 * 3_600_000, now), "2g");
-        assert_eq!(format_relative_time(now - 3 * 86_400_000, now), "3 ngày");
+        assert_eq!(format_relative_time(now + 5_000, now), "Just now");
+        assert_eq!(format_relative_time(now - 45_000, now), "Just now");
+        assert_eq!(format_relative_time(now - 5 * 60_000, now), "5m");
+        assert_eq!(format_relative_time(now - 2 * 3_600_000, now), "2h");
+        assert_eq!(format_relative_time(now - 3 * 86_400_000, now), "3d");
     }
 
     #[test]
@@ -5654,7 +5989,7 @@ mod tests {
             inbox_rows,
             vec![
                 InboxRow::SectionHeader {
-                    title: "Đã ghim",
+                    title: "Pinned",
                     count: 1,
                     is_first: true,
                 },
@@ -5666,7 +6001,7 @@ mod tests {
                     children_collapsed: false,
                 },
                 InboxRow::SectionHeader {
-                    title: "Đang hoạt động",
+                    title: "Active",
                     count: 1,
                     is_first: false,
                 },
@@ -5678,7 +6013,7 @@ mod tests {
                     children_collapsed: false,
                 },
                 InboxRow::SectionHeader {
-                    title: "Gần đây",
+                    title: "Recent",
                     count: 1,
                     is_first: false,
                 },
@@ -10608,7 +10943,7 @@ mod tests {
                     *child_count,
                     *children_collapsed,
                 )),
-                InboxRow::SectionHeader { .. } => None,
+                InboxRow::SectionHeader { .. } | InboxRow::ShowMore { .. } => None,
             })
             .collect();
         assert_eq!(
@@ -10640,7 +10975,7 @@ mod tests {
                     *child_count,
                     *children_collapsed,
                 )),
-                InboxRow::SectionHeader { .. } => None,
+                InboxRow::SectionHeader { .. } | InboxRow::ShowMore { .. } => None,
             })
             .collect();
         assert_eq!(
@@ -10669,7 +11004,7 @@ mod tests {
                     *is_child,
                     *children_collapsed,
                 )),
-                InboxRow::SectionHeader { .. } => None,
+                InboxRow::SectionHeader { .. } | InboxRow::ShowMore { .. } => None,
             })
             .collect();
         assert!(auto_expanded.contains(&("p-run", false, false)));
@@ -10691,7 +11026,7 @@ mod tests {
                     *is_child,
                     *child_count,
                 )),
-                InboxRow::SectionHeader { .. } => None,
+                InboxRow::SectionHeader { .. } | InboxRow::ShowMore { .. } => None,
             })
             .collect();
         assert_eq!(lc_rows, vec![("c-run", false, 0)]);
@@ -10713,7 +11048,7 @@ mod tests {
                     *is_child,
                     *child_count,
                 )),
-                InboxRow::SectionHeader { .. } => None,
+                InboxRow::SectionHeader { .. } | InboxRow::ShowMore { .. } => None,
             })
             .collect();
         assert_eq!(lbl_rows, vec![("c-run", false, 0)]);
@@ -10733,7 +11068,7 @@ mod tests {
                     state.snapshot.sessions[*session_index].id.as_str(),
                     *is_child,
                 )),
-                InboxRow::SectionHeader { .. } => None,
+                InboxRow::SectionHeader { .. } | InboxRow::ShowMore { .. } => None,
             })
             .collect();
         assert_eq!(active_only_rows, vec![("c-run", false)]);
@@ -13221,5 +13556,249 @@ mod tests {
         });
         assert!(!state.selected_agent_by_session.contains_key("s-handoff"));
         assert_eq!(state.composer_eligibility(), ComposerEligibility::Enabled);
+    }
+
+    fn make_idle_session(id: &str, completed_at_ms: Option<i64>) -> Session {
+        let mut sess = make_session(id);
+        sess.status = SessionStatus::Idle;
+        sess.last_completed_at_ms = completed_at_ms;
+        sess
+    }
+
+    fn streaming_turn_for_test() -> StreamingTurn {
+        StreamingTurn {
+            user_prompt: "hi".into(),
+            assistant_text: String::new(),
+            thinking_text: String::new(),
+            activity: String::new(),
+            started_at_ms: 1000,
+            attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn recently_finished_window_boundaries() {
+        let now = 1_700_000_000_000i64;
+        // Inside the 10-minute window (599_999ms ago) -> finished.
+        assert!(is_recently_finished_session(
+            SessionStatus::Idle,
+            Some(now - 599_999),
+            now
+        ));
+        // Exactly at the window edge (600_000ms ago) -> excluded.
+        assert!(!is_recently_finished_session(
+            SessionStatus::Idle,
+            Some(now - 600_000),
+            now
+        ));
+        // Future timestamps tolerated up to the 60s clock skew.
+        assert!(is_recently_finished_session(
+            SessionStatus::Idle,
+            Some(now + RECENTLY_FINISHED_CLOCK_SKEW_MS),
+            now
+        ));
+        assert!(!is_recently_finished_session(
+            SessionStatus::Idle,
+            Some(now + RECENTLY_FINISHED_CLOCK_SKEW_MS + 1),
+            now
+        ));
+        // Effective running/waiting statuses are never "recently finished".
+        assert!(!is_recently_finished_session(
+            SessionStatus::Running,
+            Some(now - 1_000),
+            now
+        ));
+        assert!(!is_recently_finished_session(
+            SessionStatus::WaitingPermission,
+            Some(now - 1_000),
+            now
+        ));
+        // Missing completion timestamp -> excluded.
+        assert!(!is_recently_finished_session(
+            SessionStatus::Idle,
+            None,
+            now
+        ));
+    }
+
+    #[test]
+    fn status_filter_flags_are_mutually_exclusive_and_roundtrip() {
+        let snapshot = WorkspaceSnapshot {
+            sessions: vec![make_idle_session("s1", Some(1_000))],
+            ..WorkspaceSnapshot::default()
+        };
+        let mut state = WorkspaceState::new(snapshot);
+        assert_eq!(state.status_filter(), SessionStatusFilter::All);
+        assert!(!state.only_active);
+        assert!(!state.finished_only);
+
+        state.set_status_filter(SessionStatusFilter::Running);
+        assert!(state.only_active);
+        assert!(!state.finished_only);
+        assert_eq!(state.status_filter(), SessionStatusFilter::Running);
+
+        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
+        assert!(!state.only_active);
+        assert!(state.finished_only);
+        assert_eq!(state.status_filter(), SessionStatusFilter::RecentlyFinished);
+
+        // Toggling Running on must clear finished_only.
+        state.toggle_only_active();
+        assert!(state.only_active);
+        assert!(!state.finished_only);
+        assert_eq!(state.status_filter(), SessionStatusFilter::Running);
+
+        // Setting All must clear finished_only; setting RecentlyFinished clears only_active.
+        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
+        state.set_status_filter(SessionStatusFilter::All);
+        assert!(!state.finished_only);
+        assert!(!state.only_active);
+        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
+        assert!(state.finished_only);
+        assert!(!state.only_active);
+
+        state.set_status_filter(SessionStatusFilter::All);
+        assert!(!state.only_active);
+        assert!(!state.finished_only);
+        assert_eq!(state.status_filter(), SessionStatusFilter::All);
+    }
+
+    #[test]
+    fn recently_finished_and_running_are_mutually_exclusive_with_effective_status() {
+        let now = 1_700_000_000_000i64;
+        // Raw Idle session with an in-flight turn counts as Running, not finished.
+        let mut s_live = make_idle_session("s-live", Some(now - 5_000));
+        s_live.status = SessionStatus::Idle;
+        // Raw Idle session genuinely finished recently.
+        let s_done = make_idle_session("s-done", Some(now - 30_000));
+        // Raw Running session (no live overlay) stays Running.
+        let mut s_run = make_session("s-run");
+        s_run.status = SessionStatus::Running;
+        s_run.last_completed_at_ms = Some(now - 10_000);
+
+        let snapshot = WorkspaceSnapshot {
+            sessions: vec![s_live, s_done, s_run],
+            ..WorkspaceSnapshot::default()
+        };
+        let mut state = WorkspaceState::new(snapshot);
+        state
+            .streaming_turns
+            .insert("s-live".into(), streaming_turn_for_test());
+
+        assert_eq!(
+            state.effective_session_status(&state.snapshot.sessions[0]),
+            SessionStatus::Running
+        );
+        assert_eq!(state.running_session_count(), 2);
+        assert_eq!(state.recently_finished_count(now), 1);
+
+        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
+        let finished_ids: Vec<&str> = state
+            .filtered_sessions_at(now)
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(finished_ids, vec!["s-done"]);
+
+        state.set_status_filter(SessionStatusFilter::Running);
+        let running_ids: Vec<&str> = state
+            .filtered_sessions_at(now)
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(running_ids, vec!["s-live", "s-run"]);
+    }
+
+    #[test]
+    fn filtered_sessions_respects_recently_finished_and_other_filters() {
+        let now = 1_700_000_000_000i64;
+        let mut s_fin_a = make_idle_session("s-fin-a", Some(now - 1_000));
+        s_fin_a.project_name = "alpha".into();
+        s_fin_a.label_ids = vec!["l1".into()];
+        let mut s_fin_b = make_idle_session("s-fin-b", Some(now - 2_000));
+        s_fin_b.project_name = "beta".into();
+        let s_old = make_idle_session("s-old", Some(now - 700_000));
+        let s_no_ts = make_idle_session("s-no-ts", None);
+        let mut s_err = make_session("s-err");
+        s_err.status = SessionStatus::Error;
+        s_err.last_completed_at_ms = Some(now - 500);
+
+        let snapshot = WorkspaceSnapshot {
+            labels: vec![SessionLabel {
+                id: "l1".into(),
+                name: "Bug".into(),
+                color: "red".into(),
+            }],
+            sessions: vec![s_fin_a, s_fin_b, s_old, s_no_ts, s_err],
+            ..WorkspaceSnapshot::default()
+        };
+        let mut state = WorkspaceState::new(snapshot);
+
+        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
+        let ids: Vec<&str> = state
+            .filtered_sessions_at(now)
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["s-fin-a", "s-fin-b"]);
+
+        // finished_only combines with project/group/lifecycle/label filters.
+        state.select_project(Some("alpha".into()));
+        assert!(state.finished_only);
+        let ids: Vec<&str> = state
+            .filtered_sessions_at(now)
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["s-fin-a"]);
+
+        state.select_project(None);
+        state.select_label(Some("l1".into()));
+        let ids: Vec<&str> = state
+            .filtered_sessions_at(now)
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["s-fin-a"]);
+
+        // Clearing label keeps finished_only; clearing all filters removes it.
+        state.select_label(None);
+        assert!(state.finished_only);
+        state.clear_filters();
+        assert!(!state.finished_only);
+        assert_eq!(state.status_filter(), SessionStatusFilter::All);
+    }
+
+    #[test]
+    fn has_active_filters_and_clear_filters_cover_finished_only() {
+        let snapshot = WorkspaceSnapshot {
+            sessions: vec![make_idle_session("s1", Some(1_000))],
+            ..WorkspaceSnapshot::default()
+        };
+        let mut state = WorkspaceState::new(snapshot);
+        assert!(!state.has_active_filters());
+
+        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
+        assert!(state.finished_only);
+        assert!(state.has_active_filters());
+        assert_eq!(state.status_filter(), SessionStatusFilter::RecentlyFinished);
+
+        state.clear_filters();
+        assert!(!state.finished_only);
+        assert!(!state.only_active);
+        assert!(!state.has_active_filters());
+        assert_eq!(state.status_filter(), SessionStatusFilter::All);
+
+        // Spotlight selection paths that clear competing filters also clear finished_only.
+        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
+        state.select_project_from_spotlight("alpha");
+        assert!(!state.finished_only);
+        assert!(!state.only_active);
+
+        state.set_status_filter(SessionStatusFilter::RecentlyFinished);
+        state.select_session_from_spotlight("s1");
+        // "s1" is visible under finished_only only if its ts is recent; with ts=1000 it is not,
+        // so the spotlight path clears competing filters including finished_only.
+        assert!(!state.finished_only);
     }
 }
