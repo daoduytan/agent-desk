@@ -95,7 +95,9 @@ pub enum InboxRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChatRow {
     LoadMore { hidden_older: usize },
+    BranchDivider,
     Message { message_index: usize },
+    ToolGroup { message_indices: Vec<usize> },
     StreamingTurn,
 }
 
@@ -326,6 +328,7 @@ pub enum ActiveHeaderPopover {
     Labels,
     Group,
     EditorPicker,
+    SessionMenu,
 }
 
 /// Quick actions surfaced inside the Spotlight modal (`Cmd+K`).
@@ -446,12 +449,115 @@ impl SpotlightRow {
     }
 }
 
+/// Category filter chip inside the 2-pane Spotlight modal (`Cmd+K`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpotlightTypeFilter {
+    #[default]
+    All,
+    Sessions,
+    Projects,
+    Groups,
+    Actions,
+}
+
+impl SpotlightTypeFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Sessions,
+        Self::Projects,
+        Self::Groups,
+        Self::Actions,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Sessions => "Sessions",
+            Self::Projects => "Projects",
+            Self::Groups => "Groups",
+            Self::Actions => "Actions",
+        }
+    }
+
+    pub fn matches_item(self, kind: &SpotlightItemKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Sessions => matches!(kind, SpotlightItemKind::Session { .. }),
+            Self::Projects => matches!(kind, SpotlightItemKind::Project { .. }),
+            Self::Groups => matches!(
+                kind,
+                SpotlightItemKind::Group { .. } | SpotlightItemKind::Label { .. }
+            ),
+            Self::Actions => matches!(
+                kind,
+                SpotlightItemKind::Action { .. }
+                    | SpotlightItemKind::WorkflowTemplate { .. }
+                    | SpotlightItemKind::WorkflowRun { .. }
+                    | SpotlightItemKind::AutomationJob { .. }
+            ),
+        }
+    }
+}
+
+/// Active keyboard pane inside the 2-pane Spotlight modal (`Tab` switches between panes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpotlightPaneFocus {
+    #[default]
+    Results,
+    Actions,
+}
+
+/// Context action identifiers rendered in Spotlight's right-hand detail pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotlightContextActionId {
+    OpenSession,
+    OpenInSplit,
+    OpenInNewWindow,
+    TogglePin,
+    NewSubSession,
+    RenameSession,
+    OpenProjectInEditor,
+    DeleteSession,
+    FilterProject,
+    NewSessionInProject,
+    ToggleProjectAutoApprove,
+    FilterGroup,
+    NewSessionInGroup,
+    FilterLabel,
+    RunPrimary,
+}
+
+/// One action entry in Spotlight's right-hand detail pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotlightContextAction {
+    pub id: SpotlightContextActionId,
+    pub label: String,
+    pub shortcut_hint: Option<&'static str>,
+    pub is_danger: bool,
+    pub disabled: bool,
+    pub disabled_reason: Option<String>,
+}
+
+/// Preview metadata rendered at the top of Spotlight's right-hand detail pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotlightPreview {
+    pub kind_label: &'static str,
+    pub title: String,
+    pub subtitle: String,
+    pub stats_text: String,
+    pub badges: Vec<String>,
+    pub summary_text: Option<String>,
+}
+
 /// Pure, GPU-free state for the Spotlight search modal.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SpotlightState {
     pub query: String,
     pub rows: Vec<SpotlightRow>,
     pub selected_row_index: Option<usize>,
+    pub type_filter: SpotlightTypeFilter,
+    pub active_pane: SpotlightPaneFocus,
+    pub selected_action_index: usize,
 }
 
 impl SpotlightState {
@@ -465,6 +571,68 @@ impl SpotlightState {
         self.selected_row_index
             .and_then(|idx| self.rows.get(idx))
             .and_then(SpotlightRow::as_item)
+    }
+
+    /// Switches Spotlight's active category filter and resets focus back to the results list.
+    pub fn set_type_filter(&mut self, filter: SpotlightTypeFilter) {
+        self.type_filter = filter;
+        self.active_pane = SpotlightPaneFocus::Results;
+        self.selected_action_index = 0;
+    }
+
+    /// Moves keyboard focus into the right-hand actions pane when at least one action is enabled.
+    pub fn focus_actions_pane(&mut self, enabled_count: usize) {
+        if enabled_count > 0 {
+            self.active_pane = SpotlightPaneFocus::Actions;
+            if self.selected_action_index >= enabled_count {
+                self.selected_action_index = 0;
+            }
+        }
+    }
+
+    /// Returns keyboard focus to the left-hand results list.
+    pub fn focus_results_pane(&mut self) {
+        self.active_pane = SpotlightPaneFocus::Results;
+    }
+
+    /// Moves selection inside the right-hand actions list, skipping disabled actions and wrapping safely.
+    pub fn move_action_selection(&mut self, delta: i32, actions: &[SpotlightContextAction]) {
+        let enabled: Vec<usize> = actions
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, act)| (!act.disabled).then_some(idx))
+            .collect();
+        if enabled.is_empty() {
+            self.selected_action_index = 0;
+            return;
+        }
+        let current_pos = enabled
+            .iter()
+            .position(|&idx| idx == self.selected_action_index);
+        let next_pos = match current_pos {
+            Some(pos) => {
+                let len = enabled.len();
+                if delta > 0 {
+                    let step = (delta as usize) % len;
+                    pos.saturating_add(step) % len
+                } else if delta < 0 {
+                    let step = (delta.unsigned_abs() as usize) % len;
+                    pos.saturating_add(len).saturating_sub(step) % len
+                } else {
+                    pos
+                }
+            }
+            None => {
+                if delta < 0 {
+                    enabled.len().saturating_sub(1)
+                } else {
+                    0
+                }
+            }
+        };
+        if let Some(&idx) = enabled.get(next_pos) {
+            self.selected_action_index = idx;
+        }
     }
 
     /// Moves selection by `delta`, skipping `SectionHeader` rows and wrapping safely across ends.
@@ -618,11 +786,14 @@ pub struct WorkspaceState {
     pub shell_layout: ShellLayout,
     /// Per-project color/icon overrides for the Sidebar.
     pub project_appearance: ProjectAppearance,
+    /// Expanded project keys for the Sidebar group tree (Go `expandedProjectIds`).
+    pub expanded_project_ids: HashSet<String>,
     pub collapsed_parent_ids: HashSet<String>,
     pub selected_session_id: Option<String>,
     pub visible_message_limit: usize,
     pub expanded_thinking: HashSet<String>,
     pub expanded_tools: HashSet<String>,
+    pub expanded_tool_groups: HashSet<String>,
     pub show_all_thinking: bool,
     pub streaming_turns: HashMap<String, StreamingTurn>,
     pub pending_permissions: HashMap<String, PendingPermissionInfo>,
@@ -732,11 +903,13 @@ impl WorkspaceState {
             theme: ThemeSelection::default(),
             shell_layout: ShellLayout::default(),
             project_appearance: ProjectAppearance::default(),
+            expanded_project_ids: HashSet::new(),
             collapsed_parent_ids: HashSet::new(),
             selected_session_id: None,
             visible_message_limit: DEFAULT_VISIBLE_MESSAGES,
             expanded_thinking: HashSet::new(),
             expanded_tools: HashSet::new(),
+            expanded_tool_groups: HashSet::new(),
             show_all_thinking: false,
             streaming_turns: HashMap::new(),
             pending_permissions: HashMap::new(),
@@ -1991,6 +2164,7 @@ impl WorkspaceState {
     }
 
     /// Sets or clears the Inbox coding-agent filter and resets pagination.
+    #[allow(dead_code)]
     pub fn set_agent_filter(&mut self, agent: Option<AgentType>) {
         self.selected_agent = agent;
         self.reset_visible_recent_count();
@@ -2212,6 +2386,16 @@ impl WorkspaceState {
         toggle_set_entry(&mut self.expanded_tools, message_id);
     }
 
+    /// Toggles collapsible tool-group expansion by group key.
+    pub fn toggle_tool_group(&mut self, group_key: &str) {
+        toggle_set_entry(&mut self.expanded_tool_groups, group_key);
+    }
+
+    /// Returns whether a collapsible tool group should currently be rendered expanded.
+    pub fn is_tool_group_expanded(&self, group_key: &str) -> bool {
+        self.expanded_tool_groups.contains(group_key)
+    }
+
     /// Flips global thinking visibility and clears per-message overrides so all blocks match.
     pub fn toggle_all_thinking(&mut self) {
         self.show_all_thinking = !self.show_all_thinking;
@@ -2368,24 +2552,74 @@ impl WorkspaceState {
         rows
     }
 
-    /// Flattens visible messages (plus optional `LoadMore` header and live `StreamingTurn`) for virtualized `gpui::list`.
+    /// Flattens visible messages (plus optional `LoadMore`, inline `BranchDivider`,
+    /// grouped `ToolGroup` rows, and live `StreamingTurn`) for virtualized `gpui::list`.
     pub fn build_chat_rows(&self) -> Vec<ChatRow> {
         let (visible, hidden_older) = self.visible_messages();
-        let has_streaming = !matches!(self.chat_view_mode, ChatViewMode::Subagent { .. })
-            && self.active_streaming_turn().is_some();
+        let is_subagent = matches!(self.chat_view_mode, ChatViewMode::Subagent { .. });
+        let has_streaming = !is_subagent && self.active_streaming_turn().is_some();
         if visible.is_empty() && !has_streaming {
             return Vec::new();
         }
+        let has_branch_origin = !is_subagent
+            && self
+                .active_session()
+                .is_some_and(|sess| sess.branch_origin.is_some());
+        let has_any_branch_context =
+            has_branch_origin && visible.iter().any(|msg| msg.is_branch_context);
+        let mut saw_branch_context = false;
+        let mut branch_divider_inserted = false;
+        let mut pending_tools: Vec<usize> = Vec::new();
+
         let mut rows = Vec::with_capacity(
-            visible.len() + usize::from(hidden_older > 0) + usize::from(has_streaming),
+            visible.len()
+                + usize::from(hidden_older > 0)
+                + usize::from(has_branch_origin)
+                + usize::from(has_streaming),
         );
         if hidden_older > 0 {
             rows.push(ChatRow::LoadMore { hidden_older });
         }
-        for offset in 0..visible.len() {
-            rows.push(ChatRow::Message {
-                message_index: hidden_older + offset,
-            });
+
+        let flush_tools = |rows: &mut Vec<ChatRow>, pending: &mut Vec<usize>| {
+            if !pending.is_empty() {
+                rows.push(ChatRow::ToolGroup {
+                    message_indices: std::mem::take(pending),
+                });
+            }
+        };
+
+        if has_branch_origin && !visible.is_empty() && !has_any_branch_context && hidden_older == 0
+        {
+            rows.push(ChatRow::BranchDivider);
+            branch_divider_inserted = true;
+        }
+
+        for (offset, msg) in visible.iter().enumerate() {
+            let is_context = msg.is_branch_context;
+            if has_branch_origin && saw_branch_context && !is_context && !branch_divider_inserted {
+                flush_tools(&mut rows, &mut pending_tools);
+                rows.push(ChatRow::BranchDivider);
+                branch_divider_inserted = true;
+            }
+            if is_context {
+                saw_branch_context = true;
+            }
+
+            let abs_index = hidden_older.saturating_add(offset);
+            if is_tool_only_message(msg) {
+                pending_tools.push(abs_index);
+            } else {
+                flush_tools(&mut rows, &mut pending_tools);
+                rows.push(ChatRow::Message {
+                    message_index: abs_index,
+                });
+            }
+        }
+
+        flush_tools(&mut rows, &mut pending_tools);
+        if has_branch_origin && saw_branch_context && !branch_divider_inserted {
+            rows.push(ChatRow::BranchDivider);
         }
         if has_streaming {
             rows.push(ChatRow::StreamingTurn);
@@ -2604,6 +2838,72 @@ impl WorkspaceState {
         self.workflows.set_attach(None);
         self.active_header_popover = ActiveHeaderPopover::None;
         self.inline_rename = None;
+        true
+    }
+
+    /// Returns deduplicated, case-insensitively sorted `(project_name, workspace_path)`
+    /// candidates for plain new-session drafts.
+    pub fn selectable_draft_projects(&self) -> Vec<(String, String)> {
+        let mut by_key: HashMap<String, (String, String)> = HashMap::new();
+        for project in &self.snapshot.projects {
+            let ws = project.path.trim();
+            if ws.is_empty() {
+                continue;
+            }
+            let raw_name = project.name.trim();
+            let display = if raw_name.is_empty() {
+                project_name_from_path(ws)
+            } else {
+                raw_name.to_string()
+            };
+            let key = normalize_project_key(&display);
+            if !key.is_empty() {
+                by_key.entry(key).or_insert((display, ws.to_string()));
+            }
+        }
+        for session in &self.snapshot.sessions {
+            let ws = session.workspace_path.trim();
+            if ws.is_empty() {
+                continue;
+            }
+            let raw_name = session.project_name.trim();
+            let display = if raw_name.is_empty() {
+                project_name_from_path(ws)
+            } else {
+                raw_name.to_string()
+            };
+            let key = normalize_project_key(&display);
+            if !key.is_empty() {
+                by_key.entry(key).or_insert((display, ws.to_string()));
+            }
+        }
+        let mut out: Vec<(String, String)> = by_key.into_values().collect();
+        out.sort_by_key(|a| a.0.to_lowercase());
+        out
+    }
+
+    /// Updates the target project/workspace of a plain, non-submitting new-session draft
+    /// and clears any stale group selection from the previous project.
+    pub fn set_draft_project(&mut self, project_name: String, workspace_path: String) -> bool {
+        let ws = workspace_path.trim();
+        if ws.is_empty() {
+            return false;
+        }
+        let Some(draft) = self.new_session_draft.as_mut() else {
+            return false;
+        };
+        if draft.submitting || draft.parent_session_id.is_some() || draft.branch_source.is_some() {
+            return false;
+        }
+        let raw_name = project_name.trim();
+        draft.project_name = if raw_name.is_empty() {
+            project_name_from_path(ws)
+        } else {
+            raw_name.to_string()
+        };
+        draft.workspace_path = ws.to_string();
+        draft.group_id = None;
+        draft.group_name = None;
         true
     }
 
@@ -3533,6 +3833,7 @@ impl WorkspaceState {
     }
 
     /// Returns `Some(total_files)` for the active session when its cached diff summary is a Git repo.
+    #[allow(dead_code)]
     pub fn active_diff_file_count(&self) -> Option<usize> {
         let summary = self.active_diff_state()?.summary.as_ref()?;
         summary.is_git_repo.then_some(summary.total_files)
@@ -4249,7 +4550,10 @@ impl WorkspaceState {
         if !matches!(self.active_modal, ActiveModal::AutomationDeleteConfirm) {
             self.automations.confirm_delete_job = None;
         }
-        if !matches!(self.active_modal, ActiveModal::Shortcuts) {
+        if !matches!(
+            self.active_modal,
+            ActiveModal::Shortcuts | ActiveModal::Settings
+        ) {
             self.shortcuts_modal.cancel_recording();
         }
     }
@@ -4431,8 +4735,9 @@ impl WorkspaceState {
         };
 
         self.spotlight.query = next_query;
-        self.spotlight.rows =
+        let unfiltered =
             build_spotlight_rows(self, keep_awake, global_auto_approve, &self.spotlight.query);
+        self.spotlight.rows = filter_spotlight_rows_by_type(unfiltered, self.spotlight.type_filter);
         self.spotlight.selected_row_index = prev_identity
             .and_then(|key| {
                 self.spotlight
@@ -4441,6 +4746,10 @@ impl WorkspaceState {
                     .position(|row| row.as_item().is_some_and(|item| item.identity_key() == key))
             })
             .or_else(|| self.spotlight.first_selectable_index());
+        if query_changed {
+            self.spotlight.active_pane = SpotlightPaneFocus::Results;
+            self.spotlight.selected_action_index = 0;
+        }
     }
 
     /// Moves Spotlight keyboard selection by `delta`, skipping headers and wrapping safely.
@@ -4616,6 +4925,383 @@ pub fn build_spotlight_rows(
         build_empty_spotlight_rows(state, keep_awake, global_auto_approve)
     } else {
         build_search_spotlight_rows(state, keep_awake, global_auto_approve, query)
+    }
+}
+
+/// Filters flattened Spotlight rows by category chip, dropping section headers with no matching items.
+pub fn filter_spotlight_rows_by_type(
+    rows: Vec<SpotlightRow>,
+    filter: SpotlightTypeFilter,
+) -> Vec<SpotlightRow> {
+    if filter == SpotlightTypeFilter::All {
+        return rows;
+    }
+    let mut out = Vec::new();
+    let mut pending_header: Option<SpotlightRow> = None;
+    for row in rows {
+        match row {
+            SpotlightRow::SectionHeader(_) => {
+                pending_header = Some(row);
+            }
+            SpotlightRow::Item(item) => {
+                if filter.matches_item(&item.kind) {
+                    if let Some(hdr) = pending_header.take() {
+                        out.push(hdr);
+                    }
+                    out.push(SpotlightRow::Item(item));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Builds preview metadata for the right-hand detail pane of the 2-pane Spotlight modal.
+pub fn build_spotlight_preview(state: &WorkspaceState, item: &SpotlightItem) -> SpotlightPreview {
+    match &item.kind {
+        SpotlightItemKind::Session {
+            session_id,
+            is_pinned,
+            status,
+            lifecycle_state,
+            label_ids,
+        } => {
+            let sess = state.snapshot.sessions.iter().find(|s| s.id == *session_id);
+            let mut badges = Vec::new();
+            if let Some(s) = sess {
+                badges.push(s.agent_type.display_name().to_string());
+            }
+            if *is_pinned {
+                badges.push("Pinned".to_string());
+            }
+            badges.push(match status {
+                SessionStatus::Running => "Running".to_string(),
+                SessionStatus::WaitingPermission => "Needs approval".to_string(),
+                SessionStatus::Error => "Error".to_string(),
+                SessionStatus::Idle => "Idle".to_string(),
+            });
+            if *lifecycle_state != SessionLifecycleState::Active {
+                badges.push(format!("{lifecycle_state:?}"));
+            }
+            let stats_text = sess
+                .map(|s| {
+                    let mut parts = vec![if s.project_name.trim().is_empty() {
+                        "No project".to_string()
+                    } else {
+                        s.project_name.clone()
+                    }];
+                    if !label_ids.is_empty() {
+                        parts.push(format!("{} labels", label_ids.len()));
+                    }
+                    if !s.subagents.is_empty() {
+                        parts.push(format!("{} subagents", s.subagents.len()));
+                    }
+                    parts.join(" · ")
+                })
+                .unwrap_or_else(|| "Session".to_string());
+            let summary_text = sess
+                .map(|s| s.activity.trim())
+                .filter(|t| !t.is_empty())
+                .map(ToString::to_string);
+            SpotlightPreview {
+                kind_label: "Session",
+                title: item.title.clone(),
+                subtitle: item.subtitle.clone(),
+                stats_text,
+                badges,
+                summary_text,
+            }
+        }
+        SpotlightItemKind::Project {
+            project_name,
+            session_count,
+        } => {
+            let key = normalize_project_key(project_name);
+            let direct_on = state
+                .auto_approve
+                .projects
+                .get(&key)
+                .copied()
+                .unwrap_or(false);
+            let auto_badge = if direct_on {
+                "Auto-Approve: On"
+            } else if state.auto_approve.global {
+                "Auto-Approve: Global"
+            } else {
+                "Auto-Approve: Off"
+            };
+            let waiting = state
+                .snapshot
+                .sessions
+                .iter()
+                .filter(|s| {
+                    normalize_project_key(&s.project_name) == key
+                        && state.effective_session_status(s) == SessionStatus::WaitingPermission
+                })
+                .count();
+            let stats_text = if waiting > 0 {
+                format!("{session_count} sessions · {waiting} waiting")
+            } else {
+                format!(
+                    "{session_count} {}",
+                    if *session_count == 1 {
+                        "session"
+                    } else {
+                        "sessions"
+                    }
+                )
+            };
+            SpotlightPreview {
+                kind_label: "Project",
+                title: item.title.clone(),
+                subtitle: item.subtitle.clone(),
+                stats_text,
+                badges: vec![auto_badge.to_string()],
+                summary_text: None,
+            }
+        }
+        SpotlightItemKind::Group { project_name, .. } => SpotlightPreview {
+            kind_label: "Group",
+            title: item.title.clone(),
+            subtitle: project_name.clone(),
+            stats_text: item.subtitle.clone(),
+            badges: vec!["Group".to_string()],
+            summary_text: None,
+        },
+        SpotlightItemKind::Label { session_count, .. } => SpotlightPreview {
+            kind_label: "Label",
+            title: item.title.clone(),
+            subtitle: item.subtitle.clone(),
+            stats_text: format!(
+                "{session_count} {}",
+                if *session_count == 1 {
+                    "session"
+                } else {
+                    "sessions"
+                }
+            ),
+            badges: vec!["Label".to_string()],
+            summary_text: None,
+        },
+        SpotlightItemKind::Action { .. } => SpotlightPreview {
+            kind_label: "Action",
+            title: item.title.clone(),
+            subtitle: item.subtitle.clone(),
+            stats_text: "Command".to_string(),
+            badges: vec!["Action".to_string()],
+            summary_text: None,
+        },
+        SpotlightItemKind::WorkflowTemplate { .. } => SpotlightPreview {
+            kind_label: "Template",
+            title: item.title.clone(),
+            subtitle: item.subtitle.clone(),
+            stats_text: "Workflow template".to_string(),
+            badges: vec!["Workflow".to_string()],
+            summary_text: None,
+        },
+        SpotlightItemKind::WorkflowRun {
+            status,
+            template_name,
+            ..
+        } => SpotlightPreview {
+            kind_label: "Workflow",
+            title: item.title.clone(),
+            subtitle: template_name.clone(),
+            stats_text: item.subtitle.clone(),
+            badges: vec![format!("{status:?}")],
+            summary_text: None,
+        },
+        SpotlightItemKind::AutomationJob { enabled, .. } => SpotlightPreview {
+            kind_label: "Automation",
+            title: item.title.clone(),
+            subtitle: item.subtitle.clone(),
+            stats_text: if *enabled { "Enabled" } else { "Paused" }.to_string(),
+            badges: vec![if *enabled { "Active" } else { "Paused" }.to_string()],
+            summary_text: None,
+        },
+    }
+}
+
+/// Builds the context actions rendered in Spotlight's right-hand detail pane for `item`.
+pub fn build_spotlight_context_actions(
+    state: &WorkspaceState,
+    item: &SpotlightItem,
+) -> Vec<SpotlightContextAction> {
+    match &item.kind {
+        SpotlightItemKind::Session {
+            session_id,
+            is_pinned,
+            ..
+        } => {
+            let sess = state.snapshot.sessions.iter().find(|s| s.id == *session_id);
+            let has_ws = sess.is_some_and(|s| !s.workspace_path.trim().is_empty());
+            let is_busy = sess.is_some_and(|s| {
+                matches!(
+                    state.effective_session_status(s),
+                    SessionStatus::Running | SessionStatus::WaitingPermission
+                )
+            });
+            vec![
+                SpotlightContextAction {
+                    id: SpotlightContextActionId::OpenSession,
+                    label: "Open session".to_string(),
+                    shortcut_hint: Some("↵"),
+                    is_danger: false,
+                    disabled: false,
+                    disabled_reason: None,
+                },
+                SpotlightContextAction {
+                    id: SpotlightContextActionId::OpenInSplit,
+                    label: "Open in split pane".to_string(),
+                    shortcut_hint: None,
+                    is_danger: false,
+                    disabled: false,
+                    disabled_reason: None,
+                },
+                SpotlightContextAction {
+                    id: SpotlightContextActionId::OpenInNewWindow,
+                    label: "Open in new window".to_string(),
+                    shortcut_hint: None,
+                    is_danger: false,
+                    disabled: false,
+                    disabled_reason: None,
+                },
+                SpotlightContextAction {
+                    id: SpotlightContextActionId::TogglePin,
+                    label: if *is_pinned {
+                        "Unpin session"
+                    } else {
+                        "Pin session"
+                    }
+                    .to_string(),
+                    shortcut_hint: None,
+                    is_danger: false,
+                    disabled: false,
+                    disabled_reason: None,
+                },
+                SpotlightContextAction {
+                    id: SpotlightContextActionId::NewSubSession,
+                    label: "New sub-session".to_string(),
+                    shortcut_hint: None,
+                    is_danger: false,
+                    disabled: false,
+                    disabled_reason: None,
+                },
+                SpotlightContextAction {
+                    id: SpotlightContextActionId::RenameSession,
+                    label: "Rename session".to_string(),
+                    shortcut_hint: None,
+                    is_danger: false,
+                    disabled: false,
+                    disabled_reason: None,
+                },
+                SpotlightContextAction {
+                    id: SpotlightContextActionId::OpenProjectInEditor,
+                    label: "Open project in editor".to_string(),
+                    shortcut_hint: None,
+                    is_danger: false,
+                    disabled: !has_ws,
+                    disabled_reason: (!has_ws).then(|| "No workspace path".to_string()),
+                },
+                SpotlightContextAction {
+                    id: SpotlightContextActionId::DeleteSession,
+                    label: "Delete session".to_string(),
+                    shortcut_hint: None,
+                    is_danger: true,
+                    disabled: is_busy,
+                    disabled_reason: is_busy
+                        .then(|| "Stop active session before deleting".to_string()),
+                },
+            ]
+        }
+        SpotlightItemKind::Project { project_name, .. } => {
+            let key = normalize_project_key(project_name);
+            let direct_on = state
+                .auto_approve
+                .projects
+                .get(&key)
+                .copied()
+                .unwrap_or(false);
+            let has_ws = state.snapshot.sessions.iter().any(|s| {
+                normalize_project_key(&s.project_name) == key && !s.workspace_path.trim().is_empty()
+            });
+            vec![
+                SpotlightContextAction {
+                    id: SpotlightContextActionId::FilterProject,
+                    label: "Filter inbox by project".to_string(),
+                    shortcut_hint: Some("↵"),
+                    is_danger: false,
+                    disabled: false,
+                    disabled_reason: None,
+                },
+                SpotlightContextAction {
+                    id: SpotlightContextActionId::NewSessionInProject,
+                    label: "New session in project".to_string(),
+                    shortcut_hint: None,
+                    is_danger: false,
+                    disabled: false,
+                    disabled_reason: None,
+                },
+                SpotlightContextAction {
+                    id: SpotlightContextActionId::OpenProjectInEditor,
+                    label: "Open project in editor".to_string(),
+                    shortcut_hint: None,
+                    is_danger: false,
+                    disabled: !has_ws,
+                    disabled_reason: (!has_ws).then(|| "No workspace path".to_string()),
+                },
+                SpotlightContextAction {
+                    id: SpotlightContextActionId::ToggleProjectAutoApprove,
+                    label: if direct_on {
+                        "Disable project Auto-Approve"
+                    } else {
+                        "Enable project Auto-Approve"
+                    }
+                    .to_string(),
+                    shortcut_hint: None,
+                    is_danger: false,
+                    disabled: false,
+                    disabled_reason: None,
+                },
+            ]
+        }
+        SpotlightItemKind::Group { .. } => vec![
+            SpotlightContextAction {
+                id: SpotlightContextActionId::FilterGroup,
+                label: "Filter inbox by group".to_string(),
+                shortcut_hint: Some("↵"),
+                is_danger: false,
+                disabled: false,
+                disabled_reason: None,
+            },
+            SpotlightContextAction {
+                id: SpotlightContextActionId::NewSessionInGroup,
+                label: "New session in group".to_string(),
+                shortcut_hint: None,
+                is_danger: false,
+                disabled: false,
+                disabled_reason: None,
+            },
+        ],
+        SpotlightItemKind::Label { .. } => vec![SpotlightContextAction {
+            id: SpotlightContextActionId::FilterLabel,
+            label: "Filter inbox by label".to_string(),
+            shortcut_hint: Some("↵"),
+            is_danger: false,
+            disabled: false,
+            disabled_reason: None,
+        }],
+        SpotlightItemKind::Action { .. }
+        | SpotlightItemKind::WorkflowTemplate { .. }
+        | SpotlightItemKind::WorkflowRun { .. }
+        | SpotlightItemKind::AutomationJob { .. } => vec![SpotlightContextAction {
+            id: SpotlightContextActionId::RunPrimary,
+            label: "Run action".to_string(),
+            shortcut_hint: Some("↵"),
+            is_danger: false,
+            disabled: false,
+            disabled_reason: None,
+        }],
     }
 }
 
@@ -5352,6 +6038,62 @@ fn reset_session_diff_cache(diff: &mut SessionDiffState) {
     for generation in diff.file_generations.values_mut() {
         *generation = generation.saturating_add(1);
     }
+}
+
+/// Returns `true` for pure tool-step messages that collapse into `ChatRow::ToolGroup`
+/// (matching Go `isToolOnlyStep`).
+pub fn is_tool_only_message(msg: &ChatMessage) -> bool {
+    let role = msg.role.trim();
+    if role.eq_ignore_ascii_case("tool") {
+        return true;
+    }
+    if !role.eq_ignore_ascii_case("assistant") {
+        return false;
+    }
+    if !msg.attachments.is_empty() || !msg.thinking.trim().is_empty() {
+        return false;
+    }
+    let text = msg.content.trim();
+    if text.is_empty() {
+        return true;
+    }
+    let tool_name = msg.tool_name.trim();
+    if !tool_name.is_empty() {
+        return text.starts_with("Running command:")
+            || text.starts_with("Tool:")
+            || text.starts_with("Chạy lệnh:")
+            || text.starts_with("Công cụ:")
+            || text.starts_with(&format!("{tool_name}:"));
+    }
+    false
+}
+
+/// Aggregates up to 4 `(tool_name_or_thinking, count)` badges in first-seen order
+/// for a collapsible `ToolGroup` header.
+pub fn tool_group_summary_badges(
+    messages: &[ChatMessage],
+    indices: &[usize],
+) -> Vec<(String, usize)> {
+    let mut badges: Vec<(String, usize)> = Vec::new();
+    for &idx in indices {
+        let Some(msg) = messages.get(idx) else {
+            continue;
+        };
+        let label = {
+            let trimmed = msg.tool_name.trim();
+            if trimmed.is_empty() {
+                "thinking"
+            } else {
+                trimmed
+            }
+        };
+        if let Some((_, count)) = badges.iter_mut().find(|(name, _)| name == label) {
+            *count = count.saturating_add(1);
+        } else if badges.len() < 4 {
+            badges.push((label.to_string(), 1));
+        }
+    }
+    badges
 }
 
 /// Computes the `ListState::splice` range and replacement count when prepending older chat rows.
@@ -6250,6 +6992,94 @@ mod tests {
             ComposerEligibility::DisabledNoWorkspacePath
         );
         assert!(empty_state.begin_new_session_draft().is_err());
+    }
+
+    #[test]
+    fn selectable_draft_projects_and_set_draft_project_behave_safely() {
+        let mut s_alpha = make_session("s-alpha");
+        s_alpha.project_name = "alpha".into();
+        s_alpha.workspace_path = "/tmp/alpha".into();
+
+        let mut s_zeta = make_session("s-zeta");
+        s_zeta.project_name = "Zeta".into();
+        s_zeta.workspace_path = "/tmp/zeta".into();
+
+        let mut s_empty = make_session("s-empty");
+        s_empty.project_name = "Empty".into();
+        s_empty.workspace_path = "   ".into();
+
+        let mut state = WorkspaceState::new(WorkspaceSnapshot {
+            projects: vec![
+                Project {
+                    id: "p-beta".into(),
+                    name: "Beta".into(),
+                    path: "/tmp/beta".into(),
+                    ..Project::default()
+                },
+                Project {
+                    id: "p-alpha".into(),
+                    name: "Alpha".into(),
+                    path: "/tmp/alpha".into(),
+                    ..Project::default()
+                },
+            ],
+            sessions: vec![s_alpha, s_zeta, s_empty],
+            ..WorkspaceSnapshot::default()
+        });
+
+        let projects = state.selectable_draft_projects();
+        assert_eq!(
+            projects,
+            vec![
+                ("Alpha".to_string(), "/tmp/alpha".to_string()),
+                ("Beta".to_string(), "/tmp/beta".to_string()),
+                ("Zeta".to_string(), "/tmp/zeta".to_string()),
+            ]
+        );
+
+        assert!(!state.set_draft_project("Beta".into(), "/tmp/beta".into()));
+
+        assert!(state.begin_new_session_draft().is_ok());
+        if let Some(d) = state.new_session_draft.as_mut() {
+            d.group_id = Some("g-1".into());
+            d.group_name = Some("Group 1".into());
+        }
+        assert!(!state.set_draft_project("Beta".into(), "   ".into()));
+        assert!(state.set_draft_project("Beta".into(), "/tmp/beta".into()));
+        let draft = state.new_session_draft.as_ref().expect("draft");
+        assert_eq!(draft.project_name, "Beta");
+        assert_eq!(draft.workspace_path, "/tmp/beta");
+        assert_eq!(draft.group_id, None);
+        assert_eq!(draft.group_name, None);
+
+        // Guard rejects edits on submitting / sub-session / branch drafts.
+        state.new_session_draft.as_mut().expect("draft").submitting = true;
+        assert!(!state.set_draft_project("Zeta".into(), "/tmp/zeta".into()));
+        state.new_session_draft.as_mut().expect("draft").submitting = false;
+        state
+            .new_session_draft
+            .as_mut()
+            .expect("draft")
+            .parent_session_id = Some("parent-1".into());
+        assert!(!state.set_draft_project("Zeta".into(), "/tmp/zeta".into()));
+        let draft = state.new_session_draft.as_mut().expect("draft");
+        draft.parent_session_id = None;
+        draft.branch_source = Some(BranchDraftSource {
+            session_id: "s-alpha".into(),
+            session_title: "Alpha".into(),
+            step_index: 1,
+            preview_snippet: "hi".into(),
+            snapshot_count: 1,
+        });
+        assert!(!state.set_draft_project("Zeta".into(), "/tmp/zeta".into()));
+        assert_eq!(
+            state
+                .new_session_draft
+                .as_ref()
+                .expect("draft")
+                .project_name,
+            "Beta"
+        );
     }
 
     #[test]
@@ -13800,5 +14630,246 @@ mod tests {
         // "s1" is visible under finished_only only if its ts is recent; with ts=1000 it is not,
         // so the spotlight path clears competing filters including finished_only.
         assert!(!state.finished_only);
+    }
+
+    #[test]
+    fn tool_group_and_branch_divider_in_build_chat_rows() {
+        use crate::state::{ChatRow, is_tool_only_message, tool_group_summary_badges};
+        use agent_desk_core::models::SessionBranchOrigin;
+
+        let tool_1 = ChatMessage {
+            id: "t1".into(),
+            session_id: "s1".into(),
+            role: "tool".into(),
+            tool_name: "read_file".into(),
+            content: "Tool: read_file".into(),
+            step_index: 1,
+            ..Default::default()
+        };
+        let tool_2 = ChatMessage {
+            id: "t2".into(),
+            session_id: "s1".into(),
+            role: "assistant".into(),
+            tool_name: "run_command".into(),
+            content: "Running command: cargo test".into(),
+            step_index: 2,
+            ..Default::default()
+        };
+        let tool_3 = ChatMessage {
+            id: "t3".into(),
+            session_id: "s1".into(),
+            role: "assistant".into(),
+            tool_name: "read_file".into(),
+            content: "".into(),
+            step_index: 3,
+            ..Default::default()
+        };
+        let tool_4 = ChatMessage {
+            id: "t4".into(),
+            session_id: "s1".into(),
+            role: "tool".into(),
+            tool_name: "web_search".into(),
+            step_index: 4,
+            ..Default::default()
+        };
+        let tool_5 = ChatMessage {
+            id: "t5".into(),
+            session_id: "s1".into(),
+            role: "tool".into(),
+            tool_name: "grep".into(),
+            step_index: 5,
+            ..Default::default()
+        };
+        let tool_6 = ChatMessage {
+            id: "t6".into(),
+            session_id: "s1".into(),
+            role: "tool".into(),
+            tool_name: "".into(),
+            step_index: 6,
+            ..Default::default()
+        };
+        let assistant_with_thinking = ChatMessage {
+            id: "a_think".into(),
+            session_id: "s1".into(),
+            role: "assistant".into(),
+            thinking: "Considering options".into(),
+            content: "".into(),
+            step_index: 7,
+            ..Default::default()
+        };
+        let ctx_user = ChatMessage {
+            id: "u0".into(),
+            session_id: "s1".into(),
+            role: "user".into(),
+            content: "Inherited question".into(),
+            is_branch_context: true,
+            step_index: 0,
+            ..Default::default()
+        };
+        let reply = ChatMessage {
+            id: "a_final".into(),
+            session_id: "s1".into(),
+            role: "assistant".into(),
+            content: "All done.".into(),
+            step_index: 8,
+            ..Default::default()
+        };
+
+        assert!(is_tool_only_message(&tool_1));
+        assert!(is_tool_only_message(&tool_2));
+        assert!(is_tool_only_message(&tool_3));
+        assert!(!is_tool_only_message(&assistant_with_thinking));
+        assert!(!is_tool_only_message(&reply));
+
+        let mut sess = make_session("s1");
+        sess.branch_origin = Some(SessionBranchOrigin {
+            source_session_id: "src".into(),
+            source_session_title: "Source Chat".into(),
+            source_step_index: 0,
+            snapshot_count: 1,
+            created_at_ms: 0,
+        });
+        let snapshot = WorkspaceSnapshot {
+            sessions: vec![sess],
+            ..WorkspaceSnapshot::default()
+        };
+        let mut state = WorkspaceState::new(snapshot);
+        state.selected_session_id = Some("s1".into());
+        state.set_messages(
+            "s1".into(),
+            vec![
+                ctx_user,
+                tool_1,
+                tool_2,
+                tool_3,
+                tool_4,
+                tool_5,
+                tool_6,
+                assistant_with_thinking,
+                reply,
+            ],
+        );
+
+        let rows = state.build_chat_rows();
+        assert_eq!(
+            rows,
+            vec![
+                ChatRow::Message { message_index: 0 },
+                ChatRow::BranchDivider,
+                ChatRow::ToolGroup {
+                    message_indices: vec![1, 2, 3, 4, 5, 6]
+                },
+                ChatRow::Message { message_index: 7 },
+                ChatRow::Message { message_index: 8 },
+            ]
+        );
+
+        let msgs = state.messages_by_session.get("s1").expect("messages");
+        let badges = tool_group_summary_badges(msgs, &[1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            badges,
+            vec![
+                ("read_file".to_string(), 2),
+                ("run_command".to_string(), 1),
+                ("web_search".to_string(), 1),
+                ("grep".to_string(), 1),
+            ]
+        );
+        let thinking_badges = tool_group_summary_badges(msgs, &[6]);
+        assert_eq!(thinking_badges, vec![("thinking".to_string(), 1)]);
+
+        // Branched session without any is_branch_context messages inserts BranchDivider at top.
+        state.set_messages("s1".into(), vec![make_message("m_only", "s1", 1)]);
+        assert_eq!(
+            state.build_chat_rows(),
+            vec![
+                ChatRow::BranchDivider,
+                ChatRow::Message { message_index: 0 },
+            ]
+        );
+
+        assert!(!state.is_tool_group_expanded("t1"));
+        state.toggle_tool_group("t1");
+        assert!(state.is_tool_group_expanded("t1"));
+        state.toggle_tool_group("t1");
+        assert!(!state.is_tool_group_expanded("t1"));
+    }
+
+    #[test]
+    fn spotlight_type_filter_preview_and_context_actions() {
+        use crate::state::{
+            SpotlightContextActionId, SpotlightItemKind, SpotlightPaneFocus, SpotlightRow,
+            SpotlightState, SpotlightTypeFilter, build_spotlight_context_actions,
+            build_spotlight_preview, build_spotlight_rows, filter_spotlight_rows_by_type,
+        };
+
+        let mut sess = make_session("s1");
+        sess.title = "Fix auth bug".into();
+        sess.project_name = "alpha".into();
+        sess.workspace_path = "/tmp/alpha".into();
+        let snapshot = WorkspaceSnapshot {
+            sessions: vec![sess],
+            ..WorkspaceSnapshot::default()
+        };
+        let state = WorkspaceState::new(snapshot);
+        let all_rows = build_spotlight_rows(&state, false, false, "");
+
+        let session_rows =
+            filter_spotlight_rows_by_type(all_rows.clone(), SpotlightTypeFilter::Sessions);
+        assert!(session_rows.iter().all(|r| match r {
+            SpotlightRow::SectionHeader(_) => true,
+            SpotlightRow::Item(it) => {
+                matches!(it.kind, SpotlightItemKind::Session { .. })
+            }
+        }));
+        let project_rows =
+            filter_spotlight_rows_by_type(all_rows.clone(), SpotlightTypeFilter::Projects);
+        assert!(project_rows.iter().any(|r| {
+            matches!(
+                r.as_item().map(|i| &i.kind),
+                Some(SpotlightItemKind::Project { .. })
+            )
+        }));
+        let action_rows = filter_spotlight_rows_by_type(all_rows, SpotlightTypeFilter::Actions);
+        assert!(action_rows.iter().any(|r| {
+            matches!(
+                r.as_item().map(|i| &i.kind),
+                Some(SpotlightItemKind::Action { .. })
+            )
+        }));
+
+        let sess_item = session_rows
+            .iter()
+            .find_map(|r| r.as_item())
+            .expect("session item");
+        let preview = build_spotlight_preview(&state, sess_item);
+        assert_eq!(preview.title, "Fix auth bug");
+        let actions = build_spotlight_context_actions(&state, sess_item);
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.id == SpotlightContextActionId::OpenSession)
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.id == SpotlightContextActionId::OpenInSplit)
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| a.id == SpotlightContextActionId::DeleteSession)
+        );
+
+        let mut sp = SpotlightState::default();
+        assert_eq!(sp.active_pane, SpotlightPaneFocus::Results);
+        sp.set_type_filter(SpotlightTypeFilter::Sessions);
+        assert_eq!(sp.type_filter, SpotlightTypeFilter::Sessions);
+        sp.focus_actions_pane(actions.len());
+        assert_eq!(sp.active_pane, SpotlightPaneFocus::Actions);
+        sp.move_action_selection(1, &actions);
+        assert!(sp.selected_action_index < actions.len());
+        sp.focus_results_pane();
+        assert_eq!(sp.active_pane, SpotlightPaneFocus::Results);
     }
 }

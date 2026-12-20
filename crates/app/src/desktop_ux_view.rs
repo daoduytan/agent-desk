@@ -7,15 +7,17 @@ use std::collections::HashMap;
 
 use agent_desk_core::models::{AgentType, ChatMessage, SessionStatus};
 use gpui::{
-    AnyElement, App, Context, CursorStyle, Div, FontWeight, Keystroke, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, SharedString, Stateful, Window, div, prelude::*, px, relative,
+    AnyElement, App, Context, CursorStyle, Div, Entity, FontWeight, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Stateful, Window, div, prelude::*,
+    px, relative,
 };
 
 use crate::attachment_state::{ComposerAttachmentItem, can_submit_composer};
+use crate::composer::ComposerView;
 use crate::quote_reply::{
     QuotedSelection, quote_from_chat_message, quote_from_tool_output, quote_preview_snippet,
 };
-use crate::shell_layout::MIN_CHAT_WIDTH;
+use crate::shell_layout::{MIN_CHAT_WIDTH, compute_diff_split_drag_pct};
 use crate::shortcuts::{
     RecordBindingOutcome, SHORTCUT_CATEGORY_ORDER, SHORTCUT_DEFINITIONS, ShortcutActionId,
     ShortcutsModalTab, binding_requires_non_input_focus, definition_for, format_binding_mac,
@@ -170,9 +172,10 @@ fn collect_visible_subagents(node: &SplitLayoutNode, out: &mut Vec<(String, Stri
 }
 
 impl AgentDeskView {
-    pub(crate) fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+    pub(crate) fn all_text_inputs(&self) -> [&Entity<ComposerView>; 54] {
         [
             &self.composer,
+            &self.markdown_panel_editor,
             &self.wizard_input,
             &self.spotlight_input,
             &self.rename_input,
@@ -210,9 +213,28 @@ impl AgentDeskView {
             &self.pm_clone_folder_input,
             &self.pm_clone_token_input,
             &self.pm_default_ws_input,
+            &self.gf_comment_input,
+            &self.gf_merge_message_input,
+            &self.gf_branch_search_input,
+            &self.gf_account_label_input,
+            &self.gf_account_base_url_input,
+            &self.gf_account_token_input,
+            &self.gf_remote_query_input,
+            &self.ext_search_input,
+            &self.ext_name_input,
+            &self.ext_title_input,
+            &self.ext_desc_input,
+            &self.ext_body_input,
+            &self.ext_skills_input,
+            &self.ext_kv_key_input,
+            &self.ext_kv_val_input,
         ]
-        .into_iter()
-        .any(|input| input.read(cx).focus_handle().is_focused(window))
+    }
+
+    pub(crate) fn is_any_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.all_text_inputs()
+            .into_iter()
+            .any(|input| input.read(cx).focus_handle().is_focused(window))
     }
 
     pub(crate) fn persist_shortcuts(&self) {
@@ -258,9 +280,11 @@ impl AgentDeskView {
         ks: &Keystroke,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.state.active_modal != ActiveModal::Shortcuts
-            || self.state.shortcuts_modal.recording_action.is_none()
-        {
+        let in_shortcuts_ui = self.state.active_modal == ActiveModal::Shortcuts
+            || (self.state.active_modal == ActiveModal::Settings
+                && self.state.remote_access.active_tab
+                    == crate::remote_access_state::SettingsTab::Shortcuts);
+        if !in_shortcuts_ui || self.state.shortcuts_modal.recording_action.is_none() {
             return false;
         }
         let mods = ks.modifiers;
@@ -1530,6 +1554,28 @@ impl AgentDeskView {
             self.on_column_drag_move(f32::from(event.position.x), cx);
             return;
         }
+        if let Some(drag) = self.diff_split_drag {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.diff_split_drag = None;
+                self.persist_shell_layout();
+                cx.notify();
+                return;
+            }
+            let next_pct = compute_diff_split_drag_pct(drag, f32::from(event.position.x));
+            if (self.state.shell_layout.diff_split_pct - next_pct).abs() > f32::EPSILON {
+                self.state.shell_layout.diff_split_pct = next_pct;
+                cx.notify();
+            }
+            return;
+        }
+        if self.chat_selection.as_ref().is_some_and(|s| s.dragging) {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.finish_chat_text_selection_drag(cx);
+                return;
+            }
+            self.update_chat_text_selection_drag(event.position, cx);
+            return;
+        }
         let Some(drag) = self.active_split_drag.clone() else {
             return;
         };
@@ -1566,6 +1612,15 @@ impl AgentDeskView {
             self.finish_column_drag(cx);
             return;
         }
+        if self.diff_split_drag.take().is_some() {
+            self.persist_shell_layout();
+            cx.notify();
+            return;
+        }
+        if self.chat_selection.as_ref().is_some_and(|s| s.dragging) {
+            self.finish_chat_text_selection_drag(cx);
+            return;
+        }
         if self.active_split_drag.take().is_some() {
             self.persist_split_layouts();
             cx.notify();
@@ -1574,7 +1629,7 @@ impl AgentDeskView {
 
     pub(crate) fn render_split_header_controls(
         &self,
-        _session_id: &str,
+        session_id: &str,
         cx: &mut Context<Self>,
     ) -> Div {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
@@ -1584,12 +1639,36 @@ impl AgentDeskView {
         let focused_pane_id = self
             .current_active_split_layout()
             .map(|l| l.focused_pane_id.clone());
+        let sub_sid = session_id.to_string();
+        let win_sid = session_id.to_string();
+        let can_sub_split = self.state.snapshot.sessions.iter().any(|s| {
+            s.id == session_id
+                && s.agent_type == AgentType::Antigravity
+                && !s.workspace_path.trim().is_empty()
+        });
 
         let mut row = div()
             .flex()
             .items_center()
             .gap(px(3.0))
             .flex_shrink_0()
+            .when(can_sub_split, |el| {
+                el.child(
+                    crate::ui_kit::icon_button(
+                        "new-sub-in-split-btn",
+                        crate::icons::IconName::GitBranchPlus,
+                        px(26.0),
+                        px(14.0),
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        let parent_id = sub_sid.clone();
+                        this.handle_split_focused_pane(SplitDirection::Column, None, cx);
+                        this.handle_begin_sub_session_draft(parent_id, window, cx);
+                    })),
+                )
+            })
             .child(
                 crate::ui_kit::icon_button(
                     "split-right-btn",
@@ -1614,6 +1693,19 @@ impl AgentDeskView {
                 )
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.handle_split_focused_pane(SplitDirection::Row, None, cx);
+                })),
+            )
+            .child(
+                crate::ui_kit::icon_button(
+                    "open-session-new-window-btn",
+                    crate::icons::IconName::ExternalLink,
+                    px(26.0),
+                    px(14.0),
+                    false,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.open_session_in_new_window(win_sid.clone(), cx);
                 })),
             );
 
@@ -1655,14 +1747,15 @@ impl AgentDeskView {
     pub(crate) fn render_split_workspace_grid(
         &self,
         now_ms: i64,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let Some(layout) = self.current_active_split_layout().cloned() else {
-            return self.render_chat(now_ms, cx).into_any_element();
+            return self.render_chat(now_ms, 0.0, window, cx).into_any_element();
         };
         if !layout.is_split() {
-            return self.render_chat(now_ms, cx).into_any_element();
+            return self.render_chat(now_ms, 0.0, window, cx).into_any_element();
         }
         div()
             .flex_1()
@@ -1676,6 +1769,7 @@ impl AgentDeskView {
                 &layout.root,
                 &layout.focused_pane_id,
                 now_ms,
+                window,
                 cx,
             ))
             .into_any_element()
@@ -1687,6 +1781,7 @@ impl AgentDeskView {
         node: &SplitLayoutNode,
         focused_pane_id: &str,
         now_ms: i64,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
@@ -1701,7 +1796,7 @@ impl AgentDeskView {
                 let body: AnyElement = match &leaf.target {
                     SplitLeafTarget::Session { session_id } => {
                         if is_focused {
-                            self.render_chat(now_ms, cx).into_any_element()
+                            self.render_chat(now_ms, 0.0, window, cx).into_any_element()
                         } else {
                             self.render_secondary_session_pane(&leaf.id, session_id, now_ms, cx)
                                 .into_any_element()
@@ -1777,6 +1872,7 @@ impl AgentDeskView {
                                 child,
                                 focused_pane_id,
                                 now_ms,
+                                window,
                                 cx,
                             )),
                     );

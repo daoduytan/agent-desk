@@ -30,6 +30,12 @@ import {
   type WatchedRepo,
   type WsConnectionStatus,
 } from "../types";
+import {
+  applyThemePreference,
+  loadThemePreference,
+  saveThemePreference,
+  type ThemePreference,
+} from "../lib/theme";
 import { GitSettingsSection } from "./GitSettingsSection";
 import { LabelColorPicker } from "./LabelColorPicker";
 import { VoiceSettingsPanel } from "./VoiceSettingsPanel";
@@ -167,6 +173,7 @@ export function SettingsSheet({
 }: SettingsSheetProps) {
   const [toggling, setToggling] = useState(false);
   const [togglingIntercept, setTogglingIntercept] = useState(false);
+  const [themePref, setThemePref] = useState<ThemePreference>(() => loadThemePreference());
   const [togglingAutoApproveKey, setTogglingAutoApproveKey] = useState<
     string | null
   >(null);
@@ -647,6 +654,41 @@ export function SettingsSheet({
               <span>{error}</span>
             </div>
           )}
+
+          <div className="setting-card">
+            <div className="option-main">
+              <span className="option-name">Giao diện</span>
+              <span className="option-desc">
+                Chọn chế độ Sáng, Tối hoặc tự động theo hệ thống.
+              </span>
+            </div>
+            <div className="theme-segmented" role="radiogroup" aria-label="Chọn giao diện">
+              {(
+                [
+                  ["system", "Hệ thống"],
+                  ["dark", "Tối"],
+                  ["light", "Sáng"],
+                ] as const
+              ).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  role="radio"
+                  aria-checked={themePref === value}
+                  className={`theme-segmented__btn${
+                    themePref === value ? " is-active" : ""
+                  }`}
+                  onClick={() => {
+                    setThemePref(value);
+                    saveThemePreference(value);
+                    applyThemePreference(value);
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
 
           <div className="setting-card">
             <div className="option-main">

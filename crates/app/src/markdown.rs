@@ -6,15 +6,36 @@
 //! [`gpui::StyledText::with_highlights`]. Unclosed fences and delimiters during
 //! live streaming degrade gracefully without panicking.
 
+use std::collections::HashSet;
 use std::ops::Range;
+use std::process::{Command, Stdio};
 
 use gpui::{
-    AnyElement, ClipboardItem, Div, FontStyle, FontWeight, HighlightStyle, Hsla, Rgba,
-    SharedString, StrikethroughStyle, Styled, StyledText, UnderlineStyle, div, prelude::*, px,
+    AnyElement, ClipboardItem, CursorStyle, Div, Entity, FontStyle, FontWeight, HighlightStyle,
+    Hsla, MouseButton, MouseDownEvent, Rgba, SharedString, StrikethroughStyle, Styled, StyledText,
+    UnderlineStyle, div, prelude::*, px,
 };
 
 use crate::icons::{IconName, icon};
+use crate::text_select::{
+    ChatTextSelection, SelectableText, SelectionTarget, TextLayoutRegistry,
+    merge_selection_highlight,
+};
 use crate::theme::ThemeTokens;
+use crate::view::AgentDeskView;
+
+/// Selection context passed to [`render_markdown_selectable`] so every paragraph,
+/// heading, list item, blockquote, table cell, and code block supports native
+/// drag-to-select text with a floating action popover.
+pub struct MarkdownSelectionCtx<'a> {
+    pub selection: Option<&'a ChatTextSelection>,
+    pub selection_bg: Rgba,
+    pub registry: &'a TextLayoutRegistry,
+    pub view_entity: &'a Entity<AgentDeskView>,
+    pub session_id: &'a str,
+    pub message_id: &'a str,
+    pub author: &'a str,
+}
 
 /// Block-level Markdown AST node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -878,23 +899,215 @@ fn push_segment(
     }
 }
 
-fn styled_inlines(nodes: &[InlineNode], p: &ThemeTokens, base_color: Rgba) -> AnyElement {
-    let (text, highlights) = flatten_inlines(nodes, p, base_color);
-    let el = if highlights.is_empty() {
-        StyledText::new(text)
-    } else {
-        StyledText::new(text).with_highlights(highlights)
+fn wrap_selectable_text(
+    text: String,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    block_id: &str,
+    base_color: Rgba,
+    sel_ctx: Option<&MarkdownSelectionCtx<'_>>,
+) -> AnyElement {
+    let Some(ctx) = sel_ctx else {
+        let el = if highlights.is_empty() {
+            StyledText::new(text)
+        } else {
+            StyledText::new(text).with_highlights(highlights)
+        };
+        return div()
+            .w_full()
+            .min_w(px(0.0))
+            .text_color(base_color)
+            .child(el)
+            .into_any_element();
     };
+
+    let active_range = ctx
+        .selection
+        .filter(|sel| sel.block_id == block_id)
+        .map(ChatTextSelection::ordered_range)
+        .filter(|r| r.start < r.end);
+
+    let merged_highlights = match active_range {
+        Some(range) => {
+            merge_selection_highlight(&text, highlights, range, Hsla::from(ctx.selection_bg))
+        }
+        None => highlights,
+    };
+
+    let styled = if merged_highlights.is_empty() {
+        StyledText::new(text.clone())
+    } else {
+        StyledText::new(text.clone()).with_highlights(merged_highlights)
+    };
+    let selectable = SelectableText::new(styled, block_id.to_string(), ctx.registry.clone());
+
+    let bid = block_id.to_string();
+    let sid = ctx.session_id.to_string();
+    let mid = ctx.message_id.to_string();
+    let author = ctx.author.to_string();
+    let full_text = text;
+    let view_down = ctx.view_entity.clone();
+
     div()
+        .id(SharedString::from(format!("sel-block-{block_id}")))
         .w_full()
         .min_w(px(0.0))
+        .cursor(CursorStyle::IBeam)
         .text_color(base_color)
-        .child(el)
+        .on_mouse_down(
+            MouseButton::Left,
+            move |event: &MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                let bid = bid.clone();
+                let sid = sid.clone();
+                let mid = mid.clone();
+                let author = author.clone();
+                let full_text = full_text.clone();
+                let pos = event.position;
+                view_down.update(cx, |this, cx| {
+                    this.begin_chat_text_selection(
+                        SelectionTarget {
+                            block_id: bid,
+                            session_id: sid,
+                            message_id: mid,
+                            author,
+                            full_text,
+                        },
+                        pos,
+                        cx,
+                    );
+                });
+            },
+        )
+        .child(selectable)
         .into_any_element()
 }
 
-/// Renders Markdown content into a vertical themed GPUI column.
+fn is_safe_http_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+fn open_external_url_safe(raw: &str) {
+    let trimmed = raw.trim();
+    if !is_safe_http_url(trimmed) {
+        return;
+    }
+    let _ = Command::new("open")
+        .arg(trimmed)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+fn plain_inline_text(nodes: &[InlineNode], out: &mut String) {
+    for node in nodes {
+        match node {
+            InlineNode::Text(s) | InlineNode::Code(s) => out.push_str(s),
+            InlineNode::Bold(c)
+            | InlineNode::Italic(c)
+            | InlineNode::Strike(c)
+            | InlineNode::Link { label: c, .. } => plain_inline_text(c, out),
+        }
+    }
+}
+
+/// Extracts unique safe `http://` / `https://` links from parsed inline nodes.
+pub fn extract_safe_http_links(nodes: &[InlineNode]) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    fn visit(nodes: &[InlineNode], seen: &mut HashSet<String>, out: &mut Vec<(String, String)>) {
+        for node in nodes {
+            match node {
+                InlineNode::Link { label, url } => {
+                    let clean_url = url.trim();
+                    if is_safe_http_url(clean_url) && seen.insert(clean_url.to_string()) {
+                        let mut label_text = String::new();
+                        plain_inline_text(label, &mut label_text);
+                        let display = if label_text.trim().is_empty() {
+                            clean_url.to_string()
+                        } else {
+                            label_text.trim().to_string()
+                        };
+                        out.push((display, clean_url.to_string()));
+                    }
+                    visit(label, seen, out);
+                }
+                InlineNode::Bold(c) | InlineNode::Italic(c) | InlineNode::Strike(c) => {
+                    visit(c, seen, out);
+                }
+                InlineNode::Text(_) | InlineNode::Code(_) => {}
+            }
+        }
+    }
+    visit(nodes, &mut seen, &mut out);
+    out
+}
+
+fn render_link_chips(nodes: &[InlineNode], id: &str, p: &ThemeTokens) -> Option<Div> {
+    let links = extract_safe_http_links(nodes);
+    if links.is_empty() {
+        return None;
+    }
+    let hover_bg = p.bg_hover;
+    let mut row = div().flex().flex_wrap().items_center().gap(px(5.0));
+    for (idx, (label, url)) in links.into_iter().enumerate() {
+        let open_url = url.clone();
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("{id}-link-{idx}")))
+                .max_w(px(260.0))
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_raised)
+                .hover(move |s| s.bg(hover_bg))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(11.0))
+                .text_color(p.link_ink)
+                .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_event, _window, cx| {
+                    cx.stop_propagation();
+                    open_external_url_safe(&open_url);
+                })
+                .child(icon(IconName::ExternalLink, p.link_ink, px(11.0)).flex_shrink_0())
+                .child(div().min_w(px(0.0)).truncate().child(label)),
+        );
+    }
+    Some(row)
+}
+
+fn styled_inlines(
+    nodes: &[InlineNode],
+    block_id: &str,
+    p: &ThemeTokens,
+    base_color: Rgba,
+    sel_ctx: Option<&MarkdownSelectionCtx<'_>>,
+) -> AnyElement {
+    let (text, highlights) = flatten_inlines(nodes, p, base_color);
+    wrap_selectable_text(text, highlights, block_id, base_color, sel_ctx)
+}
+
+/// Renders Markdown content into a vertical themed GPUI column without text selection.
 pub fn render_markdown(content: &str, id_prefix: &str, p: &ThemeTokens, text_color: Rgba) -> Div {
+    render_markdown_selectable(content, id_prefix, p, text_color, None)
+}
+
+/// Renders Markdown content with optional native drag-to-select support.
+pub fn render_markdown_selectable(
+    content: &str,
+    id_prefix: &str,
+    p: &ThemeTokens,
+    text_color: Rgba,
+    sel_ctx: Option<&MarkdownSelectionCtx<'_>>,
+) -> Div {
     let blocks = parse_markdown(content);
     let mut col = div()
         .w_full()
@@ -908,12 +1121,18 @@ pub fn render_markdown(content: &str, id_prefix: &str, p: &ThemeTokens, text_col
 
     for (idx, block) in blocks.iter().enumerate() {
         let block_id = format!("{id_prefix}-b{idx}");
-        col = col.child(render_block(block, &block_id, p, text_color));
+        col = col.child(render_block(block, &block_id, p, text_color, sel_ctx));
     }
     col
 }
 
-fn render_block(block: &MarkdownBlock, id: &str, p: &ThemeTokens, text_color: Rgba) -> AnyElement {
+fn render_block(
+    block: &MarkdownBlock,
+    id: &str,
+    p: &ThemeTokens,
+    text_color: Rgba,
+    sel_ctx: Option<&MarkdownSelectionCtx<'_>>,
+) -> AnyElement {
     match block {
         MarkdownBlock::Heading { level, inlines } => {
             let (size_px, weight, pt_px) = match level {
@@ -922,7 +1141,7 @@ fn render_block(block: &MarkdownBlock, id: &str, p: &ThemeTokens, text_color: Rg
                 3 => (14.5, FontWeight::SEMIBOLD, 2.0),
                 _ => (13.5, FontWeight::SEMIBOLD, 1.0),
             };
-            div()
+            let heading = div()
                 .w_full()
                 .min_w(px(0.0))
                 .pt(px(pt_px))
@@ -930,10 +1149,37 @@ fn render_block(block: &MarkdownBlock, id: &str, p: &ThemeTokens, text_color: Rg
                 .line_height(px(size_px + 7.0))
                 .font_weight(weight)
                 .text_color(text_color)
-                .child(styled_inlines(inlines, p, text_color))
-                .into_any_element()
+                .child(styled_inlines(inlines, id, p, text_color, sel_ctx));
+            if let Some(chips) = render_link_chips(inlines, id, p) {
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(heading)
+                    .child(chips)
+                    .into_any_element()
+            } else {
+                heading.into_any_element()
+            }
         }
-        MarkdownBlock::Paragraph(inlines) => styled_inlines(inlines, p, text_color),
+        MarkdownBlock::Paragraph(inlines) => {
+            let body = styled_inlines(inlines, id, p, text_color, sel_ctx);
+            if let Some(chips) = render_link_chips(inlines, id, p) {
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(body)
+                    .child(chips)
+                    .into_any_element()
+            } else {
+                body
+            }
+        }
         MarkdownBlock::HorizontalRule => div()
             .w_full()
             .h(px(1.0))
@@ -958,13 +1204,15 @@ fn render_block(block: &MarkdownBlock, id: &str, p: &ThemeTokens, text_color: Rg
                     &format!("{id}-q{idx}"),
                     p,
                     p.text_secondary,
+                    sel_ctx,
                 ));
             }
             inner.into_any_element()
         }
         MarkdownBlock::BulletList(items) => {
             let mut list_col = div().w_full().min_w(px(0.0)).flex().flex_col().gap(px(4.0));
-            for item in items {
+            for (item_idx, item) in items.iter().enumerate() {
+                let item_id = format!("{id}-li{item_idx}");
                 let marker: AnyElement = match item.task {
                     Some(checked) => div()
                         .w(px(14.0))
@@ -1010,11 +1258,25 @@ fn render_block(block: &MarkdownBlock, id: &str, p: &ThemeTokens, text_color: Rg
                         .items_start()
                         .gap(px(8.0))
                         .child(marker)
-                        .child(div().flex_1().min_w(px(0.0)).child(styled_inlines(
-                            &item.inlines,
-                            p,
-                            text_color,
-                        ))),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(styled_inlines(
+                                    &item.inlines,
+                                    &item_id,
+                                    p,
+                                    text_color,
+                                    sel_ctx,
+                                ))
+                                .when_some(
+                                    render_link_chips(&item.inlines, &item_id, p),
+                                    |el, c| el.child(c),
+                                ),
+                        ),
                 );
             }
             list_col.into_any_element()
@@ -1022,6 +1284,7 @@ fn render_block(block: &MarkdownBlock, id: &str, p: &ThemeTokens, text_color: Rg
         MarkdownBlock::OrderedList { start, items } => {
             let mut list_col = div().w_full().min_w(px(0.0)).flex().flex_col().gap(px(4.0));
             for (idx, item) in items.iter().enumerate() {
+                let item_id = format!("{id}-ol{idx}");
                 let num = start.saturating_add(idx);
                 list_col = list_col.child(
                     div()
@@ -1040,11 +1303,25 @@ fn render_block(block: &MarkdownBlock, id: &str, p: &ThemeTokens, text_color: Rg
                                 .text_color(p.text_muted)
                                 .child(format!("{num}.")),
                         )
-                        .child(div().flex_1().min_w(px(0.0)).child(styled_inlines(
-                            &item.inlines,
-                            p,
-                            text_color,
-                        ))),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(styled_inlines(
+                                    &item.inlines,
+                                    &item_id,
+                                    p,
+                                    text_color,
+                                    sel_ctx,
+                                ))
+                                .when_some(
+                                    render_link_chips(&item.inlines, &item_id, p),
+                                    |el, c| el.child(c),
+                                ),
+                        ),
                 );
             }
             list_col.into_any_element()
@@ -1057,6 +1334,7 @@ fn render_block(block: &MarkdownBlock, id: &str, p: &ThemeTokens, text_color: Rg
             };
             let copy_code = code.clone();
             let copy_id = SharedString::from(format!("{id}-copy"));
+            let code_block_id = format!("{id}-code");
             let copy_hover = Rgba {
                 a: 0.08,
                 ..p.text_primary
@@ -1073,7 +1351,7 @@ fn render_block(block: &MarkdownBlock, id: &str, p: &ThemeTokens, text_color: Rg
                 .rounded(px(8.0))
                 .border_1()
                 .border_color(p.border_hairline)
-                .bg(p.bg_card)
+                .bg(p.bg_deep)
                 .overflow_hidden()
                 .flex()
                 .flex_col()
@@ -1121,20 +1399,28 @@ fn render_block(block: &MarkdownBlock, id: &str, p: &ThemeTokens, text_color: Rg
                 )
                 .child(
                     div()
+                        .id(SharedString::from(format!("{id}-code-scroll")))
                         .w_full()
                         .min_w(px(0.0))
-                        .overflow_x_hidden()
+                        .overflow_x_scroll()
                         .px(px(12.0))
                         .py(px(10.0))
                         .font_family("Menlo")
                         .text_size(px(12.0))
                         .line_height(px(18.0))
                         .text_color(p.text_primary)
-                        .child(code_display),
+                        .child(wrap_selectable_text(
+                            code_display,
+                            Vec::new(),
+                            &code_block_id,
+                            p.text_primary,
+                            sel_ctx,
+                        )),
                 )
                 .into_any_element()
         }
         MarkdownBlock::Table { headers, rows } => {
+            let col_count = headers.len();
             let mut table = div()
                 .w_full()
                 .min_w(px(0.0))
@@ -1153,23 +1439,33 @@ fn render_block(block: &MarkdownBlock, id: &str, p: &ThemeTokens, text_color: Rg
                 .border_color(p.border_hairline)
                 .flex()
                 .items_start();
-            for cell in headers {
+            for (c_idx, cell) in headers.iter().enumerate() {
                 header_row = header_row.child(
                     div()
                         .flex_1()
-                        .min_w(px(0.0))
+                        .min_w(px(88.0))
                         .px(px(10.0))
                         .py(px(6.0))
+                        .when(c_idx.saturating_add(1) < col_count, |el| {
+                            el.border_r_1().border_color(p.border_hairline)
+                        })
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_primary)
-                        .child(styled_inlines(cell, p, p.text_primary)),
+                        .child(styled_inlines(
+                            cell,
+                            &format!("{id}-th{c_idx}"),
+                            p,
+                            p.text_primary,
+                            sel_ctx,
+                        )),
                 );
             }
             table = table.child(header_row);
 
             for (row_idx, row) in rows.iter().enumerate() {
                 let is_last = row_idx.saturating_add(1) == rows.len();
+                let row_len = row.len().max(col_count);
                 let mut tr = div()
                     .w_full()
                     .min_w(px(0.0))
@@ -1186,21 +1482,36 @@ fn render_block(block: &MarkdownBlock, id: &str, p: &ThemeTokens, text_color: Rg
                     })
                     .flex()
                     .items_start();
-                for cell in row {
+                for (col_idx, cell) in row.iter().enumerate() {
                     tr = tr.child(
                         div()
                             .flex_1()
-                            .min_w(px(0.0))
+                            .min_w(px(88.0))
                             .px(px(10.0))
                             .py(px(6.0))
+                            .when(col_idx.saturating_add(1) < row_len, |el| {
+                                el.border_r_1().border_color(p.border_hairline)
+                            })
                             .text_size(px(12.0))
                             .text_color(text_color)
-                            .child(styled_inlines(cell, p, text_color)),
+                            .child(styled_inlines(
+                                cell,
+                                &format!("{id}-tr{row_idx}-td{col_idx}"),
+                                p,
+                                text_color,
+                                sel_ctx,
+                            )),
                     );
                 }
                 table = table.child(tr);
             }
-            table.into_any_element()
+            div()
+                .id(SharedString::from(format!("{id}-table-scroll")))
+                .w_full()
+                .min_w(px(0.0))
+                .overflow_x_scroll()
+                .child(table)
+                .into_any_element()
         }
     }
 }
@@ -1378,6 +1689,22 @@ mod tests {
                 InlineNode::Text("Run ".into()),
                 InlineNode::Code("**not_bold**".into()),
                 InlineNode::Text(" now".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_safe_http_links_filters_and_dedupes() {
+        let nodes = parse_inline(
+            "See **[Docs](https://example.com/docs)** and [dup](https://example.com/docs), \
+             [http](http://localhost:7420), [js](javascript:alert(1)), \
+             [file](file:///etc/passwd), and [rel](/local/path).",
+        );
+        assert_eq!(
+            extract_safe_http_links(&nodes),
+            vec![
+                ("Docs".to_string(), "https://example.com/docs".to_string()),
+                ("http".to_string(), "http://localhost:7420".to_string()),
             ]
         );
     }

@@ -292,42 +292,6 @@ impl AgentDeskView {
         self.last_voice_target = next;
     }
 
-    pub(crate) fn render_voice_header_controls(
-        &self,
-        id_prefix: &'static str,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
-        let enabled = self.state.voice.settings.enabled;
-        div()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .flex_shrink_0()
-            .child(
-                voice_pill_button(
-                    format!("{id_prefix}-voice-toggle"),
-                    if enabled { "Voice: Bật" } else { "Voice" },
-                    enabled,
-                    p,
-                )
-                .on_click(cx.listener(|this, _event, _window, cx| {
-                    this.handle_toggle_voice_enabled(cx);
-                })),
-            )
-            .child(
-                voice_pill_button(
-                    format!("{id_prefix}-voice-settings"),
-                    "⚙",
-                    self.state.active_modal == ActiveModal::VoiceSettings,
-                    p,
-                )
-                .on_click(cx.listener(|this, _event, window, cx| {
-                    this.open_voice_settings_modal(window, cx);
-                })),
-            )
-    }
-
     pub(crate) fn render_voice_status_strip(
         &self,
         compact: bool,
@@ -370,10 +334,10 @@ impl AgentDeskView {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(crate::theme::status_ink_for_hex(0xbfdbfe, p))
-                            .child("Đang đọc..."),
+                            .child("Speaking..."),
                     )
                     .child(
-                        voice_pill_button("voice-strip-stop", "Dừng đọc", false, p).on_click(
+                        voice_pill_button("voice-strip-stop", "Stop", false, p).on_click(
                             cx.listener(|this, _event, _window, cx| {
                                 this.handle_stop_voice_speaking(cx);
                             }),
@@ -417,7 +381,7 @@ impl AgentDeskView {
 
         if !speaking && self.state.voice.last_announcement.is_some() {
             bar = bar.child(
-                voice_pill_button("voice-strip-replay", "Đọc lại", false, p).on_click(cx.listener(
+                voice_pill_button("voice-strip-replay", "Replay", false, p).on_click(cx.listener(
                     |this, _event, _window, cx| {
                         this.handle_replay_voice_announcement(cx);
                     },
@@ -469,7 +433,7 @@ impl AgentDeskView {
                     this.handle_speak_message(key, text, cx);
                 });
             })
-            .child(if is_this_speaking { "Dừng" } else { "Đọc" })
+            .child(if is_this_speaking { "Stop" } else { "Speak" })
     }
 
     pub(crate) fn render_voice_settings_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
