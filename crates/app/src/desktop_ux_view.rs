@@ -1299,9 +1299,10 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    pub(crate) fn handle_open_session_in_right_split(
+    pub(crate) fn handle_open_session_in_split(
         &mut self,
         session_id: String,
+        direction: SplitDirection,
         cx: &mut Context<Self>,
     ) {
         let scope = self.state.active_split_scope();
@@ -1327,7 +1328,15 @@ impl AgentDeskView {
             return;
         }
         self.state.sync_split_layout_with_selection(now_ms);
-        self.handle_split_focused_pane(SplitDirection::Column, Some(session_id), cx);
+        self.handle_split_focused_pane(direction, Some(session_id), cx);
+    }
+
+    pub(crate) fn handle_open_session_in_right_split(
+        &mut self,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_open_session_in_split(session_id, SplitDirection::Column, cx);
     }
 
     pub(crate) fn handle_split_specific_pane(
