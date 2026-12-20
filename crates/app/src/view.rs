@@ -354,33 +354,33 @@ pub fn tool_summary_text(tool_name: &str, tool_args: &str) -> String {
     }
 }
 
-/// Returns a Vietnamese disabled reason hint for the Composer, or `None` when input is editable.
+/// Returns an English disabled reason hint for the Composer, or `None` when input is editable.
 pub fn composer_disabled_hint(eligibility: &ComposerEligibility) -> Option<&'static str> {
     match eligibility {
         ComposerEligibility::Enabled | ComposerEligibility::QueueWhileBusy => None,
         ComposerEligibility::DisabledNonAntigravity => {
-            Some("Chỉ hỗ trợ gửi tin nhắn trực tiếp cho phiên Antigravity.")
+            Some("Direct messaging is only supported for Antigravity sessions.")
         }
-        ComposerEligibility::DisabledWorkflowLocked => Some(
-            "Workflow đang chạy bước trên phiên này — hãy Tạm dừng workflow trước khi gửi tin nhắn tay.",
-        ),
+        ComposerEligibility::DisabledWorkflowLocked => {
+            Some("A workflow step is running on this session — pause it before sending manually.")
+        }
         ComposerEligibility::DisabledNoWorkspacePath => {
-            Some("Không có đường dẫn workspace hợp lệ để gửi tin nhắn.")
+            Some("No valid workspace path to send a message.")
         }
         ComposerEligibility::DisabledCreatingSession => {
-            Some("Đang khởi tạo phiên Antigravity mới...")
+            Some("Creating a new Antigravity session...")
         }
     }
 }
 
-/// Returns the Vietnamese placeholder text for the Composer input based on its eligibility.
+/// Returns the English placeholder text for the Composer input based on its eligibility.
 pub fn composer_placeholder_for_eligibility(eligibility: &ComposerEligibility) -> &'static str {
     match eligibility {
         ComposerEligibility::Enabled => {
-            "Nhập tin nhắn cho Antigravity... (Enter gửi, Shift+Enter xuống dòng)"
+            "Message Antigravity... (Enter to send, Shift+Enter for newline)"
         }
         ComposerEligibility::QueueWhileBusy => {
-            "Phiên đang chạy — nhập tin nhắn để xếp hàng chờ gửi tiếp..."
+            "Session is running — type a message to queue it next..."
         }
         other => composer_disabled_hint(other).unwrap_or(""),
     }
@@ -422,7 +422,7 @@ fn agent_model_locked(agent: &AgentType) -> bool {
 
 /// Returns the default read-only model label for an app-managed agent.
 fn agent_default_model_label(agent: &AgentType) -> String {
-    format!("Mặc định {}", agent.display_name())
+    format!("Default {}", agent.display_name())
 }
 
 fn composer_placeholder(
@@ -433,7 +433,7 @@ fn composer_placeholder(
         && *eligibility == ComposerEligibility::Enabled
     {
         format!(
-            "Nhập prompt để tạo phiên {} mới... (Enter gửi, Shift+Enter xuống dòng)",
+            "Prompt for new {} session... (Enter to send, Shift+Enter for newline)",
             agent.display_name()
         )
     } else {
@@ -10454,6 +10454,7 @@ impl AgentDeskView {
         if !should_show_external_running_notice(&self.state, active_session) {
             return None;
         }
+        let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
         Some(
             div()
                 .w_full()
@@ -10461,12 +10462,15 @@ impl AgentDeskView {
                 .px(px(16.0))
                 .py(px(6.0))
                 .border_t_1()
-                .border_color(rgb(0x27272a))
-                .bg(rgb(0x14181f))
-                .text_xs()
-                .text_color(rgb(0x93c5fd))
+                .border_color(p.border_hairline)
+                .bg(Rgba {
+                    a: 0.12,
+                    ..p.accent_primary
+                })
+                .text_size(px(12.0))
+                .text_color(p.link_ink)
                 .child(
-                    "Phiên này đang có trạng thái hoạt động từ ứng dụng khác — bạn vẫn có thể gửi nếu phiên đã xong.",
+                    "This session appears active in another app — you can still send if it has finished.",
                 ),
         )
     }
@@ -12234,6 +12238,8 @@ impl AgentDeskView {
     }
 
     pub(crate) fn render_composer_bar(&self, cx: &mut Context<Self>) -> Div {
+        let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let tinted = |color: Rgba, alpha: f32| Rgba { a: alpha, ..color };
         let eligibility = self.state.composer_eligibility();
         let editable = eligibility.is_editable();
         let active_local_turn = self.state.new_session_draft.is_none()
@@ -12262,119 +12268,134 @@ impl AgentDeskView {
                 self.state.effective_model_for_active().as_deref(),
             )
         };
-        let model_suffix = if is_cline_target { "" } else { " ▾" };
         let model_open = editable && !is_cline_target && self.state.model_picker_open;
         let skill_open = editable && self.state.skill_picker_open;
+        let chip_hover = p.bg_hover;
 
         let model_chip: AnyElement = if editable && !is_cline_target {
+            let idle_bg = if model_open {
+                tinted(p.accent_primary, 0.16)
+            } else {
+                p.bg_raised
+            };
+            let hover_bg = if model_open {
+                tinted(p.accent_primary, 0.24)
+            } else {
+                chip_hover
+            };
             div()
                 .id("composer-model-picker-btn")
                 .max_w(px(240.0))
                 .px(px(8.0))
-                .py(px(3.0))
+                .py(px(3.5))
                 .rounded(px(6.0))
                 .border_1()
                 .border_color(if model_open {
-                    rgb(0x3b82f6)
+                    p.accent_primary
                 } else {
-                    rgb(0x3f3f46)
+                    p.border_hairline
                 })
-                .bg(if model_open {
-                    rgb_alpha(0x2563eb, 0x33)
-                } else {
-                    rgb(0x18181b)
-                })
-                .hover(move |style| {
-                    style.bg(if model_open {
-                        rgb_alpha(0x2563eb, 0x44)
-                    } else {
-                        rgb(0x27272a)
-                    })
-                })
+                .bg(idle_bg)
+                .hover(move |style| style.bg(hover_bg))
                 .cursor_pointer()
-                .truncate()
-                .text_xs()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if model_open {
-                    rgb(0xbfdbfe)
+                    p.text_primary
                 } else {
-                    rgb(0xd4d4d8)
+                    p.text_secondary
                 })
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.handle_toggle_model_picker(cx);
                 }))
-                .child(format!("Model: {model_label}{model_suffix}"))
+                .child(div().min_w(px(0.0)).truncate().child(model_label))
+                .child(crate::icons::icon(
+                    crate::icons::IconName::ChevronDown,
+                    p.text_muted,
+                    px(11.0),
+                ))
                 .into_any_element()
         } else {
             div()
                 .id("composer-model-picker-btn-disabled")
                 .max_w(px(240.0))
                 .px(px(8.0))
-                .py(px(3.0))
+                .py(px(3.5))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(0x27272a))
-                .bg(rgb(0x141417))
+                .border_color(p.border_hairline)
+                .bg(p.bg_card)
                 .truncate()
-                .text_xs()
+                .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0x52525b))
-                .child(format!("Model: {model_label}{model_suffix}"))
+                .text_color(p.text_muted)
+                .child(model_label)
                 .into_any_element()
         };
 
         let skill_btn: AnyElement = if editable {
+            let idle_bg = if skill_open {
+                tinted(p.accent_primary, 0.16)
+            } else {
+                p.bg_raised
+            };
+            let hover_bg = if skill_open {
+                tinted(p.accent_primary, 0.24)
+            } else {
+                chip_hover
+            };
             div()
                 .id("composer-skill-picker-btn")
                 .flex_shrink_0()
                 .px(px(8.0))
-                .py(px(3.0))
+                .py(px(3.5))
                 .rounded(px(6.0))
                 .border_1()
                 .border_color(if skill_open {
-                    rgb(0x3b82f6)
+                    p.accent_primary
                 } else {
-                    rgb(0x3f3f46)
+                    p.border_hairline
                 })
-                .bg(if skill_open {
-                    rgb_alpha(0x2563eb, 0x33)
-                } else {
-                    rgb(0x18181b)
-                })
-                .hover(move |style| {
-                    style.bg(if skill_open {
-                        rgb_alpha(0x2563eb, 0x44)
-                    } else {
-                        rgb(0x27272a)
-                    })
-                })
+                .bg(idle_bg)
+                .hover(move |style| style.bg(hover_bg))
                 .cursor_pointer()
-                .text_xs()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if skill_open {
-                    rgb(0xbfdbfe)
+                    p.text_primary
                 } else {
-                    rgb(0xd4d4d8)
+                    p.text_secondary
                 })
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.handle_toggle_skill_picker(cx);
                 }))
-                .child("/ Skill ▾")
+                .child("/ Skill")
+                .child(crate::icons::icon(
+                    crate::icons::IconName::ChevronDown,
+                    p.text_muted,
+                    px(11.0),
+                ))
                 .into_any_element()
         } else {
             div()
                 .id("composer-skill-picker-btn-disabled")
                 .flex_shrink_0()
                 .px(px(8.0))
-                .py(px(3.0))
+                .py(px(3.5))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(0x27272a))
-                .bg(rgb(0x141417))
-                .text_xs()
+                .border_color(p.border_hairline)
+                .bg(p.bg_card)
+                .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0x52525b))
-                .child("/ Skill ▾")
+                .text_color(p.text_muted)
+                .child("/ Skill")
                 .into_any_element()
         };
 
@@ -12386,65 +12407,78 @@ impl AgentDeskView {
             .id("composer-workflow-attach-btn")
             .flex_shrink_0()
             .px(px(8.0))
-            .py(px(3.0))
+            .py(px(3.5))
             .rounded(px(6.0))
             .border_1()
             .flex()
             .items_center()
-            .gap(px(5.0))
-            .text_xs()
+            .gap(px(4.0))
+            .text_size(px(11.5))
             .font_weight(FontWeight::MEDIUM)
-            .child("＋ Chain steps")
+            .child(crate::icons::icon(
+                crate::icons::IconName::Layers,
+                if attach_disabled {
+                    p.text_muted
+                } else {
+                    p.text_secondary
+                },
+                px(12.0),
+            ))
+            .child("Chain steps")
             .when(has_attach, |btn| {
                 btn.child(
                     div()
                         .px(px(5.0))
                         .py(px(1.0))
                         .rounded(px(4.0))
-                        .bg(rgb_alpha(0x22c55e, 0x22))
+                        .bg(p.status_positive_surface)
                         .text_size(px(10.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if attach_disabled {
-                            rgb(0x52525b)
+                            p.text_muted
                         } else {
-                            rgb(0x86efac)
+                            p.status_positive_ink
                         })
                         .child("Attached"),
                 )
             })
-            .child("▾");
+            .child(crate::icons::icon(
+                crate::icons::IconName::ChevronDown,
+                p.text_muted,
+                px(11.0),
+            ));
 
         if attach_disabled {
             attach_btn = attach_btn
-                .border_color(rgb(0x27272a))
-                .bg(rgb(0x141417))
-                .text_color(rgb(0x52525b));
+                .border_color(p.border_hairline)
+                .bg(p.bg_card)
+                .text_color(p.text_muted);
         } else {
+            let idle_bg = if attach_open {
+                tinted(p.accent_primary, 0.16)
+            } else if has_attach {
+                tinted(p.accent_primary, 0.10)
+            } else {
+                p.bg_raised
+            };
+            let hover_bg = if attach_open {
+                tinted(p.accent_primary, 0.24)
+            } else {
+                chip_hover
+            };
             attach_btn = attach_btn
                 .border_color(if attach_open || has_attach {
-                    rgb(0x3b82f6)
+                    p.accent_primary
                 } else {
-                    rgb(0x3f3f46)
+                    p.border_hairline
                 })
-                .bg(if attach_open {
-                    rgb_alpha(0x2563eb, 0x33)
-                } else if has_attach {
-                    rgb_alpha(0x2563eb, 0x1c)
-                } else {
-                    rgb(0x18181b)
-                })
-                .hover(move |style| {
-                    style.bg(if attach_open {
-                        rgb_alpha(0x2563eb, 0x44)
-                    } else {
-                        rgb(0x27272a)
-                    })
-                })
+                .bg(idle_bg)
+                .hover(move |style| style.bg(hover_bg))
                 .cursor_pointer()
                 .text_color(if attach_open || has_attach {
-                    rgb(0xbfdbfe)
+                    p.text_primary
                 } else {
-                    rgb(0xd4d4d8)
+                    p.text_secondary
                 })
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.handle_toggle_workflow_attach_popover(cx);
@@ -12457,24 +12491,32 @@ impl AgentDeskView {
                 .id("composer-attach-file-btn")
                 .flex_shrink_0()
                 .px(px(8.0))
-                .py(px(3.0))
+                .py(px(3.5))
                 .rounded(px(6.0))
                 .border_1()
-                .text_xs()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
-                .child("＋ Tệp");
+                .child(crate::icons::icon(
+                    crate::icons::IconName::Paperclip,
+                    p.text_muted,
+                    px(12.0),
+                ))
+                .child("File");
             if file_disabled {
                 btn = btn
-                    .border_color(rgb(0x27272a))
-                    .bg(rgb(0x141417))
-                    .text_color(rgb(0x52525b));
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_card)
+                    .text_color(p.text_muted);
             } else {
                 btn = btn
-                    .border_color(rgb(0x3f3f46))
-                    .bg(rgb(0x18181b))
-                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_raised)
+                    .hover(move |style| style.bg(chip_hover))
                     .cursor_pointer()
-                    .text_color(rgb(0xd4d4d8))
+                    .text_color(p.text_secondary)
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.handle_pick_attachment_files(window, cx);
                     }));
@@ -12485,15 +12527,23 @@ impl AgentDeskView {
                 .id("composer-attach-file-btn-disabled")
                 .flex_shrink_0()
                 .px(px(8.0))
-                .py(px(3.0))
+                .py(px(3.5))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(0x27272a))
-                .bg(rgb(0x141417))
-                .text_xs()
+                .border_color(p.border_hairline)
+                .bg(p.bg_card)
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0x52525b))
-                .child("＋ Tệp")
+                .text_color(p.text_muted)
+                .child(crate::icons::icon(
+                    crate::icons::IconName::Paperclip,
+                    p.text_muted,
+                    px(12.0),
+                ))
+                .child("File")
                 .into_any_element()
         };
 
@@ -12503,21 +12553,19 @@ impl AgentDeskView {
                 .id("composer-at-mention-btn-disabled")
                 .flex_shrink_0()
                 .px(px(8.0))
-                .py(px(3.0))
+                .py(px(3.5))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(0x27272a))
-                .bg(rgb(0x141417))
-                .text_xs()
+                .border_color(p.border_hairline)
+                .bg(p.bg_card)
+                .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0x52525b))
+                .text_color(p.text_muted)
                 .child("@ File");
             if has_attach {
                 btn = btn.tooltip(|_window, cx| {
                     cx.new(|_| ComposerToolbarTooltip {
-                        text:
-                            "Chưa hỗ trợ đính kèm tệp khi đang gắn chuỗi bước (sẽ có ở nhịp 2E-2)."
-                                .into(),
+                        text: "File mentions are unavailable while chaining workflow steps.".into(),
                     })
                     .into()
                 });
@@ -12528,19 +12576,19 @@ impl AgentDeskView {
                 .id("composer-at-mention-btn")
                 .flex_shrink_0()
                 .px(px(8.0))
-                .py(px(3.0))
+                .py(px(3.5))
                 .rounded(px(6.0))
                 .border_1()
-                .border_color(rgb(0x3f3f46))
-                .bg(rgb(0x18181b))
-                .hover(|style| style.bg(rgb(0x27272a)))
+                .border_color(p.border_hairline)
+                .bg(p.bg_raised)
+                .hover(move |style| style.bg(chip_hover))
                 .cursor_pointer()
-                .text_xs()
+                .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(0xd4d4d8))
+                .text_color(p.text_secondary)
                 .tooltip(|_window, cx| {
                     cx.new(|_| ComposerToolbarTooltip {
-                        text: "Chèn @ để tìm tệp workspace".into(),
+                        text: "Insert @ to search workspace files".into(),
                     })
                     .into()
                 })
@@ -12551,7 +12599,12 @@ impl AgentDeskView {
                 .into_any_element()
         };
 
-        let mut toolbar_row = div().w_full().flex().items_center().gap(px(8.0));
+        let mut toolbar_row = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
         if self.state.new_session_draft.is_none()
             && let Some(sess) = self.state.active_session()
         {
@@ -12559,59 +12612,67 @@ impl AgentDeskView {
             let agent_open = editable && self.state.agent_picker_open;
             let agent_label = active_agent.display_name().to_string();
             let agent_chip: AnyElement = if editable {
+                let idle_bg = if agent_open {
+                    tinted(p.accent_amber, 0.22)
+                } else if is_handoff {
+                    p.accent_amber_surface
+                } else {
+                    p.bg_raised
+                };
+                let hover_bg = if agent_open {
+                    tinted(p.accent_amber, 0.30)
+                } else {
+                    chip_hover
+                };
                 div()
                     .id("composer-agent-picker-btn")
                     .flex_shrink_0()
                     .px(px(8.0))
-                    .py(px(3.0))
+                    .py(px(3.5))
                     .rounded(px(6.0))
                     .border_1()
                     .border_color(if agent_open || is_handoff {
-                        rgb(0xf59e0b)
+                        p.accent_amber_border
                     } else {
-                        rgb(0x3f3f46)
+                        p.border_hairline
                     })
-                    .bg(if agent_open {
-                        rgb_alpha(0xd97706, 0x33)
-                    } else if is_handoff {
-                        rgb_alpha(0xd97706, 0x1c)
-                    } else {
-                        rgb(0x18181b)
-                    })
-                    .hover(move |style| {
-                        style.bg(if agent_open {
-                            rgb_alpha(0xd97706, 0x44)
-                        } else {
-                            rgb(0x27272a)
-                        })
-                    })
+                    .bg(idle_bg)
+                    .hover(move |style| style.bg(hover_bg))
                     .cursor_pointer()
-                    .text_xs()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if agent_open || is_handoff {
-                        rgb(0xfde68a)
+                        p.accent_amber_ink
                     } else {
-                        rgb(0xd4d4d8)
+                        p.text_secondary
                     })
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.handle_toggle_agent_picker(cx);
                     }))
-                    .child(format!("Agent: {agent_label} ▾"))
+                    .child(agent_label)
+                    .child(crate::icons::icon(
+                        crate::icons::IconName::ChevronDown,
+                        p.text_muted,
+                        px(11.0),
+                    ))
                     .into_any_element()
             } else {
                 div()
                     .id("composer-agent-picker-btn-disabled")
                     .flex_shrink_0()
                     .px(px(8.0))
-                    .py(px(3.0))
+                    .py(px(3.5))
                     .rounded(px(6.0))
                     .border_1()
-                    .border_color(rgb(0x27272a))
-                    .bg(rgb(0x141417))
-                    .text_xs()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_card)
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0x52525b))
-                    .child(format!("Agent: {agent_label} ▾"))
+                    .text_color(p.text_muted)
+                    .child(agent_label)
                     .into_any_element()
             };
             toolbar_row = toolbar_row.child(agent_chip);
@@ -12629,26 +12690,33 @@ impl AgentDeskView {
             self.state.workflows.offline_unavailable,
             self.wf_attach_submit_in_flight || self.state.workflows.action_pending,
         );
+        let send_hover = p.btn_primary_hover;
         let send_btn_enabled = || {
             div()
                 .id("composer-send-btn")
                 .h(px(40.0))
                 .px(px(14.0))
                 .rounded(px(8.0))
-                .bg(rgb(0x2563eb))
-                .hover(|style| style.bg(rgb(0x1d4ed8)))
+                .bg(p.btn_primary_bg)
+                .hover(move |style| style.bg(send_hover))
                 .cursor_pointer()
                 .flex()
                 .items_center()
                 .justify_center()
+                .gap(px(5.0))
                 .flex_shrink_0()
-                .text_xs()
+                .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0xffffff))
+                .text_color(p.btn_primary_ink)
                 .on_click(cx.listener(|this, _event, window, cx| {
                     this.handle_submit_from_button(window, cx);
                 }))
-                .child("Gửi")
+                .child(crate::icons::icon(
+                    crate::icons::IconName::ArrowUp,
+                    p.btn_primary_ink,
+                    px(14.0),
+                ))
+                .child("Send")
         };
         let send_btn_disabled = || {
             div()
@@ -12656,36 +12724,53 @@ impl AgentDeskView {
                 .h(px(40.0))
                 .px(px(14.0))
                 .rounded(px(8.0))
-                .bg(rgb(0x27272a))
+                .border_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_raised)
                 .flex()
                 .items_center()
                 .justify_center()
+                .gap(px(5.0))
                 .flex_shrink_0()
-                .text_xs()
+                .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0x71717a))
-                .child("Gửi")
+                .text_color(p.text_muted)
+                .child(crate::icons::icon(
+                    crate::icons::IconName::ArrowUp,
+                    p.text_muted,
+                    px(14.0),
+                ))
+                .child("Send")
         };
+        let stop_hover = tinted(p.status_negative, 0.28);
         let stop_btn = || {
             div()
                 .id("composer-stop-btn")
                 .h(px(40.0))
                 .px(px(14.0))
                 .rounded(px(8.0))
-                .bg(rgb(0xdc2626))
-                .hover(|style| style.bg(rgb(0xb91c1c)))
+                .border_1()
+                .border_color(p.status_negative_border)
+                .bg(p.status_negative_surface)
+                .hover(move |style| style.bg(stop_hover))
                 .cursor_pointer()
                 .flex()
                 .items_center()
                 .justify_center()
+                .gap(px(5.0))
                 .flex_shrink_0()
-                .text_xs()
+                .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0xffffff))
+                .text_color(p.status_negative_ink)
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.handle_cancel_active_turn(cx);
                 }))
-                .child("Dừng")
+                .child(crate::icons::icon(
+                    crate::icons::IconName::Square,
+                    p.status_negative_ink,
+                    px(11.0),
+                ))
+                .child("Stop")
         };
 
         let action_btn: AnyElement = if eligibility == ComposerEligibility::QueueWhileBusy {
@@ -12701,20 +12786,20 @@ impl AgentDeskView {
                     .h(px(40.0))
                     .px(px(14.0))
                     .rounded(px(8.0))
-                    .bg(rgb(0x2563eb))
-                    .hover(|style| style.bg(rgb(0x1d4ed8)))
+                    .bg(p.btn_primary_bg)
+                    .hover(move |style| style.bg(send_hover))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_center()
                     .flex_shrink_0()
-                    .text_xs()
+                    .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xffffff))
+                    .text_color(p.btn_primary_ink)
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.handle_submit_from_button(window, cx);
                     }))
-                    .child("Xếp hàng")
+                    .child("Queue")
                     .into_any_element()
             };
             div()
@@ -12741,11 +12826,11 @@ impl AgentDeskView {
             .px(px(16.0))
             .py(px(10.0))
             .border_t_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x0d0d10))
+            .border_color(p.border_hairline)
+            .bg(p.bg_session_detail)
             .flex()
             .flex_col()
-            .gap(px(6.0));
+            .gap(px(7.0));
 
         if let Some(draft) = self.state.new_session_draft.as_ref()
             && (draft.branch_source.is_some()
@@ -12755,30 +12840,30 @@ impl AgentDeskView {
             let (badge_text, detail_text, cancel_text, cancel_id) =
                 if let Some(branch) = draft.branch_source.as_ref() {
                     (
-                        "Rẽ nhánh",
+                        "Branch",
                         format!(
-                            "Từ \"{}\" (bước #{}, {} tin nhắn) — {}",
+                            "From \"{}\" (step #{}, {} messages) — {}",
                             branch.session_title,
                             branch.step_index,
                             branch.snapshot_count,
                             branch.preview_snippet
                         ),
-                        "Hủy rẽ nhánh",
+                        "Cancel branch",
                         "composer-cancel-branch-btn",
                     )
                 } else if let Some(parent_title) = draft.parent_session_title.as_deref() {
                     (
-                        "Phiên con",
-                        format!("Phiên con của \"{parent_title}\""),
-                        "Hủy phiên con",
+                        "Sub-session",
+                        format!("Sub-session of \"{parent_title}\""),
+                        "Cancel",
                         "composer-cancel-subsession-btn",
                     )
                 } else {
-                    let group_label = draft.group_name.as_deref().unwrap_or("Nhóm");
+                    let group_label = draft.group_name.as_deref().unwrap_or("Group");
                     (
-                        "Nhóm",
-                        format!("Tạo phiên mới trong nhóm \"{group_label}\""),
-                        "Hủy",
+                        "Group",
+                        format!("New session in group \"{group_label}\""),
+                        "Cancel",
                         "composer-cancel-grouped-draft-btn",
                     )
                 };
@@ -12790,20 +12875,20 @@ impl AgentDeskView {
                 .py(px(3.0))
                 .rounded(px(5.0))
                 .border_1()
-                .border_color(rgb(0x3f3f46))
-                .text_xs()
+                .border_color(p.border_hairline)
+                .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM);
             if draft.submitting {
                 cancel_btn = cancel_btn
-                    .bg(rgb(0x18181b))
-                    .text_color(rgb(0x52525b))
+                    .bg(p.bg_card)
+                    .text_color(p.text_muted)
                     .child(cancel_text);
             } else {
                 cancel_btn = cancel_btn
-                    .bg(rgb(0x18181b))
-                    .hover(|style| style.bg(rgb(0x27272a)))
+                    .bg(p.bg_raised)
+                    .hover(move |style| style.bg(chip_hover))
                     .cursor_pointer()
-                    .text_color(rgb(0xe4e4e7))
+                    .text_color(p.text_secondary)
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         this.handle_cancel_new_session_draft(cx);
                     }))
@@ -12817,8 +12902,8 @@ impl AgentDeskView {
                     .py(px(6.0))
                     .rounded(px(8.0))
                     .border_1()
-                    .border_color(rgb_alpha(0x06b6d4, 0x44))
-                    .bg(rgb_alpha(0x06b6d4, 0x12))
+                    .border_color(tinted(p.diff_renamed_ink, 0.35))
+                    .bg(tinted(p.diff_renamed_ink, 0.10))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -12837,11 +12922,11 @@ impl AgentDeskView {
                                     .py(px(1.0))
                                     .rounded(px(4.0))
                                     .border_1()
-                                    .border_color(rgb_alpha(0x06b6d4, 0x55))
-                                    .bg(rgb_alpha(0x06b6d4, 0x20))
+                                    .border_color(tinted(p.diff_renamed_ink, 0.45))
+                                    .bg(tinted(p.diff_renamed_ink, 0.16))
                                     .text_size(px(10.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x67e8f9))
+                                    .text_color(p.diff_renamed_ink)
                                     .child(badge_text),
                             )
                             .child(
@@ -12849,8 +12934,8 @@ impl AgentDeskView {
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .truncate()
-                                    .text_xs()
-                                    .text_color(rgb(0xa5f3fc))
+                                    .text_size(px(12.0))
+                                    .text_color(p.diff_renamed_ink)
                                     .child(detail_text),
                             ),
                     )
@@ -12862,14 +12947,19 @@ impl AgentDeskView {
             bar = bar.child(quote_bar);
         }
         if let Some(ext_pills) = self.render_ext_composer_pills(cx) {
-            bar = bar.child(ext_pills);
+            bar = bar.child(div().w_full().text_color(rgb(0xf4f4f5)).child(ext_pills));
         }
         bar = bar.child(toolbar_row);
         if let Some(strip) = self.render_composer_attachment_strip(cx) {
-            bar = bar.child(strip);
+            bar = bar.child(div().w_full().text_color(rgb(0xf4f4f5)).child(strip));
         }
         if self.state.workflows.attach.is_some() {
-            bar = bar.child(self.render_composer_attach_chip(attach_disabled, cx));
+            bar = bar.child(
+                div()
+                    .w_full()
+                    .text_color(rgb(0xf4f4f5))
+                    .child(self.render_composer_attach_chip(attach_disabled, cx)),
+            );
         }
         bar = bar.child(
             div()
@@ -12882,7 +12972,12 @@ impl AgentDeskView {
         );
 
         if let Some(hint) = composer_disabled_hint(&eligibility) {
-            bar = bar.child(div().text_xs().text_color(rgb(0x71717a)).child(hint));
+            bar = bar.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.text_muted)
+                    .child(hint),
+            );
         }
 
         bar
@@ -13095,10 +13190,15 @@ impl AgentDeskView {
     }
 
     fn render_spotlight_modal(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let mode = self.state.theme.mode;
+        let tinted = |color: Rgba, alpha: f32| Rgba { a: alpha, ..color };
+        let hover_bg = p.menu_hover_bg;
+
         let mut top = div()
             .p(px(12.0))
             .border_b_1()
-            .border_color(rgb(0x27272a))
+            .border_color(p.border_hairline)
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -13107,6 +13207,11 @@ impl AgentDeskView {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
+                    .child(crate::icons::icon(
+                        crate::icons::IconName::Search,
+                        p.text_muted,
+                        px(15.0),
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -13121,12 +13226,12 @@ impl AgentDeskView {
                             .py(px(5.0))
                             .rounded(px(6.0))
                             .border_1()
-                            .border_color(rgb(0x3f3f46))
-                            .bg(rgb(0x18181b))
-                            .hover(|style| style.bg(rgb(0x27272a)))
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
+                            .hover(move |style| style.bg(hover_bg))
                             .cursor_pointer()
-                            .text_xs()
-                            .text_color(rgb(0xa1a1aa))
+                            .text_size(px(11.5))
+                            .text_color(p.text_muted)
                             .on_click(cx.listener(|this, _event, window, cx| {
                                 this.close_active_modal(window, cx);
                             }))
@@ -13135,7 +13240,12 @@ impl AgentDeskView {
             );
 
         if let Some(err) = self.state.metadata_error.as_deref() {
-            top = top.child(metadata_error_banner(err));
+            top = top.child(
+                div()
+                    .w_full()
+                    .text_color(rgb(0xf4f4f5))
+                    .child(metadata_error_banner(err)),
+            );
         }
 
         let mut results_box = div()
@@ -13155,12 +13265,19 @@ impl AgentDeskView {
             results_box = results_box.child(
                 div()
                     .w_full()
-                    .py(px(24.0))
+                    .py(px(28.0))
                     .flex()
+                    .items_center()
                     .justify_center()
-                    .text_sm()
-                    .text_color(rgb(0x71717a))
-                    .child("Không tìm thấy kết quả phù hợp."),
+                    .gap(px(8.0))
+                    .text_size(px(13.0))
+                    .text_color(p.text_muted)
+                    .child(crate::icons::icon(
+                        crate::icons::IconName::Search,
+                        p.text_muted,
+                        px(15.0),
+                    ))
+                    .child("No matching results."),
             );
         } else {
             for (ix, row) in self.state.spotlight.rows.iter().enumerate() {
@@ -13172,9 +13289,9 @@ impl AgentDeskView {
                                 .px(px(8.0))
                                 .pt(px(if ix == 0 { 2.0 } else { 8.0 }))
                                 .pb(px(3.0))
-                                .text_xs()
+                                .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0x71717a))
+                                .text_color(p.text_muted)
                                 .child(title.clone()),
                         );
                     }
@@ -13182,6 +13299,7 @@ impl AgentDeskView {
                         let is_selected = self.state.spotlight.selected_row_index == Some(ix);
                         let (kind_tag, kind_color) = spotlight_kind_badge(&item.kind);
                         let item_to_run = item.clone();
+                        let kind_rgba = rgb(kind_color);
 
                         let mut left = div()
                             .flex()
@@ -13196,22 +13314,23 @@ impl AgentDeskView {
                                     .py(px(2.0))
                                     .rounded(px(4.0))
                                     .border_1()
-                                    .border_color(rgb_alpha(kind_color, 0x55))
-                                    .bg(rgb_alpha(kind_color, 0x1f))
+                                    .border_color(tinted(kind_rgba, 0.40))
+                                    .bg(tinted(kind_rgba, 0.14))
                                     .text_size(px(10.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(kind_color))
+                                    .text_color(kind_rgba)
                                     .child(kind_tag),
                             );
 
                         if let SpotlightItemKind::Label { color, .. } = &item.kind {
+                            let ltok = theme::label_color_tokens(color, mode);
                             left = left.child(
                                 div()
                                     .w(px(8.0))
                                     .h(px(8.0))
                                     .rounded_full()
                                     .flex_shrink_0()
-                                    .bg(rgb(label_color_rgb(color))),
+                                    .bg(ltok.dot),
                             );
                         }
 
@@ -13225,21 +13344,17 @@ impl AgentDeskView {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_sm()
+                                        .text_size(px(13.0))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if is_selected {
-                                            rgb(0xffffff)
-                                        } else {
-                                            rgb(0xf4f4f5)
-                                        })
+                                        .text_color(p.text_primary)
                                         .child(item.title.clone()),
                                 )
                                 .when(!item.subtitle.trim().is_empty(), |el| {
                                     el.child(
                                         div()
                                             .truncate()
-                                            .text_xs()
-                                            .text_color(rgb(0xa1a1aa))
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_muted)
                                             .child(item.subtitle.clone()),
                                     )
                                 }),
@@ -13261,17 +13376,17 @@ impl AgentDeskView {
                                 .take(2)
                             {
                                 if let Some(lbl) = self.labels_by_id.get(lid.as_str()) {
-                                    let c = label_color_rgb(&lbl.color);
+                                    let ltok = theme::label_color_tokens(&lbl.color, mode);
                                     right = right.child(
                                         div()
-                                            .px(px(5.0))
+                                            .px(px(6.0))
                                             .py(px(1.0))
                                             .rounded(px(999.0))
                                             .border_1()
-                                            .border_color(rgb_alpha(c, 0x55))
-                                            .bg(rgb_alpha(c, 0x20))
+                                            .border_color(ltok.border)
+                                            .bg(ltok.bg)
                                             .text_size(px(10.0))
-                                            .text_color(rgb(0xe4e4e7))
+                                            .text_color(ltok.ink)
                                             .child(lbl.name.clone()),
                                     );
                                 }
@@ -13283,54 +13398,76 @@ impl AgentDeskView {
                                         .px(px(5.0))
                                         .py(px(1.0))
                                         .rounded(px(4.0))
-                                        .bg(rgb(0x27272a))
+                                        .bg(p.bg_raised)
                                         .text_size(px(10.0))
-                                        .text_color(rgb(0xa1a1aa))
+                                        .text_color(p.text_muted)
                                         .child(lifecycle_label(*lifecycle_state)),
                                 );
                             }
 
                             let (status_text, status_color) = status_badge_meta(status);
+                            let (s_ink, s_bg, s_border) = match status_color {
+                                0x22c55e => (
+                                    p.status_positive_ink,
+                                    p.status_positive_surface,
+                                    p.status_positive_border,
+                                ),
+                                0xf59e0b => (
+                                    p.accent_amber_ink,
+                                    p.accent_amber_surface,
+                                    p.accent_amber_border,
+                                ),
+                                0xef4444 => (
+                                    p.status_negative_ink,
+                                    p.status_negative_surface,
+                                    p.status_negative_border,
+                                ),
+                                _ => (p.text_muted, p.bg_raised, p.border_hairline),
+                            };
                             right = right.child(
                                 div()
                                     .px(px(6.0))
                                     .py(px(1.0))
                                     .rounded(px(999.0))
                                     .border_1()
-                                    .border_color(rgb_alpha(status_color, 0x55))
-                                    .bg(rgb_alpha(status_color, 0x22))
+                                    .border_color(s_border)
+                                    .bg(s_bg)
                                     .text_size(px(10.0))
-                                    .text_color(rgb(status_color))
+                                    .text_color(s_ink)
                                     .child(status_text),
                             );
 
                             let pin_sid = session_id.clone();
                             let next_pinned = !*is_pinned;
+                            let pin_hover = p.bg_hover;
                             right = right.child(
                                 div()
                                     .id(("spotlight-pin-btn", ix))
-                                    .px(px(7.0))
+                                    .px(px(6.0))
                                     .py(px(2.0))
                                     .rounded(px(5.0))
                                     .border_1()
                                     .border_color(if *is_pinned {
-                                        rgb_alpha(0xf59e0b, 0x66)
+                                        p.accent_amber_border
                                     } else {
-                                        rgb(0x3f3f46)
+                                        p.border_hairline
                                     })
                                     .bg(if *is_pinned {
-                                        rgb_alpha(0xf59e0b, 0x24)
+                                        p.accent_amber_surface
                                     } else {
-                                        rgb(0x18181b)
+                                        p.bg_raised
                                     })
-                                    .hover(|style| style.bg(rgb(0x3f3f46)))
+                                    .hover(move |style| style.bg(pin_hover))
                                     .cursor_pointer()
-                                    .text_xs()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .text_size(px(11.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if *is_pinned {
-                                        rgb(0xfcd34d)
+                                        p.accent_amber_ink
                                     } else {
-                                        rgb(0xd4d4d8)
+                                        p.text_secondary
                                     })
                                     .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
                                         cx.stop_propagation();
@@ -13344,10 +13481,29 @@ impl AgentDeskView {
                                             cx,
                                         );
                                     }))
-                                    .child(if *is_pinned { "Bỏ ghim" } else { "Ghim" }),
+                                    .child(crate::icons::icon(
+                                        crate::icons::IconName::Pin,
+                                        if *is_pinned {
+                                            p.accent_amber_ink
+                                        } else {
+                                            p.text_muted
+                                        },
+                                        px(11.0),
+                                    ))
+                                    .child(if *is_pinned { "Unpin" } else { "Pin" }),
                             );
                         }
 
+                        let row_bg = if is_selected {
+                            p.menu_active_bg
+                        } else {
+                            p.bg_card
+                        };
+                        let row_hover = if is_selected {
+                            p.menu_active_bg
+                        } else {
+                            p.menu_hover_bg
+                        };
                         results_box = results_box.child(
                             div()
                                 .id(("spotlight-row", ix))
@@ -13356,23 +13512,9 @@ impl AgentDeskView {
                                 .py(px(7.0))
                                 .rounded(px(8.0))
                                 .border_1()
-                                .border_color(if is_selected {
-                                    rgb(0x3b82f6)
-                                } else {
-                                    rgb(0x111113)
-                                })
-                                .bg(if is_selected {
-                                    rgb(0x1e293b)
-                                } else {
-                                    rgb(0x111113)
-                                })
-                                .hover(move |style| {
-                                    style.bg(if is_selected {
-                                        rgb(0x1e293b)
-                                    } else {
-                                        rgb(0x1f1f23)
-                                    })
-                                })
+                                .border_color(if is_selected { p.focus_ring } else { p.bg_card })
+                                .bg(row_bg)
+                                .hover(move |style| style.bg(row_hover))
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
@@ -13393,11 +13535,11 @@ impl AgentDeskView {
             .px(px(12.0))
             .py(px(7.0))
             .border_t_1()
-            .border_color(rgb(0x27272a))
-            .bg(rgb(0x0d0d10))
-            .text_xs()
-            .text_color(rgb(0x71717a))
-            .child("↑/↓ Di chuyển · Enter Chọn · Esc Đóng · Gõ không dấu để tìm tiếng Việt");
+            .border_color(p.border_hairline)
+            .bg(p.bg_raised)
+            .text_size(px(11.5))
+            .text_color(p.text_muted)
+            .child("↑/↓ Navigate · Enter Select · Esc Close · Accent-insensitive search supported");
 
         div()
             .id("spotlight-modal")
@@ -13406,8 +13548,8 @@ impl AgentDeskView {
             .max_h(px(560.0))
             .rounded(px(12.0))
             .border_1()
-            .border_color(rgb(0x3f3f46))
-            .bg(rgb(0x111113))
+            .border_color(p.border_strong)
+            .bg(p.bg_card)
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -14978,6 +15120,15 @@ impl Render for AgentDeskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now_ms = now_epoch_ms();
         let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
+        let input_theme = crate::composer::ComposerTheme::from_tokens(p);
+        self.composer
+            .update(cx, |input, _| input.set_theme(input_theme));
+        self.rename_input
+            .update(cx, |input, _| input.set_theme(input_theme));
+        self.spotlight_input
+            .update(cx, |input, _| input.set_theme(input_theme));
+        self.quote_edit_input
+            .update(cx, |input, _| input.set_theme(input_theme));
         let surfaces = theme::content_surfaces(self.state.theme.mode, p);
         let window_w = f32::from(window.viewport_size().width);
         // Collapsed Sidebar hides Column 1 entirely; effective widths account
@@ -15070,13 +15221,13 @@ impl Render for AgentDeskView {
             ),
         );
 
-        // Column 3 — fills the remaining width. Chat/Diff/Subagent follow the
-        // active theme palette (Part 3); unmigrated secondary views and split
-        // panes keep an explicit legacy dark background + light text until Parts 4–5.
+        // Column 3 — fills the remaining width. Chat/Diff/Subagent/Composer/
+        // Split Panes follow the active theme palette (Parts 3–4); unmigrated
+        // secondary views keep an explicit legacy dark surface until Part 5.
         let col3_is_legacy_dark = matches!(
             self.state.chat_view_mode,
             ChatViewMode::Workflows | ChatViewMode::PullRequests | ChatViewMode::Extensions
-        ) || is_split_active;
+        );
         let (col3_bg, col3_fg) = if col3_is_legacy_dark {
             (rgb(0x09090b), rgb(0xf4f4f5))
         } else {
@@ -15411,16 +15562,16 @@ mod tests {
     }
 
     #[test]
-    fn composer_placeholder_for_eligibility_returns_expected_vietnamese_prompts() {
+    fn composer_placeholder_for_eligibility_returns_expected_english_prompts() {
         use crate::state::ComposerEligibility;
 
         assert_eq!(
             composer_placeholder_for_eligibility(&ComposerEligibility::Enabled),
-            "Nhập tin nhắn cho Antigravity... (Enter gửi, Shift+Enter xuống dòng)"
+            "Message Antigravity... (Enter to send, Shift+Enter for newline)"
         );
         assert_eq!(
             composer_placeholder_for_eligibility(&ComposerEligibility::QueueWhileBusy),
-            "Phiên đang chạy — nhập tin nhắn để xếp hàng chờ gửi tiếp..."
+            "Session is running — type a message to queue it next..."
         );
 
         for reason in [

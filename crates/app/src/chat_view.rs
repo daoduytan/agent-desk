@@ -692,13 +692,14 @@ impl AgentDeskView {
             {
                 col = col.child(legacy_dark_guard(lock_notice));
             } else if let Some(notice) = self.render_external_running_notice(active_session) {
-                col = col.child(legacy_dark_guard(notice));
+                col = col.child(notice);
             }
 
-            col.child(legacy_dark_guard(self.render_composer_bar(cx)))
-                .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
+            col.child(self.render_composer_bar(cx)).on_drop(cx.listener(
+                |this, paths: &ExternalPaths, _window, cx| {
                     this.handle_external_file_drop(paths.paths(), cx);
-                }))
+                },
+            ))
         }
     }
 
@@ -1477,7 +1478,6 @@ impl AgentDeskView {
                             .flex_1()
                             .min_w(px(140.0))
                             .max_w(px(380.0))
-                            .text_color(rgb(LEGACY_DARK_TEXT))
                             .child(self.rename_input.clone()),
                     );
                 let mut save_btn = div()
@@ -1976,12 +1976,7 @@ impl AgentDeskView {
                     })),
                 );
             }
-            header_right = header_right.child(
-                div()
-                    .flex_shrink_0()
-                    .text_color(rgb(LEGACY_DARK_TEXT))
-                    .child(self.render_split_header_controls(&sess.id, cx)),
-            );
+            header_right = header_right.child(self.render_split_header_controls(&sess.id, cx));
 
             if is_diff_mode {
                 let refresh_session_id = sess.id.clone();
