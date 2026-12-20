@@ -159,6 +159,33 @@ pub fn resolve_tool_click(current: ChatViewMode, target: ToolMenuId) -> ChatView
     }
 }
 
+/// Returns `true` when `Escape` should dismiss the top-bar Tools dropdown.
+///
+/// Only active while no modal is open so `Escape` never gets swallowed by a
+/// hidden dropdown behind an open modal.
+pub fn should_dismiss_tools_dropdown_on_escape(
+    active_modal: &ActiveModal,
+    tools_dropdown_open: bool,
+) -> bool {
+    *active_modal == ActiveModal::None && tools_dropdown_open
+}
+
+/// Computes the trailing element order for a Tools dropdown row so the active
+/// checkmark always sits flush at the right edge after status dot and count.
+pub fn tool_row_trailing_order(has_dot: bool, has_count: bool, active: bool) -> Vec<&'static str> {
+    let mut order = Vec::with_capacity(3);
+    if has_dot {
+        order.push("dot");
+    }
+    if has_count {
+        order.push("count");
+    }
+    if active {
+        order.push("check");
+    }
+    order
+}
+
 fn tool_dot_color(dot: ToolDotKind, p: &ThemeTokens) -> Option<Rgba> {
     match dot {
         ToolDotKind::None => None,
@@ -212,7 +239,7 @@ impl AgentDeskView {
         }));
 
         let tools_model = self.top_bar_tools_model();
-        let tools_open = self.tools_dropdown_open;
+        let tools_open = self.state.tools_dropdown_open;
         let tools_lit = tools_model.trigger_active || tools_open;
         let trigger_bg = if tools_lit {
             p.bg_raised
@@ -247,8 +274,8 @@ impl AgentDeskView {
                 cx.stop_propagation();
             })
             .on_click(cx.listener(|this, _event, _window, cx| {
-                this.tools_dropdown_open = !this.tools_dropdown_open;
-                if this.tools_dropdown_open {
+                this.state.tools_dropdown_open = !this.state.tools_dropdown_open;
+                if this.state.tools_dropdown_open {
                     this.close_sidebar_popover(cx);
                     this.close_inbox_overlays(cx);
                 }
@@ -362,35 +389,55 @@ impl AgentDeskView {
 
         for (idx, item) in model.items.into_iter().enumerate() {
             let dot_color = tool_dot_color(item.dot, p);
+            let slots = tool_row_trailing_order(
+                dot_color.is_some(),
+                item.count_label.is_some(),
+                item.active,
+            );
+            // Pass `checked: false` so we control trailing order: [dot] [count] [check].
             let mut row = ui_kit::menu_item_row(
                 gpui::ElementId::named_usize("top-bar-tool-item", idx),
                 Some(item.icon),
                 item.label,
                 false,
-                item.active,
+                false,
                 item.active,
                 p,
             );
-            if dot_color.is_some() || item.count_label.is_some() {
+            if !slots.is_empty() {
                 let mut trailing = div().flex().items_center().gap(px(5.0)).flex_shrink_0();
-                if let Some(color) = dot_color {
-                    trailing = trailing.child(ui_kit::status_dot(color, px(6.0)));
-                }
-                if let Some(count) = item.count_label {
-                    trailing = trailing.child(
-                        div()
-                            .flex_shrink_0()
-                            .font_family("Menlo")
-                            .text_size(px(11.0))
-                            .text_color(p.text_muted)
-                            .child(count),
-                    );
+                for slot in slots {
+                    match slot {
+                        "dot" => {
+                            if let Some(color) = dot_color {
+                                trailing = trailing.child(ui_kit::status_dot(color, px(6.0)));
+                            }
+                        }
+                        "count" => {
+                            if let Some(count) = item.count_label.clone() {
+                                trailing = trailing.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family("Menlo")
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_muted)
+                                        .child(count),
+                                );
+                            }
+                        }
+                        "check" => {
+                            trailing = trailing.child(
+                                icon(IconName::Check, p.text_muted, px(15.0)).flex_shrink_0(),
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 row = row.child(trailing);
             }
             let tool_id = item.id;
             row = row.on_click(cx.listener(move |this, _event, window, cx| {
-                this.tools_dropdown_open = false;
+                this.state.tools_dropdown_open = false;
                 let dest = resolve_tool_click(this.state.chat_view_mode.clone(), tool_id);
                 if dest == ChatViewMode::Chat {
                     this.handle_set_chat_view_mode(ChatViewMode::Chat, cx);
@@ -414,12 +461,14 @@ impl AgentDeskView {
 
         div()
             .id("top-bar-tools-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _event, _window, cx| {
-                    this.tools_dropdown_open = false;
+                    this.state.tools_dropdown_open = false;
+                    cx.stop_propagation();
                     cx.notify();
                 }),
             )
@@ -525,6 +574,65 @@ mod tests {
         assert_eq!(
             resolve_tool_click(ChatViewMode::PullRequests, ToolMenuId::PullRequests),
             ChatViewMode::Chat
+        );
+    }
+
+    #[test]
+    fn should_dismiss_tools_dropdown_on_escape_gates_on_no_active_modal() {
+        assert!(!should_dismiss_tools_dropdown_on_escape(
+            &ActiveModal::None,
+            false
+        ));
+        assert!(should_dismiss_tools_dropdown_on_escape(
+            &ActiveModal::None,
+            true
+        ));
+        assert!(!should_dismiss_tools_dropdown_on_escape(
+            &ActiveModal::Spotlight,
+            true
+        ));
+        assert!(!should_dismiss_tools_dropdown_on_escape(
+            &ActiveModal::Settings,
+            true
+        ));
+    }
+
+    #[test]
+    fn open_modal_and_toggle_sidebar_clear_tools_dropdown_open() {
+        use agent_desk_core::models::WorkspaceSnapshot;
+        let mut state = crate::state::WorkspaceState::new(WorkspaceSnapshot::default());
+
+        state.tools_dropdown_open = true;
+        state.open_modal(ActiveModal::Spotlight);
+        assert!(!state.tools_dropdown_open);
+
+        state.tools_dropdown_open = true;
+        state.open_modal(ActiveModal::Shortcuts);
+        assert!(!state.tools_dropdown_open);
+
+        state.tools_dropdown_open = true;
+        state.open_modal(ActiveModal::Settings);
+        assert!(!state.tools_dropdown_open);
+
+        state.tools_dropdown_open = true;
+        state.toggle_sidebar();
+        assert!(!state.tools_dropdown_open);
+    }
+
+    #[test]
+    fn tool_row_trailing_places_check_after_dot_and_count() {
+        assert_eq!(
+            tool_row_trailing_order(true, true, true),
+            vec!["dot", "count", "check"]
+        );
+        assert_eq!(
+            tool_row_trailing_order(false, true, true),
+            vec!["count", "check"]
+        );
+        assert_eq!(tool_row_trailing_order(true, false, false), vec!["dot"]);
+        assert_eq!(
+            tool_row_trailing_order(false, false, false),
+            Vec::<&str>::new()
         );
     }
 }
