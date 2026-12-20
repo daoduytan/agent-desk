@@ -8,8 +8,7 @@ use std::collections::HashSet;
 use agent_desk_core::models::{Session, SessionLabel, SessionLifecycleState, SessionStatus};
 use gpui::{
     AnyElement, Context, Div, ElementId, Entity, FontWeight, MouseButton, MouseDownEvent, Pixels,
-    Point, Rgba, SharedString, Stateful, Window, WindowControlArea, div, list, prelude::*, px,
-    size,
+    Point, Rgba, SharedString, Stateful, Window, div, list, prelude::*, px, size,
 };
 
 use crate::icons::{IconName, agent_logo, icon};
@@ -20,7 +19,6 @@ use crate::inbox_state::{
     build_session_context_menu_items, collect_needs_approval_items, session_menu_height_px,
     strip_markdown_summary,
 };
-use crate::shell_layout::{TITLEBAR_BAND_HEIGHT, TRAFFIC_LIGHT_RESERVED_WIDTH};
 use crate::sidebar_view::{
     LifecycleColor, lifecycle_meta_en, project_color_name, project_icon_name,
 };
@@ -445,18 +443,6 @@ impl AgentDeskView {
             .flex()
             .flex_col();
 
-        if self.state.sidebar_collapsed {
-            col = col.child(
-                div()
-                    .h(px(TITLEBAR_BAND_HEIGHT))
-                    .w_full()
-                    .flex_shrink_0()
-                    .bg(p.bg_deep)
-                    .pl(px(TRAFFIC_LIGHT_RESERVED_WIDTH))
-                    .window_control_area(WindowControlArea::Drag),
-            );
-        }
-
         col = col.child(header);
         if let Some(approval) = needs_approval {
             col = col.child(approval);
@@ -472,23 +458,6 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) -> Div {
         let header_model = build_inbox_header_model(&self.state, now_ms);
-        let collapsed = self.state.sidebar_collapsed;
-
-        let sidebar_btn = ui_kit::icon_button(
-            "inbox-toggle-sidebar-btn",
-            if collapsed {
-                IconName::PanelLeft
-            } else {
-                IconName::PanelLeftClose
-            },
-            px(28.0),
-            px(16.0),
-            collapsed,
-            p,
-        )
-        .on_click(cx.listener(|this, _event, _window, cx| {
-            this.toggle_sidebar(cx);
-        }));
 
         let mut title_wrap = div()
             .flex_1()
@@ -549,7 +518,7 @@ impl AgentDeskView {
 
         div()
             .h(px(50.0))
-            .px(px(10.0))
+            .px(px(12.0))
             .border_b_1()
             .border_color(surfaces.col2_border)
             .flex()
@@ -557,16 +526,7 @@ impl AgentDeskView {
             .justify_between()
             .gap(px(8.0))
             .flex_shrink_0()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(sidebar_btn)
-                    .child(title_wrap),
-            )
+            .child(title_wrap)
             .child(
                 div()
                     .flex()

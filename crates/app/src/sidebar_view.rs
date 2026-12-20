@@ -15,20 +15,17 @@ use crate::theme::ThemeTokens;
 // ---- Task 9 render/interaction imports (spec §4.6) ----
 use agent_desk_core::auto_approve::AutoApproveScope;
 use agent_desk_core::models::SessionStatus;
-use agent_desk_core::tunnel::TunnelState;
 use agent_desk_core::workflow::WorkflowRunStatus;
 use agent_desk_server::ServerRuntimeStatus;
 use gpui::{
     AnyElement, Context, Div, ElementId, FontWeight, MouseButton, MouseDownEvent, Pixels, Point,
-    SharedString, Stateful, Window, WindowControlArea, div, prelude::*, px, size,
+    SharedString, Stateful, Window, div, prelude::*, px, size,
 };
 
 use crate::icons::icon;
 use crate::project_manager_state::{ProjectDeleteTarget, ProjectManagerTab};
 use crate::remote_access_state::SettingsTab;
-use crate::shell_layout::{
-    self, ColumnResizeDrag, ResizeColumn, SidebarSection, TITLEBAR_BAND_HEIGHT,
-};
+use crate::shell_layout::{self, ColumnResizeDrag, ResizeColumn, SidebarSection};
 use crate::shortcuts::ShortcutsModalTab;
 use crate::state::{ActiveModal, ChatViewMode, SessionStatusFilter, WorkspaceState};
 use crate::theme::{self, ThemeMode};
@@ -1009,114 +1006,8 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .text_color(p.text_primary)
-            .child(self.render_sidebar_titlebar_band(p))
-            .child(self.render_sidebar_header(cx, p))
             .child(self.render_sidebar_scroll(now_ms, cx, p))
             .child(self.render_sidebar_footer(cx, p))
-    }
-
-    /// 38px drag band hosting the macOS traffic lights (spec §4.5).
-    fn render_sidebar_titlebar_band(&self, p: &ThemeTokens) -> Div {
-        div()
-            .h(px(TITLEBAR_BAND_HEIGHT))
-            .w_full()
-            .flex_shrink_0()
-            .bg(p.bg_deep)
-            .window_control_area(WindowControlArea::Drag)
-    }
-
-    /// Header row: brand button (Agent Desk) + ⚙️ Settings with indicator dot.
-    fn render_sidebar_header(&self, cx: &mut Context<Self>, p: &ThemeTokens) -> Div {
-        let settings_active = self.state.active_modal == ActiveModal::Settings;
-        let indicator = settings_indicator(
-            matches!(self.server_status, ServerRuntimeStatus::Running { .. }),
-            matches!(self.server_status, ServerRuntimeStatus::Failed(_)),
-            self.keep_awake_enabled,
-            self.state.auto_approve.global,
-            matches!(self.tunnel_state, TunnelState::Running { .. }),
-        );
-        let indicator_color = match indicator {
-            SettingsIndicator::Danger => p.status_negative,
-            SettingsIndicator::Active => p.status_positive,
-            SettingsIndicator::None => p.text_muted,
-        };
-
-        let brand = div()
-            .id("sidebar-brand-btn")
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .min_w(px(0.0))
-            .flex_1()
-            .px(px(6.0))
-            .py(px(4.0))
-            .rounded(px(8.0))
-            .cursor_pointer()
-            .hover(|style| style.bg(ui_kit::sidebar_row_bg(false, true, p)))
-            .on_click(cx.listener(|this, _event, _window, cx| {
-                this.sidebar_nav_select_all(cx);
-            }))
-            .child(
-                div()
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .rounded(px(8.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .bg(p.bg_card)
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .child(icon(IconName::Terminal, p.text_secondary, px(16.0))),
-            )
-            .child(
-                div()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_primary)
-                    .child("Agent Desk"),
-            );
-
-        let settings_button = div().relative().flex_shrink_0().child(
-            ui_kit::icon_button(
-                "sidebar-settings-btn",
-                IconName::Settings,
-                px(32.0),
-                px(16.0),
-                settings_active,
-                p,
-            )
-            .on_click(cx.listener(|this, _event, window, cx| {
-                this.open_settings_modal(SettingsTab::General, window, cx);
-            })),
-        );
-        let settings_button = if indicator == SettingsIndicator::None {
-            settings_button
-        } else {
-            settings_button.child(
-                div()
-                    .absolute()
-                    .top(px(3.0))
-                    .right(px(3.0))
-                    .child(ui_kit::status_dot(indicator_color, px(6.0))),
-            )
-        };
-
-        div()
-            .min_h(px(40.0))
-            .w_full()
-            .px(px(12.0))
-            .py(px(4.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .flex_shrink_0()
-            .child(brand)
-            .child(settings_button)
     }
 
     /// Scrollable nav + collapsible sections + tools group (spec §4.6.3–4.6.8).
@@ -1368,7 +1259,7 @@ impl AgentDeskView {
             .overflow_x_hidden()
             .track_scroll(&self.sidebar_scroll)
             .px(px(10.0))
-            .pt(px(2.0))
+            .pt(px(8.0))
             .pb(px(6.0))
             .child(content)
     }
