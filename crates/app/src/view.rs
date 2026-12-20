@@ -68,9 +68,9 @@ use agent_desk_server::{
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, ExternalPaths, FocusHandle,
     FontWeight, Image, ImageFormat, IntoElement, KeyDownEvent, ListAlignment, ListState,
-    MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, Render, Rgba, ScrollHandle,
-    SharedString, Stateful, Subscription, Task, Window, WindowControlArea, div, img, list,
-    prelude::*, px, rgb, rgba,
+    MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, Pixels, Point, Render, Rgba,
+    ScrollHandle, SharedString, Stateful, Subscription, Task, Window, WindowControlArea, div, img,
+    list, prelude::*, px, rgb, rgba,
 };
 
 use crate::attachment_state::{
@@ -89,6 +89,7 @@ use crate::desktop_ux_view::{
     ActiveSplitDrag, composer_allows_empty_submit, render_quote_action_chip,
     resolve_shortcut_dispatch,
 };
+use crate::inbox_state::SessionContextMenuState;
 use crate::project_manager_state::{ProjectManagerState, ProjectManagerTab};
 use crate::quote_reply::{
     compose_prompt_with_quote, detect_leading_skill_token, quote_from_chat_message,
@@ -1761,6 +1762,14 @@ pub struct AgentDeskView {
     pub(crate) column_drag: Option<ColumnResizeDrag>,
     /// Open project `…` context menu popover (spec §4.6), rendered at root.
     pub(crate) sidebar_popover: Option<SidebarPopoverState>,
+    /// Whether the Inbox filter popover is currently open (rendered at root).
+    pub(crate) inbox_filter_open: bool,
+    /// Anchor position for the Inbox filter popover.
+    pub(crate) inbox_filter_anchor: Point<Pixels>,
+    /// Scroll handle for the Inbox filter popover body.
+    pub(crate) inbox_filter_scroll: ScrollHandle,
+    /// Open right-click / `⋯` Session Context Menu popover (rendered at root).
+    pub(crate) session_context_menu: Option<SessionContextMenuState>,
     pub(crate) inbox_list: ListState,
     chat_list: ListState,
     diff_list: ListState,
@@ -2742,6 +2751,10 @@ impl AgentDeskView {
             active_split_drag: None,
             column_drag: None,
             sidebar_popover: None,
+            inbox_filter_open: false,
+            inbox_filter_anchor: Point::default(),
+            inbox_filter_scroll: ScrollHandle::new(),
+            session_context_menu: None,
             inbox_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             chat_list: ListState::new(0, ListAlignment::Bottom, px(320.0)),
             diff_list: ListState::new(0, ListAlignment::Top, px(240.0)),
