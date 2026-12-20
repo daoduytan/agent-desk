@@ -572,6 +572,7 @@ pub struct ComposerView {
     placeholder: SharedString,
     disabled: bool,
     single_line: bool,
+    borderless: bool,
     allow_empty_submit: bool,
     clear_on_submit: bool,
     theme: ComposerTheme,
@@ -598,6 +599,7 @@ impl ComposerView {
             placeholder: placeholder.into(),
             disabled: false,
             single_line: false,
+            borderless: false,
             allow_empty_submit: false,
             clear_on_submit: true,
             theme: ComposerTheme::default(),
@@ -663,6 +665,10 @@ impl ComposerView {
         if self.theme != theme {
             self.theme = theme;
         }
+    }
+
+    pub fn set_borderless(&mut self, borderless: bool) {
+        self.borderless = borderless;
     }
 
     pub fn set_disabled(
@@ -1120,32 +1126,41 @@ impl Render for ComposerView {
             (t.bg, t.border, t.text)
         };
 
-        let (min_height, max_height, padding_y) = if self.single_line {
-            (px(30.0), px(34.0), px(5.0))
+        let (min_height, max_height, padding_x, padding_t, padding_b) = if self.single_line {
+            (px(30.0), px(34.0), px(12.0), px(5.0), px(5.0))
+        } else if self.borderless {
+            (px(46.0), px(190.0), px(14.0), px(12.0), px(4.0))
         } else {
-            (px(40.0), px(160.0), px(8.0))
+            (px(40.0), px(160.0), px(12.0), px(8.0), px(8.0))
         };
 
-        div()
+        let container = div()
             .w_full()
             .min_h(min_height)
             .max_h(max_height)
-            .px(px(12.0))
-            .py(padding_y)
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(border)
-            .bg(bg)
-            .text_sm()
+            .px(padding_x)
+            .pt(padding_t)
+            .pb(padding_b)
+            .text_size(if self.borderless { px(14.0) } else { px(13.5) })
             .text_color(text_color)
-            .line_height(px(20.0))
+            .line_height(if self.borderless { px(21.0) } else { px(20.0) })
             .overflow_hidden()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .child(ComposerInputElement {
                 input: cx.entity().clone(),
-            })
+            });
+
+        if self.borderless {
+            container
+        } else {
+            container
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+        }
     }
 }
 

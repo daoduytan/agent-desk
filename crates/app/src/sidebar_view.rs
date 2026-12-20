@@ -683,8 +683,6 @@ impl AgentDeskView {
             .h_full()
             .flex_shrink_0()
             .bg(p.bg_deep)
-            .border_r_1()
-            .border_color(p.border_hairline)
             .flex()
             .flex_col()
             .text_color(p.text_primary)

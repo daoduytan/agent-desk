@@ -12749,61 +12749,49 @@ impl AgentDeskView {
         let send_btn_enabled = || {
             div()
                 .id("composer-send-btn")
-                .h(px(40.0))
-                .px(px(14.0))
-                .rounded(px(8.0))
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded_full()
                 .bg(p.btn_primary_bg)
                 .hover(move |style| style.bg(send_hover))
                 .cursor_pointer()
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(5.0))
                 .flex_shrink_0()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.btn_primary_ink)
                 .on_click(cx.listener(|this, _event, window, cx| {
                     this.handle_submit_from_button(window, cx);
                 }))
                 .child(crate::icons::icon(
                     crate::icons::IconName::ArrowUp,
                     p.btn_primary_ink,
-                    px(14.0),
+                    px(15.0),
                 ))
-                .child("Send")
         };
         let send_btn_disabled = || {
             div()
                 .id("composer-send-btn-disabled")
-                .h(px(40.0))
-                .px(px(14.0))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(p.border_hairline)
-                .bg(p.bg_raised)
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded_full()
+                .bg(p.bg_hover)
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(5.0))
                 .flex_shrink_0()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_muted)
                 .child(crate::icons::icon(
                     crate::icons::IconName::ArrowUp,
                     p.text_muted,
-                    px(14.0),
+                    px(15.0),
                 ))
-                .child("Send")
         };
         let stop_hover = tinted(p.status_negative, 0.28);
         let stop_btn = || {
             div()
                 .id("composer-stop-btn")
-                .h(px(40.0))
-                .px(px(14.0))
-                .rounded(px(8.0))
+                .w(px(30.0))
+                .h(px(30.0))
+                .rounded_full()
                 .border_1()
                 .border_color(p.status_negative_border)
                 .bg(p.status_negative_surface)
@@ -12812,11 +12800,7 @@ impl AgentDeskView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(5.0))
                 .flex_shrink_0()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.status_negative_ink)
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.handle_cancel_active_turn(cx);
                 }))
@@ -12825,7 +12809,6 @@ impl AgentDeskView {
                     p.status_negative_ink,
                     px(11.0),
                 ))
-                .child("Stop")
         };
 
         let action_btn: AnyElement = if eligibility == ComposerEligibility::QueueWhileBusy {
@@ -12838,15 +12821,16 @@ impl AgentDeskView {
             } else {
                 div()
                     .id("composer-queue-btn")
-                    .h(px(40.0))
-                    .px(px(14.0))
-                    .rounded(px(8.0))
+                    .h(px(30.0))
+                    .px(px(12.0))
+                    .rounded_full()
                     .bg(p.btn_primary_bg)
                     .hover(move |style| style.bg(send_hover))
                     .cursor_pointer()
                     .flex()
                     .items_center()
                     .justify_center()
+                    .gap(px(4.0))
                     .flex_shrink_0()
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -12854,6 +12838,11 @@ impl AgentDeskView {
                     .on_click(cx.listener(|this, _event, window, cx| {
                         this.handle_submit_from_button(window, cx);
                     }))
+                    .child(crate::icons::icon(
+                        crate::icons::IconName::ArrowUp,
+                        p.btn_primary_ink,
+                        px(13.0),
+                    ))
                     .child("Queue")
                     .into_any_element()
             };
@@ -12875,13 +12864,13 @@ impl AgentDeskView {
             send_btn_disabled().into_any_element()
         };
 
+        // Go-style outer wrapper: generous horizontal margin, no heavy edge-to-edge top border.
         let mut bar = div()
             .w_full()
             .flex_shrink_0()
-            .px(px(16.0))
-            .py(px(10.0))
-            .border_t_1()
-            .border_color(p.border_hairline)
+            .px(px(20.0))
+            .pt(px(6.0))
+            .pb(px(14.0))
             .bg(p.bg_session_detail)
             .flex()
             .flex_col()
@@ -13004,31 +12993,86 @@ impl AgentDeskView {
         if let Some(ext_pills) = self.render_ext_composer_pills(cx) {
             bar = bar.child(div().w_full().text_color(p.text_primary).child(ext_pills));
         }
-        bar = bar.child(toolbar_row);
+
+        // Unified Go-style composer card: borderless textarea on top, tools + send footer inside.
+        let show_send_hint =
+            editable && !active_local_turn && eligibility == ComposerEligibility::Enabled;
+        let composer_footer = div()
+            .w_full()
+            .px(px(10.0))
+            .pt(px(4.0))
+            .pb(px(8.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(div().flex_1().min_w(px(0.0)).child(toolbar_row))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .flex_shrink_0()
+                    .when(show_send_hint, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(p.text_muted)
+                                .child("Enter to send · ⇧Enter for newline"),
+                        )
+                    })
+                    .child(action_btn),
+            );
+
+        let mut composer_card = div()
+            .w_full()
+            .rounded(px(14.0))
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.bg_card)
+            .overflow_hidden()
+            .flex()
+            .flex_col();
+
         if let Some(strip) = self.render_composer_attachment_strip(cx) {
-            bar = bar.child(div().w_full().text_color(p.text_primary).child(strip));
-        }
-        if self.state.workflows.attach.is_some() {
-            bar = bar.child(
+            composer_card = composer_card.child(
                 div()
                     .w_full()
+                    .px(px(10.0))
+                    .pt(px(8.0))
+                    .text_color(p.text_primary)
+                    .child(strip),
+            );
+        }
+        if self.state.workflows.attach.is_some() {
+            composer_card = composer_card.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .pt(px(8.0))
                     .text_color(p.text_primary)
                     .child(self.render_composer_attach_chip(attach_disabled, cx)),
             );
         }
+
+        composer_card = composer_card
+            .child(div().w_full().min_w(px(0.0)).child(self.composer.clone()))
+            .child(composer_footer);
+
         bar = bar.child(
             div()
                 .w_full()
-                .flex()
-                .items_end()
-                .gap(px(8.0))
-                .child(div().flex_1().min_w(px(0.0)).child(self.composer.clone()))
-                .child(action_btn),
+                .max_w(px(860.0))
+                .mx_auto()
+                .child(composer_card),
         );
 
         if let Some(hint) = composer_disabled_hint(&eligibility) {
             bar = bar.child(
                 div()
+                    .w_full()
+                    .max_w(px(860.0))
+                    .mx_auto()
                     .text_size(px(11.5))
                     .text_color(p.text_muted)
                     .child(hint),
@@ -15236,6 +15280,8 @@ impl AgentDeskView {
         ] {
             input.update(cx, |view, _| view.set_theme(input_theme));
         }
+        self.composer
+            .update(cx, |view, _| view.set_borderless(true));
     }
 }
 

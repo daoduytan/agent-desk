@@ -414,8 +414,6 @@ impl AgentDeskView {
             .flex_shrink_0()
             .bg(surfaces.col2_bg)
             .text_color(p.text_primary)
-            .border_r_1()
-            .border_color(surfaces.col2_border)
             .flex()
             .flex_col();
 
