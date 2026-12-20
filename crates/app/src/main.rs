@@ -29,6 +29,7 @@ mod split_layout;
 mod state;
 mod text_select;
 mod theme;
+mod top_bar;
 mod ui_kit;
 mod view;
 mod voice_state;
