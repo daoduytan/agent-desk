@@ -660,7 +660,9 @@ impl ComposerView {
     }
 
     pub fn set_theme(&mut self, theme: ComposerTheme) {
-        self.theme = theme;
+        if self.theme != theme {
+            self.theme = theme;
+        }
     }
 
     pub fn set_disabled(

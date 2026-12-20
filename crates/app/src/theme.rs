@@ -350,6 +350,34 @@ pub fn label_color_tokens(color: &str, mode: ThemeMode) -> LabelColorTokens {
     }
 }
 
+/// Returns a theme-aware foreground ink for a legacy semantic status hex
+/// (e.g. from `status_badge_meta` or workflow/PR helpers) so text stays
+/// legible in both Dark and Light modes across all 16 palettes.
+pub fn status_ink_for_hex(hex: u32, p: &ThemeTokens) -> Rgba {
+    match hex {
+        0x22c55e | 0x16a34a | 0x4ade80 | 0x86efac | 0xbbf7d0 | 0x10b981 => p.status_positive_ink,
+        0xf59e0b | 0xd97706 | 0xfbbf24 | 0xfcd34d | 0xfde68a | 0xeab308 => p.accent_amber_ink,
+        0xef4444 | 0xdc2626 | 0xb91c1c | 0xf87171 | 0xfca5a5 | 0xfecaca => p.status_negative_ink,
+        0x06b6d4 | 0x0891b2 | 0x22d3ee | 0x67e8f9 | 0xa5f3fc | 0x14b8a6 | 0x2dd4bf => {
+            p.diff_renamed_ink
+        }
+        0x3b82f6 | 0x2563eb | 0x1d4ed8 | 0x60a5fa | 0x93c5fd | 0xbfdbfe | 0xdbeafe => p.link_ink,
+        0xa855f7 | 0xc084fc | 0xd8b4fe | 0xe9d5ff => p.link_ink,
+        0x71717a | 0x52525b | 0x94a3b8 | 0xa1a1aa => p.text_muted,
+        0xd4d4d8 | 0xe4e4e7 => p.text_secondary,
+        _ => p.text_primary,
+    }
+}
+
+/// Returns a translucent tint derived from [`status_ink_for_hex`] for badges
+/// and subtle status surfaces across Dark and Light modes.
+pub fn status_tint_for_hex(hex: u32, alpha: f32, p: &ThemeTokens) -> Rgba {
+    Rgba {
+        a: alpha,
+        ..status_ink_for_hex(hex, p)
+    }
+}
+
 /// Swatch preview metadata for one polarity of a color scheme (port of
 /// `ColorSchemeMeta`/`VariantMeta` in `lib/theme.ts`).
 #[derive(Debug, Clone, Copy)]
@@ -818,5 +846,24 @@ mod tests {
         assert_eq!(sel.mode, ThemeMode::Dark);
         sel.set_scheme(ColorSchemeId::Nord);
         assert_eq!(sel.scheme, ColorSchemeId::Nord);
+    }
+
+    #[test]
+    fn status_ink_for_hex_adapts_across_all_sixteen_palettes() {
+        for scheme in ColorSchemeId::ALL {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let p = palette(scheme, mode);
+                assert_eq!(status_ink_for_hex(0x22c55e, p), p.status_positive_ink);
+                assert_eq!(status_ink_for_hex(0xf59e0b, p), p.accent_amber_ink);
+                assert_eq!(status_ink_for_hex(0xef4444, p), p.status_negative_ink);
+                assert_eq!(status_ink_for_hex(0x06b6d4, p), p.diff_renamed_ink);
+                assert_eq!(status_ink_for_hex(0x3b82f6, p), p.link_ink);
+                assert_eq!(status_ink_for_hex(0x71717a, p), p.text_muted);
+                assert_eq!(status_ink_for_hex(0xf4f4f5, p), p.text_primary);
+                let tint = status_tint_for_hex(0x22c55e, 0.2, p);
+                assert!((tint.a - 0.2).abs() < 1e-4);
+                assert_eq!(tint.r, p.status_positive_ink.r);
+            }
+        }
     }
 }

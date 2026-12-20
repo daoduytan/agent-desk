@@ -17,7 +17,7 @@ use agent_desk_core::models::{
 use agent_desk_core::workflow::WorkflowRunStatus;
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, Entity, ExternalPaths, FontWeight, MouseButton,
-    ObjectFit, Rgba, SharedString, Stateful, Styled, div, img, list, prelude::*, px, rgb,
+    ObjectFit, Rgba, SharedString, Stateful, Styled, div, img, list, prelude::*, px,
 };
 use serde_json::Value;
 
@@ -39,7 +39,6 @@ use crate::view::{
 
 const THINKING_PREVIEW_MAX_CHARS: usize = 80;
 const TOOL_LABEL_MAX_CHARS: usize = 104;
-const LEGACY_DARK_TEXT: u32 = 0xf4f4f5;
 
 fn tinted(color: Rgba, alpha: f32) -> Rgba {
     Rgba { a: alpha, ..color }
@@ -365,11 +364,6 @@ fn themed_empty_card(msg: &'static str, p: &ThemeTokens) -> Div {
         )
 }
 
-/// Wraps an unmigrated dark sub-surface so it keeps readable light text in Light mode.
-fn legacy_dark_guard(el: impl IntoElement) -> Div {
-    div().w_full().text_color(rgb(LEGACY_DARK_TEXT)).child(el)
-}
-
 impl AgentDeskView {
     pub(crate) fn render_chat(&self, now_ms: i64, cx: &mut Context<Self>) -> Div {
         let mode = self.state.theme.mode;
@@ -382,10 +376,10 @@ impl AgentDeskView {
         };
 
         let body: AnyElement = if let Some(draft) = draft {
-            legacy_dark_guard(self.render_draft_empty_state(draft))
+            self.render_draft_empty_state(draft)
                 .flex_1()
                 .min_h(px(0.0))
-                .bg(rgb(0x09090b))
+                .bg(p.bg_session_detail)
                 .into_any_element()
         } else if active_session.is_none() {
             let empty_text = if self.state.snapshot.sessions.is_empty() {
@@ -533,10 +527,10 @@ impl AgentDeskView {
             .child(self.render_chat_header(draft, active_session, p, mode, cx));
 
         if let Some(banner) = self.render_status_banners(cx) {
-            col = col.child(legacy_dark_guard(banner));
+            col = col.child(banner);
         }
         if let Some(voice_strip) = self.render_voice_status_strip(false, cx) {
-            col = col.child(legacy_dark_guard(voice_strip));
+            col = col.child(voice_strip);
         }
 
         if draft.is_none()
@@ -615,7 +609,7 @@ impl AgentDeskView {
             && let Some(sess) = active_session
             && let Some(wf_strip) = self.render_chat_workflow_strip(&sess.id, cx)
         {
-            col = col.child(legacy_dark_guard(wf_strip));
+            col = col.child(wf_strip);
         }
 
         if draft.is_none()
@@ -642,7 +636,7 @@ impl AgentDeskView {
                 div()
                     .absolute()
                     .inset_0()
-                    .text_color(rgb(LEGACY_DARK_TEXT))
+                    .text_color(p.text_primary)
                     .child(popover),
             );
         }
@@ -650,7 +644,7 @@ impl AgentDeskView {
         col = col.child(body_container);
 
         if let Some(perms_panel) = self.render_pending_permissions(now_ms, cx) {
-            col = col.child(legacy_dark_guard(perms_panel));
+            col = col.child(perms_panel);
         }
 
         if draft.is_none()
@@ -659,7 +653,7 @@ impl AgentDeskView {
             && let Some(wf_run) = self.state.active_workflow_for_session(&sess.id)
             && wf_run.status == WorkflowRunStatus::WaitingCheckpoint
         {
-            col = col.child(legacy_dark_guard(
+            col = col.child(
                 div()
                     .w_full()
                     .flex_shrink_0()
@@ -667,30 +661,30 @@ impl AgentDeskView {
                     .pt(px(8.0))
                     .pb(px(4.0))
                     .border_t_1()
-                    .border_color(rgb(0x27272a))
-                    .bg(rgb(0x0b0b0e))
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_card)
                     .child(self.render_workflow_checkpoint_card(wf_run, true, cx)),
-            ));
+            );
         }
 
         if matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. }) {
             col.child(self.render_subagent_readonly_footer(p, cx))
         } else {
             if let Some(queue_strip) = self.render_composer_queue_strip(cx) {
-                col = col.child(legacy_dark_guard(queue_strip));
+                col = col.child(queue_strip);
             }
             if let Some(picker_popover) = self.render_composer_picker_popover(cx) {
-                col = col.child(legacy_dark_guard(picker_popover));
+                col = col.child(picker_popover);
             }
             if let Some(popup) = self.render_at_mention_popup(cx) {
-                col = col.child(legacy_dark_guard(popup));
+                col = col.child(popup);
             }
             if draft.is_none()
                 && self.state.composer_eligibility() == ComposerEligibility::DisabledWorkflowLocked
                 && let Some(sess) = active_session
                 && let Some(lock_notice) = self.render_workflow_locked_notice(&sess.id, cx)
             {
-                col = col.child(legacy_dark_guard(lock_notice));
+                col = col.child(lock_notice);
             } else if let Some(notice) = self.render_external_running_notice(active_session) {
                 col = col.child(notice);
             }
@@ -2026,7 +2020,6 @@ impl AgentDeskView {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_color(rgb(LEGACY_DARK_TEXT))
                             .child(self.render_voice_header_controls("chat-header", cx)),
                     )
                     .child(header_right),
@@ -2548,17 +2541,14 @@ impl AgentDeskView {
             } else {
                 msg.id.clone()
             };
-            meta_right = meta_right.child(
-                div()
-                    .flex_shrink_0()
-                    .text_color(rgb(LEGACY_DARK_TEXT))
-                    .child(self.render_message_speak_button(
-                        row_ix,
-                        msg_key,
-                        msg.content.clone(),
-                        view_entity.clone(),
-                    )),
-            );
+            meta_right = meta_right.child(div().flex_shrink_0().child(
+                self.render_message_speak_button(
+                    row_ix,
+                    msg_key,
+                    msg.content.clone(),
+                    view_entity.clone(),
+                ),
+            ));
         }
 
         let meta_row = div()
