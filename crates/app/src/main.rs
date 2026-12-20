@@ -2,8 +2,10 @@
 mod attachment_state;
 mod automation_state;
 mod automation_view;
+mod chat_view;
 mod composer;
 mod desktop_ux_view;
+mod diff_view;
 mod extensions_state;
 mod extensions_view;
 mod gitforge_state;
@@ -11,6 +13,7 @@ mod gitforge_view;
 mod icons;
 mod inbox_state;
 mod inbox_view;
+mod markdown;
 mod project_manager_state;
 mod project_manager_view;
 mod quote_reply;
