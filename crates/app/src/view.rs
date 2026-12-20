@@ -666,6 +666,7 @@ pub(crate) fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+#[allow(dead_code)]
 pub(crate) fn session_subtitle(session: &Session) -> String {
     let mut parts = Vec::new();
     let project = session.project_name.trim();
@@ -1683,6 +1684,10 @@ pub struct AgentDeskView {
     pub(crate) composer_plus_menu_open: bool,
     /// Whether the inline Sub-session (`ChatThreadBar`) popover above the composer is open.
     pub(crate) composer_thread_menu_open: bool,
+    /// Window-space anchor position for the open chat header dropdown (`Lifecycle`, `Labels`, `Group`, `SessionMenu`, `EditorPicker`).
+    pub(crate) header_popover_anchor: Option<Point<Pixels>>,
+    /// Currently hovered tick index on the right-edge user-message bookmark rail.
+    pub(crate) toc_hovered_index: Option<usize>,
     /// Active or completed drag-to-select text state inside chat message bubbles.
     pub(crate) chat_selection: Option<crate::text_select::ChatTextSelection>,
     /// Prepainted `TextLayout` registry backing drag-to-select hit-testing.
@@ -2674,6 +2679,8 @@ impl AgentDeskView {
             session_context_menu: None,
             composer_plus_menu_open: false,
             composer_thread_menu_open: false,
+            header_popover_anchor: None,
+            toc_hovered_index: None,
             chat_selection: None,
             text_layouts: crate::text_select::TextLayoutRegistry::default(),
             inbox_list: ListState::new(0, ListAlignment::Top, px(240.0)),
@@ -5867,7 +5874,12 @@ impl AgentDeskView {
         .detach();
     }
 
-    fn submit_prompt(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn submit_prompt(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let attachment_items = composer_attachment_items(&self.state);
         let ready_attachments = ready_prompt_attachments(&attachment_items);
         let has_error_chip = attachment_items
@@ -9088,14 +9100,20 @@ impl AgentDeskView {
     pub(crate) fn render_header_popover(
         &self,
         sess: &Session,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
-        let align_right = matches!(
-            self.state.active_header_popover,
-            ActiveHeaderPopover::SessionMenu | ActiveHeaderPopover::EditorPicker
-        );
-        let card: Div = match self.state.active_header_popover {
+        let popover_kind = self.state.active_header_popover;
+        let menu_size = match popover_kind {
+            ActiveHeaderPopover::None => return None,
+            ActiveHeaderPopover::Lifecycle => (216.0, 210.0),
+            ActiveHeaderPopover::Labels => (270.0, 320.0),
+            ActiveHeaderPopover::Group => (270.0, 320.0),
+            ActiveHeaderPopover::EditorPicker => (228.0, 220.0),
+            ActiveHeaderPopover::SessionMenu => (236.0, 380.0),
+        };
+        let card: Div = match popover_kind {
             ActiveHeaderPopover::None => return None,
             ActiveHeaderPopover::SessionMenu => {
                 use crate::icons::IconName;
@@ -9204,9 +9222,9 @@ impl AgentDeskView {
                             "hdr-menu-thinking",
                             Some(IconName::Eye),
                             if self.state.show_all_thinking {
-                                "Hide thinking"
+                                "Collapse thinking blocks"
                             } else {
-                                "Show thinking"
+                                "Expand thinking blocks"
                             },
                             false,
                             self.state.show_all_thinking,
@@ -10005,6 +10023,30 @@ impl AgentDeskView {
             }
         };
 
+        let vp = window.viewport_size();
+        let (pos_left, pos_top) = if let Some(anchor) = self.header_popover_anchor {
+            // Right-align the popover directly below the clicked header button.
+            let ideal = Point::new(
+                px((f32::from(anchor.x) - menu_size.0 + 20.0).max(12.0)),
+                px(f32::from(anchor.y) + 16.0),
+            );
+            crate::ui_kit::clamp_menu_position(
+                ideal,
+                vp,
+                gpui::size(px(menu_size.0), px(menu_size.1)),
+            )
+        } else {
+            let ideal = Point::new(
+                px((f32::from(vp.width) - menu_size.0 - 16.0).max(12.0)),
+                px(56.0),
+            );
+            crate::ui_kit::clamp_menu_position(
+                ideal,
+                vp,
+                gpui::size(px(menu_size.0), px(menu_size.1)),
+            )
+        };
+
         Some(
             div()
                 .id("header-popover-backdrop")
@@ -10012,6 +10054,7 @@ impl AgentDeskView {
                 .inset_0()
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.state.close_header_popover();
+                    this.header_popover_anchor = None;
                     this.state.metadata_error = None;
                     cx.notify();
                 }))
@@ -10019,9 +10062,8 @@ impl AgentDeskView {
                     div()
                         .id("header-popover-card")
                         .absolute()
-                        .top(px(6.0))
-                        .when(align_right, |el| el.right(px(16.0)))
-                        .when(!align_right, |el| el.left(px(16.0)))
+                        .left(pos_left)
+                        .top(pos_top)
                         .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
                             cx.stop_propagation();
                         })
@@ -10031,6 +10073,47 @@ impl AgentDeskView {
                         .child(card),
                 ),
         )
+    }
+
+    /// Opens a standalone GPUI window displaying `session_id` backed by the same
+    /// shared `AgentDeskView` entity (zero duplicate SQLite/server state).
+    pub(crate) fn open_session_in_new_window(&self, session_id: String, cx: &mut Context<Self>) {
+        let view_entity = cx.entity().clone();
+        let title = self
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| {
+                let t = s.title.trim();
+                if t.is_empty() {
+                    s.id.clone()
+                } else {
+                    t.to_string()
+                }
+            })
+            .unwrap_or_else(|| session_id.clone());
+        let bounds = gpui::Bounds::centered(None, gpui::size(px(860.0), px(680.0)), cx);
+        let _ = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(title.into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                window_min_size: Some(gpui::size(px(480.0), px(360.0))),
+                ..Default::default()
+            },
+            move |_window, cx| {
+                cx.new(|_cx| StandaloneSessionWindow {
+                    view: view_entity,
+                    session_id,
+                    scroll: ScrollHandle::new(),
+                })
+            },
+        );
     }
 
     pub(crate) fn render_status_banners(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -15945,6 +16028,13 @@ impl Render for AgentDeskView {
             if let Some(menu) = self.session_context_menu.clone() {
                 root = root.child(self.render_session_context_menu(&menu, window, cx));
             }
+            if self.state.new_session_draft.is_none()
+                && !matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. })
+                && let Some(sess) = self.state.active_session()
+                && let Some(hdr_popover) = self.render_header_popover(sess, window, cx)
+            {
+                root = root.child(hdr_popover);
+            }
             if let Some(sel) = self.chat_selection.clone()
                 && let Some(sel_popover) = self.render_chat_selection_popover(&sel, window, cx)
             {
@@ -15963,6 +16053,158 @@ impl Render for AgentDeskView {
         }
 
         root
+    }
+}
+
+struct StandaloneSessionWindow {
+    view: Entity<AgentDeskView>,
+    session_id: String,
+    scroll: ScrollHandle,
+}
+
+impl Render for StandaloneSessionWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = self.view.read(cx);
+        let p = crate::theme::palette(view.state.theme.scheme, view.state.theme.mode);
+        let sess = view
+            .state
+            .snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == self.session_id);
+        let title = sess
+            .map(|s| {
+                let t = s.title.trim();
+                if t.is_empty() {
+                    s.id.clone()
+                } else {
+                    t.to_string()
+                }
+            })
+            .unwrap_or_else(|| self.session_id.clone());
+        let msgs = view
+            .state
+            .messages_by_session
+            .get(&self.session_id)
+            .cloned()
+            .unwrap_or_default();
+        let agent = sess
+            .map(|s| s.agent_type.clone())
+            .unwrap_or(AgentType::Antigravity);
+
+        let mut body = div()
+            .id("standalone-session-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.scroll)
+            .p(px(20.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0));
+
+        if msgs.is_empty() {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(p.text_muted)
+                    .child("No messages loaded for this session yet."),
+            );
+        } else {
+            for (idx, msg) in msgs.iter().enumerate() {
+                let is_user = msg.role.trim().eq_ignore_ascii_case("user");
+                if msg.content.trim().is_empty() {
+                    continue;
+                }
+                let bubble = div()
+                    .w_full()
+                    .max_w(px(760.0))
+                    .when(is_user, |el| {
+                        el.max_w(px(620.0))
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .rounded(px(14.0))
+                            .border_1()
+                            .border_color(p.msg_user_border)
+                            .bg(p.msg_user_bg)
+                    })
+                    .child(crate::markdown::render_markdown(
+                        &msg.content,
+                        &format!("win-{idx}-{}", msg.id),
+                        p,
+                        if is_user {
+                            p.msg_user_ink
+                        } else {
+                            p.text_primary
+                        },
+                    ));
+                body = body.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .when(is_user, |el| el.justify_end())
+                        .when(!is_user, |el| el.justify_start())
+                        .child(bubble),
+                );
+            }
+        }
+
+        div()
+            .w_full()
+            .h_full()
+            .bg(p.bg_session_detail)
+            .text_color(p.text_primary)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(48.0))
+                    .px(px(16.0))
+                    .border_b_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_card)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(crate::icons::agent_logo(&agent, p.text_secondary, px(15.0)))
+                            .child(
+                                div()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("standalone-window-close-btn")
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
+                            .hover(|s| s.bg(p.bg_hover))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .on_click(|_event, window, _cx| {
+                                window.remove_window();
+                            })
+                            .child("Close"),
+                    ),
+            )
+            .child(body)
     }
 }
 

@@ -397,7 +397,7 @@ impl AgentDeskView {
         });
 
         let vp = window.viewport_size();
-        let popover_w = if can_branch_sub { 238.0 } else { 148.0 };
+        let popover_w = if can_branch_sub { 304.0 } else { 214.0 };
         let popover_h = 34.0;
         let raw_anchor = sel.popover_anchor();
         let ideal = Point::new(
@@ -458,6 +458,8 @@ impl AgentDeskView {
 
         if let Some(quote) = quote_opt {
             let quote_for_reply = quote.clone();
+            let quote_for_send = quote.clone();
+            let can_send = self.state.composer_eligibility().is_editable();
             bar =
                 bar.child(div().w(px(1.0)).h(px(16.0)).bg(p.border_hairline))
                     .child(
@@ -467,6 +469,22 @@ impl AgentDeskView {
                                 this.handle_set_quote_reply(quote_for_reply.clone(), window, cx);
                             })),
                     );
+            if can_send {
+                bar = bar
+                    .child(div().w(px(1.0)).h(px(16.0)).bg(p.border_hairline))
+                    .child(
+                        make_btn("sel-popover-send", IconName::ArrowUp, "Send", p).on_click(
+                            cx.listener(move |this, _event, window, cx| {
+                                this.clear_chat_text_selection(cx);
+                                let prompt =
+                                    crate::quote_reply::format_quote_markdown(&quote_for_send);
+                                if !prompt.is_empty() {
+                                    this.submit_prompt(prompt, window, cx);
+                                }
+                            }),
+                        ),
+                    );
+            }
             if can_branch_sub {
                 let quote_for_sub = quote;
                 let parent_sid = sel.session_id.clone();
