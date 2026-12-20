@@ -9212,6 +9212,15 @@ impl AgentDeskView {
                             div().w_full().pb(px(6.0)).child(card).into_any_element()
                         }
                     }
+                    InboxRow::ShowMore { remaining } => div()
+                        .w_full()
+                        .py(px(8.0))
+                        .flex()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(rgb(0xa1a1aa))
+                        .child(format!("Show more ({remaining} remaining)"))
+                        .into_any_element(),
                 }
             })
             .flex_1()
