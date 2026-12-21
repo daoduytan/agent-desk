@@ -542,6 +542,7 @@ pub enum SpotlightActionKind {
     OpenExtensionsMcp,
     RescanExtensions,
     ToggleVoiceMode,
+    ToggleVoiceListening,
     OpenVoiceSettings,
     StopVoiceSpeaking,
     ReplayVoiceAnnouncement,
@@ -6517,7 +6518,7 @@ fn spotlight_quick_actions(
     sidebar_collapsed: bool,
     keep_awake: bool,
     global_auto_approve: bool,
-) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 22] {
+) -> [(SpotlightActionKind, String, String, &'static [&'static str]); 23] {
     [
         (
             SpotlightActionKind::NewSession,
@@ -6668,6 +6669,12 @@ fn spotlight_quick_actions(
             "Bật/tắt chế độ Voice".to_string(),
             "Bật hoặc tắt tự động đọc thông báo và nút đọc tin nhắn".to_string(),
             &["voice", "giong noi", "doc", "tts", "bat tat voice"],
+        ),
+        (
+            SpotlightActionKind::ToggleVoiceListening,
+            "Voice: Start / Stop Listening".to_string(),
+            "Toggle native microphone listening for dictation and voice commands".to_string(),
+            &["voice", "mic", "listen", "listening", "stt", "dictate"],
         ),
         (
             SpotlightActionKind::OpenVoiceSettings,
@@ -11738,9 +11745,9 @@ mod tests {
                 }
             }
         }
-        assert_eq!(counts_by_section, vec![6, 6, 6, 22]);
+        assert_eq!(counts_by_section, vec![6, 6, 6, 23]);
 
-        // Ensure quick actions contain all 22 expected SpotlightActionKind variants.
+        // Ensure quick actions contain all 23 expected SpotlightActionKind variants.
         let action_kinds: Vec<SpotlightActionKind> = empty_rows
             .iter()
             .filter_map(|row| match row.as_item() {
@@ -11773,6 +11780,7 @@ mod tests {
                 SpotlightActionKind::OpenExtensionsMcp,
                 SpotlightActionKind::RescanExtensions,
                 SpotlightActionKind::ToggleVoiceMode,
+                SpotlightActionKind::ToggleVoiceListening,
                 SpotlightActionKind::OpenVoiceSettings,
                 SpotlightActionKind::StopVoiceSpeaking,
                 SpotlightActionKind::ReplayVoiceAnnouncement,
@@ -11787,6 +11795,19 @@ mod tests {
                 kind: SpotlightItemKind::Session { session_id, .. },
                 ..
             }) if session_id == "rec-0"
+        )));
+
+        // Query "listening" finds ToggleVoiceListening action with the English title.
+        let listen_rows = build_spotlight_rows(&state, false, false, "listening");
+        assert!(listen_rows.iter().any(|row| matches!(
+            row.as_item(),
+            Some(SpotlightItem {
+                title,
+                kind: SpotlightItemKind::Action {
+                    action: SpotlightActionKind::ToggleVoiceListening
+                },
+                ..
+            }) if title == "Voice: Start / Stop Listening"
         )));
 
         // Query "cong viec" matches BOTH Label("Công việc") and Session("Dự án Alpha") attached to it,
@@ -15598,8 +15619,8 @@ mod tests {
         state.refresh_spotlight(false, false, "");
         assert_eq!(state.spotlight.type_counts.sessions, 2);
         assert_eq!(state.spotlight.type_counts.projects, 1);
-        assert_eq!(state.spotlight.type_counts.actions, 22);
-        assert_eq!(state.spotlight.type_counts.all, 2 + 1 + 22);
+        assert_eq!(state.spotlight.type_counts.actions, 23);
+        assert_eq!(state.spotlight.type_counts.all, 2 + 1 + 23);
 
         // Filtering to Sessions keeps unfiltered chip counts intact (like Go)
         state

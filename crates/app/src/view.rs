@@ -52,6 +52,7 @@ use agent_desk_core::skills::discover_installed_skills;
 use agent_desk_core::spotlight::compute_highlight_ranges;
 use agent_desk_core::tunnel::TunnelState;
 use agent_desk_core::voice::engine::{DesktopVoiceRuntime, MacOsSayBackend};
+use agent_desk_core::voice::macos_stt::default_desktop_stt_backend;
 use agent_desk_core::workflow::{
     MAX_FINISHED_WORKFLOW_RUNS_IN_STATE, StartRunInput, WorkflowError,
 };
@@ -1489,7 +1490,9 @@ fn spotlight_action_icon(action: SpotlightActionKind) -> crate::icons::IconName 
         SpotlightActionKind::OpenExtensionsSkills => IconName::Book,
         SpotlightActionKind::OpenExtensionsMcp => IconName::Server,
         SpotlightActionKind::RescanExtensions => IconName::Blocks,
-        SpotlightActionKind::ToggleVoiceMode => IconName::Mic,
+        SpotlightActionKind::ToggleVoiceMode | SpotlightActionKind::ToggleVoiceListening => {
+            IconName::Mic
+        }
         SpotlightActionKind::OpenVoiceSettings => IconName::Sliders,
         SpotlightActionKind::StopVoiceSpeaking => IconName::Square,
         SpotlightActionKind::ReplayVoiceAnnouncement => IconName::Volume2,
@@ -1874,8 +1877,8 @@ pub struct AgentDeskView {
     pub(crate) ext_skills_input: Entity<ComposerView>,
     pub(crate) ext_kv_key_input: Entity<ComposerView>,
     pub(crate) ext_kv_val_input: Entity<ComposerView>,
-    active_wizard_perm_id: Option<String>,
-    synced_wizard_target: Option<(String, usize)>,
+    pub(crate) active_wizard_perm_id: Option<String>,
+    pub(crate) synced_wizard_target: Option<(String, usize)>,
     pub(crate) synced_wf_checkpoint_key: Option<(String, isize)>,
     expanded_perm_args: HashSet<String>,
     deciding_ls_perm_ids: HashSet<String>,
@@ -1886,8 +1889,12 @@ pub struct AgentDeskView {
     _acp_pump_task: Task<()>,
     _server_ui_pump_task: Option<Task<()>>,
     _voice_event_pump_task: Task<()>,
-    pub(crate) voice_runtime: DesktopVoiceRuntime,
+    pub(crate) voice_runtime: Arc<DesktopVoiceRuntime>,
     pub(crate) voice_req_seq: u64,
+    pub(crate) voice_stt_starting: bool,
+    pub(crate) voice_stt_cancel_pending: bool,
+    pub(crate) voice_stt_ended_gen: u64,
+    pub(crate) voice_stt_last_final_gen: u64,
     pub(crate) last_voice_target: Option<VoiceTarget>,
     pub(crate) voice_settings_modal_scroll: ScrollHandle,
     pub(crate) focus_handle: FocusHandle,
@@ -2850,8 +2857,13 @@ impl AgentDeskView {
             .as_ref()
             .and_then(|s| s.load_voice_settings().ok())
             .unwrap_or_default();
-        let (voice_runtime, mut voice_rx) =
-            DesktopVoiceRuntime::new(Arc::new(MacOsSayBackend::new()));
+        let (voice_runtime, mut voice_rx) = DesktopVoiceRuntime::with_stt(
+            Arc::new(MacOsSayBackend::new()),
+            default_desktop_stt_backend(),
+        );
+        let voice_runtime = Arc::new(voice_runtime);
+        let initial_stt_supported = voice_runtime.stt_supported();
+        let initial_stt_permission = voice_runtime.stt_permission_status();
         voice_runtime.refresh_voices();
         let voice_event_pump_task = cx.spawn(async move |this, cx| {
             loop {
@@ -2901,6 +2913,8 @@ impl AgentDeskView {
         state.expanded_project_ids =
             crate::sidebar_view::load_expanded_project_keys(settings_store.as_deref());
         state.voice = DesktopVoiceState::new(initial_voice_settings);
+        state.voice.stt_supported = initial_stt_supported;
+        state.voice.stt_permission = initial_stt_permission;
         state
             .voice
             .seed_from_snapshot(&state.snapshot.sessions, &[]);
@@ -2988,6 +3002,10 @@ impl AgentDeskView {
             _voice_event_pump_task: voice_event_pump_task,
             voice_runtime,
             voice_req_seq: 0,
+            voice_stt_starting: false,
+            voice_stt_cancel_pending: false,
+            voice_stt_ended_gen: 0,
+            voice_stt_last_final_gen: 0,
             last_voice_target,
             voice_settings_modal_scroll: ScrollHandle::new(),
             focus_handle,
@@ -4540,6 +4558,28 @@ impl AgentDeskView {
                         self.handle_toggle_voice_enabled(cx);
                         self.restore_previous_focus(window, cx);
                     }
+                    SpotlightActionKind::ToggleVoiceListening => {
+                        self.close_active_modal_without_focus(cx);
+                        self.restore_previous_focus(window, cx);
+                        match crate::voice_state::plan_spotlight_voice_toggle(
+                            &self.state,
+                            self.voice_stt_starting,
+                        ) {
+                            crate::voice_state::SpotlightVoiceTogglePlan::StopOrCancel => {
+                                self.handle_toggle_voice_listening(
+                                    crate::voice_state::VoiceSttOrigin::Chat,
+                                    cx,
+                                );
+                            }
+                            crate::voice_state::SpotlightVoiceTogglePlan::Hint(hint) => {
+                                self.state.voice.set_status_hint(Some(hint.to_string()));
+                                cx.notify();
+                            }
+                            crate::voice_state::SpotlightVoiceTogglePlan::Start(origin) => {
+                                self.handle_toggle_voice_listening(origin, cx);
+                            }
+                        }
+                    }
                     SpotlightActionKind::OpenVoiceSettings => {
                         self.close_active_modal_without_focus(cx);
                         self.open_voice_settings_modal(window, cx);
@@ -5532,6 +5572,17 @@ impl AgentDeskView {
                     OverlayEscapeTarget::None => {}
                 }
             }
+            if !focused_composing
+                && self.state.active_modal == ActiveModal::None
+                && self.state.inline_rename.is_none()
+                && self.state.active_header_popover == ActiveHeaderPopover::None
+                && !self.markdown_panel.is_open()
+                && (self.state.voice.listening || self.voice_stt_starting)
+            {
+                self.cancel_voice_listening_and_auto_listen(cx);
+                cx.stop_propagation();
+                return;
+            }
             match resolve_root_escape_action(
                 focused_composing,
                 &self.state.active_modal,
@@ -5795,6 +5846,7 @@ impl AgentDeskView {
         self.state.set_chat_view_mode(mode);
         self.sync_workflow_checkpoint_note_input(cx);
         self.sync_composer_state(cx);
+        self.handle_voice_target_changed(cx);
         match &self.state.chat_view_mode {
             ChatViewMode::Chat | ChatViewMode::Subagent { .. } => {
                 self.sync_chat_list_reset();
@@ -6109,6 +6161,7 @@ impl AgentDeskView {
                 &mut self.state,
                 &created_sid,
             );
+            self.handle_voice_target_changed(cx);
         }
 
         let new_acp_load_error = if self.state.load_error != prev_load_error {
@@ -6367,6 +6420,7 @@ impl AgentDeskView {
                 self.state.load_error = None;
                 self.sync_composer_state(cx);
                 self.sync_wizard_input_to_active_step(cx);
+                self.handle_voice_target_changed(cx);
                 let focus_handle = self.composer.read(cx).focus_handle().clone();
                 window.focus(&focus_handle);
             }
@@ -6397,6 +6451,7 @@ impl AgentDeskView {
         if self.state.begin_sub_session_draft(&parent_session_id) {
             self.sync_composer_state(cx);
             self.sync_wizard_input_to_active_step(cx);
+            self.handle_voice_target_changed(cx);
             let focus_handle = self.composer.read(cx).focus_handle().clone();
             window.focus(&focus_handle);
         } else {
@@ -6434,6 +6489,7 @@ impl AgentDeskView {
         ) {
             self.sync_composer_state(cx);
             self.sync_wizard_input_to_active_step(cx);
+            self.handle_voice_target_changed(cx);
             let focus_handle = self.composer.read(cx).focus_handle().clone();
             window.focus(&focus_handle);
         } else {
@@ -6467,6 +6523,7 @@ impl AgentDeskView {
             })
             .unwrap_or_default();
         self.state.cancel_new_session_draft();
+        self.cancel_voice_listening_and_auto_listen(cx);
         if let Some(key) = draft_key {
             self.state.attachments.clear_key(&key);
         }
@@ -6663,6 +6720,15 @@ impl AgentDeskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.submit_prompt_with_optional_window(prompt, Some(window), cx);
+    }
+
+    pub(crate) fn submit_prompt_with_optional_window(
+        &mut self,
+        prompt: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let attachment_items = composer_attachment_items(&self.state);
         let ready_attachments = ready_prompt_attachments(&attachment_items);
         let has_error_chip = attachment_items
@@ -6744,7 +6810,14 @@ impl AgentDeskView {
         // Stage 2E-2: composer attachments compose into the attached workflow
         // run (Step 0 for `Append`, first agent_prompt step for `TemplateVars`).
         if self.state.workflows.attach.is_some() {
-            self.submit_attach_run(composed_prompt, window, cx);
+            if let Some(window) = window {
+                self.submit_attach_run(composed_prompt, window, cx);
+            } else {
+                restore_quote(&mut self.state);
+                self.restore_composer_prompt_preserving_draft(&raw_prompt, cx);
+                self.sync_composer_state(cx);
+                cx.notify();
+            }
             return;
         }
         if raw_prompt.is_empty() && ready_attachments.is_empty() && pending_quote.is_none() {
@@ -9462,12 +9535,12 @@ impl AgentDeskView {
         }
     }
 
-    fn flush_wizard_input_to_draft(&mut self, cx: &Context<Self>) {
+    pub(crate) fn flush_wizard_input_to_draft(&mut self, cx: &Context<Self>) {
         let text = self.wizard_input.read(cx).content().to_string();
         let _ = self.sync_active_wizard_text(text);
     }
 
-    fn sync_wizard_input_to_active_step(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_wizard_input_to_active_step(&mut self, cx: &mut Context<Self>) {
         let mut target_invalidated = false;
         if let Some((synced_id, _)) = &self.synced_wizard_target
             && !self.state.pending_permissions.contains_key(synced_id)
@@ -9545,7 +9618,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn handle_toggle_question_option(
+    pub(crate) fn handle_toggle_question_option(
         &mut self,
         perm_id: &str,
         step_index: usize,
@@ -9563,7 +9636,7 @@ impl AgentDeskView {
         cx.notify();
     }
 
-    fn handle_step_question(
+    pub(crate) fn handle_step_question(
         &mut self,
         perm_id: &str,
         delta: isize,
@@ -9704,7 +9777,7 @@ impl AgentDeskView {
         .detach();
     }
 
-    fn handle_submit_question_answers(&mut self, perm_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn handle_submit_question_answers(&mut self, perm_id: &str, cx: &mut Context<Self>) {
         self.flush_wizard_input_to_draft(cx);
         let Some(questions) = self
             .state
@@ -9733,7 +9806,12 @@ impl AgentDeskView {
         }
     }
 
-    fn handle_permission_decision(&mut self, perm_id: &str, allow: bool, cx: &mut Context<Self>) {
+    pub(crate) fn handle_permission_decision(
+        &mut self,
+        perm_id: &str,
+        allow: bool,
+        cx: &mut Context<Self>,
+    ) {
         if perm_id.starts_with(HOOK_PERM_ID_PREFIX) {
             self.send_hook_permission_decision(perm_id, allow, None, None, cx);
             return;
@@ -14172,6 +14250,26 @@ impl AgentDeskView {
                                 .child("Enter to send · ⇧Enter for newline"),
                         )
                     })
+                    .when(
+                        self.state.voice.settings.enabled && self.state.voice.stt_supported,
+                        |el| {
+                            let is_new_session = self.state.new_session_draft.is_some();
+                            let origin = if is_new_session {
+                                crate::voice_state::VoiceSttOrigin::NewSession
+                            } else {
+                                crate::voice_state::VoiceSttOrigin::Chat
+                            };
+                            let label = is_new_session.then_some("Dictate");
+                            el.child(self.render_voice_mic_button(
+                                "composer-voice-mic-btn",
+                                origin,
+                                label,
+                                30.0,
+                                p,
+                                cx,
+                            ))
+                        },
+                    )
                     .child(action_btn),
             );
 
@@ -17708,8 +17806,7 @@ impl Render for AgentDeskView {
         }
 
         // Column 3 — fills the remaining width.
-        let show_voice_strip =
-            is_tool_screen || is_split_active || self.state.new_session_draft.is_some();
+        let show_voice_strip = crate::voice_state::col3_renders_voice_strip(&self.state);
         let voice_strip = show_voice_strip
             .then(|| self.render_voice_status_strip(true, cx))
             .flatten();

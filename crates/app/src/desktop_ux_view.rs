@@ -1297,6 +1297,7 @@ impl AgentDeskView {
             self.state.selected_session_id.as_deref(),
             now_ms,
         ) else {
+            self.handle_voice_target_changed(cx);
             return;
         };
         let anchor_id = layout.focused_pane_id.clone();
@@ -1319,6 +1320,7 @@ impl AgentDeskView {
                 self.state.load_error = Some(msg.to_string());
             }
         }
+        self.handle_voice_target_changed(cx);
         cx.notify();
     }
 
@@ -1381,6 +1383,7 @@ impl AgentDeskView {
                 self.sync_secondary_pane_scrolls();
                 self.sync_chat_list_reset();
                 self.sync_composer_state(cx);
+                self.handle_voice_target_changed(cx);
                 self.persist_split_layouts();
             }
             Err(msg) => {
@@ -1527,9 +1530,10 @@ impl AgentDeskView {
                 self.sync_secondary_pane_scrolls();
                 self.sync_chat_list_reset();
                 self.sync_composer_state(cx);
+                self.sync_subagent_polling(cx);
+                self.handle_voice_target_changed(cx);
                 self.persist_split_layouts();
                 self.request_subagent_messages_load(parent_session_id, subagent_id, true, cx);
-                self.sync_subagent_polling(cx);
                 cx.notify();
             }
             Err(_) => {
@@ -2293,11 +2297,13 @@ impl AgentDeskView {
             .map(|s| s.role.trim())
             .filter(|r| !r.is_empty())
             .map(str::to_string);
-        let has_perm = self
+        let subagent_perm_count = self
             .state
             .pending_permissions
             .values()
-            .any(|perm| perm.session_id == subagent_id);
+            .filter(|perm| perm.session_id == subagent_id)
+            .count();
+        let has_perm = subagent_perm_count > 0;
         let (status_text, status_color) = if has_perm {
             ("Approval", 0xf59e0b)
         } else if let Some(sub) = sub_info {
@@ -2544,6 +2550,14 @@ impl AgentDeskView {
         } else {
             "Read-only · Use Quote to follow up in parent session"
         };
+        let show_mic = is_focused
+            && crate::voice_state::should_show_subagent_mic(
+                self.state.voice.settings.enabled,
+                self.state.voice.stt_supported,
+                subagent_perm_count,
+                self.state.voice.speaking,
+                self.state.voice.listening,
+            );
 
         div()
             .flex_1()
@@ -2557,14 +2571,39 @@ impl AgentDeskView {
             .child(
                 div()
                     .w_full()
+                    .flex_shrink_0()
                     .px(px(12.0))
                     .py(px(6.0))
                     .border_t_1()
                     .border_color(p.border_hairline)
                     .bg(p.bg_card)
-                    .text_size(px(11.5))
-                    .text_color(p.text_muted)
-                    .child(status_note),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(p.text_muted)
+                            .child(status_note),
+                    )
+                    .when(show_mic, |el| {
+                        el.child(
+                            self.render_voice_mic_button(
+                                SharedString::from(format!(
+                                    "subagent-split-voice-mic-btn-{pane_id}"
+                                )),
+                                crate::voice_state::VoiceSttOrigin::Subagent,
+                                None,
+                                24.0,
+                                p,
+                                cx,
+                            )
+                            .on_mouse_down(MouseButton::Left, |_e, _w, cx| cx.stop_propagation()),
+                        )
+                    }),
             )
     }
 
