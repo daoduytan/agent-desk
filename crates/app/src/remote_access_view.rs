@@ -2606,29 +2606,8 @@ impl AgentDeskView {
             p,
         ));
 
-        // 3. STT (saved for 5D-2)
-        body = body.child(
-            div()
-                .w_full()
-                .px(px(13.0))
-                .py(px(10.0))
-                .rounded(px(9.0))
-                .border_1()
-                .border_color(p.accent_amber_border)
-                .bg(p.accent_amber_surface)
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap(px(10.0))
-                .child(icon(IconName::AlertTriangle, p.accent_amber_ink, px(15.0)))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_xs()
-                        .text_color(p.accent_amber_ink)
-                        .child("Native microphone capture (macOS Speech.framework) arrives in Stage 5D-2. For now you can use macOS Dictation (Fn × 2) or full two-way Voice in the Mobile PWA."),
-                ),
-        );
+        // 3. STT (native macOS Speech.framework)
+        body = body.child(self.render_voice_tcc_status_box(true, p, cx));
 
         let trigger_seg = div()
             .flex()
@@ -2678,7 +2657,7 @@ impl AgentDeskView {
             .settings_card(p)
             .child(self.settings_row(
                 "Microphone trigger",
-                "Saved preference for native speech input.",
+                "Tap to talk opens the mic manually; Auto-listen re-opens after confirmation replies.",
                 trigger_seg.into_any_element(),
                 false,
                 p,

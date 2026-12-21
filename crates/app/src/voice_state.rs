@@ -108,7 +108,6 @@ pub fn resolve_active_voice_target(state: &WorkspaceState) -> Option<VoiceTarget
 }
 
 /// Surface that initiated the active desktop STT listening session.
-#[allow(dead_code)] // Wired in Stage 5D-2 Task 5.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum VoiceSttOrigin {
     #[default]
@@ -118,7 +117,6 @@ pub enum VoiceSttOrigin {
 }
 
 /// Concise English status label for desktop STT capability and TCC permission state.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn stt_status_label(stt_supported: bool, permission: SttPermissionStatus) -> &'static str {
     if !stt_supported {
         return "Not supported";
@@ -134,7 +132,6 @@ pub fn stt_status_label(stt_supported: bool, permission: SttPermissionStatus) ->
 }
 
 /// Actionable English System Settings guidance when STT permission is blocked or unavailable.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn stt_permission_help_text(permission: SttPermissionStatus) -> Option<&'static str> {
     match permission {
         SttPermissionStatus::Authorized | SttPermissionStatus::NotDetermined => None,
@@ -153,6 +150,33 @@ pub fn stt_permission_help_text(permission: SttPermissionStatus) -> Option<&'sta
     }
 }
 
+/// Truncates a live interim transcript on UTF-8 character boundaries, keeping the trailing words.
+pub fn truncate_interim_transcript(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let skip = count.saturating_sub(keep);
+    let tail: String = trimmed.chars().skip(skip).collect();
+    format!("…{}", tail.trim_start())
+}
+
+/// Returns whether the compact Mic control should appear in the Subagent read-only footer.
+pub fn should_show_subagent_mic(
+    voice_enabled: bool,
+    stt_supported: bool,
+    subagent_perm_count: usize,
+    speaking: bool,
+    listening: bool,
+) -> bool {
+    voice_enabled && stt_supported && (subagent_perm_count == 1 || speaking || listening)
+}
+
 /// GPU-free desktop Voice state, deduplication ledger, and speech planner.
 #[derive(Debug, Clone)]
 pub struct DesktopVoiceState {
@@ -163,23 +187,14 @@ pub struct DesktopVoiceState {
     pub speaking_message_key: Option<String>,
     pub status_hint: Option<String>,
     pub last_announcement: Option<String>,
-    #[allow(dead_code)] // Wired in Stage 5D-2 Task 5.
     pub stt_supported: bool,
-    #[allow(dead_code)] // Wired in Stage 5D-2 Task 5.
     pub stt_permission: SttPermissionStatus,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub listening: bool,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub listening_generation: u64,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub interim_transcript: String,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub auto_listen_armed: bool,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub auto_listen_timer_seq: u64,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub stt_origin: VoiceSttOrigin,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub pending_start_origin: Option<VoiceSttOrigin>,
     seen_order: VecDeque<String>,
     seen_set: HashSet<String>,
@@ -263,8 +278,13 @@ impl DesktopVoiceState {
     }
 
     /// Transitions into active listening for `generation`, cancelling any pending auto-listen timer.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn begin_listening(&mut self, generation: u64, origin: VoiceSttOrigin) {
+    ///
+    /// Returns `false` and leaves state untouched if `generation` would regress below
+    /// `listening_generation`.
+    pub fn begin_listening(&mut self, generation: u64, origin: VoiceSttOrigin) -> bool {
+        if generation < self.listening_generation {
+            return false;
+        }
         self.cancel_pending_auto_listen();
         self.interim_transcript.clear();
         self.pending_start_origin = None;
@@ -272,10 +292,10 @@ impl DesktopVoiceState {
         self.listening_generation = generation;
         self.stt_origin = origin;
         self.set_speaking(false, None);
+        true
     }
 
     /// Updates `interim_transcript` only when actively listening on the matching `generation`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn update_interim(&mut self, generation: u64, text: String) -> bool {
         if self.listening && generation == self.listening_generation {
             self.interim_transcript = text;
@@ -286,7 +306,6 @@ impl DesktopVoiceState {
     }
 
     /// Ends active listening only when `generation` matches the current listening session.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn finish_listening(&mut self, generation: u64) -> bool {
         if self.listening && generation == self.listening_generation {
             self.listening = false;
@@ -298,13 +317,11 @@ impl DesktopVoiceState {
     }
 
     /// Arms auto-listen to open the microphone after the next completed TTS utterance.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn arm_auto_listen_for_next_tts(&mut self) {
         self.auto_listen_armed = true;
     }
 
     /// Consumes the armed auto-listen flag on `SpeechFinished`, returning a new timer token if eligible.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn consume_auto_listen_on_tts_finished(
         &mut self,
         completed: bool,
@@ -328,14 +345,12 @@ impl DesktopVoiceState {
     }
 
     /// Clears `auto_listen_armed` and advances `auto_listen_timer_seq` so in-flight timers expire.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn cancel_pending_auto_listen(&mut self) {
         self.auto_listen_armed = false;
         self.auto_listen_timer_seq = self.auto_listen_timer_seq.saturating_add(1);
     }
 
     /// Validates that a delayed auto-listen timer callback is still current and safe to open the mic.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn should_auto_listen_after_completion(
         &self,
         seq: u64,
@@ -1110,7 +1125,7 @@ mod tests {
         voice.arm_auto_listen_for_next_tts();
         let prev_seq = voice.auto_listen_timer_seq;
 
-        voice.begin_listening(7, VoiceSttOrigin::Subagent);
+        assert!(voice.begin_listening(7, VoiceSttOrigin::Subagent));
         assert!(voice.listening);
         assert_eq!(voice.listening_generation, 7);
         assert_eq!(voice.stt_origin, VoiceSttOrigin::Subagent);
@@ -1119,6 +1134,11 @@ mod tests {
         assert!(!voice.auto_listen_armed);
         assert!(voice.auto_listen_timer_seq > prev_seq);
         assert!(!voice.speaking);
+
+        // Stale SttStarted must not regress listening_generation or overwrite origin.
+        assert!(!voice.begin_listening(6, VoiceSttOrigin::Chat));
+        assert_eq!(voice.listening_generation, 7);
+        assert_eq!(voice.stt_origin, VoiceSttOrigin::Subagent);
 
         assert!(!voice.update_interim(6, "stale".to_string()));
         assert!(voice.interim_transcript.is_empty());
@@ -1133,6 +1153,10 @@ mod tests {
         assert!(!voice.listening);
         assert!(voice.interim_transcript.is_empty());
         assert!(!voice.finish_listening(7));
+        // Finished generation must also reject stale earlier generation.
+        assert!(!voice.begin_listening(6, VoiceSttOrigin::Chat));
+        assert!(!voice.listening);
+        assert_eq!(voice.listening_generation, 7);
     }
 
     #[test]
@@ -1314,5 +1338,24 @@ mod tests {
         );
         assert!(stt_permission_help_text(SttPermissionStatus::Restricted).is_some());
         assert!(stt_permission_help_text(SttPermissionStatus::Unavailable).is_some());
+    }
+
+    #[test]
+    fn voice_state_truncates_interim_utf8_and_gates_subagent_mic() {
+        assert_eq!(truncate_interim_transcript("   ", 10), "");
+        assert_eq!(truncate_interim_transcript("hello", 0), "");
+        assert_eq!(truncate_interim_transcript("xin chào", 10), "xin chào");
+        let truncated = truncate_interim_transcript("đang nghe câu tiếng Việt rất dài", 12);
+        assert!(truncated.starts_with('…'));
+        assert!(truncated.chars().count() <= 12);
+        assert!(truncated.ends_with("dài"));
+
+        assert!(!should_show_subagent_mic(false, true, 1, false, false));
+        assert!(!should_show_subagent_mic(true, false, 1, false, false));
+        assert!(!should_show_subagent_mic(true, true, 0, false, false));
+        assert!(!should_show_subagent_mic(true, true, 2, false, false));
+        assert!(should_show_subagent_mic(true, true, 1, false, false));
+        assert!(should_show_subagent_mic(true, true, 0, true, false));
+        assert!(should_show_subagent_mic(true, true, 2, false, true));
     }
 }

@@ -1870,6 +1870,13 @@ impl AgentDeskView {
         cx: &mut Context<Self>,
     ) -> Div {
         let hover_bg = p.bg_hover;
+        let show_mic = crate::voice_state::should_show_subagent_mic(
+            self.state.voice.settings.enabled,
+            self.state.voice.stt_supported,
+            self.state.pending_permissions_for_active().len(),
+            self.state.voice.speaking,
+            self.state.voice.listening,
+        );
         div()
             .w_full()
             .flex_shrink_0()
@@ -1906,27 +1913,44 @@ impl AgentDeskView {
             )
             .child(
                 div()
-                    .id("subagent-footer-back-btn")
-                    .flex_shrink_0()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(p.border_hairline)
-                    .bg(p.bg_raised)
-                    .hover(move |style| style.bg(hover_bg))
-                    .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text_primary)
-                    .on_click(cx.listener(|this, _event, _window, cx| {
-                        this.handle_close_subagent(cx);
-                    }))
-                    .child(icon(IconName::ArrowLeft, p.text_muted, px(13.0)))
-                    .child("Back to parent"),
+                    .gap(px(8.0))
+                    .flex_shrink_0()
+                    .when(show_mic, |el| {
+                        el.child(self.render_voice_mic_button(
+                            "subagent-voice-mic-btn",
+                            crate::voice_state::VoiceSttOrigin::Subagent,
+                            None,
+                            28.0,
+                            p,
+                            cx,
+                        ))
+                    })
+                    .child(
+                        div()
+                            .id("subagent-footer-back-btn")
+                            .flex_shrink_0()
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
+                            .hover(move |style| style.bg(hover_bg))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .on_click(cx.listener(|this, _event, _window, cx| {
+                                this.handle_close_subagent(cx);
+                            }))
+                            .child(icon(IconName::ArrowLeft, p.text_muted, px(13.0)))
+                            .child("Back to parent"),
+                    ),
             )
     }
 
