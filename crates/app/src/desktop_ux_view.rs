@@ -25,7 +25,10 @@ use crate::shortcuts::{
     resolve_effective_bindings, save_shortcut_overrides,
 };
 use crate::split_layout::{SplitDirection, SplitLayoutNode, SplitLeafTarget, SplitWorkspaceLayout};
-use crate::state::{ActiveModal, ChatViewMode, format_relative_time};
+use crate::state::{
+    ActiveModal, ChatViewMode, SecondaryPaneChatSlot, build_secondary_pane_subagent_slots,
+    format_relative_time,
+};
 use crate::view::{
     AgentDeskView, header_button, is_subagent_active, now_epoch_ms, role_display_name,
     status_badge_meta, subagent_display_name, subagent_status_badge_meta,
@@ -2184,6 +2187,10 @@ impl AgentDeskView {
             .unwrap_or(&[]);
         let start = msgs.len().saturating_sub(SECONDARY_PANE_MAX_MESSAGES);
         let visible_msgs = &msgs[start..];
+        let session_subagents = sess_opt.map(|s| s.subagents.as_slice()).unwrap_or(&[]);
+        let slots = build_secondary_pane_subagent_slots(visible_msgs, session_subagents);
+        let open_split_ids = self.active_split_subagent_ids();
+        let view_entity = cx.entity().clone();
 
         let mut msg_list = div().w_full().flex().flex_col().gap(px(8.0));
         if visible_msgs.is_empty() {
@@ -2197,12 +2204,47 @@ impl AgentDeskView {
                     .text_color(p.text_muted)
                     .child("No messages in this session yet."),
             );
-        } else {
-            for (ix, msg) in visible_msgs.iter().enumerate() {
-                msg_list =
-                    msg_list.child(self.render_compact_pane_message(
-                        pane_id, session_id, ix, msg, now_ms, false, cx,
+        }
+        for (slot_ix, slot) in slots.into_iter().enumerate() {
+            match slot {
+                SecondaryPaneChatSlot::Message { message_index } => {
+                    if let Some(msg) = visible_msgs.get(message_index) {
+                        msg_list = msg_list.child(self.render_compact_pane_message(
+                            pane_id,
+                            session_id,
+                            message_index,
+                            msg,
+                            now_ms,
+                            false,
+                            cx,
+                        ));
+                    }
+                }
+                SecondaryPaneChatSlot::SubagentGroup { entries } => {
+                    msg_list = msg_list.child(self.render_inline_subagent_group_for_session(
+                        &format!("sec-{pane_id}-inline-{slot_ix}"),
+                        session_id,
+                        session_subagents,
+                        &entries,
+                        &open_split_ids,
+                        p,
+                        view_entity.clone(),
                     ));
+                }
+                SecondaryPaneChatSlot::SubagentsFallback { subagent_ids } => {
+                    if let Some(sess) = sess_opt
+                        && let Some(card) = self.render_subagents_fallback_for_session(
+                            &format!("sec-{pane_id}-fallback"),
+                            sess,
+                            &subagent_ids,
+                            &open_split_ids,
+                            p,
+                            view_entity.clone(),
+                        )
+                    {
+                        msg_list = msg_list.child(card);
+                    }
+                }
             }
         }
         if let Some(turn) = self.state.streaming_turns.get(session_id) {

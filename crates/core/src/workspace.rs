@@ -5,7 +5,7 @@ use crate::AppInfo;
 use crate::acp::PendingPermissionInfo;
 use crate::antigravity::{
     AntigravitySummariesBundle, ConversationSummary, DEFAULT_SUBAGENT_SUMMARY_LIMIT,
-    MAX_SUBAGENT_LINEAGE_DEPTH, RawSubagentSummary, extract_parent_subagent_hints,
+    MAX_SUBAGENT_LINEAGE_DEPTH, RawSubagentSummary, SubagentHint, extract_parent_subagent_hints,
     load_conversation_summaries_and_subagents, load_subagent_summary_by_id,
     parse_subagent_transcript_details, parse_transcript, resolve_root_parent_id,
     resolve_subagent_display_name, resolve_subagent_lineage,
@@ -460,6 +460,8 @@ pub fn apply_live_subagent_overlay(
                 activity: String::new(),
                 nesting_depth: 1,
                 has_pending_permission: true,
+                parent_step_index: None,
+                spawn_order: 0,
                 updated_at_ms: perm.created_at_ms,
             });
         }
@@ -541,6 +543,8 @@ pub fn load_subagent_messages_for_parent(
                 activity: String::new(),
                 nesting_depth: lineage.nesting_depth,
                 has_pending_permission: false,
+                parent_step_index: None,
+                spawn_order: 0,
                 updated_at_ms,
             }
         };
@@ -716,6 +720,43 @@ fn load_summaries_bundle_with_fallback(
     }
 }
 
+fn resolve_anchored_subagent_hint<'a>(
+    conv_id: &str,
+    parent_links: &HashMap<String, String>,
+    hints: &'a HashMap<String, SubagentHint>,
+) -> Option<(&'a SubagentHint, bool)> {
+    let mut cur = conv_id.trim();
+    if cur.is_empty() {
+        return None;
+    }
+    if let Some(hint) = hints
+        .get(&cur.to_ascii_lowercase())
+        .or_else(|| hints.get(cur))
+    {
+        return Some((hint, false));
+    }
+
+    let mut visited: HashSet<&str> = HashSet::new();
+    for _ in 0..MAX_SUBAGENT_LINEAGE_DEPTH {
+        if !visited.insert(cur) {
+            return None;
+        }
+        let parent = parent_links
+            .get(cur)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        if let Some(hint) = hints
+            .get(&parent.to_ascii_lowercase())
+            .or_else(|| hints.get(parent))
+        {
+            return Some((hint, true));
+        }
+        cur = parent;
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attach_discovered_subagents(
     paths: &WorkspacePaths,
@@ -831,6 +872,25 @@ fn attach_discovered_subagents(
                     summary = raw_title.to_string();
                 }
 
+                let (parent_step_index, spawn_order) = if !sess.is_multi_agent
+                    && let Some(hints_map) = hints.as_ref()
+                    && let Some((hint, is_inherited)) = resolve_anchored_subagent_hint(
+                        &raw.conversation_id,
+                        &parent_links,
+                        hints_map,
+                    ) {
+                    let order = if is_inherited {
+                        hint.spawn_order
+                            .saturating_add(1000)
+                            .saturating_add(raw.nesting_depth)
+                    } else {
+                        hint.spawn_order
+                    };
+                    (Some(hint.step_index), order)
+                } else {
+                    (None, 0)
+                };
+
                 subs.push(SubagentInfo {
                     id: raw.conversation_id.clone(),
                     parent_id: sess.id.clone(),
@@ -841,6 +901,8 @@ fn attach_discovered_subagents(
                     activity,
                     nesting_depth: raw.nesting_depth,
                     has_pending_permission: false,
+                    parent_step_index,
+                    spawn_order,
                     updated_at_ms: raw.updated_at_ms,
                 });
             }
@@ -2963,6 +3025,196 @@ mod tests {
     }
 
     #[test]
+    fn attach_discovered_subagents_anchors_steps_inherits_nested_and_guards_multi_agent() {
+        let home = TempHome::new("subagent-anchoring-nested-multi");
+        let paths = WorkspacePaths::from_home(home.path());
+        let now_ms: i64 = 1_796_816_200_000;
+
+        let root_single = "00000000-0000-0000-0000-000000000001";
+        let sub_a = "11111111-1111-1111-1111-111111111111";
+        let sub_b = "22222222-2222-2222-2222-222222222222";
+        let sub_nested = "33333333-3333-3333-3333-333333333333";
+        let root_multi = "00000000-0000-0000-0000-000000000002";
+        let sub_multi = "44444444-4444-4444-4444-444444444444";
+
+        {
+            let conn = create_summaries_db(&paths.antigravity_summaries_db);
+            for (id, title, ws, parent, depth, ts) in [
+                (
+                    root_single,
+                    "Root Single",
+                    r#"["file:///ws/repo"]"#,
+                    "",
+                    0_i64,
+                    now_ms - 1_000,
+                ),
+                (sub_a, "Raw Sub A", "[]", root_single, 1_i64, now_ms - 2_000),
+                (sub_b, "Raw Sub B", "[]", root_single, 1_i64, now_ms - 3_000),
+                (sub_nested, "Raw Nested", "[]", sub_a, 2_i64, now_ms - 4_000),
+                (
+                    root_multi,
+                    "Root Multi",
+                    r#"["file:///ws/repo"]"#,
+                    "",
+                    0_i64,
+                    now_ms - 1_500,
+                ),
+                (
+                    sub_multi,
+                    "Raw Multi Sub",
+                    "[]",
+                    root_multi,
+                    1_i64,
+                    now_ms - 2_500,
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, 'CASCADE_RUN_STATUS_IDLE', 'p1', ?4, ?5, 0, 0, ?6)",
+                    (id, title, ws, parent, depth, ts),
+                )
+                .unwrap();
+            }
+        }
+
+        {
+            let hub = create_hub_db(&paths.hub_db);
+            insert_kv(
+                &hub,
+                "session_agent_meta",
+                root_multi,
+                r#"{"activeAgent":"antigravity","peerSessions":{"codex":"peer-cx-1"}}"#,
+            );
+        }
+
+        let single_tx = subagent_transcript_path(&paths, root_single).unwrap();
+        std::fs::create_dir_all(single_tx.parent().unwrap()).unwrap();
+        std::fs::write(
+            &single_tx,
+            [
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>Audit</USER_REQUEST>"}"#,
+                r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Launching two","tool_calls":[{"name":"invoke_subagent","args":{"Role":"Researcher","TypeName":"research"}},{"name":"invoke_subagent","args":{"Role":"Tester","TypeName":"test"}}]}"#,
+                &format!(
+                    r#"{{"step_index":4,"source":"MODEL","type":"GENERIC","content":"{{\"conversationId\":\"{sub_a}\"}}"}}"#
+                ),
+                &format!(
+                    r#"{{"step_index":5,"source":"MODEL","type":"GENERIC","content":"{{\"conversationId\":\"{sub_b}\"}}"}}"#
+                ),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let multi_tx = subagent_transcript_path(&paths, root_multi).unwrap();
+        std::fs::create_dir_all(multi_tx.parent().unwrap()).unwrap();
+        std::fs::write(
+            &multi_tx,
+            [
+                r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>Multi</USER_REQUEST>"}"#,
+                r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Launching multi sub","tool_calls":[{"name":"invoke_subagent","args":{"Role":"Multi Sub","TypeName":"research"}}]}"#,
+                &format!(
+                    r#"{{"step_index":6,"source":"MODEL","type":"GENERIC","content":"{{\"conversationId\":\"{sub_multi}\"}}"}}"#
+                ),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let snapshot = load_workspace_snapshot(&paths, now_ms).unwrap();
+
+        let single = snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == root_single)
+            .expect("root-single present");
+        assert!(!single.is_multi_agent);
+        let single_subs: HashMap<&str, &crate::models::SubagentInfo> = single
+            .subagents
+            .iter()
+            .map(|s| (s.id.as_str(), s))
+            .collect();
+        assert_eq!(single_subs[sub_a].name, "Researcher");
+        assert_eq!(single_subs[sub_a].parent_step_index, Some(3));
+        assert_eq!(single_subs[sub_a].spawn_order, 0);
+
+        assert_eq!(single_subs[sub_b].name, "Tester");
+        assert_eq!(single_subs[sub_b].parent_step_index, Some(3));
+        assert_eq!(single_subs[sub_b].spawn_order, 1);
+
+        assert_eq!(single_subs[sub_nested].parent_step_index, Some(3));
+        assert_eq!(single_subs[sub_nested].spawn_order, 1002);
+
+        let multi = snapshot
+            .sessions
+            .iter()
+            .find(|s| s.id == root_multi)
+            .expect("root-multi present");
+        assert!(multi.is_multi_agent);
+        let multi_subs: HashMap<&str, &crate::models::SubagentInfo> =
+            multi.subagents.iter().map(|s| (s.id.as_str(), s)).collect();
+        assert_eq!(multi_subs[sub_multi].name, "Multi Sub");
+        assert_eq!(multi_subs[sub_multi].parent_step_index, None);
+        assert_eq!(multi_subs[sub_multi].spawn_order, 0);
+    }
+
+    #[test]
+    fn resolve_anchored_subagent_hint_handles_cycles_depth_and_case() {
+        let mut hints = HashMap::new();
+        hints.insert(
+            "11111111-1111-1111-1111-111111111111".to_string(),
+            SubagentHint {
+                name: "Researcher".to_string(),
+                role: "research".to_string(),
+                step_index: 3,
+                spawn_order: 2,
+            },
+        );
+
+        let mut parent_links = HashMap::new();
+        parent_links.insert("cyc-a".to_string(), "cyc-b".to_string());
+        parent_links.insert("cyc-b".to_string(), "cyc-a".to_string());
+
+        // Uppercase direct match returns is_inherited = false.
+        let direct = resolve_anchored_subagent_hint(
+            "11111111-1111-1111-1111-111111111111"
+                .to_ascii_uppercase()
+                .as_str(),
+            &parent_links,
+            &hints,
+        );
+        assert_eq!(
+            direct.map(|(h, inh)| (h.step_index, h.spawn_order, inh)),
+            Some((3, 2, false))
+        );
+
+        // Cycle terminates cleanly without infinite loop.
+        assert_eq!(
+            resolve_anchored_subagent_hint("cyc-a", &parent_links, &hints),
+            None
+        );
+
+        // Chain at MAX_SUBAGENT_LINEAGE_DEPTH (10) hops resolves; 11 hops returns None.
+        let mut chain_links = HashMap::new();
+        for hop in 1..=11_usize {
+            let child = format!("hop-{hop}");
+            let parent = if hop == 1 {
+                "11111111-1111-1111-1111-111111111111".to_string()
+            } else {
+                format!("hop-{}", hop - 1)
+            };
+            chain_links.insert(child, parent);
+        }
+        assert_eq!(
+            resolve_anchored_subagent_hint("hop-10", &chain_links, &hints)
+                .map(|(h, inh)| (h.step_index, inh)),
+            Some((3, true))
+        );
+        assert_eq!(
+            resolve_anchored_subagent_hint("hop-11", &chain_links, &hints),
+            None
+        );
+    }
+
+    #[test]
     fn apply_live_subagent_overlay_demotes_parent_when_last_subagent_stopped_within_8s() {
         let now_ms: i64 = 1_796_816_200_000;
         let sub_running = crate::models::SubagentInfo {
@@ -3060,6 +3312,8 @@ mod tests {
             SessionStatus::WaitingPermission
         );
         assert!(parent_perm.subagents[0].has_pending_permission);
+        assert_eq!(parent_perm.subagents[0].parent_step_index, None);
+        assert_eq!(parent_perm.subagents[0].spawn_order, 0);
 
         // Stopping sub-1 clears parent's stale activity from sub-1 so active sibling sub-2 activity surfaces.
         let sub_sibling = crate::models::SubagentInfo {

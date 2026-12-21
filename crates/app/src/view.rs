@@ -105,7 +105,7 @@ use crate::state::{
     SpotlightActionKind, SpotlightBadgeTone, SpotlightContextActionId, SpotlightItem,
     SpotlightItemKind, SpotlightPaneFocus, SpotlightRow, SpotlightStatusDot, SpotlightTypeFilter,
     StreamingTurn, WorkspaceState, build_spotlight_context_actions, build_spotlight_preview,
-    chat_load_more_splice, format_relative_time,
+    chat_load_more_splice, format_relative_time, is_subagent_info_active, normalize_subagent_id,
 };
 use crate::theme;
 use crate::ui_kit;
@@ -237,11 +237,7 @@ pub(crate) fn subagent_status_badge_meta(sub: &SubagentInfo) -> (&'static str, u
 }
 
 pub(crate) fn is_subagent_active(sub: &SubagentInfo) -> bool {
-    sub.has_pending_permission
-        || matches!(
-            sub.status,
-            SessionStatus::Running | SessionStatus::WaitingPermission
-        )
+    is_subagent_info_active(sub)
 }
 
 fn truncate_prefix_raw(raw: &str, max_chars: usize) -> String {
@@ -608,35 +604,85 @@ fn coalesce_acp_events(events: Vec<AcpEvent>) -> Vec<AcpEvent> {
     out
 }
 
-fn chat_row_unchanged(row: &ChatRow, prev_msgs: &[ChatMessage], next_msgs: &[ChatMessage]) -> bool {
+struct ChatRowDiffSnap<'a> {
+    msgs: &'a [ChatMessage],
+    subagents: &'a [SubagentInfo],
+    stopping_ids: &'a HashSet<String>,
+    split_sub_ids: &'a HashSet<String>,
+}
+
+fn find_subagent_by_id<'a>(subagents: &'a [SubagentInfo], id: &str) -> Option<&'a SubagentInfo> {
+    let norm = normalize_subagent_id(id);
+    if norm.is_empty() {
+        return None;
+    }
+    subagents
+        .iter()
+        .find(|sub| normalize_subagent_id(&sub.id) == norm)
+}
+
+fn set_contains_subagent_id(set: &HashSet<String>, id: &str) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    let norm = normalize_subagent_id(id);
+    !norm.is_empty()
+        && (set.contains(id)
+            || set.contains(&norm)
+            || set.iter().any(|item| normalize_subagent_id(item) == norm))
+}
+
+fn subagent_entry_unchanged(
+    id: &str,
+    prev: &ChatRowDiffSnap<'_>,
+    next: &ChatRowDiffSnap<'_>,
+) -> bool {
+    find_subagent_by_id(prev.subagents, id) == find_subagent_by_id(next.subagents, id)
+        && set_contains_subagent_id(prev.stopping_ids, id)
+            == set_contains_subagent_id(next.stopping_ids, id)
+        && set_contains_subagent_id(prev.split_sub_ids, id)
+            == set_contains_subagent_id(next.split_sub_ids, id)
+}
+
+fn chat_row_unchanged(
+    row: &ChatRow,
+    prev: &ChatRowDiffSnap<'_>,
+    next: &ChatRowDiffSnap<'_>,
+) -> bool {
     match row {
         ChatRow::LoadMore { .. } | ChatRow::BranchDivider => true,
         ChatRow::Message { message_index } => {
-            prev_msgs.get(*message_index) == next_msgs.get(*message_index)
+            prev.msgs.get(*message_index) == next.msgs.get(*message_index)
         }
         ChatRow::ToolGroup { message_indices } => message_indices
             .iter()
-            .all(|idx| prev_msgs.get(*idx) == next_msgs.get(*idx)),
+            .all(|idx| prev.msgs.get(*idx) == next.msgs.get(*idx)),
+        ChatRow::SubagentGroup { entries } => entries
+            .iter()
+            .all(|entry| subagent_entry_unchanged(&entry.id, prev, next)),
+        ChatRow::SubagentsFallback { subagent_ids } => subagent_ids
+            .iter()
+            .all(|id| subagent_entry_unchanged(id, prev, next)),
         // StreamingTurn's user-bubble visibility depends on whether the persisted
         // message list changed, so splice it whenever the message count changed.
-        ChatRow::StreamingTurn => prev_msgs.len() == next_msgs.len(),
+        ChatRow::StreamingTurn => prev.msgs.len() == next.msgs.len(),
     }
 }
 
 /// Computes the minimal suffix `(range_in_prev, replacement_count)` to pass to
 /// `ListState::splice` when staying on the same session across a reload, or
-/// `None` when every rendered row and its backing message data are identical.
+/// `None` when every rendered row and its backing message/subagent data are identical.
 fn compute_chat_list_splice(
     prev_rows: &[ChatRow],
-    prev_msgs: &[ChatMessage],
+    prev: &ChatRowDiffSnap<'_>,
     next_rows: &[ChatRow],
-    next_msgs: &[ChatMessage],
+    next: &ChatRowDiffSnap<'_>,
 ) -> Option<(Range<usize>, usize)> {
     let min_len = prev_rows.len().min(next_rows.len());
     let mut prefix = 0usize;
     while prefix < min_len
         && prev_rows[prefix] == next_rows[prefix]
-        && chat_row_unchanged(&prev_rows[prefix], prev_msgs, next_msgs)
+        && chat_row_unchanged(&prev_rows[prefix], prev, next)
     {
         prefix = prefix.saturating_add(1);
     }
@@ -3214,21 +3260,10 @@ impl AgentDeskView {
         self.reload_in_flight = false;
         let prev_selected_id = self.state.selected_session_id.clone();
         let prev_chat_rows = self.chat_rows.clone();
-        let prev_all_msgs: Vec<ChatMessage> = match &self.state.chat_view_mode {
-            ChatViewMode::Subagent { subagent_id, .. } => self
-                .state
-                .subagent_messages
-                .get(subagent_id)
-                .cloned()
-                .unwrap_or_default(),
-            _ => self
-                .state
-                .selected_session_id
-                .as_deref()
-                .and_then(|sid| self.state.messages_by_session.get(sid))
-                .cloned()
-                .unwrap_or_default(),
-        };
+        let prev_all_msgs: Vec<ChatMessage> = self.current_chat_messages_slice().to_vec();
+        let prev_subagents: Vec<SubagentInfo> = self.current_chat_subagents_slice().to_vec();
+        let prev_stopping = self.state.subagent_stopping_ids.clone();
+        let prev_split_subs = self.active_split_subagent_ids();
         let prev_editing_label = self.state.label_form.editing_label_id.clone();
         let prev_editing_group = self.state.group_form.editing_group_id.clone();
 
@@ -3323,32 +3358,29 @@ impl AgentDeskView {
         self.sync_inbox_list(refresh_skills_and_diff);
 
         let next_chat_rows = self.state.build_chat_rows();
-        let next_all_msgs: &[ChatMessage] = match &self.state.chat_view_mode {
-            ChatViewMode::Subagent { subagent_id, .. } => self
-                .state
-                .subagent_messages
-                .get(subagent_id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]),
-            _ => self
-                .state
-                .selected_session_id
-                .as_deref()
-                .and_then(|sid| self.state.messages_by_session.get(sid))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]),
+        let next_all_msgs = self.current_chat_messages_slice();
+        let next_subagents = self.current_chat_subagents_slice();
+        let next_split_subs = self.active_split_subagent_ids();
+        let prev_snap = ChatRowDiffSnap {
+            msgs: &prev_all_msgs,
+            subagents: &prev_subagents,
+            stopping_ids: &prev_stopping,
+            split_sub_ids: &prev_split_subs,
+        };
+        let next_snap = ChatRowDiffSnap {
+            msgs: next_all_msgs,
+            subagents: next_subagents,
+            stopping_ids: &self.state.subagent_stopping_ids,
+            split_sub_ids: &next_split_subs,
         };
         let selection_changed =
             prev_selected_id.as_deref() != self.state.selected_session_id.as_deref();
         if refresh_skills_and_diff || selection_changed {
             self.chat_rows = next_chat_rows;
             self.chat_list.reset(self.chat_rows.len());
-        } else if let Some((range, count)) = compute_chat_list_splice(
-            &prev_chat_rows,
-            &prev_all_msgs,
-            &next_chat_rows,
-            next_all_msgs,
-        ) {
+        } else if let Some((range, count)) =
+            compute_chat_list_splice(&prev_chat_rows, &prev_snap, &next_chat_rows, &next_snap)
+        {
             self.chat_rows = next_chat_rows;
             self.chat_list.splice(range, count);
         }
@@ -3879,6 +3911,10 @@ impl AgentDeskView {
     ) {
         let prev_selected_id = self.state.selected_session_id.clone();
         let prev_chat_rows = self.chat_rows.clone();
+        let prev_all_msgs = self.current_chat_messages_slice().to_vec();
+        let prev_subagents = self.current_chat_subagents_slice().to_vec();
+        let prev_stopping = self.state.subagent_stopping_ids.clone();
+        let prev_split_subs = self.active_split_subagent_ids();
         let prev_editing_label = self.state.label_form.editing_label_id.clone();
         let prev_editing_group = self.state.group_form.editing_group_id.clone();
         let prev_selected_msgs = prev_selected_id
@@ -3915,14 +3951,29 @@ impl AgentDeskView {
         self.sync_inbox_list(false);
 
         let next_chat_rows = self.state.build_chat_rows();
-        if should_reset_chat_after_reload(
-            prev_selected_id.as_deref(),
-            self.state.selected_session_id.as_deref(),
-            &prev_chat_rows,
-            &next_chat_rows,
-        ) {
+        let next_all_msgs = self.current_chat_messages_slice();
+        let next_subagents = self.current_chat_subagents_slice();
+        let next_split_subs = self.active_split_subagent_ids();
+        let prev_snap = ChatRowDiffSnap {
+            msgs: &prev_all_msgs,
+            subagents: &prev_subagents,
+            stopping_ids: &prev_stopping,
+            split_sub_ids: &prev_split_subs,
+        };
+        let next_snap = ChatRowDiffSnap {
+            msgs: next_all_msgs,
+            subagents: next_subagents,
+            stopping_ids: &self.state.subagent_stopping_ids,
+            split_sub_ids: &next_split_subs,
+        };
+        if prev_selected_id.as_deref() != self.state.selected_session_id.as_deref() {
             self.chat_rows = next_chat_rows;
             self.chat_list.reset(self.chat_rows.len());
+        } else if let Some((range, count)) =
+            compute_chat_list_splice(&prev_chat_rows, &prev_snap, &next_chat_rows, &next_snap)
+        {
+            self.chat_rows = next_chat_rows;
+            self.chat_list.splice(range, count);
         }
 
         if self.state.chat_view_mode == ChatViewMode::Diff {
@@ -9569,6 +9620,7 @@ impl AgentDeskView {
         for pid in removed_perms {
             self.expanded_perm_args.remove(&pid);
         }
+        self.splice_subagent_rows_preserving_scroll(Some(&subagent_id));
         self.sync_inbox_list(false);
         self.sync_wizard_input_to_active_step(cx);
         self.sync_subagent_polling(cx);
@@ -9627,6 +9679,7 @@ impl AgentDeskView {
                     result,
                     done_now,
                 );
+                view.splice_subagent_rows_preserving_scroll(Some(&subagent_id));
                 view.sync_inbox_list(false);
                 view.sync_subagent_polling(cx);
                 view.trigger_background_reload(false, cx);
@@ -9645,10 +9698,114 @@ impl AgentDeskView {
         .detach();
     }
 
+    pub(crate) fn active_split_subagent_ids(&self) -> HashSet<String> {
+        let scope = self.state.active_split_scope();
+        let Some(layout) = self.state.split_workspace.layout_for_scope(&scope) else {
+            return HashSet::new();
+        };
+        layout
+            .list_leaves()
+            .into_iter()
+            .filter_map(|leaf| match &leaf.target {
+                crate::split_layout::SplitLeafTarget::Subagent { subagent_id, .. } => {
+                    let norm = normalize_subagent_id(subagent_id);
+                    (!norm.is_empty()).then_some(norm)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn current_chat_messages_slice(&self) -> &[ChatMessage] {
+        match &self.state.chat_view_mode {
+            ChatViewMode::Subagent { subagent_id, .. } => self
+                .state
+                .subagent_messages
+                .get(subagent_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            _ => self
+                .state
+                .selected_session_id
+                .as_deref()
+                .and_then(|sid| self.state.messages_by_session.get(sid))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        }
+    }
+
+    fn current_chat_subagents_slice(&self) -> &[SubagentInfo] {
+        match &self.state.chat_view_mode {
+            ChatViewMode::Subagent { .. } => &[],
+            _ => self
+                .state
+                .active_session()
+                .map(|sess| sess.subagents.as_slice())
+                .unwrap_or(&[]),
+        }
+    }
+
+    pub(crate) fn splice_subagent_rows_preserving_scroll(
+        &mut self,
+        target_subagent_id: Option<&str>,
+    ) {
+        if matches!(self.state.chat_view_mode, ChatViewMode::Subagent { .. }) {
+            return;
+        }
+        let target_norm = target_subagent_id
+            .map(normalize_subagent_id)
+            .filter(|s| !s.is_empty());
+        let row_matches = |row: &ChatRow, target: Option<&str>| match (row, target) {
+            (ChatRow::SubagentGroup { entries }, Some(target)) => entries
+                .iter()
+                .any(|entry| normalize_subagent_id(&entry.id) == target),
+            (ChatRow::SubagentsFallback { subagent_ids }, Some(target)) => subagent_ids
+                .iter()
+                .any(|id| normalize_subagent_id(id) == target),
+            (ChatRow::SubagentsFallback { .. }, None) => true,
+            _ => false,
+        };
+
+        let next_rows = self.state.build_chat_rows();
+        if next_rows != self.chat_rows {
+            let msgs = self.current_chat_messages_slice();
+            let subagents = self.current_chat_subagents_slice();
+            let split_subs = self.active_split_subagent_ids();
+            let snap = ChatRowDiffSnap {
+                msgs,
+                subagents,
+                stopping_ids: &self.state.subagent_stopping_ids,
+                split_sub_ids: &split_subs,
+            };
+            if let Some((range, count)) =
+                compute_chat_list_splice(&self.chat_rows, &snap, &next_rows, &snap)
+            {
+                let start = range.start;
+                self.chat_rows = next_rows;
+                self.chat_list.splice(range, count);
+                for (ix, row) in self.chat_rows.iter().take(start).enumerate() {
+                    if row_matches(row, target_norm.as_deref()) {
+                        self.chat_list.splice(ix..ix.saturating_add(1), 1);
+                    }
+                }
+            }
+            return;
+        }
+
+        for (ix, row) in self.chat_rows.iter().enumerate() {
+            if row_matches(row, target_norm.as_deref()) {
+                self.chat_list.splice(ix..ix.saturating_add(1), 1);
+            }
+        }
+    }
+
     pub(crate) fn toggle_idle_subagents_card(&mut self, session_id: &str, cx: &mut Context<Self>) {
         if !self.expanded_idle_subagents_sessions.remove(session_id) {
             self.expanded_idle_subagents_sessions
                 .insert(session_id.to_string());
+        }
+        if self.state.selected_session_id.as_deref() == Some(session_id) {
+            self.splice_subagent_rows_preserving_scroll(None);
         }
         cx.notify();
     }
@@ -9661,6 +9818,9 @@ impl AgentDeskView {
         if !self.expanded_finished_subagents_sessions.remove(session_id) {
             self.expanded_finished_subagents_sessions
                 .insert(session_id.to_string());
+        }
+        if self.state.selected_session_id.as_deref() == Some(session_id) {
+            self.splice_subagent_rows_preserving_scroll(None);
         }
         cx.notify();
     }
@@ -20985,9 +21145,16 @@ mod tests {
         ];
         let prev_msgs = vec![m0.clone(), m1.clone()];
 
+        let empty_set: HashSet<String> = HashSet::new();
+        let prev_snap = ChatRowDiffSnap {
+            msgs: &prev_msgs,
+            subagents: &[],
+            stopping_ids: &empty_set,
+            split_sub_ids: &empty_set,
+        };
         // Unchanged rows & messages -> None (no splice, no reset).
         assert_eq!(
-            compute_chat_list_splice(&prev_rows, &prev_msgs, &prev_rows, &prev_msgs),
+            compute_chat_list_splice(&prev_rows, &prev_snap, &prev_rows, &prev_snap),
             None
         );
 
@@ -20999,8 +21166,14 @@ mod tests {
             ChatRow::StreamingTurn,
         ];
         let next_msgs = vec![m0, m1, m2];
+        let next_snap = ChatRowDiffSnap {
+            msgs: &next_msgs,
+            subagents: &[],
+            stopping_ids: &empty_set,
+            split_sub_ids: &empty_set,
+        };
         assert_eq!(
-            compute_chat_list_splice(&prev_rows, &prev_msgs, &next_rows, &next_msgs),
+            compute_chat_list_splice(&prev_rows, &prev_snap, &next_rows, &next_snap),
             Some((2..3, 2))
         );
     }
@@ -21019,6 +21192,142 @@ mod tests {
         assert_eq!(
             clamp_modal_dimension(Some(gpui::relative(0.9).into()), 600.0),
             gpui::relative(0.9).into()
+        );
+    }
+
+    #[test]
+    fn compute_chat_list_splice_detects_live_subagent_and_stopping_changes() {
+        use crate::state::InlineSubagentEntry;
+
+        let m0 = ChatMessage {
+            id: "m0".into(),
+            role: "user".into(),
+            content: "hi".into(),
+            ..ChatMessage::default()
+        };
+        let m1 = ChatMessage {
+            id: "m1".into(),
+            role: "assistant".into(),
+            content: "spawning".into(),
+            ..ChatMessage::default()
+        };
+        let msgs = vec![m0, m1];
+
+        let sub_inline = SubagentInfo {
+            id: "sub-a".into(),
+            parent_id: "p1".into(),
+            name: "Alpha".into(),
+            status: SessionStatus::Running,
+            activity: "Reading files".into(),
+            ..SubagentInfo::default()
+        };
+        let sub_fallback = SubagentInfo {
+            id: "sub-fb".into(),
+            parent_id: "p1".into(),
+            name: "Fallback".into(),
+            status: SessionStatus::Running,
+            activity: "Waiting".into(),
+            ..SubagentInfo::default()
+        };
+
+        let rows = vec![
+            ChatRow::Message { message_index: 0 },
+            ChatRow::Message { message_index: 1 },
+            ChatRow::SubagentGroup {
+                entries: vec![InlineSubagentEntry {
+                    id: "sub-a".into(),
+                    fallback_name: "Alpha".into(),
+                    fallback_role: "research".into(),
+                }],
+            },
+            ChatRow::SubagentsFallback {
+                subagent_ids: vec!["sub-fb".into()],
+            },
+        ];
+
+        let empty_set: HashSet<String> = HashSet::new();
+        let prev_subs = vec![sub_inline.clone(), sub_fallback.clone()];
+        let prev_snap = ChatRowDiffSnap {
+            msgs: &msgs,
+            subagents: &prev_subs,
+            stopping_ids: &empty_set,
+            split_sub_ids: &empty_set,
+        };
+
+        // Nothing changed -> None.
+        assert_eq!(
+            compute_chat_list_splice(&rows, &prev_snap, &rows, &prev_snap),
+            None
+        );
+
+        // Activity change on inline subagent at index 2 -> splices 2..4 (not 0..1).
+        let mut next_activity_subs = prev_subs.clone();
+        next_activity_subs[0].activity = "Running tests".into();
+        let next_activity_snap = ChatRowDiffSnap {
+            msgs: &msgs,
+            subagents: &next_activity_subs,
+            stopping_ids: &empty_set,
+            split_sub_ids: &empty_set,
+        };
+        assert_eq!(
+            compute_chat_list_splice(&rows, &prev_snap, &rows, &next_activity_snap),
+            Some((2..4, 2))
+        );
+
+        // Status change on inline subagent at index 2 -> splices 2..4.
+        let mut next_status_subs = prev_subs.clone();
+        next_status_subs[0].status = SessionStatus::Idle;
+        let next_status_snap = ChatRowDiffSnap {
+            msgs: &msgs,
+            subagents: &next_status_subs,
+            stopping_ids: &empty_set,
+            split_sub_ids: &empty_set,
+        };
+        assert_eq!(
+            compute_chat_list_splice(&rows, &prev_snap, &rows, &next_status_snap),
+            Some((2..4, 2))
+        );
+
+        // Stopping state change on inline subagent at index 2 -> splices 2..4.
+        let mut stopping = HashSet::new();
+        stopping.insert("sub-a".to_string());
+        let next_stopping_snap = ChatRowDiffSnap {
+            msgs: &msgs,
+            subagents: &prev_subs,
+            stopping_ids: &stopping,
+            split_sub_ids: &empty_set,
+        };
+        assert_eq!(
+            compute_chat_list_splice(&rows, &prev_snap, &rows, &next_stopping_snap),
+            Some((2..4, 2))
+        );
+
+        // Split pane open-state change on inline subagent at index 2 -> splices 2..4.
+        let mut split_open = HashSet::new();
+        split_open.insert("sub-a".to_string());
+        let next_split_snap = ChatRowDiffSnap {
+            msgs: &msgs,
+            subagents: &prev_subs,
+            stopping_ids: &empty_set,
+            split_sub_ids: &split_open,
+        };
+        assert_eq!(
+            compute_chat_list_splice(&rows, &prev_snap, &rows, &next_split_snap),
+            Some((2..4, 2))
+        );
+
+        // Fallback-only activity change at index 3 -> splices 3..4 only.
+        let mut next_fb_subs = prev_subs.clone();
+        next_fb_subs[1].activity = "Done".into();
+        let next_fb_snap = ChatRowDiffSnap {
+            msgs: &msgs,
+            subagents: &next_fb_subs,
+            stopping_ids: &empty_set,
+            split_sub_ids: &empty_set,
+        };
+        assert_eq!(
+            compute_chat_list_splice(&rows, &prev_snap, &rows, &next_fb_snap),
+            Some((3..4, 1))
         );
     }
 }
