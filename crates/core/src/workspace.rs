@@ -1066,6 +1066,13 @@ fn apply_session_overlays(sess: &mut Session, hub_data: &HubData) {
 
     if let Some(&completed_ms) = hub_data.session_completed_at.get(&sess.id) {
         sess.last_completed_at_ms = Some(completed_ms);
+        if completed_ms > 0
+            && sess.status == SessionStatus::Running
+            && completed_ms >= sess.updated_at_ms
+        {
+            sess.status = SessionStatus::Idle;
+            sess.activity.clear();
+        }
     }
 
     if let Some(meta) = hub_data.session_agent_meta.get(&sess.id) {
@@ -1566,6 +1573,43 @@ mod tests {
         assert_eq!(snapshot.projects[2].path, "/ws/zeta-repo");
         assert_eq!(snapshot.labels.len(), 1);
         assert_eq!(snapshot.labels[0].name, "Bug");
+    }
+
+    #[test]
+    fn apply_session_overlays_clears_stale_running_when_completed_at_is_newer() {
+        let mut hub_data = HubData::default();
+        hub_data
+            .session_completed_at
+            .insert("s-stale".to_string(), 1_797_844_674_000);
+        hub_data
+            .session_completed_at
+            .insert("s-rerun".to_string(), 1_797_844_600_000);
+
+        // Stale Running session: completedAt (09:17:54Z) >= updatedAt (09:17:38Z).
+        let mut stale = Session {
+            id: "s-stale".to_string(),
+            status: SessionStatus::Running,
+            activity: "Finalize merge and merge into main".to_string(),
+            updated_at_ms: 1_797_844_658_000,
+            ..Session::default()
+        };
+        apply_session_overlays(&mut stale, &hub_data);
+        assert_eq!(stale.last_completed_at_ms, Some(1_797_844_674_000));
+        assert_eq!(stale.status, SessionStatus::Idle);
+        assert!(stale.activity.is_empty());
+
+        // Actively re-running session: updatedAt > previous completedAt.
+        let mut rerun = Session {
+            id: "s-rerun".to_string(),
+            status: SessionStatus::Running,
+            activity: "Running new turn".to_string(),
+            updated_at_ms: 1_797_844_658_000,
+            ..Session::default()
+        };
+        apply_session_overlays(&mut rerun, &hub_data);
+        assert_eq!(rerun.last_completed_at_ms, Some(1_797_844_600_000));
+        assert_eq!(rerun.status, SessionStatus::Running);
+        assert_eq!(rerun.activity, "Running new turn");
     }
 
     #[test]
