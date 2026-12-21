@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::hub_reader::open_sqlite_readonly;
-use crate::models::{AgentType, ChatMessage, CoreError, SessionStatus};
+use crate::models::{AgentType, ChatMessage, CoreError, SessionStatus, SpawnedSubagentRef};
 use crate::time_parse::{epoch_float_to_millis, epoch_int_to_millis, parse_flexible_timestamp_ms};
 
 /// Time window (`10 minutes`) during which an idle Antigravity session with
@@ -76,11 +76,21 @@ pub struct SubagentLineage {
     pub summary_title: String,
 }
 
-/// Subagent display name and role extracted from a parent session's transcript tool calls.
+/// Subagent display name, role, and launch position extracted from a parent session's transcript tool calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentHint {
     pub name: String,
     pub role: String,
+    pub step_index: i64,
+    pub spawn_order: usize,
+}
+
+/// Returns `true` when `tool_name` and `args` represent a subagent launch call
+/// (`invoke_subagent` or `swarm(action="add")`).
+pub fn is_subagent_launch_tool_call(tool_name: &str, args: Option<&Value>) -> bool {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    lower == "invoke_subagent"
+        || (lower == "swarm" && clean_tool_arg_str(args, "action").eq_ignore_ascii_case("add"))
 }
 
 /// Parsed subagent transcript messages alongside latest turn `summary` and `activity`.
@@ -550,6 +560,7 @@ pub fn extract_parent_subagent_hints(
         let calls = extract_all_tool_calls(raw_step.tool_calls.as_ref());
         if !calls.is_empty() && !seen_hint_steps.contains(&effective_step) {
             let mut step_hints = Vec::new();
+            let mut order = 0usize;
             for (tool_name, args_opt, _) in calls {
                 let lower = tool_name.trim().to_ascii_lowercase();
                 if lower == "invoke_subagent" {
@@ -564,17 +575,20 @@ pub fn extract_parent_subagent_hints(
                         step_hints.push(SubagentHint {
                             name,
                             role: type_name,
+                            step_index: effective_step,
+                            spawn_order: order,
                         });
+                        order = order.saturating_add(1);
                     }
-                } else if lower == "swarm"
-                    && clean_tool_arg_str(args_opt.as_ref(), "action").eq_ignore_ascii_case("add")
-                {
-                    let name = clean_tool_arg_str(args_opt.as_ref(), "name");
-                    if !name.is_empty() {
+                } else if is_subagent_launch_tool_call(&tool_name, args_opt.as_ref()) {
+                    for name in expand_swarm_add_names(args_opt.as_ref()) {
                         step_hints.push(SubagentHint {
                             name,
                             role: "swarm".to_string(),
+                            step_index: effective_step,
+                            spawn_order: order,
                         });
+                        order = order.saturating_add(1);
                     }
                 }
             }
@@ -745,6 +759,10 @@ fn parse_transcript_internal(
         }
     }
 
+    if !is_subagent {
+        attach_spawned_subagents(transcript_path, session_id, &mut by_step);
+    }
+
     let messages: Vec<ChatMessage> = by_step.into_values().collect();
     if !is_subagent {
         return Ok(SubagentTranscriptDetails {
@@ -909,7 +927,7 @@ fn build_chat_message(
         ("assistant", pl.content.trim().to_string())
     };
 
-    let (tool_name, tool_args_value, tool_args) = extract_first_tool_call(pl.tool_calls.as_ref());
+    let (tool_name, tool_args_value, tool_args) = select_primary_tool_call(pl.tool_calls.as_ref());
     let content = if content.is_empty() && !tool_name.is_empty() {
         synthesize_tool_content(&tool_name, tool_args_value.as_ref())
     } else {
@@ -1182,8 +1200,85 @@ pub(crate) fn strip_handoff_context(text: &str) -> &str {
     if after.trim().is_empty() { "" } else { after }
 }
 
-fn extract_first_tool_call(raw: Option<&Value>) -> (String, Option<Value>, String) {
-    extract_all_tool_calls(raw)
+fn expand_swarm_add_names(args: Option<&Value>) -> Vec<String> {
+    const MAX_SHARDED_SWARM_AGENTS: usize = 64;
+
+    let name = clean_tool_arg_str(args, "name");
+    if name.is_empty() {
+        return Vec::new();
+    }
+
+    let obj = args.and_then(Value::as_object);
+    let task_count = obj
+        .and_then(|o| o.get("tasks"))
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .map(|arr| arr.len().min(MAX_SHARDED_SWARM_AGENTS));
+
+    let shard_count = task_count.or_else(|| {
+        obj.and_then(|o| o.get("n"))
+            .and_then(|val| {
+                val.as_u64()
+                    .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+            .filter(|&n| n > 1)
+            .map(|n| {
+                usize::try_from(n.min(MAX_SHARDED_SWARM_AGENTS as u64))
+                    .unwrap_or(MAX_SHARDED_SWARM_AGENTS)
+            })
+    });
+
+    match shard_count {
+        Some(k) => (1..=k).map(|idx| format!("{name}-{idx}")).collect(),
+        None => vec![name],
+    }
+}
+
+fn attach_spawned_subagents(
+    transcript_path: &Path,
+    session_id: &str,
+    by_step: &mut BTreeMap<i64, ChatMessage>,
+) {
+    let hints = extract_parent_subagent_hints(transcript_path, session_id);
+    if hints.is_empty() {
+        return;
+    }
+
+    let mut grouped: HashMap<i64, Vec<(usize, SpawnedSubagentRef)>> = HashMap::new();
+    for (uid, hint) in hints {
+        let trimmed_uid = uid.trim();
+        if trimmed_uid.is_empty() {
+            continue;
+        }
+        grouped.entry(hint.step_index).or_default().push((
+            hint.spawn_order,
+            SpawnedSubagentRef {
+                id: trimmed_uid.to_string(),
+                name: hint.name,
+                role: hint.role,
+            },
+        ));
+    }
+
+    for (step_idx, mut refs) in grouped {
+        refs.sort_by(|(order_a, ref_a), (order_b, ref_b)| {
+            order_a.cmp(order_b).then_with(|| ref_a.id.cmp(&ref_b.id))
+        });
+        if let Some(msg) = by_step.get_mut(&step_idx) {
+            msg.spawned_subagents = refs.into_iter().map(|(_, item)| item).collect();
+        }
+    }
+}
+
+fn select_primary_tool_call(raw: Option<&Value>) -> (String, Option<Value>, String) {
+    let calls = extract_all_tool_calls(raw);
+    if let Some(non_launch) = calls
+        .iter()
+        .find(|(name, args, _)| !is_subagent_launch_tool_call(name, args.as_ref()))
+    {
+        return non_launch.clone();
+    }
+    calls
         .into_iter()
         .next()
         .unwrap_or_else(|| (String::new(), None, String::new()))
@@ -2443,6 +2538,8 @@ mod tests {
             Some(&SubagentHint {
                 name: "Codebase Researcher".to_string(),
                 role: "research".to_string(),
+                step_index: 1,
+                spawn_order: 0,
             })
         );
         assert_eq!(
@@ -2450,6 +2547,8 @@ mod tests {
             Some(&SubagentHint {
                 name: "browser".to_string(),
                 role: "browser".to_string(),
+                step_index: 1,
+                spawn_order: 1,
             })
         );
         assert_eq!(
@@ -2457,6 +2556,8 @@ mod tests {
             Some(&SubagentHint {
                 name: "worker-1".to_string(),
                 role: "swarm".to_string(),
+                step_index: 4,
+                spawn_order: 0,
             })
         );
         assert!(!hints.contains_key("99999999-9999-9999-9999-999999999999"));
@@ -2543,5 +2644,135 @@ mod tests {
 
         let msgs_only = parse_subagent_transcript(&tx_path, "sub-1").unwrap();
         assert_eq!(msgs_only, details.messages);
+    }
+
+    #[test]
+    fn extract_parent_subagent_hints_records_step_index_spawn_order_and_sharded_swarm() {
+        let dir = TempDir::new("parent-hints-sharded");
+        let parent_tx = dir.path().join("parent.jsonl");
+        let lines = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>Run audits</USER_REQUEST>"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Launching","tool_calls":[{"name":"invoke_subagent","args":{"Role":"Codebase Researcher","TypeName":"research"}},{"name":"invoke_subagent","args":{"Role":"","TypeName":"browser"}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","content":"{\"conversationId\":\"11111111-1111-1111-1111-111111111111\"}"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","content":"{\"conversationId\":\"22222222-2222-2222-2222-222222222222\"}"}"#,
+            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Sharded tasks","tool_calls":[{"name":"swarm","args":{"action":"add","name":"audit","tasks":["a","b"]}}]}"#,
+            r#"{"step_index":5,"source":"MODEL","type":"GENERIC","content":"{\"conversationId\":\"33333333-3333-3333-3333-333333333333\"}"}"#,
+            r#"{"step_index":6,"source":"MODEL","type":"GENERIC","content":"{\"conversationId\":\"44444444-4444-4444-4444-444444444444\"}"}"#,
+            r#"{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Sharded n","tool_calls":[{"name":"swarm","args":{"action":"add","name":"worker","n":2}}]}"#,
+            r#"{"step_index":8,"source":"MODEL","type":"GENERIC","content":"{\"conversationId\":\"55555555-5555-5555-5555-555555555555\"}"}"#,
+            r#"{"step_index":9,"source":"MODEL","type":"GENERIC","content":"{\"conversationId\":\"66666666-6666-6666-6666-666666666666\"}"}"#,
+        ]
+        .join("\n");
+        std::fs::write(&parent_tx, lines).unwrap();
+
+        let hints =
+            extract_parent_subagent_hints(&parent_tx, "00000000-0000-0000-0000-000000000000");
+        assert_eq!(
+            hints.get("11111111-1111-1111-1111-111111111111"),
+            Some(&SubagentHint {
+                name: "Codebase Researcher".to_string(),
+                role: "research".to_string(),
+                step_index: 1,
+                spawn_order: 0,
+            })
+        );
+        assert_eq!(
+            hints.get("22222222-2222-2222-2222-222222222222"),
+            Some(&SubagentHint {
+                name: "browser".to_string(),
+                role: "browser".to_string(),
+                step_index: 1,
+                spawn_order: 1,
+            })
+        );
+        assert_eq!(
+            hints.get("33333333-3333-3333-3333-333333333333"),
+            Some(&SubagentHint {
+                name: "audit-1".to_string(),
+                role: "swarm".to_string(),
+                step_index: 4,
+                spawn_order: 0,
+            })
+        );
+        assert_eq!(
+            hints.get("44444444-4444-4444-4444-444444444444"),
+            Some(&SubagentHint {
+                name: "audit-2".to_string(),
+                role: "swarm".to_string(),
+                step_index: 4,
+                spawn_order: 1,
+            })
+        );
+        assert_eq!(
+            hints.get("55555555-5555-5555-5555-555555555555"),
+            Some(&SubagentHint {
+                name: "worker-1".to_string(),
+                role: "swarm".to_string(),
+                step_index: 7,
+                spawn_order: 0,
+            })
+        );
+        assert_eq!(
+            hints.get("66666666-6666-6666-6666-666666666666"),
+            Some(&SubagentHint {
+                name: "worker-2".to_string(),
+                role: "swarm".to_string(),
+                step_index: 7,
+                spawn_order: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_transcript_attaches_spawned_subagents_prefers_non_subagent_tool_and_skips_unmatched_midflight()
+     {
+        let dir = TempDir::new("parse-transcript-subagents");
+        let tx_path = dir.path().join("transcript.jsonl");
+        let lines = [
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"invoke_subagent","args":{"Role":"Researcher","TypeName":"research"}},{"name":"invoke_subagent","args":{"Role":"Auditor","TypeName":"audit"}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","content":"Spawned AAAAaaaa-1111-2222-3333-444444444444 and bbbbbbbb-1111-2222-3333-444444444444"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"invoke_subagent","args":{"Role":"Explorer","TypeName":"research"}},{"name":"read_file","args":{"Path":"/repo/lib.rs"}}]}"#,
+            r#"{"step_index":4,"source":"MODEL","type":"GENERIC","content":"{\"conversationId\":\"cccccccc-1111-2222-3333-444444444444\"}"}"#,
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","content":"","tool_calls":[{"name":"invoke_subagent","args":{"Role":"Midflight","TypeName":"self"}}]}"#,
+        ]
+        .join("\n");
+        std::fs::write(&tx_path, lines).unwrap();
+
+        let msgs = parse_transcript(&tx_path, "00000000-0000-0000-0000-000000000000").unwrap();
+        assert_eq!(msgs.len(), 3);
+
+        assert_eq!(msgs[0].step_index, 1);
+        assert_eq!(msgs[0].tool_name, "invoke_subagent");
+        assert_eq!(
+            msgs[0].spawned_subagents,
+            vec![
+                crate::models::SpawnedSubagentRef {
+                    id: "aaaaaaaa-1111-2222-3333-444444444444".to_string(),
+                    name: "Researcher".to_string(),
+                    role: "research".to_string(),
+                },
+                crate::models::SpawnedSubagentRef {
+                    id: "bbbbbbbb-1111-2222-3333-444444444444".to_string(),
+                    name: "Auditor".to_string(),
+                    role: "audit".to_string(),
+                },
+            ]
+        );
+
+        assert_eq!(msgs[1].step_index, 3);
+        assert_eq!(msgs[1].tool_name, "read_file");
+        assert_eq!(msgs[1].content, "read_file: lib.rs");
+        assert_eq!(
+            msgs[1].spawned_subagents,
+            vec![crate::models::SpawnedSubagentRef {
+                id: "cccccccc-1111-2222-3333-444444444444".to_string(),
+                name: "Explorer".to_string(),
+                role: "research".to_string(),
+            }]
+        );
+
+        assert_eq!(msgs[2].step_index, 5);
+        assert_eq!(msgs[2].tool_name, "invoke_subagent");
+        assert!(msgs[2].spawned_subagents.is_empty());
     }
 }
