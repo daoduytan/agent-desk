@@ -1032,6 +1032,13 @@ impl AgentDeskView {
                     .child(self.render_diff_body(p, cx));
             }
 
+            let right_pane_el = if self.diff_split_drag.is_none() {
+                crate::motion::with_panel_enter(right_pane, "anim-diff-split-pane")
+                    .into_any_element()
+            } else {
+                right_pane.into_any_element()
+            };
+
             div()
                 .flex_1()
                 .min_w(px(0.0))
@@ -1042,7 +1049,7 @@ impl AgentDeskView {
                 .text_color(p.text_primary)
                 .child(chat_col)
                 .child(resizer)
-                .child(right_pane)
+                .child(right_pane_el)
         } else {
             chat_col
         }
@@ -3259,14 +3266,33 @@ impl AgentDeskView {
                     p,
                 )
             };
-            actions_row = actions_row.child(copy_btn.on_click(move |_event, _window, cx| {
-                cx.stop_propagation();
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                let key = copy_key_cb.clone();
-                copy_entity.update(cx, |this, cx| {
-                    this.trigger_copied_feedback(key, cx);
-                });
-            }));
+            let copy_el = if is_copied {
+                let copy_id = SharedString::from(format!("anim-msg-copied-{row_ix}-{}", msg.id));
+                crate::motion::with_micro_enter(
+                    copy_btn.on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        let key = copy_key_cb.clone();
+                        copy_entity.update(cx, |this, cx| {
+                            this.trigger_copied_feedback(key, cx);
+                        });
+                    }),
+                    gpui::ElementId::Name(copy_id),
+                )
+                .into_any_element()
+            } else {
+                copy_btn
+                    .on_click(move |_event, _window, cx| {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                        let key = copy_key_cb.clone();
+                        copy_entity.update(cx, |this, cx| {
+                            this.trigger_copied_feedback(key, cx);
+                        });
+                    })
+                    .into_any_element()
+            };
+            actions_row = actions_row.child(copy_el);
         }
         if let Some(quote) = quote_from_chat_message(msg, &source_session_id) {
             let quote_entity = view_entity.clone();
@@ -3705,63 +3731,71 @@ impl AgentDeskView {
         p: &'static ThemeTokens,
         view_entity: &Entity<Self>,
     ) -> Div {
-        let rel_time = format_relative_time(turn.started_at_ms, now_ms);
+        let persisted_msgs: &[ChatMessage] = self
+            .state
+            .selected_session_id
+            .as_deref()
+            .and_then(|sid| self.state.messages_by_session.get(sid))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let show_user_bubble =
+            crate::state::should_render_streaming_user_bubble(persisted_msgs, turn);
 
-        let mut user_prompt_area = div()
-            .w_full()
-            .min_w(px(0.0))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(render_markdown(
-                &turn.user_prompt,
-                "stream-user",
-                p,
-                p.msg_user_ink,
-            ));
-        if !turn.attachments.is_empty() {
-            let ws_path = self
-                .state
-                .selected_session_id
-                .as_deref()
-                .and_then(|sid| find_session_workspace_path(&self.state, sid));
-            user_prompt_area = user_prompt_area.child(self.render_message_attachments_themed(
-                &turn.attachments,
-                ws_path.as_deref(),
-                p,
-                view_entity,
-            ));
-        }
+        let user_bubble = show_user_bubble.then(|| {
+            let rel_time = format_relative_time(turn.started_at_ms, now_ms);
+            let mut user_prompt_area = div().w_full().min_w(px(0.0)).flex().flex_col().gap(px(6.0));
+            if !turn.attachments.is_empty() {
+                let ws_path = self
+                    .state
+                    .selected_session_id
+                    .as_deref()
+                    .and_then(|sid| find_session_workspace_path(&self.state, sid));
+                user_prompt_area = user_prompt_area.child(self.render_message_attachments_themed(
+                    &turn.attachments,
+                    ws_path.as_deref(),
+                    p,
+                    view_entity,
+                ));
+            }
+            if !turn.user_prompt.trim().is_empty() {
+                user_prompt_area = user_prompt_area.child(render_markdown(
+                    &turn.user_prompt,
+                    "stream-user",
+                    p,
+                    p.msg_user_ink,
+                ));
+            }
 
-        let user_bubble = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .max_w(px(640.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(14.0))
-                    .border_1()
-                    .border_color(p.msg_user_border)
-                    .bg(p.msg_user_bg)
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(user_prompt_area),
-            )
-            .when(!rel_time.is_empty(), |el| {
-                el.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(4.0))
+                .child(
                     div()
-                        .pr(px(4.0))
-                        .text_size(px(11.0))
-                        .text_color(p.text_muted)
-                        .child(rel_time),
+                        .max_w(px(640.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(14.0))
+                        .border_1()
+                        .border_color(p.msg_user_border)
+                        .bg(p.msg_user_bg)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(user_prompt_area),
                 )
-            });
+                .when(!rel_time.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .pr(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(p.text_muted)
+                            .child(rel_time),
+                    )
+                })
+        });
 
         let mut assistant_meta = div()
             .flex()
@@ -3844,8 +3878,11 @@ impl AgentDeskView {
                     )
                     .child(
                         div()
+                            .id("stream-thinking-scroll")
                             .w_full()
                             .min_w(px(0.0))
+                            .max_h(px(160.0))
+                            .overflow_y_scroll()
                             .text_size(px(12.0))
                             .line_height(px(18.0))
                             .text_color(p.text_secondary)
@@ -3855,23 +3892,11 @@ impl AgentDeskView {
         }
 
         if !turn.assistant_text.is_empty() {
-            let sid = self.state.selected_session_id.as_deref().unwrap_or("");
-            let sel_bg = tinted(p.accent_primary, 0.28);
-            let sel_ctx = MarkdownSelectionCtx {
-                selection: self.chat_selection.as_ref(),
-                selection_bg: sel_bg,
-                registry: &self.text_layouts,
-                view_entity,
-                session_id: sid,
-                message_id: "streaming",
-                author: "Assistant",
-            };
-            assistant_area = assistant_area.child(render_markdown_selectable(
+            assistant_area = assistant_area.child(render_markdown(
                 &turn.assistant_text,
                 "stream-assistant",
                 p,
                 p.text_primary,
-                Some(&sel_ctx),
             ));
         } else if turn.thinking_text.trim().is_empty() {
             assistant_area = assistant_area.child(
@@ -3889,7 +3914,7 @@ impl AgentDeskView {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(user_bubble)
+            .when_some(user_bubble, |el, bubble| el.child(bubble))
             .child(div().w_full().flex().child(assistant_area))
     }
 

@@ -13,10 +13,10 @@ mod gitforge_view;
 mod icons;
 mod inbox_state;
 mod inbox_view;
-mod macos_window;
 mod markdown;
 mod markdown_panel_state;
 mod markdown_panel_view;
+mod motion;
 mod project_manager_state;
 mod project_manager_view;
 mod quote_reply;
@@ -469,12 +469,15 @@ fn run_gui_app(overrides: GuiLaunchOverrides) {
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    // Custom titlebar: the 38px band in Column 1 hosts the
-                    // macOS traffic lights (spec §4.5).
+                    // Full-width 38px top bar (37px inner + 1px bottom border)
+                    // centers controls at y=18.5; native AppKit buttons are 16pt tall.
                     titlebar: Some(TitlebarOptions {
                         title: Some(app_info.name.into()),
                         appears_transparent: true,
-                        traffic_light_position: Some(point(px(14.0), px(2.0))),
+                        traffic_light_position: Some(point(
+                            px(14.0),
+                            px((crate::shell_layout::TITLEBAR_BAND_HEIGHT - 1.0 - 16.0) / 2.0),
+                        )),
                     }),
                     window_min_size: Some(size(
                         px(crate::shell_layout::WINDOW_MIN_WIDTH),

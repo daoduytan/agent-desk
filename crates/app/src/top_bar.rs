@@ -70,9 +70,7 @@ pub struct TopBarToolsInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopBarToolsModel {
     pub trigger_label: &'static str,
-    pub trigger_icon: IconName,
     pub trigger_active: bool,
-    pub aggregate_dot: ToolDotKind,
     pub items: [ToolMenuItem; 3],
 }
 
@@ -102,22 +100,11 @@ pub fn build_top_bar_tools_model(input: TopBarToolsInput) -> TopBarToolsModel {
     let wf_active = input.chat_view_mode == ChatViewMode::Workflows;
     let pr_active = input.chat_view_mode == ChatViewMode::PullRequests;
     let ext_active = input.chat_view_mode == ChatViewMode::Extensions;
-
-    let (trigger_label, trigger_icon, trigger_active) = if wf_active {
-        ("Workflows", IconName::Workflow, true)
-    } else if pr_active {
-        ("PR / MR", IconName::GitPullRequest, true)
-    } else if ext_active {
-        ("Extensions", IconName::Blocks, true)
-    } else {
-        ("Tools", IconName::Layers, false)
-    };
+    let trigger_active = wf_active || pr_active || ext_active;
 
     TopBarToolsModel {
-        trigger_label,
-        trigger_icon,
+        trigger_label: "…",
         trigger_active,
-        aggregate_dot: wf_dot,
         items: [
             ToolMenuItem {
                 id: ToolMenuId::Workflows,
@@ -212,15 +199,10 @@ impl AgentDeskView {
         })
     }
 
-    /// Full-width 38px top bar hosting macOS traffic-light space (when Sidebar
-    /// is expanded), Toggle Sidebar, drag region, Tools dropdown, and Settings.
+    /// Full-width 38px top bar hosting the always-visible macOS traffic-light
+    /// space, Toggle Sidebar, drag region, `…` Tools menu, and Settings.
     pub(crate) fn render_top_bar(&self, p: &ThemeTokens, cx: &mut Context<Self>) -> Div {
         let collapsed = self.state.sidebar_collapsed;
-        let left_pad = if collapsed {
-            px(10.0)
-        } else {
-            px(TRAFFIC_LIGHT_RESERVED_WIDTH)
-        };
 
         let toggle_sidebar_btn = ui_kit::icon_button(
             "top-bar-toggle-sidebar-btn",
@@ -257,17 +239,17 @@ impl AgentDeskView {
             p.text_secondary
         };
 
-        let mut tools_btn = div()
+        let tools_btn = div()
             .id("top-bar-tools-btn")
+            .w(px(26.0))
             .h(px(26.0))
-            .px(px(8.0))
             .rounded(px(6.0))
             .border_1()
             .border_color(trigger_border)
             .bg(trigger_bg)
             .flex()
             .items_center()
-            .gap(px(5.0))
+            .justify_center()
             .cursor_pointer()
             .hover(|style| style.bg(p.bg_hover))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -281,19 +263,10 @@ impl AgentDeskView {
                 }
                 cx.notify();
             }))
-            .child(icon(tools_model.trigger_icon, trigger_ink, px(14.0)).flex_shrink_0())
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(trigger_ink)
-                    .child(tools_model.trigger_label),
-            );
-        if let Some(dot_color) = tool_dot_color(tools_model.aggregate_dot, p) {
-            tools_btn = tools_btn.child(ui_kit::status_dot(dot_color, px(6.0)));
-        }
-        tools_btn =
-            tools_btn.child(icon(IconName::ChevronDown, p.text_muted, px(13.0)).flex_shrink_0());
+            .text_size(px(14.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(trigger_ink)
+            .child(tools_model.trigger_label);
 
         let settings_active = self.state.active_modal == ActiveModal::Settings;
         let indicator = settings_indicator(
@@ -338,7 +311,7 @@ impl AgentDeskView {
             .bg(p.bg_deep)
             .border_b_1()
             .border_color(p.border_hairline)
-            .pl(left_pad)
+            .pl(px(TRAFFIC_LIGHT_RESERVED_WIDTH))
             .pr(px(10.0))
             .flex()
             .items_center()
@@ -472,7 +445,10 @@ impl AgentDeskView {
                     cx.notify();
                 }),
             )
-            .child(menu)
+            .child(crate::motion::with_overlay_enter(
+                menu,
+                "anim-tools-dropdown",
+            ))
     }
 }
 
@@ -489,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn build_model_defaults_to_idle_tools_trigger_and_three_items() {
+    fn build_model_uses_ellipsis_trigger_and_three_items() {
         let model = build_top_bar_tools_model(TopBarToolsInput {
             chat_view_mode: ChatViewMode::Chat,
             workflows_offline: false,
@@ -497,10 +473,8 @@ mod tests {
             has_waiting_checkpoint: false,
             open_pr_count: 0,
         });
-        assert_eq!(model.trigger_label, "Tools");
-        assert_eq!(model.trigger_icon, IconName::Layers);
+        assert_eq!(model.trigger_label, "…");
         assert!(!model.trigger_active);
-        assert_eq!(model.aggregate_dot, ToolDotKind::None);
         assert_eq!(model.items.len(), 3);
         assert_eq!(model.items[0].id, ToolMenuId::Workflows);
         assert_eq!(model.items[1].id, ToolMenuId::PullRequests);
@@ -518,10 +492,8 @@ mod tests {
             has_waiting_checkpoint: true,
             open_pr_count: 150,
         });
-        assert_eq!(waiting.trigger_label, "Workflows");
-        assert_eq!(waiting.trigger_icon, IconName::Workflow);
+        assert_eq!(waiting.trigger_label, "…");
         assert!(waiting.trigger_active);
-        assert_eq!(waiting.aggregate_dot, ToolDotKind::Amber);
         assert_eq!(waiting.items[0].dot, ToolDotKind::Amber);
         assert_eq!(waiting.items[0].count_label.as_deref(), Some("2"));
         assert!(waiting.items[0].active);
@@ -534,7 +506,6 @@ mod tests {
             has_waiting_checkpoint: false,
             open_pr_count: 0,
         });
-        assert_eq!(offline.aggregate_dot, ToolDotKind::Muted);
         assert_eq!(offline.items[0].dot, ToolDotKind::Muted);
 
         let running = build_top_bar_tools_model(TopBarToolsInput {
@@ -544,10 +515,8 @@ mod tests {
             has_waiting_checkpoint: false,
             open_pr_count: 4,
         });
-        assert_eq!(running.trigger_label, "PR / MR");
-        assert_eq!(running.trigger_icon, IconName::GitPullRequest);
+        assert_eq!(running.trigger_label, "…");
         assert!(running.trigger_active);
-        assert_eq!(running.aggregate_dot, ToolDotKind::Positive);
         assert_eq!(running.items[0].dot, ToolDotKind::Positive);
         assert_eq!(running.items[1].count_label.as_deref(), Some("4"));
         assert!(running.items[1].active);

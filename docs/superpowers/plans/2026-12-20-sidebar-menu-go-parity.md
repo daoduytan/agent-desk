@@ -19,7 +19,13 @@
 3. Running/Finished counts luôn hiện; Workflows/Extensions trailing theo Go; Labels ẩn khi rỗng + `Clear`; Status/Labels collapsed meta theo Go.
 4. `view.rs` nạp expanded keys từ `settings_store`; Spotlight chọn group tự mở project.
 
-## Task 3 — Verification
+## Task 3 (2026-12-21) — Hover `…` overlay & ẩn badge
+
+1. Tách nút `…` khỏi trailing; đặt absolute right 5px/top 5px trong wrapper `relative` của row.
+2. Thêm `group_hover` cho trailing để ẩn badge khi hover; giữ `…` hiện khi hover hoặc menu mở.
+3. Áp dụng tương tự cho group row.
+
+## Task 4 — Verification
 
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`

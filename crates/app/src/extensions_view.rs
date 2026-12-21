@@ -2160,7 +2160,7 @@ impl AgentDeskView {
         container
     }
 
-    pub(crate) fn render_ext_modal(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub(crate) fn render_ext_modal(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let ext = &self.state.extensions;
         if ext.active_modal == ExtensionsModalKind::None {
@@ -2628,7 +2628,7 @@ impl AgentDeskView {
                     this.state.extensions.close_modal();
                     cx.notify();
                 }))
-                .child(
+                .child(crate::motion::with_modal_enter(
                     div()
                         .id("ext-modal-card")
                         .on_mouse_down(gpui::MouseButton::Left, |_event, _window, cx| {
@@ -2686,7 +2686,9 @@ impl AgentDeskView {
                                 .p(px(14.0))
                                 .child(body),
                         ),
-                ),
+                    "anim-ext-modal",
+                ))
+                .into_any_element(),
         )
     }
 

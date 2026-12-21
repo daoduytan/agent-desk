@@ -15,7 +15,7 @@ use std::rc::Rc;
 use gpui::{
     App, Bounds, ClipboardItem, Context, Element, ElementId, FontWeight, GlobalElementId,
     HighlightStyle, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    Pixels, Point, Stateful, Styled, StyledText, TextLayout, Window, div, prelude::*, px, size,
+    Pixels, Point, Styled, StyledText, TextLayout, Window, div, prelude::*, px, size,
 };
 
 use crate::icons::{IconName, icon};
@@ -383,7 +383,7 @@ impl AgentDeskView {
         sel: &ChatTextSelection,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<Stateful<gpui::Div>> {
+    ) -> Option<gpui::AnyElement> {
         if sel.dragging || sel.is_empty() {
             return None;
         }
@@ -516,7 +516,10 @@ impl AgentDeskView {
             }
         }
 
-        Some(bar)
+        Some(
+            crate::motion::with_overlay_enter(bar, "anim-chat-selection-popover")
+                .into_any_element(),
+        )
     }
 }
 

@@ -1,13 +1,16 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agent_desk_core::acp::manager::{
     SessionCreateFailedCallback, SessionCreatedCallback, StartSessionOptions,
 };
-use agent_desk_core::acp::{AcpEvent, AgentRuntime, PendingPermissionInfo, build_acp_prompt_text};
+use agent_desk_core::acp::{
+    AcpEvent, AcpUpdateKind, AgentRuntime, PendingPermissionInfo, build_acp_prompt_text,
+};
 use agent_desk_core::agent_store::delete_agent_session;
 use agent_desk_core::antigravity_ls::cancel_cascade_direct;
 use agent_desk_core::attachments::{
@@ -46,6 +49,7 @@ use agent_desk_core::network::AccessEndpoint;
 use agent_desk_core::questions::{AskQuestionAnswer, split_recommended_option};
 use agent_desk_core::settings_store::SettingsStore;
 use agent_desk_core::skills::discover_installed_skills;
+use agent_desk_core::spotlight::compute_highlight_ranges;
 use agent_desk_core::tunnel::TunnelState;
 use agent_desk_core::voice::engine::{DesktopVoiceRuntime, MacOsSayBackend};
 use agent_desk_core::workflow::{
@@ -65,10 +69,11 @@ use agent_desk_server::{
     StopSubagentOutcome, is_external_permission_id, is_ls_permission_id,
 };
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, FontWeight,
-    Image, ImageFormat, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton,
-    MouseDownEvent, ObjectFit, PathPromptOptions, Pixels, Point, Render, Rgba, ScrollHandle,
-    SharedString, Stateful, Subscription, Task, Window, div, img, prelude::*, px, rgb, rgba,
+    AnimationExt as _, AnyElement, App, BoxShadow, ClipboardItem, Context, Div, ElementId, Entity,
+    FocusHandle, FontWeight, Image, ImageFormat, IntoElement, KeyDownEvent, ListAlignment,
+    ListState, MouseButton, MouseDownEvent, ObjectFit, PathPromptOptions, Pixels, Point, Render,
+    Rgba, ScrollHandle, SharedString, Stateful, Subscription, Task, Window, div, img, point,
+    prelude::*, px, rgb, rgba,
 };
 
 use crate::attachment_state::{
@@ -96,10 +101,10 @@ use crate::split_layout::{SplitDirection, SplitWorkspaceLayout, SplitWorkspaceMa
 use crate::state::{
     ActiveHeaderPopover, ActiveModal, ChatRow, ChatViewMode, ComposerEligibility, DiffFilter,
     DiffRow, ImageLightboxState, InboxRow, InlineRenameState, NewSessionDraft, QueuedPrompt,
-    SpotlightActionKind, SpotlightContextActionId, SpotlightItem, SpotlightItemKind,
-    SpotlightPaneFocus, SpotlightRow, SpotlightTypeFilter, StreamingTurn, WorkspaceState,
-    build_spotlight_context_actions, build_spotlight_preview, chat_load_more_splice,
-    format_relative_time,
+    SpotlightActionKind, SpotlightBadgeTone, SpotlightContextActionId, SpotlightItem,
+    SpotlightItemKind, SpotlightPaneFocus, SpotlightRow, SpotlightStatusDot, SpotlightTypeFilter,
+    StreamingTurn, WorkspaceState, build_spotlight_context_actions, build_spotlight_preview,
+    chat_load_more_splice, format_relative_time,
 };
 use crate::theme;
 use crate::ui_kit;
@@ -550,6 +555,97 @@ fn resolve_manual_prompt_dispatch_target(
 
 fn collapse_whitespace_single_line(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Minimum interval between streaming tail `ListState::splice` repaints (~30fps)
+/// so rapid token bursts render smoothly without thrashing GPUI layout.
+const STREAM_UI_FLUSH_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Coalesces consecutive [`AcpEvent::Update`] items sharing `(session_id, kind)`
+/// while preserving strict ordering around all non-Update events.
+fn coalesce_acp_events(events: Vec<AcpEvent>) -> Vec<AcpEvent> {
+    let mut out: Vec<AcpEvent> = Vec::with_capacity(events.len());
+    for ev in events {
+        if let AcpEvent::Update {
+            session_id,
+            kind,
+            text,
+        } = ev
+        {
+            if let Some(AcpEvent::Update {
+                session_id: prev_sid,
+                kind: prev_kind,
+                text: prev_text,
+            }) = out.last_mut()
+                && *prev_sid == session_id
+                && *prev_kind == kind
+            {
+                match kind {
+                    AcpUpdateKind::AgentMessageChunk | AcpUpdateKind::AgentThoughtChunk => {
+                        prev_text.push_str(&text);
+                    }
+                    AcpUpdateKind::ToolActivity => {
+                        *prev_text = text;
+                    }
+                    AcpUpdateKind::OtherSummary => {
+                        if !text.is_empty() {
+                            *prev_text = text;
+                        }
+                    }
+                }
+                continue;
+            }
+            out.push(AcpEvent::Update {
+                session_id,
+                kind,
+                text,
+            });
+        } else {
+            out.push(ev);
+        }
+    }
+    out
+}
+
+fn chat_row_unchanged(row: &ChatRow, prev_msgs: &[ChatMessage], next_msgs: &[ChatMessage]) -> bool {
+    match row {
+        ChatRow::LoadMore { .. } | ChatRow::BranchDivider => true,
+        ChatRow::Message { message_index } => {
+            prev_msgs.get(*message_index) == next_msgs.get(*message_index)
+        }
+        ChatRow::ToolGroup { message_indices } => message_indices
+            .iter()
+            .all(|idx| prev_msgs.get(*idx) == next_msgs.get(*idx)),
+        // StreamingTurn's user-bubble visibility depends on whether the persisted
+        // message list changed, so splice it whenever the message count changed.
+        ChatRow::StreamingTurn => prev_msgs.len() == next_msgs.len(),
+    }
+}
+
+/// Computes the minimal suffix `(range_in_prev, replacement_count)` to pass to
+/// `ListState::splice` when staying on the same session across a reload, or
+/// `None` when every rendered row and its backing message data are identical.
+fn compute_chat_list_splice(
+    prev_rows: &[ChatRow],
+    prev_msgs: &[ChatMessage],
+    next_rows: &[ChatRow],
+    next_msgs: &[ChatMessage],
+) -> Option<(Range<usize>, usize)> {
+    let min_len = prev_rows.len().min(next_rows.len());
+    let mut prefix = 0usize;
+    while prefix < min_len
+        && prev_rows[prefix] == next_rows[prefix]
+        && chat_row_unchanged(&prev_rows[prefix], prev_msgs, next_msgs)
+    {
+        prefix = prefix.saturating_add(1);
+    }
+    if prefix == prev_rows.len() && prefix == next_rows.len() {
+        return None;
+    }
+    Some((
+        prefix..prev_rows.len(),
+        next_rows.len().saturating_sub(prefix),
+    ))
 }
 
 fn should_reset_chat_after_reload(
@@ -1329,18 +1425,156 @@ pub(crate) fn metadata_error_banner(message: &str, p: &'static theme::ThemeToken
         .child(message.to_string())
 }
 
-fn spotlight_kind_badge(kind: &SpotlightItemKind) -> (&'static str, u32) {
-    match kind {
-        SpotlightItemKind::Session { .. } => ("Phiên", 0x3b82f6),
-        SpotlightItemKind::Project { .. } => ("Dự án", 0x22c55e),
-        SpotlightItemKind::Group { .. } => ("Nhóm", 0x06b6d4),
-        SpotlightItemKind::Label { .. } => ("Nhãn", 0xa855f7),
-        SpotlightItemKind::Action { .. } => ("Lệnh", 0xf59e0b),
-        SpotlightItemKind::WorkflowTemplate { .. } | SpotlightItemKind::WorkflowRun { .. } => {
-            ("Workflow", 0x0ea5e9)
-        }
-        SpotlightItemKind::AutomationJob { .. } => ("Lịch", 0x14b8a6),
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SpotlightModalGeometry {
+    top_offset: f32,
+    width: f32,
+    max_height: f32,
+    detail_width: f32,
+}
+
+fn spotlight_modal_geometry(viewport_w: f32, viewport_h: f32) -> SpotlightModalGeometry {
+    let top_offset = (viewport_h * 0.12).clamp(20.0, 120.0);
+    let width = (viewport_w - 32.0).clamp(540.0, 780.0);
+    let available_h = (viewport_h - top_offset - 24.0).max(240.0);
+    let max_height = available_h.min(viewport_h * 0.74).clamp(300.0, 620.0);
+    let detail_width = (width * 0.425).round().clamp(240.0, 332.0);
+    SpotlightModalGeometry {
+        top_offset,
+        width,
+        max_height,
+        detail_width,
     }
+}
+
+fn spotlight_kind_tag(kind: &SpotlightItemKind, is_sub_session: bool) -> &'static str {
+    match kind {
+        SpotlightItemKind::Session { .. } => {
+            if is_sub_session {
+                "Sub"
+            } else {
+                "Session"
+            }
+        }
+        SpotlightItemKind::Project { .. } => "Project",
+        SpotlightItemKind::Group { .. } => "Group",
+        SpotlightItemKind::Label { .. } => "Label",
+        SpotlightItemKind::Action { .. } => "Action",
+        SpotlightItemKind::WorkflowTemplate { .. } | SpotlightItemKind::WorkflowRun { .. } => {
+            "Workflow"
+        }
+        SpotlightItemKind::AutomationJob { .. } => "Schedule",
+    }
+}
+
+fn spotlight_action_icon(action: SpotlightActionKind) -> crate::icons::IconName {
+    use crate::icons::IconName;
+    match action {
+        SpotlightActionKind::NewSession => IconName::Plus,
+        SpotlightActionKind::ReloadWorkspace => IconName::RefreshCw,
+        SpotlightActionKind::ToggleSidebar => IconName::PanelLeft,
+        SpotlightActionKind::ToggleKeepAwake => IconName::Zap,
+        SpotlightActionKind::ToggleGlobalAutoApprove => IconName::ShieldCheck,
+        SpotlightActionKind::OpenRemoteAccess => IconName::Smartphone,
+        SpotlightActionKind::OpenShortcuts => IconName::Command,
+        SpotlightActionKind::OpenProjectManager => IconName::FolderOpen,
+        SpotlightActionKind::CleanIdleProjects => IconName::Trash,
+        SpotlightActionKind::OpenActiveProjectInEditor => IconName::ExternalLink,
+        SpotlightActionKind::OpenActiveProjectInFinder => IconName::FolderOpen,
+        SpotlightActionKind::OpenPullRequests | SpotlightActionKind::RefreshPullRequests => {
+            IconName::GitPullRequest
+        }
+        SpotlightActionKind::OpenGitAccounts => IconName::Settings,
+        SpotlightActionKind::OpenExtensionsSubagents => IconName::Bot,
+        SpotlightActionKind::OpenExtensionsSkills => IconName::Book,
+        SpotlightActionKind::OpenExtensionsMcp => IconName::Server,
+        SpotlightActionKind::RescanExtensions => IconName::Blocks,
+        SpotlightActionKind::ToggleVoiceMode => IconName::Mic,
+        SpotlightActionKind::OpenVoiceSettings => IconName::Sliders,
+        SpotlightActionKind::StopVoiceSpeaking => IconName::Square,
+        SpotlightActionKind::ReplayVoiceAnnouncement => IconName::Volume2,
+    }
+}
+
+fn spotlight_context_action_icon(id: SpotlightContextActionId) -> crate::icons::IconName {
+    use crate::icons::IconName;
+    match id {
+        SpotlightContextActionId::OpenSession
+        | SpotlightContextActionId::FilterProject
+        | SpotlightContextActionId::FilterGroup
+        | SpotlightContextActionId::FilterLabel
+        | SpotlightContextActionId::RunPrimary => IconName::ArrowRight,
+        SpotlightContextActionId::OpenInSplit => IconName::Columns2,
+        SpotlightContextActionId::SplitDown => IconName::Rows2,
+        SpotlightContextActionId::OpenInNewWindow
+        | SpotlightContextActionId::OpenProjectInEditor => IconName::ExternalLink,
+        SpotlightContextActionId::TogglePin => IconName::Pin,
+        SpotlightContextActionId::NewSubSession => IconName::GitBranch,
+        SpotlightContextActionId::RenameSession => IconName::Pencil,
+        SpotlightContextActionId::DeleteSession => IconName::Trash,
+        SpotlightContextActionId::NewSessionInProject
+        | SpotlightContextActionId::NewSessionInGroup => IconName::Plus,
+        SpotlightContextActionId::ToggleProjectAutoApprove => IconName::ShieldCheck,
+    }
+}
+
+fn spotlight_kbd(label: &'static str, p: &theme::ThemeTokens) -> Div {
+    div()
+        .px(px(6.0))
+        .py(px(3.0))
+        .rounded(px(5.0))
+        .border_1()
+        .border_color(p.border_strong)
+        .bg(p.bg_raised)
+        .text_size(px(11.0))
+        .line_height(px(11.0))
+        .text_color(p.text_secondary)
+        .child(label)
+}
+
+fn render_spotlight_highlighted_title(title: &str, query: &str, p: &theme::ThemeTokens) -> Div {
+    let ranges = compute_highlight_ranges(title, query);
+    if ranges.is_empty() {
+        return div()
+            .truncate()
+            .text_size(px(13.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(p.text_primary)
+            .child(title.to_string());
+    }
+    let match_bg = Rgba {
+        a: 0.26,
+        ..p.accent_primary
+    };
+    let mut row = div()
+        .flex()
+        .items_baseline()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_size(px(13.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(p.text_primary);
+    let mut cursor = 0usize;
+    for r in ranges {
+        if r.start > cursor && r.start <= title.len() {
+            row = row.child(title[cursor..r.start].to_string());
+        }
+        if r.end > r.start && r.end <= title.len() {
+            row = row.child(
+                div()
+                    .px(px(1.5))
+                    .rounded(px(3.0))
+                    .bg(match_bg)
+                    .text_color(p.text_primary)
+                    .child(title[r.start..r.end].to_string()),
+            );
+        }
+        cursor = cursor.max(r.end);
+    }
+    if cursor < title.len() {
+        row = row.child(title[cursor..].to_string());
+    }
+    row
 }
 
 pub(crate) fn normalize_project_path_for_compare(path: &str) -> String {
@@ -1660,6 +1894,7 @@ pub struct AgentDeskView {
     modal_previous_focus: Option<FocusHandle>,
     pub(crate) sidebar_scroll: ScrollHandle,
     spotlight_scroll: ScrollHandle,
+    spotlight_detail_scroll: ScrollHandle,
     label_manager_scroll: ScrollHandle,
     group_manager_scroll: ScrollHandle,
     group_members_scroll: ScrollHandle,
@@ -1691,8 +1926,6 @@ pub struct AgentDeskView {
     pub(crate) composer_preview_mode: bool,
     /// Open project `…` context menu popover (spec §4.6), rendered at root.
     pub(crate) sidebar_popover: Option<SidebarPopoverState>,
-    /// Tracks last applied native macOS traffic-light visibility.
-    pub(crate) traffic_light_sync: crate::macos_window::TrafficLightSyncState,
     /// Whether the Inbox filter popover is currently open (rendered at root).
     pub(crate) inbox_filter_open: bool,
     /// Anchor position for the Inbox filter popover.
@@ -1716,6 +1949,10 @@ pub struct AgentDeskView {
     /// Active `"Copied"` chip key (cleared automatically after 1.8s).
     pub(crate) copied_feedback_key: Option<String>,
     copied_feedback_seq: u64,
+    /// Generation-guarded slide transition state for the Sidebar column.
+    pub(crate) sidebar_transition: crate::motion::SidebarTransition,
+    /// Last observed viewport width (px), used to compute Sidebar slide targets on toggle.
+    last_window_w: f32,
     /// Active or completed drag-to-select text state inside chat message bubbles.
     pub(crate) chat_selection: Option<crate::text_select::ChatTextSelection>,
     /// Prepainted `TextLayout` registry backing drag-to-select hit-testing.
@@ -1741,6 +1978,9 @@ pub struct AgentDeskView {
     reload_queued: bool,
     reload_clear_errors_pending: bool,
     _subagent_poll_task: Option<Task<()>>,
+    last_stream_flush_at: Option<Instant>,
+    stream_flush_dirty: bool,
+    _stream_flush_task: Option<Task<()>>,
     wf_prompt_guard_in_flight: HashSet<String>,
     wf_queue_guard_in_flight: HashSet<String>,
     pub(crate) wf_attach_submit_in_flight: bool,
@@ -1884,9 +2124,11 @@ impl AgentDeskView {
         let spotlight_esc_weak = cx.entity().downgrade();
         let spotlight_nav_weak = cx.entity().downgrade();
         let spotlight_tab_weak = cx.entity().downgrade();
+        let spotlight_right_weak = cx.entity().downgrade();
+        let spotlight_left_weak = cx.entity().downgrade();
         let spotlight_input = cx.new(|cx| {
             let mut input = ComposerView::new(
-                "Search sessions, projects, groups, labels, commands...",
+                "Search projects, groups, sessions...",
                 move |_query, window, cx| {
                     let _ = spotlight_submit_weak.update(cx, |this, cx| {
                         this.handle_spotlight_submit(window, cx);
@@ -1895,6 +2137,7 @@ impl AgentDeskView {
                 cx,
             );
             input.set_single_line(true);
+            input.set_borderless(true);
             input.set_allow_empty_submit(true);
             input.set_clear_on_submit(false);
             input.set_on_escape(move |window, cx| {
@@ -1910,6 +2153,16 @@ impl AgentDeskView {
             input.set_on_tab(move |shift, _window, cx| {
                 let _ = spotlight_tab_weak.update(cx, |this, cx| {
                     this.handle_spotlight_tab(shift, cx);
+                });
+            });
+            input.set_on_right_at_end(move |_window, cx| {
+                let _ = spotlight_right_weak.update(cx, |this, cx| {
+                    this.handle_spotlight_right_at_end(cx);
+                });
+            });
+            input.set_on_left_capture(move |_window, cx| {
+                let _ = spotlight_left_weak.update(cx, |this, cx| {
+                    this.handle_spotlight_left_from_actions(cx);
                 });
             });
             input
@@ -2545,16 +2798,25 @@ impl AgentDeskView {
         let mut rx = acp_rx;
         let acp_pump_task = cx.spawn(async move |this, cx| {
             loop {
-                let (ev, rx_back) = cx
+                let (batch, rx_back) = cx
                     .background_executor()
-                    .spawn(async move { (rx.recv().ok(), rx) })
+                    .spawn(async move {
+                        let Ok(first) = rx.recv() else {
+                            return (Vec::new(), rx);
+                        };
+                        let mut raw = vec![first];
+                        while let Ok(next) = rx.try_recv() {
+                            raw.push(next);
+                        }
+                        (coalesce_acp_events(raw), rx)
+                    })
                     .await;
                 rx = rx_back;
-                let Some(ev) = ev else {
+                if batch.is_empty() {
                     break;
-                };
+                }
                 if this
-                    .update(cx, |view, cx| view.handle_acp_event(ev, cx))
+                    .update(cx, |view, cx| view.handle_acp_events(batch, cx))
                     .is_err()
                 {
                     break;
@@ -2732,6 +2994,7 @@ impl AgentDeskView {
             modal_previous_focus: None,
             sidebar_scroll: ScrollHandle::new(),
             spotlight_scroll: ScrollHandle::new(),
+            spotlight_detail_scroll: ScrollHandle::new(),
             label_manager_scroll: ScrollHandle::new(),
             group_manager_scroll: ScrollHandle::new(),
             group_members_scroll: ScrollHandle::new(),
@@ -2756,7 +3019,6 @@ impl AgentDeskView {
             markdown_panel_scroll: ScrollHandle::new(),
             composer_preview_mode: false,
             sidebar_popover: None,
-            traffic_light_sync: crate::macos_window::TrafficLightSyncState::default(),
             inbox_filter_open: false,
             inbox_filter_anchor: Point::default(),
             inbox_filter_scroll: ScrollHandle::new(),
@@ -2768,6 +3030,8 @@ impl AgentDeskView {
             toc_hovered_index: None,
             copied_feedback_key: None,
             copied_feedback_seq: 0,
+            sidebar_transition: crate::motion::SidebarTransition::default(),
+            last_window_w: 1280.0,
             chat_selection: None,
             text_layouts: crate::text_select::TextLayoutRegistry::default(),
             last_text_layout_session_id: None,
@@ -2791,6 +3055,9 @@ impl AgentDeskView {
             reload_queued: false,
             reload_clear_errors_pending: false,
             _subagent_poll_task: None,
+            last_stream_flush_at: None,
+            stream_flush_dirty: false,
+            _stream_flush_task: None,
             wf_prompt_guard_in_flight: HashSet::new(),
             wf_queue_guard_in_flight: HashSet::new(),
             wf_attach_submit_in_flight: false,
@@ -2926,7 +3193,21 @@ impl AgentDeskView {
         self.reload_in_flight = false;
         let prev_selected_id = self.state.selected_session_id.clone();
         let prev_chat_rows = self.chat_rows.clone();
-        let prev_visible_msgs: Vec<ChatMessage> = self.state.visible_messages().0.to_vec();
+        let prev_all_msgs: Vec<ChatMessage> = match &self.state.chat_view_mode {
+            ChatViewMode::Subagent { subagent_id, .. } => self
+                .state
+                .subagent_messages
+                .get(subagent_id)
+                .cloned()
+                .unwrap_or_default(),
+            _ => self
+                .state
+                .selected_session_id
+                .as_deref()
+                .and_then(|sid| self.state.messages_by_session.get(sid))
+                .cloned()
+                .unwrap_or_default(),
+        };
         let prev_editing_label = self.state.label_form.editing_label_id.clone();
         let prev_editing_group = self.state.group_form.editing_group_id.clone();
 
@@ -3021,18 +3302,34 @@ impl AgentDeskView {
         self.sync_inbox_list(refresh_skills_and_diff);
 
         let next_chat_rows = self.state.build_chat_rows();
-        let next_visible_msgs = self.state.visible_messages().0;
-        let chat_changed = refresh_skills_and_diff
-            || should_reset_chat_after_reload(
-                prev_selected_id.as_deref(),
-                self.state.selected_session_id.as_deref(),
-                &prev_chat_rows,
-                &next_chat_rows,
-            )
-            || prev_visible_msgs.as_slice() != next_visible_msgs;
-        if chat_changed {
+        let next_all_msgs: &[ChatMessage] = match &self.state.chat_view_mode {
+            ChatViewMode::Subagent { subagent_id, .. } => self
+                .state
+                .subagent_messages
+                .get(subagent_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            _ => self
+                .state
+                .selected_session_id
+                .as_deref()
+                .and_then(|sid| self.state.messages_by_session.get(sid))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        };
+        let selection_changed =
+            prev_selected_id.as_deref() != self.state.selected_session_id.as_deref();
+        if refresh_skills_and_diff || selection_changed {
             self.chat_rows = next_chat_rows;
             self.chat_list.reset(self.chat_rows.len());
+        } else if let Some((range, count)) = compute_chat_list_splice(
+            &prev_chat_rows,
+            &prev_all_msgs,
+            &next_chat_rows,
+            next_all_msgs,
+        ) {
+            self.chat_rows = next_chat_rows;
+            self.chat_list.splice(range, count);
         }
 
         if self.state.chat_view_mode == ChatViewMode::Diff && refresh_skills_and_diff {
@@ -3334,23 +3631,36 @@ impl AgentDeskView {
         .detach();
     }
 
-    /// Toggles sidebar visibility, persists it in `ShellLayout`, and schedules a UI re-render.
+    /// Toggles sidebar visibility, persists it in `ShellLayout`, and schedules a
+    /// generation-guarded slide animation.
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.state.toggle_sidebar();
         self.state.shell_layout.sidebar_collapsed = self.state.sidebar_collapsed;
         self.persist_shell_layout();
         self.close_sidebar_popover(cx);
         self.close_inbox_overlays(cx);
+        let sidebar_w = self
+            .state
+            .shell_layout
+            .effective_widths(self.last_window_w)
+            .0;
+        let generation = if self.state.sidebar_collapsed {
+            self.sidebar_transition.start_close(sidebar_w)
+        } else {
+            self.sidebar_transition.start_open(sidebar_w)
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(crate::motion::LAYOUT_MS))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.sidebar_transition.finish_if_current(generation) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
-    }
-
-    pub(crate) fn sync_traffic_lights(&mut self, window: &Window) {
-        if let Some(hidden) = self
-            .traffic_light_sync
-            .next_hidden_update(self.state.sidebar_collapsed, window.is_fullscreen())
-        {
-            crate::macos_window::set_traffic_lights_hidden(window, hidden);
-        }
     }
 
     pub(crate) fn trigger_copied_feedback(&mut self, key: String, cx: &mut Context<Self>) {
@@ -3745,6 +4055,32 @@ impl AgentDeskView {
             .spotlight
             .set_type_filter(SpotlightTypeFilter::All);
         self.spotlight_input.update(cx, |input, cx| {
+            input.set_capture_left_arrow(false);
+            input.restore_text(String::new(), cx);
+        });
+        self.state
+            .refresh_spotlight(self.keep_awake_enabled, self.state.auto_approve.global, "");
+        if let Some(ix) = self.state.spotlight.selected_row_index {
+            self.spotlight_scroll.scroll_to_item(ix);
+        }
+        let focus_handle = self.spotlight_input.read(cx).focus_handle().clone();
+        window.focus(&focus_handle);
+        cx.notify();
+    }
+
+    fn sync_spotlight_input_pane_capture(&self, cx: &mut Context<Self>) {
+        let capture_left = self.state.spotlight.active_pane == SpotlightPaneFocus::Actions;
+        self.spotlight_input.update(cx, |input, _cx| {
+            input.set_capture_left_arrow(capture_left);
+        });
+    }
+
+    fn handle_spotlight_clear_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.active_modal != ActiveModal::Spotlight {
+            return;
+        }
+        self.spotlight_input.update(cx, |input, cx| {
+            input.set_capture_left_arrow(false);
             input.restore_text(String::new(), cx);
         });
         self.state
@@ -3760,18 +4096,22 @@ impl AgentDeskView {
     fn handle_spotlight_type_filter(
         &mut self,
         filter: SpotlightTypeFilter,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.state.active_modal != ActiveModal::Spotlight {
             return;
         }
         self.state.spotlight.set_type_filter(filter);
+        self.sync_spotlight_input_pane_capture(cx);
         let q = self.state.spotlight.query.clone();
         self.state
             .refresh_spotlight(self.keep_awake_enabled, self.state.auto_approve.global, q);
         if let Some(ix) = self.state.spotlight.selected_row_index {
             self.spotlight_scroll.scroll_to_item(ix);
         }
+        let focus_handle = self.spotlight_input.read(cx).focus_handle().clone();
+        window.focus(&focus_handle);
         cx.notify();
     }
 
@@ -3783,10 +4123,59 @@ impl AgentDeskView {
             self.state.spotlight.focus_results_pane();
         } else if let Some(item) = self.state.active_spotlight_item() {
             let actions = build_spotlight_context_actions(&self.state, item);
-            let enabled_count = actions.iter().filter(|a| !a.disabled).count();
-            self.state.spotlight.focus_actions_pane(enabled_count);
+            self.state.spotlight.focus_actions_pane_for(&actions);
         }
+        self.sync_spotlight_input_pane_capture(cx);
         cx.notify();
+    }
+
+    fn handle_spotlight_right_at_end(&mut self, cx: &mut Context<Self>) {
+        if self.state.active_modal != ActiveModal::Spotlight
+            || self.state.spotlight.active_pane != SpotlightPaneFocus::Results
+        {
+            return;
+        }
+        if let Some(item) = self.state.active_spotlight_item() {
+            let actions = build_spotlight_context_actions(&self.state, item);
+            self.state.spotlight.focus_actions_pane_for(&actions);
+            self.sync_spotlight_input_pane_capture(cx);
+            cx.notify();
+        }
+    }
+
+    fn handle_spotlight_left_from_actions(&mut self, cx: &mut Context<Self>) {
+        if self.state.active_modal != ActiveModal::Spotlight
+            || self.state.spotlight.active_pane != SpotlightPaneFocus::Actions
+        {
+            return;
+        }
+        self.state.spotlight.focus_results_pane();
+        self.sync_spotlight_input_pane_capture(cx);
+        cx.notify();
+    }
+
+    fn handle_spotlight_hover_row(&mut self, row_ix: usize, cx: &mut Context<Self>) {
+        if self.state.active_modal != ActiveModal::Spotlight {
+            return;
+        }
+        if self.state.spotlight.highlight_row(row_ix) {
+            self.sync_spotlight_input_pane_capture(cx);
+            cx.notify();
+        }
+    }
+
+    fn handle_spotlight_hover_action(&mut self, act_ix: usize, cx: &mut Context<Self>) {
+        if self.state.active_modal != ActiveModal::Spotlight {
+            return;
+        }
+        let Some(item) = self.state.active_spotlight_item().cloned() else {
+            return;
+        };
+        let actions = build_spotlight_context_actions(&self.state, &item);
+        if self.state.spotlight.highlight_action(act_ix, &actions) {
+            self.sync_spotlight_input_pane_capture(cx);
+            cx.notify();
+        }
     }
 
     fn handle_spotlight_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3794,6 +4183,7 @@ impl AgentDeskView {
             && self.state.spotlight.active_pane == SpotlightPaneFocus::Actions
         {
             self.state.spotlight.focus_results_pane();
+            self.sync_spotlight_input_pane_capture(cx);
             cx.notify();
             return;
         }
@@ -3817,6 +4207,7 @@ impl AgentDeskView {
             self.state.auto_approve.global,
             query,
         );
+        self.sync_spotlight_input_pane_capture(cx);
         if let Some(ix) = self.state.spotlight.selected_row_index {
             self.spotlight_scroll.scroll_to_item(ix);
         }
@@ -3884,6 +4275,12 @@ impl AgentDeskView {
                     self.handle_open_session_in_split(session_id, SplitDirection::Column, cx);
                 }
             }
+            SpotlightContextActionId::SplitDown => {
+                if let SpotlightItemKind::Session { session_id, .. } = item.kind {
+                    self.close_active_modal_without_focus(cx);
+                    self.handle_open_session_in_split(session_id, SplitDirection::Row, cx);
+                }
+            }
             SpotlightContextActionId::OpenInNewWindow => {
                 if let SpotlightItemKind::Session { session_id, .. } = item.kind {
                     self.close_active_modal(window, cx);
@@ -3928,13 +4325,23 @@ impl AgentDeskView {
                         let key = project_name.trim().to_lowercase();
                         self.state
                             .snapshot
-                            .sessions
+                            .projects
                             .iter()
-                            .find(|s| {
-                                s.project_name.trim().to_lowercase() == key
-                                    && !s.workspace_path.trim().is_empty()
+                            .find(|p| {
+                                p.name.trim().to_lowercase() == key && !p.path.trim().is_empty()
                             })
-                            .map(|s| s.workspace_path.clone())
+                            .map(|p| p.path.clone())
+                            .or_else(|| {
+                                self.state
+                                    .snapshot
+                                    .sessions
+                                    .iter()
+                                    .find(|s| {
+                                        s.project_name.trim().to_lowercase() == key
+                                            && !s.workspace_path.trim().is_empty()
+                                    })
+                                    .map(|s| s.workspace_path.clone())
+                            })
                     }
                     _ => None,
                 };
@@ -5525,6 +5932,76 @@ impl AgentDeskView {
         handle.set_protected_attachment_ids(self.state.protected_attachment_upload_ids());
     }
 
+    fn flush_streaming_tail_now(&mut self, cx: &mut Context<Self>) {
+        self.stream_flush_dirty = false;
+        self._stream_flush_task = None;
+        self.last_stream_flush_at = Some(Instant::now());
+        if matches!(self.chat_rows.last(), Some(ChatRow::StreamingTurn)) {
+            let last = self.chat_rows.len().saturating_sub(1);
+            self.chat_list.splice(last..last + 1, 1);
+        } else if self.state.active_streaming_turn().is_some() {
+            self.sync_chat_list_reset();
+        }
+        cx.notify();
+    }
+
+    fn schedule_streaming_tail_flush(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let due_immediately = self
+            .last_stream_flush_at
+            .is_none_or(|prev| now.duration_since(prev) >= STREAM_UI_FLUSH_INTERVAL);
+        if due_immediately {
+            self.flush_streaming_tail_now(cx);
+            return;
+        }
+        self.stream_flush_dirty = true;
+        if self._stream_flush_task.is_some() {
+            return;
+        }
+        let remaining = self
+            .last_stream_flush_at
+            .map(|prev| STREAM_UI_FLUSH_INTERVAL.saturating_sub(now.duration_since(prev)))
+            .unwrap_or(STREAM_UI_FLUSH_INTERVAL);
+        self._stream_flush_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(remaining).await;
+            let _ = this.update(cx, |view, cx| {
+                view._stream_flush_task = None;
+                if view.stream_flush_dirty {
+                    view.flush_streaming_tail_now(cx);
+                }
+            });
+        }));
+    }
+
+    fn handle_acp_events(&mut self, events: Vec<AcpEvent>, cx: &mut Context<Self>) {
+        let all_updates = !events.is_empty()
+            && events
+                .iter()
+                .all(|ev| matches!(ev, AcpEvent::Update { .. }));
+        if all_updates {
+            let now_ms = now_epoch_ms();
+            let mut active_tail_updated = false;
+            for ev in events {
+                let effect = self.state.apply_acp_event(ev, now_ms);
+                if effect.chat_tail_updated {
+                    active_tail_updated = true;
+                }
+            }
+            if active_tail_updated {
+                self.schedule_streaming_tail_flush(cx);
+            }
+            return;
+        }
+
+        // Non-update structural event: cancel any pending streaming throttle so
+        // TurnCompleted / PermissionRequested / SessionCreated flush immediately.
+        self.stream_flush_dirty = false;
+        self._stream_flush_task = None;
+        for ev in events {
+            self.handle_acp_event(ev, cx);
+        }
+    }
+
     fn handle_acp_event(&mut self, event: AcpEvent, cx: &mut Context<Self>) {
         let created_session_id = match &event {
             AcpEvent::SessionCreated { session_id, .. } => Some(session_id.clone()),
@@ -7052,7 +7529,15 @@ impl AgentDeskView {
         attachments: Vec<PromptAttachment>,
         cx: &mut Context<Self>,
     ) {
+        if !self
+            .state
+            .dispatching_manual_sessions
+            .insert(session_id.clone())
+        {
+            return;
+        }
         let Some(store) = self.settings_store.clone() else {
+            self.state.dispatching_manual_sessions.remove(&session_id);
             self.state.session_errors.insert(
                 session_id,
                 "Kho lưu trữ đính kèm không khả dụng.".to_string(),
@@ -7072,7 +7557,22 @@ impl AgentDeskView {
             .chain(self.state.synthetic_sessions.values())
             .find(|sess| sess.id == session_id)
             .cloned();
-        let draft_key = current_attachment_draft_key(&self.state);
+        let draft_key = AttachmentUiState::draft_key_for_context(&ComposerDraftContext::Session {
+            session_id: &session_id,
+        });
+        // Consume composer chips synchronously before awaiting so a second Enter
+        // cannot re-submit or enqueue the same attachments while resolution runs.
+        let taken_chips = self.state.attachments.take_key(&draft_key);
+        let in_flight_ids: Vec<String> = attachments
+            .iter()
+            .filter(|att| att.kind == ATTACHMENT_KIND_UPLOAD && !att.id.is_empty())
+            .map(|att| att.id.clone())
+            .collect();
+        for id in &in_flight_ids {
+            self.state.in_flight_manual_upload_ids.insert(id.clone());
+        }
+        self.sync_composer_state(cx);
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let prepared = cx
                 .background_executor()
@@ -7134,6 +7634,13 @@ impl AgentDeskView {
                 let (resolved, binding_id) = match prepared {
                     Ok(pair) => pair,
                     Err((_permanent, err_msg)) => {
+                        view.state.dispatching_manual_sessions.remove(&session_id);
+                        view.state
+                            .attachments
+                            .restore_items_preserving_existing(&draft_key, taken_chips);
+                        for id in &in_flight_ids {
+                            view.state.in_flight_manual_upload_ids.remove(id);
+                        }
                         view.restore_composer_prompt_preserving_draft(&prompt, cx);
                         view.state.session_errors.insert(session_id, err_msg);
                         view.sync_inbox_list(false);
@@ -7144,6 +7651,13 @@ impl AgentDeskView {
                 };
                 let send_agent = view.state.active_composer_agent_type();
                 let Some(session_obj) = session_for_load.clone() else {
+                    view.state.dispatching_manual_sessions.remove(&session_id);
+                    view.state
+                        .attachments
+                        .restore_items_preserving_existing(&draft_key, taken_chips);
+                    for id in &in_flight_ids {
+                        view.state.in_flight_manual_upload_ids.remove(id);
+                    }
                     view.restore_composer_prompt_preserving_draft(&prompt, cx);
                     view.state
                         .session_errors
@@ -7200,12 +7714,17 @@ impl AgentDeskView {
                         .await;
                     let _ = this.update(cx, |view, cx| match res {
                         Ok(outcome) => {
+                            view.state.dispatching_manual_sessions.remove(&sid_done);
                             view.state.session_errors.remove(&sid_done);
-                            if let Some(key) = draft_key_bg.as_deref() {
-                                view.state.attachments.clear_key(key);
-                            }
                             let store_for_bind = view.settings_store.clone();
                             let sid_for_bind = sid_done.clone();
+                            let protected_for_bind = protect_upload_ids_for_create(
+                                view.server_handle.as_deref(),
+                                &resolved,
+                            );
+                            for id in &in_flight_ids {
+                                view.state.in_flight_manual_upload_ids.remove(id);
+                            }
                             let upload_ids: Vec<String> = resolved
                                 .iter()
                                 .filter(|item| item.attachment.kind == ATTACHMENT_KIND_UPLOAD)
@@ -7214,6 +7733,7 @@ impl AgentDeskView {
                             if !upload_ids.is_empty()
                                 && let Some(store) = store_for_bind
                             {
+                                let handle_for_bind = view.server_handle.clone();
                                 cx.background_executor()
                                     .spawn(async move {
                                         let _ = bind_attachments_to_session(
@@ -7221,8 +7741,17 @@ impl AgentDeskView {
                                             &sid_for_bind,
                                             &upload_ids,
                                         );
+                                        unprotect_upload_ids_for_create(
+                                            handle_for_bind.as_deref(),
+                                            &protected_for_bind,
+                                        );
                                     })
                                     .detach();
+                            } else {
+                                unprotect_upload_ids_for_create(
+                                    view.server_handle.as_deref(),
+                                    &protected_for_bind,
+                                );
                             }
                             if outcome.is_multi_agent {
                                 if let Some(handle) = &view.server_handle {
@@ -7235,6 +7764,13 @@ impl AgentDeskView {
                             cx.notify();
                         }
                         Err(err) => {
+                            view.state.dispatching_manual_sessions.remove(&sid_done);
+                            view.state
+                                .attachments
+                                .restore_items_preserving_existing(&draft_key_bg, taken_chips);
+                            for id in &in_flight_ids {
+                                view.state.in_flight_manual_upload_ids.remove(id);
+                            }
                             if !bid_done.is_empty()
                                 && let Some(store) = view.settings_store.clone()
                             {
@@ -7350,17 +7886,23 @@ impl AgentDeskView {
             let _ = this.update(cx, |view, cx| match res {
                 Ok(outcome) => {
                     view.state.session_errors.remove(&sid_bg);
-                    view.state.streaming_turns.insert(
-                        sid_bg.clone(),
-                        StreamingTurn {
+                    let baseline_user_count = view
+                        .state
+                        .messages_by_session
+                        .get(&sid_bg)
+                        .map(|msgs| crate::state::count_non_branch_user_messages(msgs));
+                    view.state
+                        .streaming_turns
+                        .entry(sid_bg.clone())
+                        .or_insert_with(|| StreamingTurn {
                             user_prompt: queued_on_err.prompt,
                             assistant_text: String::new(),
                             thinking_text: String::new(),
                             activity: String::new(),
                             started_at_ms: now_ms,
                             attachments: Vec::new(),
-                        },
-                    );
+                            baseline_user_count,
+                        });
                     if view.state.new_session_draft.is_none()
                         && view.state.selected_session_id.as_deref() == Some(sid_bg.as_str())
                     {
@@ -7609,9 +8151,15 @@ impl AgentDeskView {
                     let _ = this.update(cx, |view, cx| match res {
                         Ok(outcome) => {
                             view.state.session_errors.remove(&sid_done);
-                            view.state.streaming_turns.insert(
-                                sid_done.clone(),
-                                StreamingTurn {
+                            let baseline_user_count = view
+                                .state
+                                .messages_by_session
+                                .get(&sid_done)
+                                .map(|msgs| crate::state::count_non_branch_user_messages(msgs));
+                            view.state
+                                .streaming_turns
+                                .entry(sid_done.clone())
+                                .or_insert_with(|| StreamingTurn {
                                     user_prompt: queued_prompt.clone(),
                                     assistant_text: String::new(),
                                     thinking_text: String::new(),
@@ -7621,8 +8169,8 @@ impl AgentDeskView {
                                         .iter()
                                         .map(|item| item.attachment.clone())
                                         .collect(),
-                                },
-                            );
+                                    baseline_user_count,
+                                });
                             let store_for_bind = view.settings_store.clone();
                             let sid_for_bind = sid_done.clone();
                             let upload_ids: Vec<String> = resolved
@@ -10392,7 +10940,7 @@ impl AgentDeskView {
                     this.state.metadata_error = None;
                     cx.notify();
                 }))
-                .child(
+                .child(crate::motion::with_overlay_enter(
                     div()
                         .id("header-popover-card")
                         .absolute()
@@ -10405,7 +10953,8 @@ impl AgentDeskView {
                             cx.stop_propagation();
                         })
                         .child(card),
-                ),
+                    "anim-header-popover",
+                )),
         )
     }
 
@@ -14304,7 +14853,25 @@ impl AgentDeskView {
             ),
         };
 
-        Some(
+        let is_spotlight = self.state.active_modal == ActiveModal::Spotlight;
+        let vp = window.viewport_size();
+        let backdrop_base = if is_spotlight {
+            let geom = spotlight_modal_geometry(f32::from(vp.width), f32::from(vp.height));
+            div()
+                .id(backdrop_id)
+                .absolute()
+                .inset_0()
+                .bg(Rgba {
+                    a: 0.68,
+                    ..p.bg_deep
+                })
+                .flex()
+                .items_start()
+                .justify_center()
+                .pt(px(geom.top_offset))
+                .px(px(16.0))
+                .pb(px(24.0))
+        } else {
             div()
                 .id(backdrop_id)
                 .absolute()
@@ -14314,10 +14881,14 @@ impl AgentDeskView {
                 .items_center()
                 .justify_center()
                 .p(px(20.0))
+        };
+
+        Some(
+            backdrop_base
                 .on_click(cx.listener(|this, _event, window, cx| {
                     this.close_active_modal(window, cx);
                 }))
-                .child(
+                .child(crate::motion::with_modal_enter(
                     dialog
                         .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
                             cx.stop_propagation();
@@ -14325,7 +14896,8 @@ impl AgentDeskView {
                         .on_click(|_event, _window, cx| {
                             cx.stop_propagation();
                         }),
-                ),
+                    ElementId::Name(format!("anim-modal-{backdrop_id}").into()),
+                )),
         )
     }
 
@@ -14450,24 +15022,108 @@ impl AgentDeskView {
     }
 
     fn render_spotlight_modal(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        use crate::icons::IconName;
+        use crate::sidebar_view::{
+            LifecycleColor, lifecycle_meta_en, project_color_name, project_icon_name,
+        };
+
         let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
         let mode = self.state.theme.mode;
         let tinted = |color: Rgba, alpha: f32| Rgba { a: alpha, ..color };
+        let transparent = Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+        let dialog_bg = ui_kit::popover_menu_bg(p);
+        let strip_bg = theme::opaque_over(tinted(p.bg_raised, 0.50), dialog_bg);
+        let detail_bg = theme::opaque_over(tinted(p.bg_raised, 0.32), dialog_bg);
+        let focused_active_bg = theme::opaque_over(tinted(p.accent_primary, 0.20), p.bg_raised);
+        let focused_active_border = tinted(p.accent_primary, 0.42);
         let hover_bg = p.menu_hover_bg;
-        let viewport_w = f32::from(window.viewport_size().width);
-        let modal_w = (viewport_w - 32.0).clamp(560.0, 860.0);
-        let is_actions_pane = self.state.spotlight.active_pane == SpotlightPaneFocus::Actions;
 
-        let mut filter_chips = div().flex().items_center().gap(px(5.0)).flex_wrap();
+        let vp = window.viewport_size();
+        let geom = spotlight_modal_geometry(f32::from(vp.width), f32::from(vp.height));
+        let is_actions_pane = self.state.spotlight.active_pane == SpotlightPaneFocus::Actions;
+        let query = self.state.spotlight.query.as_str();
+        let has_query = !query.trim().is_empty();
+
+        // --- Searchbar (matches Go .spotlight-searchbar) ---
+        let mut searchbar = div()
+            .flex_shrink_0()
+            .px(px(16.0))
+            .py(px(12.0))
+            .border_b_1()
+            .border_color(p.border_hairline)
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(crate::icons::icon(IconName::Search, p.text_muted, px(18.0)).flex_shrink_0())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _event, _window, cx| {
+                            if this.state.spotlight.active_pane == SpotlightPaneFocus::Actions {
+                                this.state.spotlight.focus_results_pane();
+                                this.sync_spotlight_input_pane_capture(cx);
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(self.spotlight_input.clone()),
+            );
+
+        if !query.is_empty() {
+            searchbar = searchbar.child(
+                div()
+                    .id("spotlight-clear-btn")
+                    .flex_shrink_0()
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(7.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(move |s| s.bg(hover_bg))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _event, window, cx| {
+                        this.handle_spotlight_clear_query(window, cx);
+                    }))
+                    .child(crate::icons::icon(IconName::X, p.text_muted, px(14.0))),
+            );
+        }
+
+        searchbar = searchbar.child(
+            div()
+                .id("spotlight-close-btn")
+                .flex_shrink_0()
+                .p(px(2.0))
+                .rounded(px(7.0))
+                .hover(move |s| s.bg(hover_bg))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _event, window, cx| {
+                    this.close_active_modal(window, cx);
+                }))
+                .child(spotlight_kbd("Esc", p)),
+        );
+
+        // --- Filterbar (matches Go .spotlight-filterbar) ---
+        let mut chips = div().flex().items_center().gap(px(6.0)).flex_wrap();
         for filter in SpotlightTypeFilter::ALL {
             let active = self.state.spotlight.type_filter == filter;
+            let count = self.state.spotlight.type_counts.count_for(filter);
             let chip_bg = if active {
-                tinted(p.accent_primary, 0.16)
+                tinted(p.accent_primary, 0.18)
             } else {
-                p.bg_raised
+                transparent
             };
+            let chip_hover_bg = if active { chip_bg } else { p.bg_hover };
             let chip_border = if active {
-                p.accent_primary
+                tinted(p.accent_primary, 0.55)
             } else {
                 p.border_hairline
             };
@@ -14476,81 +15132,65 @@ impl AgentDeskView {
             } else {
                 p.text_secondary
             };
-            filter_chips = filter_chips.child(
+            let count_ink = if active {
+                p.text_secondary
+            } else {
+                p.text_muted
+            };
+            chips = chips.child(
                 div()
                     .id(SharedString::from(format!(
                         "spotlight-filter-{}",
                         filter.label().to_lowercase()
                     )))
-                    .px(px(8.0))
-                    .py(px(3.0))
+                    .px(px(10.0))
+                    .py(px(4.0))
                     .rounded_full()
                     .border_1()
                     .border_color(chip_border)
                     .bg(chip_bg)
-                    .hover(move |s| s.bg(hover_bg))
+                    .hover(move |s| s.bg(chip_hover_bg))
                     .cursor_pointer()
-                    .text_size(px(11.0))
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(chip_ink)
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.handle_spotlight_type_filter(filter, cx);
+                    .on_click(cx.listener(move |this, _event, window, cx| {
+                        this.handle_spotlight_type_filter(filter, window, cx);
                     }))
-                    .child(filter.label()),
+                    .child(filter.label())
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(count_ink)
+                            .child(count.to_string()),
+                    ),
             );
         }
 
-        let mut top = div()
-            .p(px(12.0))
+        let mut filterbar = div()
+            .flex_shrink_0()
+            .px(px(14.0))
+            .py(px(8.0))
             .border_b_1()
             .border_color(p.border_hairline)
+            .bg(strip_bg)
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap(px(8.0))
-                    .child(crate::icons::icon(
-                        crate::icons::IconName::Search,
-                        p.text_muted,
-                        px(15.0),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(self.spotlight_input.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("spotlight-close-btn")
-                            .flex_shrink_0()
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.border_hairline)
-                            .bg(p.bg_raised)
-                            .hover(move |style| style.bg(hover_bg))
-                            .cursor_pointer()
-                            .text_size(px(11.5))
-                            .text_color(p.text_muted)
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                this.close_active_modal(window, cx);
-                            }))
-                            .child("Esc"),
-                    ),
-            )
-            .child(filter_chips);
+                    .child(chips),
+            );
 
         if let Some(err) = self.state.metadata_error.as_deref() {
-            top = top.child(
+            filterbar = filterbar.child(
                 div()
                     .w_full()
                     .text_color(p.text_primary)
@@ -14558,36 +15198,60 @@ impl AgentDeskView {
             );
         }
 
+        // --- Left Results Pane (matches Go .spotlight-results-pane) ---
         let mut results_box = div()
             .id("spotlight-results-scroll")
             .flex_1()
-            .min_h(px(140.0))
-            .max_h(px(420.0))
+            .min_w(px(0.0))
+            .h_full()
+            .min_h(px(0.0))
+            .border_r_1()
+            .border_color(p.border_hairline)
             .overflow_y_scroll()
             .overflow_x_hidden()
             .track_scroll(&self.spotlight_scroll)
             .p(px(8.0))
             .flex()
             .flex_col()
-            .gap(px(3.0));
+            .gap(px(2.0));
 
         if self.state.spotlight.rows.is_empty() {
+            let empty_title = if has_query {
+                format!("No matches for \"{}\"", query.trim())
+            } else {
+                "No projects, groups, or sessions yet".to_string()
+            };
+            let empty_sub = if has_query {
+                "Try another keyword or clear the active filter chip."
+            } else {
+                "Create a project or session to see it here."
+            };
             results_box = results_box.child(
                 div()
                     .w_full()
-                    .py(px(28.0))
+                    .py(px(36.0))
+                    .px(px(20.0))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(px(8.0))
-                    .text_size(px(13.0))
-                    .text_color(p.text_muted)
-                    .child(crate::icons::icon(
-                        crate::icons::IconName::Search,
-                        p.text_muted,
-                        px(15.0),
-                    ))
-                    .child("No matching results."),
+                    .gap(px(6.0))
+                    .child(
+                        crate::icons::icon(IconName::Search, p.text_muted, px(24.0)).opacity(0.7),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(empty_title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(p.text_muted)
+                            .child(empty_sub),
+                    ),
             );
         } else {
             for (ix, row) in self.state.spotlight.rows.iter().enumerate() {
@@ -14596,368 +15260,500 @@ impl AgentDeskView {
                         results_box = results_box.child(
                             div()
                                 .w_full()
-                                .px(px(8.0))
-                                .pt(px(if ix == 0 { 2.0 } else { 8.0 }))
-                                .pb(px(3.0))
+                                .px(px(10.0))
+                                .pt(px(if ix == 0 { 4.0 } else { 10.0 }))
+                                .pb(px(4.0))
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_muted)
-                                .child(title.clone()),
+                                .child(title.to_uppercase()),
                         );
                     }
                     SpotlightRow::Item(item) => {
                         let is_selected = self.state.spotlight.selected_row_index == Some(ix);
-                        let (kind_tag, kind_color) = spotlight_kind_badge(&item.kind);
                         let item_to_run = item.clone();
-                        let kind_rgba = rgb(kind_color);
 
-                        let mut left = div()
+                        let is_sub_session = match &item.kind {
+                            SpotlightItemKind::Session { session_id, .. } => self
+                                .state
+                                .snapshot
+                                .sessions
+                                .iter()
+                                .find(|s| s.id == *session_id)
+                                .is_some_and(|s| {
+                                    let pid = s.parent_session_id.trim();
+                                    !pid.is_empty() && pid != s.id
+                                }),
+                            _ => false,
+                        };
+
+                        // Leading 18×18 glyph (matches Go renderLeadingGlyph)
+                        let glyph = div()
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .justify_center()
+                            .child(match &item.kind {
+                                SpotlightItemKind::Session { status, .. } => match status {
+                                    SessionStatus::WaitingPermission => {
+                                        ui_kit::status_dot(p.accent_amber, px(8.0))
+                                            .into_any_element()
+                                    }
+                                    SessionStatus::Running => {
+                                        ui_kit::status_dot(p.status_positive, px(8.0))
+                                            .into_any_element()
+                                    }
+                                    SessionStatus::Error => {
+                                        ui_kit::status_dot(p.status_negative, px(8.0))
+                                            .into_any_element()
+                                    }
+                                    SessionStatus::Idle => crate::icons::icon(
+                                        if is_sub_session {
+                                            IconName::GitBranch
+                                        } else {
+                                            IconName::MessageSquare
+                                        },
+                                        p.text_muted,
+                                        px(15.0),
+                                    )
+                                    .into_any_element(),
+                                },
+                                SpotlightItemKind::Project { project_name, .. } => {
+                                    let icon_name = project_icon_name(
+                                        &self.state.project_appearance,
+                                        project_name,
+                                    );
+                                    let color = project_color_name(
+                                        &self.state.project_appearance,
+                                        project_name,
+                                    )
+                                    .map(|c| theme::label_color_tokens(c, mode).dot)
+                                    .unwrap_or(p.text_secondary);
+                                    crate::icons::icon(icon_name, color, px(15.0))
+                                        .into_any_element()
+                                }
+                                SpotlightItemKind::Group { project_name, .. } => {
+                                    let color = project_color_name(
+                                        &self.state.project_appearance,
+                                        project_name,
+                                    )
+                                    .map(|c| theme::label_color_tokens(c, mode).dot)
+                                    .unwrap_or(p.text_secondary);
+                                    crate::icons::icon(IconName::Layers, color, px(15.0))
+                                        .into_any_element()
+                                }
+                                SpotlightItemKind::Label { color, .. } => {
+                                    let ltok = theme::label_color_tokens(color, mode);
+                                    ui_kit::status_dot(ltok.dot, px(8.0)).into_any_element()
+                                }
+                                SpotlightItemKind::Action { action } => crate::icons::icon(
+                                    spotlight_action_icon(*action),
+                                    p.text_muted,
+                                    px(15.0),
+                                )
+                                .into_any_element(),
+                                SpotlightItemKind::WorkflowTemplate { .. } => {
+                                    crate::icons::icon(IconName::Workflow, p.text_muted, px(15.0))
+                                        .into_any_element()
+                                }
+                                SpotlightItemKind::WorkflowRun { status, .. } => match status {
+                                    agent_desk_core::workflow::WorkflowRunStatus::Running => {
+                                        ui_kit::status_dot(p.status_positive, px(8.0))
+                                            .into_any_element()
+                                    }
+                                    agent_desk_core::workflow::WorkflowRunStatus::WaitingCheckpoint => {
+                                        ui_kit::status_dot(p.accent_amber, px(8.0))
+                                            .into_any_element()
+                                    }
+                                    agent_desk_core::workflow::WorkflowRunStatus::Failed => {
+                                        ui_kit::status_dot(p.status_negative, px(8.0))
+                                            .into_any_element()
+                                    }
+                                    _ => crate::icons::icon(
+                                        IconName::Workflow,
+                                        p.text_muted,
+                                        px(15.0),
+                                    )
+                                    .into_any_element(),
+                                },
+                                SpotlightItemKind::AutomationJob { .. } => {
+                                    crate::icons::icon(IconName::Clock, p.text_muted, px(15.0))
+                                        .into_any_element()
+                                }
+                            });
+
+                        // Inline content: title + subtle inline subtitle (matches Go .spotlight-row-content)
+                        let has_subtitle = !item.subtitle.trim().is_empty();
+                        let mut content = div()
                             .flex_1()
                             .min_w(px(0.0))
+                            .flex()
+                            .items_baseline()
+                            .gap(px(6.0))
+                            .overflow_hidden()
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(tinted(kind_rgba, 0.40))
-                                    .bg(tinted(kind_rgba, 0.14))
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(kind_rgba)
-                                    .child(kind_tag),
+                                    .min_w(px(0.0))
+                                    .when(!has_subtitle, |el| el.flex_1())
+                                    .overflow_hidden()
+                                    .child(render_spotlight_highlighted_title(
+                                        &item.title,
+                                        query,
+                                        p,
+                                    )),
                             );
 
-                        if let SpotlightItemKind::Label { color, .. } = &item.kind {
-                            let ltok = theme::label_color_tokens(color, mode);
-                            left = left.child(
+                        if has_subtitle {
+                            content = content.child(
                                 div()
-                                    .w(px(8.0))
-                                    .h(px(8.0))
-                                    .rounded_full()
-                                    .flex_shrink_0()
-                                    .bg(ltok.dot),
+                                    .flex_shrink()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_muted)
+                                    .child(item.subtitle.clone()),
                             );
                         }
 
-                        left = left.child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text_primary)
-                                        .child(item.title.clone()),
-                                )
-                                .when(!item.subtitle.trim().is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(11.5))
-                                            .text_color(p.text_muted)
-                                            .child(item.subtitle.clone()),
-                                    )
-                                }),
-                        );
+                        // Clean minimal trailing (matches Go .spotlight-row-trailing)
+                        let mut trailing = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
 
-                        let mut right = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
                         if let SpotlightItemKind::Session {
-                            session_id,
-                            is_pinned,
-                            status,
-                            lifecycle_state,
-                            label_ids,
+                            is_pinned: true, ..
                         } = &item.kind
                         {
-                            let mut seen_lbls = HashSet::new();
-                            for lid in label_ids
-                                .iter()
-                                .filter(|id| seen_lbls.insert(id.as_str()))
-                                .take(2)
-                            {
-                                if let Some(lbl) = self.labels_by_id.get(lid.as_str()) {
-                                    let ltok = theme::label_color_tokens(&lbl.color, mode);
-                                    right = right.child(
-                                        div()
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded(px(999.0))
-                                            .border_1()
-                                            .border_color(ltok.border)
-                                            .bg(ltok.bg)
-                                            .text_size(px(10.0))
-                                            .text_color(ltok.ink)
-                                            .child(lbl.name.clone()),
-                                    );
-                                }
-                            }
-
-                            if *lifecycle_state != SessionLifecycleState::Active {
-                                right = right.child(
-                                    div()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(p.bg_raised)
-                                        .text_size(px(10.0))
-                                        .text_color(p.text_muted)
-                                        .child(lifecycle_label(*lifecycle_state)),
-                                );
-                            }
-
-                            let (status_text, status_color) = status_badge_meta(status);
-                            let (s_ink, s_bg, s_border) = match status_color {
-                                0x22c55e => (
-                                    p.status_positive_ink,
-                                    p.status_positive_surface,
-                                    p.status_positive_border,
-                                ),
-                                0xf59e0b => (
-                                    p.accent_amber_ink,
-                                    p.accent_amber_surface,
-                                    p.accent_amber_border,
-                                ),
-                                0xef4444 => (
-                                    p.status_negative_ink,
-                                    p.status_negative_surface,
-                                    p.status_negative_border,
-                                ),
-                                _ => (p.text_muted, p.bg_raised, p.border_hairline),
-                            };
-                            right = right.child(
+                            trailing = trailing.child(crate::icons::icon(
+                                IconName::Pin,
+                                p.accent_amber_ink,
+                                px(12.0),
+                            ));
+                        }
+                        if let SpotlightItemKind::Project { session_count, .. } = &item.kind {
+                            trailing = trailing.child(
                                 div()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded(px(999.0))
-                                    .border_1()
-                                    .border_color(s_border)
-                                    .bg(s_bg)
-                                    .text_size(px(10.0))
-                                    .text_color(s_ink)
-                                    .child(status_text),
-                            );
-
-                            let pin_sid = session_id.clone();
-                            let next_pinned = !*is_pinned;
-                            let pin_hover = p.bg_hover;
-                            right = right.child(
-                                div()
-                                    .id(("spotlight-pin-btn", ix))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .border_1()
-                                    .border_color(if *is_pinned {
-                                        p.accent_amber_border
-                                    } else {
-                                        p.border_hairline
-                                    })
-                                    .bg(if *is_pinned {
-                                        p.accent_amber_surface
-                                    } else {
-                                        p.bg_raised
-                                    })
-                                    .hover(move |style| style.bg(pin_hover))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.0))
                                     .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if *is_pinned {
-                                        p.accent_amber_ink
-                                    } else {
-                                        p.text_secondary
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _event, window, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_pin_from_spotlight(
-                                            pin_sid.clone(),
-                                            next_pinned,
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(crate::icons::icon(
-                                        crate::icons::IconName::Pin,
-                                        if *is_pinned {
-                                            p.accent_amber_ink
-                                        } else {
-                                            p.text_muted
-                                        },
-                                        px(11.0),
-                                    ))
-                                    .child(if *is_pinned { "Unpin" } else { "Pin" }),
+                                    .text_color(p.text_muted)
+                                    .child(session_count.to_string()),
                             );
                         }
+                        trailing = trailing.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(p.bg_raised)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_muted)
+                                .child(spotlight_kind_tag(&item.kind, is_sub_session)),
+                        );
 
-                        let row_bg = if is_selected {
-                            p.menu_active_bg
+                        let (row_bg, row_border, row_hover_bg) = if is_selected && !is_actions_pane
+                        {
+                            (focused_active_bg, focused_active_border, focused_active_bg)
+                        } else if is_selected {
+                            (p.menu_active_bg, transparent, p.menu_active_bg)
                         } else {
-                            p.bg_card
+                            (transparent, transparent, hover_bg)
                         };
-                        let row_hover = if is_selected {
-                            p.menu_active_bg
-                        } else {
-                            p.menu_hover_bg
-                        };
-                        let row_border = if is_selected {
-                            if is_actions_pane {
-                                tinted(p.focus_ring, 0.45)
-                            } else {
-                                p.focus_ring
-                            }
-                        } else {
-                            p.bg_card
-                        };
+
                         results_box = results_box.child(
                             div()
                                 .id(("spotlight-row", ix))
                                 .w_full()
                                 .px(px(10.0))
                                 .py(px(7.0))
-                                .rounded(px(8.0))
+                                .rounded(px(9.0))
                                 .border_1()
                                 .border_color(row_border)
                                 .bg(row_bg)
-                                .hover(move |style| style.bg(row_hover))
+                                .hover(move |style| style.bg(row_hover_bg))
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .gap(px(10.0))
+                                .gap(px(8.0))
+                                .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                                    if *hovered {
+                                        this.handle_spotlight_hover_row(ix, cx);
+                                    }
+                                }))
                                 .on_click(cx.listener(move |this, _event, window, cx| {
                                     this.execute_spotlight_item(item_to_run.clone(), window, cx);
                                 }))
-                                .child(left)
-                                .child(right),
+                                .child(glyph)
+                                .child(content)
+                                .child(trailing),
                         );
                     }
                 }
             }
         }
 
+        // --- Right Detail Pane (matches Go SpotlightDetailPane.tsx) ---
         let mut detail_pane = div()
-            .w(px(310.0))
+            .id("spotlight-detail-scroll")
+            .w(px(geom.detail_width))
             .flex_shrink_0()
             .h_full()
-            .bg(p.bg_deep)
-            .border_l_1()
-            .border_color(p.border_hairline)
+            .min_h(px(0.0))
+            .bg(detail_bg)
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.spotlight_detail_scroll)
+            .p(px(12.0))
             .flex()
-            .flex_col();
+            .flex_col()
+            .gap(px(12.0));
 
         if let Some(active_item) = self.state.active_spotlight_item().cloned() {
             let preview = build_spotlight_preview(&self.state, &active_item);
             let ctx_actions = build_spotlight_context_actions(&self.state, &active_item);
 
-            let mut badges_row = div().flex().flex_wrap().gap(px(4.0));
-            for badge in preview.badges {
+            let detail_icon_name = match &active_item.kind {
+                SpotlightItemKind::Session { .. } => {
+                    if preview.is_sub_session {
+                        IconName::GitBranch
+                    } else {
+                        IconName::MessageSquare
+                    }
+                }
+                SpotlightItemKind::Project { project_name, .. } => {
+                    project_icon_name(&self.state.project_appearance, project_name)
+                }
+                SpotlightItemKind::Group { .. } => IconName::Layers,
+                SpotlightItemKind::Label { .. } => IconName::Tag,
+                SpotlightItemKind::Action { action } => spotlight_action_icon(*action),
+                SpotlightItemKind::WorkflowTemplate { .. }
+                | SpotlightItemKind::WorkflowRun { .. } => IconName::Workflow,
+                SpotlightItemKind::AutomationJob { .. } => IconName::Clock,
+            };
+
+            let (icon_box_bg, icon_tint) = if let SpotlightItemKind::Label { color, .. } =
+                &active_item.kind
+            {
+                let ltok = theme::label_color_tokens(color, mode);
+                (ltok.bg, ltok.ink)
+            } else if let Some(proj_name) = preview.project_name_for_color.as_deref()
+                && let Some(cname) = project_color_name(&self.state.project_appearance, proj_name)
+            {
+                let ltok = theme::label_color_tokens(cname, mode);
+                (ltok.bg, ltok.ink)
+            } else {
+                (p.bg_raised, p.text_secondary)
+            };
+
+            let title_row = div()
+                .flex()
+                .items_start()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded(px(8.0))
+                        .bg(icon_box_bg)
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(crate::icons::icon(detail_icon_name, icon_tint, px(15.0))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child(preview.title.clone()),
+                        )
+                        .when(!preview.subtitle.trim().is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_muted)
+                                    .child(preview.subtitle.clone()),
+                            )
+                        }),
+                );
+
+            let mut stats_row = div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(12.0))
+                .text_color(p.text_secondary);
+            if let Some(dot) = preview.status_dot {
+                let dot_color = match dot {
+                    SpotlightStatusDot::Warn => p.accent_amber,
+                    SpotlightStatusDot::Run => p.status_positive,
+                    SpotlightStatusDot::Error => p.status_negative,
+                    SpotlightStatusDot::Idle => p.text_muted,
+                };
+                stats_row = stats_row.child(ui_kit::status_dot(dot_color, px(7.0)));
+            }
+            stats_row = stats_row.child(preview.stats_text.clone());
+
+            let has_badges = preview.lifecycle_state.is_some()
+                || !preview.badges.is_empty()
+                || !preview.label_ids.is_empty();
+            let mut badges_row = div().flex().flex_wrap().gap(px(5.0));
+
+            if let Some(lc_state) = preview.lifecycle_state {
+                let meta = lifecycle_meta_en(lc_state);
+                let lc_ink = match meta.color_key {
+                    LifecycleColor::Active => p.text_secondary,
+                    LifecycleColor::OnHold => p.accent_amber_ink,
+                    LifecycleColor::Complete => p.status_positive_ink,
+                    LifecycleColor::Dropped => p.status_negative_ink,
+                };
                 badges_row = badges_row.child(
                     div()
-                        .px(px(6.0))
-                        .py(px(1.5))
-                        .rounded(px(4.0))
-                        .bg(p.bg_raised)
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded_full()
                         .border_1()
                         .border_color(p.border_hairline)
-                        .text_size(px(10.0))
-                        .text_color(p.text_secondary)
-                        .child(badge),
+                        .bg(p.bg_raised)
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(lc_ink)
+                        .child(crate::icons::icon(meta.icon, lc_ink, px(11.0)))
+                        .child(meta.label),
                 );
             }
 
+            for badge in &preview.badges {
+                let (b_bg, b_border, b_ink) = match badge.tone {
+                    SpotlightBadgeTone::Default => {
+                        (p.bg_raised, p.border_hairline, p.text_secondary)
+                    }
+                    SpotlightBadgeTone::Accent => {
+                        (p.bg_raised, tinted(p.accent_primary, 0.42), p.text_primary)
+                    }
+                    SpotlightBadgeTone::Positive => (
+                        p.status_positive_surface,
+                        p.status_positive_border,
+                        p.status_positive_ink,
+                    ),
+                    SpotlightBadgeTone::Warn => (
+                        p.accent_amber_surface,
+                        p.accent_amber_border,
+                        p.accent_amber_ink,
+                    ),
+                };
+                badges_row = badges_row.child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(b_border)
+                        .bg(b_bg)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(b_ink)
+                        .child(badge.label.clone()),
+                );
+            }
+
+            let mut seen_lbls = HashSet::new();
+            for lid in preview
+                .label_ids
+                .iter()
+                .filter(|id| seen_lbls.insert(id.as_str()))
+            {
+                if let Some(lbl) = self.labels_by_id.get(lid.as_str()) {
+                    let ltok = theme::label_color_tokens(&lbl.color, mode);
+                    badges_row = badges_row.child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(ltok.border)
+                            .bg(ltok.bg)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ltok.ink)
+                            .child(ui_kit::status_dot(ltok.dot, px(6.0)))
+                            .child(lbl.name.clone()),
+                    );
+                }
+            }
+
             let mut preview_header = div()
-                .p(px(14.0))
+                .flex_shrink_0()
+                .pb(px(10.0))
                 .border_b_1()
                 .border_color(p.border_hairline)
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_muted)
-                        .child(preview.kind_label),
-                )
-                .child(
-                    div()
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_primary)
-                        .child(preview.title),
-                )
-                .when(!preview.subtitle.trim().is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(p.text_secondary)
-                            .child(preview.subtitle),
-                    )
-                })
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(p.text_muted)
-                        .child(preview.stats_text),
-                )
-                .child(badges_row);
+                .gap(px(8.0))
+                .child(title_row)
+                .child(stats_row);
+
+            if has_badges {
+                preview_header = preview_header.child(badges_row);
+            }
 
             if let Some(summary) = preview.summary_text {
                 preview_header = preview_header.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(12.0))
+                        .line_height(px(17.5))
                         .text_color(p.text_secondary)
-                        .child(summary),
+                        .child(truncate_chars(&summary, 140)),
                 );
             }
 
-            let mut actions_box = div()
-                .id("spotlight-actions-scroll")
-                .flex_1()
-                .min_h(px(0.0))
-                .overflow_y_scroll()
-                .p(px(10.0))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .px(px(6.0))
-                        .pb(px(3.0))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_muted)
-                        .child("Actions"),
-                );
+            // Actions list (matches Go .spotlight-actions-list)
+            let mut actions_box = div().flex_shrink_0().flex().flex_col().gap(px(3.0)).child(
+                div()
+                    .px(px(6.0))
+                    .pb(px(4.0))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_muted)
+                    .child("ACTIONS"),
+            );
 
             for (act_ix, act) in ctx_actions.into_iter().enumerate() {
-                let is_act_active =
-                    is_actions_pane && self.state.spotlight.selected_action_index == act_ix;
-                let act_bg = if is_act_active {
-                    p.menu_active_bg
+                let is_act_active = is_actions_pane
+                    && !act.disabled
+                    && self.state.spotlight.selected_action_index == act_ix;
+                let (act_bg, act_border, act_hover_bg) = if act.disabled {
+                    (transparent, transparent, transparent)
+                } else if act.is_danger {
+                    if is_act_active {
+                        (
+                            p.status_negative_surface,
+                            p.status_negative_border,
+                            p.status_negative_surface,
+                        )
+                    } else {
+                        (transparent, transparent, p.status_negative_surface)
+                    }
+                } else if is_act_active {
+                    (focused_active_bg, focused_active_border, focused_active_bg)
                 } else {
-                    p.bg_deep
+                    (transparent, transparent, hover_bg)
                 };
-                let act_border = if is_act_active {
-                    p.focus_ring
-                } else {
-                    p.bg_deep
-                };
+
                 let act_color = if act.disabled {
                     p.text_muted
                 } else if act.is_danger {
@@ -14965,44 +15761,85 @@ impl AgentDeskView {
                 } else {
                     p.text_primary
                 };
+
+                let act_icon_color = if act.disabled {
+                    p.text_muted
+                } else if act.is_danger {
+                    p.status_negative_ink
+                } else {
+                    p.text_secondary
+                };
+
                 let item_for_act = active_item.clone();
                 let act_id = act.id;
+                let act_icon = spotlight_context_action_icon(act.id);
+
+                let main_part = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(crate::icons::icon(act_icon, act_icon_color, px(14.0)).flex_shrink_0())
+                    .child(div().min_w(px(0.0)).truncate().child(act.label));
+
+                let mut trailing_part = div().flex().items_center().gap(px(6.0)).flex_shrink_0();
+
+                if act.disabled {
+                    trailing_part = trailing_part.child(crate::icons::icon(
+                        IconName::Lock,
+                        p.text_muted,
+                        px(12.0),
+                    ));
+                }
+                if let Some(badge) = act.badge {
+                    trailing_part = trailing_part.child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.5))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(p.border_hairline)
+                            .bg(p.bg_raised)
+                            .text_size(px(10.5))
+                            .text_color(p.text_secondary)
+                            .child(badge),
+                    );
+                }
+                if let Some(hint) = act.shortcut_hint {
+                    trailing_part = trailing_part.child(spotlight_kbd(hint, p));
+                }
+
                 let mut row = div()
                     .id(("spotlight-action-row", act_ix))
                     .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
                     .border_1()
                     .border_color(act_border)
                     .bg(act_bg)
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
-                    .text_size(px(12.0))
+                    .gap(px(8.0))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(act_color)
-                    .child(div().min_w(px(0.0)).truncate().child(act.label));
-                if let Some(hint) = act.shortcut_hint {
-                    row = row.child(
-                        div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(p.border_hairline)
-                            .bg(p.bg_raised)
-                            .text_size(px(10.0))
-                            .text_color(p.text_muted)
-                            .child(hint),
-                    );
-                }
+                    .child(main_part)
+                    .child(trailing_part);
+
                 if act.disabled {
                     row = row.opacity(0.5);
                 } else {
                     row = row
-                        .hover(move |s| s.bg(hover_bg))
+                        .hover(move |s| s.bg(act_hover_bg))
                         .cursor_pointer()
+                        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                            if *hovered {
+                                this.handle_spotlight_hover_action(act_ix, cx);
+                            }
+                        }))
                         .on_click(cx.listener(move |this, _event, window, cx| {
                             this.execute_spotlight_context_action(
                                 item_for_act.clone(),
@@ -15020,61 +15857,89 @@ impl AgentDeskView {
             detail_pane = detail_pane.child(
                 div()
                     .flex_1()
-                    .p(px(16.0))
+                    .py(px(36.0))
+                    .px(px(20.0))
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_size(px(12.0))
                     .text_color(p.text_muted)
-                    .child("Select a result to inspect details and actions."),
+                    .child("Select a project, group, or session to view actions."),
             );
         }
 
+        // --- Body (2 columns, matches Go 1.15fr / 0.85fr) ---
         let body = div()
-            .w_full()
-            .h(px(440.0))
+            .flex_1()
             .min_h(px(0.0))
+            .w_full()
+            .overflow_hidden()
             .flex()
             .flex_row()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .child(results_box.max_h_full()),
-            )
+            .child(results_box)
             .child(detail_pane);
 
-        let footer_text = if is_actions_pane {
-            "↑/↓ Actions · ↵ Run · Tab / Esc Back to results"
-        } else {
-            "↑/↓ Navigate · ↵ Open · Tab Actions · Esc Close"
+        // --- Footer (matches Go .spotlight-footer with <kbd> chips) ---
+        let hint_pair = |key: &'static str, label: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(spotlight_kbd(key, p))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.text_muted)
+                        .child(label),
+                )
         };
         let footer = div()
-            .px(px(12.0))
-            .py(px(7.0))
+            .flex_shrink_0()
+            .px(px(14.0))
+            .py(px(8.0))
             .border_t_1()
             .border_color(p.border_hairline)
-            .bg(p.bg_raised)
-            .text_size(px(11.5))
-            .text_color(p.text_muted)
-            .child(footer_text);
+            .bg(strip_bg)
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .child(hint_pair("↑↓", "Navigate"))
+            .child(hint_pair("↵", if is_actions_pane { "Run" } else { "Open" }))
+            .child(hint_pair("Tab", "Actions"))
+            .child(hint_pair(
+                "Esc",
+                if is_actions_pane { "Back" } else { "Close" },
+            ));
 
         div()
             .id("spotlight-modal")
-            .w(px(modal_w))
+            .w(px(geom.width))
             .max_w_full()
-            .max_h(px(620.0))
-            .rounded(px(12.0))
+            .h(px(geom.max_height))
+            .max_h(px(geom.max_height))
+            .rounded(px(16.0))
             .border_1()
             .border_color(p.border_strong)
-            .bg(p.bg_card)
+            .bg(dialog_bg)
+            .shadow(vec![
+                BoxShadow {
+                    color: rgba(0x0000006b).into(),
+                    offset: point(px(0.0), px(24.0)),
+                    blur_radius: px(64.0),
+                    spread_radius: px(0.0),
+                },
+                BoxShadow {
+                    color: rgba(0x00000038).into(),
+                    offset: point(px(0.0), px(4.0)),
+                    blur_radius: px(16.0),
+                    spread_radius: px(0.0),
+                },
+            ])
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(top)
+            .child(searchbar)
+            .child(filterbar)
             .child(body)
             .child(footer)
     }
@@ -16688,10 +17553,10 @@ impl Render for AgentDeskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now_ms = now_epoch_ms();
         let p = theme::palette(self.state.theme.scheme, self.state.theme.mode);
-        self.sync_traffic_lights(window);
         self.sync_all_input_themes(p, cx);
         let surfaces = theme::content_surfaces(self.state.theme.mode, p);
         let window_w = f32::from(window.viewport_size().width);
+        self.last_window_w = window_w;
         // Collapsed Sidebar hides Column 1 entirely; effective widths account
         // for the two 6px resize gutters when expanded (spec §4.5).
         let (sidebar_w, inbox_w, chat_w) = if self.state.sidebar_collapsed {
@@ -16740,23 +17605,63 @@ impl Render for AgentDeskView {
         root = root.child(self.render_top_bar(p, cx));
         let mut columns = div().flex().flex_row().flex_1().min_h(px(0.0)).w_full();
 
-        // Column 1 — resizable sidebar (spec §4.5/§4.6).
-        if !self.state.sidebar_collapsed {
-            columns = columns.child(self.render_sidebar(sidebar_w, now_ms, cx));
-            columns = columns.child(
-                ui_kit::column_resize_handle(
-                    "column-resize-sidebar",
-                    self.column_drag
-                        .is_some_and(|drag| drag.column == ResizeColumn::Sidebar),
-                    p,
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                        this.on_column_resize_down(ResizeColumn::Sidebar, event, cx);
-                    }),
-                ),
-            );
+        // Column 1 — resizable sidebar (spec §4.5/§4.6) with crisp enter/exit slide.
+        if crate::motion::should_render_sidebar(
+            self.state.sidebar_collapsed,
+            &self.sidebar_transition,
+        ) {
+            if self.sidebar_transition.is_animating() && self.column_drag.is_none() {
+                let tr = self.sidebar_transition;
+                let inner_w = match tr.phase {
+                    crate::motion::SidebarTransitionPhase::Opening => tr.to_width,
+                    crate::motion::SidebarTransitionPhase::Closing => tr.from_width,
+                    crate::motion::SidebarTransitionPhase::Idle => sidebar_w,
+                };
+                let target_w = inner_w.max(1.0);
+                let animated_sidebar = div()
+                    .h_full()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(self.render_sidebar(inner_w, now_ms, cx))
+                    .with_animation(
+                        crate::motion::sidebar_animation_id(tr.generation),
+                        crate::motion::layout_animation(),
+                        move |el, delta| {
+                            el.w(px(crate::motion::sidebar_anim_width(
+                                tr.from_width,
+                                tr.to_width,
+                                delta,
+                            )))
+                            .opacity(
+                                crate::motion::sidebar_content_opacity(
+                                    tr.from_width,
+                                    tr.to_width,
+                                    target_w,
+                                    delta,
+                                ),
+                            )
+                        },
+                    );
+                columns = columns.child(animated_sidebar);
+            } else {
+                columns = columns.child(self.render_sidebar(sidebar_w, now_ms, cx));
+                if !self.state.sidebar_collapsed {
+                    columns = columns.child(
+                        ui_kit::column_resize_handle(
+                            "column-resize-sidebar",
+                            self.column_drag
+                                .is_some_and(|drag| drag.column == ResizeColumn::Sidebar),
+                            p,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                                this.on_column_resize_down(ResizeColumn::Sidebar, event, cx);
+                            }),
+                        ),
+                    );
+                }
+            }
         }
 
         let is_tool_screen = matches!(
@@ -16828,7 +17733,15 @@ impl Render for AgentDeskView {
                 .text_color(p.text_primary)
                 .child(col3)
         };
-        columns = columns.child(col3_wrapped);
+        let mode_anim_id: &'static str = match self.state.chat_view_mode {
+            ChatViewMode::Workflows => "anim-col3-workflows",
+            ChatViewMode::PullRequests => "anim-col3-pull-requests",
+            ChatViewMode::Extensions => "anim-col3-extensions",
+            ChatViewMode::Chat | ChatViewMode::Diff | ChatViewMode::Subagent { .. } => {
+                "anim-col3-chat"
+            }
+        };
+        columns = columns.child(crate::motion::with_panel_enter(col3_wrapped, mode_anim_id));
         root = root.child(columns);
 
         // Floating overlays sit above the columns but below modals/lightbox.
@@ -17536,6 +18449,7 @@ mod tests {
                 activity: String::new(),
                 started_at_ms: 1,
                 attachments: Vec::new(),
+                baseline_user_count: None,
             },
         );
         assert_eq!(
@@ -19007,6 +19921,7 @@ mod tests {
                 activity: String::new(),
                 started_at_ms: 1_000,
                 attachments: Vec::new(),
+                baseline_user_count: None,
             },
         );
         assert_eq!(
@@ -19273,6 +20188,7 @@ mod tests {
                 activity: String::new(),
                 started_at_ms: 1_700_000_000_000,
                 attachments: Vec::new(),
+                baseline_user_count: None,
             },
         );
         state
@@ -19291,23 +20207,90 @@ mod tests {
     }
 
     #[test]
-    fn spotlight_kind_badge_renders_workflow_badge_for_template_and_run() {
+    fn spotlight_kind_tag_matches_go_english_labels() {
         use agent_desk_core::workflow::WorkflowRunStatus;
 
         assert_eq!(
-            spotlight_kind_badge(&SpotlightItemKind::WorkflowTemplate {
-                template_id: "wft-1".into(),
-            }),
-            ("Workflow", 0x0ea5e9)
+            spotlight_kind_tag(
+                &SpotlightItemKind::Session {
+                    session_id: "s1".into(),
+                    is_pinned: false,
+                    status: SessionStatus::Idle,
+                    lifecycle_state: SessionLifecycleState::Active,
+                    label_ids: Vec::new(),
+                },
+                false,
+            ),
+            "Session"
         );
         assert_eq!(
-            spotlight_kind_badge(&SpotlightItemKind::WorkflowRun {
-                run_id: "wfr-1".into(),
-                status: WorkflowRunStatus::Running,
-                template_name: "Review".into(),
-            }),
-            ("Workflow", 0x0ea5e9)
+            spotlight_kind_tag(
+                &SpotlightItemKind::Session {
+                    session_id: "s2".into(),
+                    is_pinned: false,
+                    status: SessionStatus::Idle,
+                    lifecycle_state: SessionLifecycleState::Active,
+                    label_ids: Vec::new(),
+                },
+                true,
+            ),
+            "Sub"
         );
+        assert_eq!(
+            spotlight_kind_tag(
+                &SpotlightItemKind::Project {
+                    project_name: "Alpha".into(),
+                    session_count: 2,
+                },
+                false,
+            ),
+            "Project"
+        );
+        assert_eq!(
+            spotlight_kind_tag(
+                &SpotlightItemKind::WorkflowTemplate {
+                    template_id: "wft-1".into(),
+                },
+                false,
+            ),
+            "Workflow"
+        );
+        assert_eq!(
+            spotlight_kind_tag(
+                &SpotlightItemKind::WorkflowRun {
+                    run_id: "wfr-1".into(),
+                    status: WorkflowRunStatus::Running,
+                    template_name: "Review".into(),
+                },
+                false,
+            ),
+            "Workflow"
+        );
+        assert_eq!(
+            spotlight_kind_tag(
+                &SpotlightItemKind::AutomationJob {
+                    job_id: "job-1".into(),
+                    enabled: true,
+                },
+                false,
+            ),
+            "Schedule"
+        );
+    }
+
+    #[test]
+    fn spotlight_modal_geometry_clamps_for_desktop_and_compact_viewports() {
+        let wide = spotlight_modal_geometry(1440.0, 900.0);
+        assert_eq!(wide.width, 780.0);
+        assert_eq!(wide.max_height, 620.0);
+        assert!((wide.top_offset - 108.0).abs() < 0.01);
+        assert!(wide.detail_width >= 320.0 && wide.detail_width <= 340.0);
+
+        let compact = spotlight_modal_geometry(700.0, 520.0);
+        assert_eq!(compact.width, 668.0);
+        assert!(compact.top_offset + compact.max_height + 24.0 <= 520.0 + 0.01);
+        assert!(compact.max_height >= 300.0);
+        assert!(compact.detail_width >= 240.0 && compact.detail_width < compact.width * 0.5);
     }
 
     fn test_upload_attachment(id: &str) -> PromptAttachment {
@@ -19586,5 +20569,119 @@ mod tests {
         assert!(!agent_model_locked(&AgentType::OpenCode));
         assert!(!agent_model_locked(&AgentType::Codex));
         assert!(agent_model_locked(&AgentType::Other("future-agent".into())));
+    }
+
+    #[test]
+    fn coalesce_acp_events_merges_adjacent_stream_chunks_and_preserves_order() {
+        use agent_desk_core::acp::AcpUpdateKind;
+
+        let events = vec![
+            AcpEvent::Update {
+                session_id: "s1".into(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "Xin ".into(),
+            },
+            AcpEvent::Update {
+                session_id: "s1".into(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "chào".into(),
+            },
+            AcpEvent::Update {
+                session_id: "s1".into(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "step 1".into(),
+            },
+            AcpEvent::Update {
+                session_id: "s1".into(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "step 2".into(),
+            },
+            AcpEvent::Update {
+                session_id: "s1".into(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "xong".into(),
+            },
+            AcpEvent::TurnCompleted {
+                session_id: "s1".into(),
+                cancelled: false,
+                error: None,
+            },
+        ];
+
+        let merged = coalesce_acp_events(events);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(
+            merged[0],
+            AcpEvent::Update {
+                session_id: "s1".into(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "Xin chào".into(),
+            }
+        );
+        assert_eq!(
+            merged[1],
+            AcpEvent::Update {
+                session_id: "s1".into(),
+                kind: AcpUpdateKind::ToolActivity,
+                text: "step 2".into(),
+            }
+        );
+        assert_eq!(
+            merged[2],
+            AcpEvent::Update {
+                session_id: "s1".into(),
+                kind: AcpUpdateKind::AgentMessageChunk,
+                text: "xong".into(),
+            }
+        );
+        assert!(matches!(merged[3], AcpEvent::TurnCompleted { .. }));
+    }
+
+    #[test]
+    fn compute_chat_list_splice_returns_minimal_suffix_range_and_skips_unchanged() {
+        let m0 = ChatMessage {
+            id: "m0".into(),
+            role: "user".into(),
+            content: "hi".into(),
+            ..ChatMessage::default()
+        };
+        let m1 = ChatMessage {
+            id: "m1".into(),
+            role: "assistant".into(),
+            content: "hello".into(),
+            ..ChatMessage::default()
+        };
+        let m2 = ChatMessage {
+            id: "m2".into(),
+            role: "user".into(),
+            content: "next".into(),
+            ..ChatMessage::default()
+        };
+
+        let prev_rows = vec![
+            ChatRow::Message { message_index: 0 },
+            ChatRow::Message { message_index: 1 },
+            ChatRow::StreamingTurn,
+        ];
+        let prev_msgs = vec![m0.clone(), m1.clone()];
+
+        // Unchanged rows & messages -> None (no splice, no reset).
+        assert_eq!(
+            compute_chat_list_splice(&prev_rows, &prev_msgs, &prev_rows, &prev_msgs),
+            None
+        );
+
+        // Appending a new persisted user message before StreamingTurn splices only the suffix [2..3] -> 2 rows.
+        let next_rows = vec![
+            ChatRow::Message { message_index: 0 },
+            ChatRow::Message { message_index: 1 },
+            ChatRow::Message { message_index: 2 },
+            ChatRow::StreamingTurn,
+        ];
+        let next_msgs = vec![m0, m1, m2];
+        assert_eq!(
+            compute_chat_list_splice(&prev_rows, &prev_msgs, &next_rows, &next_msgs),
+            Some((2..3, 2))
+        );
     }
 }

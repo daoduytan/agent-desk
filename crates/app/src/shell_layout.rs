@@ -26,9 +26,9 @@ pub const MIN_CHAT_WIDTH: f32 = 360.0;
 pub const WINDOW_MIN_WIDTH: f32 = 880.0;
 /// Minimum window height.
 pub const WINDOW_MIN_HEIGHT: f32 = 560.0;
-/// Height of the custom titlebar band on top of the Sidebar.
+/// Height of the full-width custom top bar.
 pub const TITLEBAR_BAND_HEIGHT: f32 = 38.0;
-/// Reserved width for macOS traffic lights when the Sidebar is collapsed.
+/// Reserved width on the left of the top bar for the always-visible macOS traffic lights.
 pub const TRAFFIC_LIGHT_RESERVED_WIDTH: f32 = 84.0;
 /// Default right-split percentage for the Git Diff panel next to Chat.
 pub const DIFF_SPLIT_DEFAULT_PCT: f32 = 46.0;
