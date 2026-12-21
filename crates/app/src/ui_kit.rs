@@ -13,9 +13,10 @@
 
 use std::sync::Arc;
 
+use agent_desk_core::models::{SessionStatus, SubagentInfo};
 use gpui::{
-    AnyElement, CursorStyle, Div, ElementId, FontFeatures, FontWeight, Pixels, Point, Rgba,
-    SharedString, Size, Stateful, Styled, div, prelude::*, px,
+    AnimationExt, AnyElement, CursorStyle, Div, ElementId, FontFeatures, FontWeight, Pixels, Point,
+    Rgba, SharedString, Size, Stateful, Styled, Transformation, div, prelude::*, px, radians,
 };
 
 use crate::icons::{IconName, icon};
@@ -123,6 +124,125 @@ pub fn status_dot(color: Rgba, size: Pixels) -> Div {
         .rounded_full()
         .flex_shrink_0()
         .bg(color)
+}
+
+/// Visual color tone for the rotating session/subagent status spinner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusSpinnerTone {
+    Running,
+    Subagent,
+    Warn,
+}
+
+/// Resolved indicator rendered for a session or subagent status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStatusIndicator {
+    Spinner(StatusSpinnerTone),
+    ErrorBadge,
+    Hidden,
+}
+
+/// Maps a session status (plus `waiting_subagents`) to its UI indicator.
+/// Matches the Go reference: `WaitingPermission` wins over `waiting_subagents`,
+/// `Error` keeps the red badge, and `Idle` is hidden.
+pub fn resolve_session_status_indicator(
+    status: SessionStatus,
+    waiting_subagents: bool,
+) -> SessionStatusIndicator {
+    match status {
+        SessionStatus::WaitingPermission => {
+            SessionStatusIndicator::Spinner(StatusSpinnerTone::Warn)
+        }
+        SessionStatus::Running if waiting_subagents => {
+            SessionStatusIndicator::Spinner(StatusSpinnerTone::Subagent)
+        }
+        SessionStatus::Running => SessionStatusIndicator::Spinner(StatusSpinnerTone::Running),
+        SessionStatus::Error => SessionStatusIndicator::ErrorBadge,
+        SessionStatus::Idle => SessionStatusIndicator::Hidden,
+    }
+}
+
+/// Maps a subagent's info and live permission flag to its UI indicator.
+/// Live or persisted pending permissions always elevate to `Warn`.
+pub fn resolve_subagent_status_indicator(
+    sub: &SubagentInfo,
+    has_live_perm: bool,
+) -> SessionStatusIndicator {
+    if has_live_perm || sub.has_pending_permission {
+        return SessionStatusIndicator::Spinner(StatusSpinnerTone::Warn);
+    }
+    resolve_session_status_indicator(sub.status.clone(), false)
+}
+
+/// Theme token color for each [`StatusSpinnerTone`].
+pub fn status_spinner_color(tone: StatusSpinnerTone, p: &ThemeTokens) -> Rgba {
+    match tone {
+        StatusSpinnerTone::Running => p.status_positive,
+        StatusSpinnerTone::Subagent => p.accent_primary,
+        StatusSpinnerTone::Warn => p.accent_amber,
+    }
+}
+
+/// Rotating circular status spinner SVG animated continuously on the GPU.
+pub fn status_spinner(
+    id: impl Into<ElementId>,
+    tone: StatusSpinnerTone,
+    size: Pixels,
+    p: &ThemeTokens,
+) -> AnyElement {
+    let color = status_spinner_color(tone, p);
+    icon(IconName::StatusSpinner, color, size)
+        .flex_shrink_0()
+        .with_animation(
+            id,
+            crate::motion::spinner_rotation_animation(),
+            |el, delta| {
+                el.with_transformation(Transformation::rotate(radians(
+                    crate::motion::spinner_rotation_radians(delta),
+                )))
+            },
+        )
+        .into_any_element()
+}
+
+/// Renders a resolved [`SessionStatusIndicator`], returning `None` for `Hidden`.
+pub fn session_status_indicator(
+    id: impl Into<ElementId>,
+    indicator: SessionStatusIndicator,
+    spinner_size: Pixels,
+    compact_error: bool,
+    p: &ThemeTokens,
+) -> Option<AnyElement> {
+    match indicator {
+        SessionStatusIndicator::Spinner(tone) => Some(status_spinner(id, tone, spinner_size, p)),
+        SessionStatusIndicator::ErrorBadge => {
+            let (pad_x, pad_y, font_size) = if compact_error {
+                (px(5.0), px(1.0), px(9.5))
+            } else {
+                (px(6.0), px(1.5), px(10.5))
+            };
+            Some(
+                div()
+                    .flex_shrink_0()
+                    .px(pad_x)
+                    .py(pad_y)
+                    .rounded_full()
+                    .border_1()
+                    .border_color(p.status_negative_border)
+                    .bg(p.status_negative_surface)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(font_size)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.status_negative_ink)
+                    .child(status_dot(p.status_negative, px(6.0)))
+                    .child("Error")
+                    .into_any_element(),
+            )
+        }
+        SessionStatusIndicator::Hidden => None,
+    }
 }
 
 /// Square icon button. `size` is the button edge (32 header / 28 footer /
@@ -584,5 +704,109 @@ mod tests {
             "tall menu bottom {} overflows",
             fy3 + 400.0
         );
+    }
+
+    #[test]
+    fn resolve_session_status_indicator_matches_go_semantics() {
+        assert_eq!(
+            resolve_session_status_indicator(SessionStatus::Running, false),
+            SessionStatusIndicator::Spinner(StatusSpinnerTone::Running)
+        );
+        assert_eq!(
+            resolve_session_status_indicator(SessionStatus::Running, true),
+            SessionStatusIndicator::Spinner(StatusSpinnerTone::Subagent)
+        );
+        // WaitingPermission wins even when waiting_subagents is true.
+        assert_eq!(
+            resolve_session_status_indicator(SessionStatus::WaitingPermission, false),
+            SessionStatusIndicator::Spinner(StatusSpinnerTone::Warn)
+        );
+        assert_eq!(
+            resolve_session_status_indicator(SessionStatus::WaitingPermission, true),
+            SessionStatusIndicator::Spinner(StatusSpinnerTone::Warn)
+        );
+        assert_eq!(
+            resolve_session_status_indicator(SessionStatus::Error, false),
+            SessionStatusIndicator::ErrorBadge
+        );
+        assert_eq!(
+            resolve_session_status_indicator(SessionStatus::Idle, false),
+            SessionStatusIndicator::Hidden
+        );
+        assert_eq!(
+            resolve_session_status_indicator(SessionStatus::Idle, true),
+            SessionStatusIndicator::Hidden
+        );
+    }
+
+    #[test]
+    fn resolve_subagent_status_indicator_prioritizes_live_and_pending_permissions() {
+        let base = SubagentInfo {
+            id: "sub-1".into(),
+            parent_id: "p-1".into(),
+            name: "Worker".into(),
+            role: String::new(),
+            status: SessionStatus::Idle,
+            summary: String::new(),
+            activity: String::new(),
+            has_pending_permission: false,
+            updated_at_ms: 0,
+            nesting_depth: 1,
+            parent_step_index: None,
+            spawn_order: 0,
+        };
+        assert_eq!(
+            resolve_subagent_status_indicator(&base, false),
+            SessionStatusIndicator::Hidden
+        );
+        assert_eq!(
+            resolve_subagent_status_indicator(&base, true),
+            SessionStatusIndicator::Spinner(StatusSpinnerTone::Warn)
+        );
+        let mut pending = base.clone();
+        pending.has_pending_permission = true;
+        assert_eq!(
+            resolve_subagent_status_indicator(&pending, false),
+            SessionStatusIndicator::Spinner(StatusSpinnerTone::Warn)
+        );
+        let mut running = base.clone();
+        running.status = SessionStatus::Running;
+        assert_eq!(
+            resolve_subagent_status_indicator(&running, false),
+            SessionStatusIndicator::Spinner(StatusSpinnerTone::Running)
+        );
+        let mut errored = base;
+        errored.status = SessionStatus::Error;
+        assert_eq!(
+            resolve_subagent_status_indicator(&errored, false),
+            SessionStatusIndicator::ErrorBadge
+        );
+    }
+
+    #[test]
+    fn status_spinner_color_maps_distinct_theme_tokens_in_dark_and_light() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let p = palette(ColorSchemeId::Default, mode);
+            assert_eq!(
+                status_spinner_color(StatusSpinnerTone::Running, p),
+                p.status_positive
+            );
+            assert_eq!(
+                status_spinner_color(StatusSpinnerTone::Subagent, p),
+                p.accent_primary
+            );
+            assert_eq!(
+                status_spinner_color(StatusSpinnerTone::Warn, p),
+                p.accent_amber
+            );
+            assert_ne!(
+                status_spinner_color(StatusSpinnerTone::Running, p),
+                status_spinner_color(StatusSpinnerTone::Subagent, p)
+            );
+            assert_ne!(
+                status_spinner_color(StatusSpinnerTone::Running, p),
+                status_spinner_color(StatusSpinnerTone::Warn, p)
+            );
+        }
     }
 }
