@@ -2235,6 +2235,9 @@ impl AgentDeskView {
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
+                        .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                            cx.stop_propagation();
+                        })
                         .on_click(move |_event, _window, cx| {
                             let sid = toggle_sid.clone();
                             toggle_entity.update(cx, |this, cx| {
@@ -2404,6 +2407,9 @@ impl AgentDeskView {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
+                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
                     .on_click(move |_event, _window, cx| {
                         let sid = toggle_sid.clone();
                         toggle_entity.update(cx, |this, cx| {
@@ -2675,6 +2681,9 @@ impl AgentDeskView {
             .items_center()
             .justify_between()
             .gap(px(10.0))
+            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                cx.stop_propagation();
+            })
             .on_click(move |_event, window, cx| {
                 let pid = open_pid.clone();
                 let sid = open_sid.clone();
