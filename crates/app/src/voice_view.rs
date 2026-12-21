@@ -275,6 +275,13 @@ impl AgentDeskView {
                     .voice
                     .set_status_hint(Some(format!("Lỗi đọc Voice: {message}")));
             }
+            // Wired to desktop STT state in Stage 5D-2 Task 5.
+            VoiceRuntimeEvent::SttPermission(_)
+            | VoiceRuntimeEvent::SttStarted { .. }
+            | VoiceRuntimeEvent::SttInterim { .. }
+            | VoiceRuntimeEvent::SttFinal { .. }
+            | VoiceRuntimeEvent::SttStopped { .. }
+            | VoiceRuntimeEvent::SttError { .. } => {}
         }
         cx.notify();
     }
