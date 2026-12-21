@@ -25,8 +25,9 @@ use crate::markdown::{MarkdownSelectionCtx, render_markdown, render_markdown_sel
 use crate::quote_reply::{quote_from_chat_message, quote_from_tool_output};
 use crate::shell_layout::{DIFF_SPLIT_DEFAULT_PCT, DiffSplitDrag, ShellLayout};
 use crate::state::{
-    ActiveHeaderPopover, ChatRow, ChatViewMode, ComposerEligibility, NewSessionDraft,
-    StreamingTurn, format_relative_time, tool_group_summary_badges,
+    ActiveHeaderPopover, ChatRow, ChatViewMode, ComposerEligibility, InlineSubagentEntry,
+    NewSessionDraft, StreamingTurn, format_relative_time, normalize_subagent_id,
+    should_hide_redundant_subagent_tool_block, tool_group_summary_badges,
 };
 use crate::theme::{ThemeMode, ThemeTokens};
 use crate::view::{
@@ -74,6 +75,29 @@ pub fn expandable_tool_output(msg: &ChatMessage, formatted_label: &str) -> Optio
         return Some(args.to_string());
     }
     None
+}
+
+fn resolve_inline_subagent_info(
+    entry: &InlineSubagentEntry,
+    parent_id: &str,
+    live_subagents: &[SubagentInfo],
+) -> SubagentInfo {
+    let norm = normalize_subagent_id(&entry.id);
+    if !norm.is_empty()
+        && let Some(live) = live_subagents
+            .iter()
+            .find(|sub| normalize_subagent_id(&sub.id) == norm)
+    {
+        return live.clone();
+    }
+    SubagentInfo {
+        id: entry.id.clone(),
+        parent_id: parent_id.to_string(),
+        name: entry.fallback_name.clone(),
+        role: entry.fallback_role.clone(),
+        status: SessionStatus::Idle,
+        ..SubagentInfo::default()
+    }
 }
 
 fn tinted(color: Rgba, alpha: f32) -> Rgba {
@@ -731,6 +755,42 @@ impl AgentDeskView {
                                 ))
                                 .into_any_element()
                         }
+                        ChatRow::SubagentGroup { entries } => div()
+                            .w_full()
+                            .px(px(20.0))
+                            .pb(px(12.0))
+                            .flex()
+                            .justify_center()
+                            .child(div().w_full().max_w(px(860.0)).child(
+                                view.render_inline_subagent_group(
+                                    ix,
+                                    entries,
+                                    p,
+                                    view_entity.clone(),
+                                ),
+                            ))
+                            .into_any_element(),
+                        ChatRow::SubagentsFallback { subagent_ids } => {
+                            let Some(sess) = view.state.active_session() else {
+                                return div().into_any_element();
+                            };
+                            let Some(card) = view.render_subagents_fallback_row(
+                                sess,
+                                subagent_ids,
+                                p,
+                                view_entity.clone(),
+                            ) else {
+                                return div().into_any_element();
+                            };
+                            div()
+                                .w_full()
+                                .px(px(20.0))
+                                .pb(px(12.0))
+                                .flex()
+                                .justify_center()
+                                .child(div().w_full().max_w(px(860.0)).child(card))
+                                .into_any_element()
+                        }
                         ChatRow::StreamingTurn => {
                             let Some(turn) = view.state.active_streaming_turn() else {
                                 return div().into_any_element();
@@ -852,14 +912,6 @@ impl AgentDeskView {
             && let Some(wf_strip) = self.render_chat_workflow_strip(&sess.id, cx)
         {
             col = col.child(wf_strip);
-        }
-
-        if draft.is_none()
-            && is_chat_visible
-            && let Some(sess) = active_session
-            && let Some(subagents_card) = self.render_subagents_card(sess, p, cx)
-        {
-            col = col.child(subagents_card);
         }
 
         let mut body_container = div()
@@ -1956,37 +2008,209 @@ impl AgentDeskView {
             )
     }
 
-    fn render_subagents_card(
+    fn render_inline_subagent_group(
+        &self,
+        row_ix: usize,
+        entries: &[InlineSubagentEntry],
+        p: &'static ThemeTokens,
+        view_entity: Entity<Self>,
+    ) -> Div {
+        let sess = self.state.active_session();
+        let parent_id = sess.map(|s| s.id.as_str()).unwrap_or_default();
+        let live_subagents = sess.map(|s| s.subagents.as_slice()).unwrap_or(&[]);
+        let open_split_ids = self.active_split_subagent_ids();
+        self.render_inline_subagent_group_for_session(
+            &format!("inline-{row_ix}"),
+            parent_id,
+            live_subagents,
+            entries,
+            &open_split_ids,
+            p,
+            view_entity,
+        )
+    }
+
+    fn render_subagents_fallback_row(
         &self,
         sess: &Session,
+        subagent_ids: &[String],
         p: &'static ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
-        if sess.subagents.is_empty() {
-            return None;
+        view_entity: Entity<Self>,
+    ) -> Option<Div> {
+        let open_split_ids = self.active_split_subagent_ids();
+        self.render_subagents_fallback_for_session(
+            "fallback",
+            sess,
+            subagent_ids,
+            &open_split_ids,
+            p,
+            view_entity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_inline_subagent_group_for_session(
+        &self,
+        id_prefix: &str,
+        parent_id: &str,
+        live_subagents: &[SubagentInfo],
+        entries: &[InlineSubagentEntry],
+        open_split_ids: &HashSet<String>,
+        p: &'static ThemeTokens,
+        view_entity: Entity<Self>,
+    ) -> Div {
+        if entries.is_empty() {
+            return div();
         }
-        let active: Vec<&SubagentInfo> = sess
-            .subagents
+        let resolved: Vec<SubagentInfo> = entries
+            .iter()
+            .map(|entry| resolve_inline_subagent_info(entry, parent_id, live_subagents))
+            .collect();
+
+        if resolved.len() == 1 {
+            let sub = &resolved[0];
+            let is_open_in_split = open_split_ids.contains(&normalize_subagent_id(&sub.id));
+            return div()
+                .w_full()
+                .p(px(4.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(p.border_hairline)
+                .bg(p.bg_card)
+                .child(self.render_subagent_row(
+                    id_prefix,
+                    parent_id,
+                    sub,
+                    is_open_in_split,
+                    p,
+                    view_entity,
+                ));
+        }
+
+        let active_count = resolved
             .iter()
             .filter(|sub| is_subagent_active(sub))
-            .collect();
-        let finished: Vec<&SubagentInfo> = sess
-            .subagents
+            .count();
+        let has_waiting_perm = resolved.iter().any(|sub| {
+            is_subagent_active(sub)
+                && (sub.has_pending_permission || sub.status == SessionStatus::WaitingPermission)
+        });
+        let mut header = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .px(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon(IconName::GitBranch, p.text_muted, px(13.0)))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child(format!("{} subagents", resolved.len())),
+                    ),
+            );
+        if active_count > 0 {
+            let (dot_ink, dot_bg, dot_border) =
+                status_pill_colors(if has_waiting_perm { 0xf59e0b } else { 0x22c55e }, p);
+            header = header.child(
+                div()
+                    .px(px(7.0))
+                    .py(px(1.0))
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(dot_border)
+                    .bg(dot_bg)
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(dot_ink)
+                    .child(format!("{active_count} running")),
+            );
+        }
+
+        let mut rows = div().w_full().flex().flex_col().gap(px(4.0));
+        for sub in &resolved {
+            let is_open_in_split = open_split_ids.contains(&normalize_subagent_id(&sub.id));
+            rows = rows.child(self.render_subagent_row(
+                id_prefix,
+                parent_id,
+                sub,
+                is_open_in_split,
+                p,
+                view_entity.clone(),
+            ));
+        }
+
+        div()
+            .w_full()
+            .p(px(8.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.border_hairline)
+            .bg(p.bg_card)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(header)
+            .child(rows)
+    }
+
+    pub(crate) fn render_subagents_fallback_for_session(
+        &self,
+        id_prefix: &str,
+        sess: &Session,
+        subagent_ids: &[String],
+        open_split_ids: &HashSet<String>,
+        p: &'static ThemeTokens,
+        view_entity: Entity<Self>,
+    ) -> Option<Div> {
+        let mut seen = HashSet::new();
+        let mut items: Vec<&SubagentInfo> = Vec::new();
+        for id in subagent_ids {
+            let norm = normalize_subagent_id(id);
+            if norm.is_empty() || !seen.insert(norm.clone()) {
+                continue;
+            }
+            if let Some(sub) = sess
+                .subagents
+                .iter()
+                .find(|sub| normalize_subagent_id(&sub.id) == norm)
+            {
+                items.push(sub);
+            }
+        }
+        if items.is_empty() {
+            return None;
+        }
+
+        let active: Vec<&SubagentInfo> = items
             .iter()
+            .copied()
+            .filter(|sub| is_subagent_active(sub))
+            .collect();
+        let finished: Vec<&SubagentInfo> = items
+            .iter()
+            .copied()
             .filter(|sub| !is_subagent_active(sub))
             .collect();
 
         if active.is_empty() {
             let expanded = self.expanded_idle_subagents_sessions.contains(&sess.id);
             let toggle_sid = sess.id.clone();
+            let toggle_entity = view_entity.clone();
             let hover_bg = p.bg_hover;
             let mut card = div()
-                .id("subagents-card")
                 .w_full()
-                .flex_shrink_0()
-                .px(px(16.0))
+                .px(px(10.0))
                 .py(px(8.0))
-                .border_b_1()
+                .rounded(px(8.0))
+                .border_1()
                 .border_color(p.border_hairline)
                 .bg(p.bg_card)
                 .flex()
@@ -1995,13 +2219,13 @@ impl AgentDeskView {
                 .child(
                     div()
                         .id(SharedString::from(format!(
-                            "subagents-idle-toggle-{}",
+                            "{id_prefix}-subagents-idle-toggle-{}",
                             sess.id
                         )))
                         .w_full()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
                         .border_1()
                         .border_color(p.border_hairline)
                         .bg(p.bg_raised)
@@ -2011,9 +2235,15 @@ impl AgentDeskView {
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
-                            this.toggle_idle_subagents_card(&toggle_sid, cx);
-                        }))
+                        .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(move |_event, _window, cx| {
+                            let sid = toggle_sid.clone();
+                            toggle_entity.update(cx, |this, cx| {
+                                this.toggle_idle_subagents_card(&sid, cx);
+                            });
+                        })
                         .child(
                             div()
                                 .flex()
@@ -2042,7 +2272,9 @@ impl AgentDeskView {
                 );
             if expanded {
                 let mut rows = div()
-                    .id("subagents-idle-rows-scroll")
+                    .id(SharedString::from(format!(
+                        "{id_prefix}-subagents-idle-rows-scroll"
+                    )))
                     .w_full()
                     .max_h(px(200.0))
                     .overflow_y_scroll()
@@ -2051,7 +2283,15 @@ impl AgentDeskView {
                     .flex_col()
                     .gap(px(4.0));
                 for sub in finished {
-                    rows = rows.child(self.render_subagent_row(&sess.id, sub, p, cx));
+                    let is_open_in_split = open_split_ids.contains(&normalize_subagent_id(&sub.id));
+                    rows = rows.child(self.render_subagent_row(
+                        id_prefix,
+                        &sess.id,
+                        sub,
+                        is_open_in_split,
+                        p,
+                        view_entity.clone(),
+                    ));
                 }
                 card = card.child(rows);
             }
@@ -2071,7 +2311,9 @@ impl AgentDeskView {
         let finished_expanded = self.expanded_finished_subagents_sessions.contains(&sess.id);
 
         let mut active_rows = div()
-            .id("subagents-active-rows-scroll")
+            .id(SharedString::from(format!(
+                "{id_prefix}-subagents-active-rows-scroll"
+            )))
             .w_full()
             .max_h(px(200.0))
             .overflow_y_scroll()
@@ -2080,16 +2322,23 @@ impl AgentDeskView {
             .flex_col()
             .gap(px(4.0));
         for sub in &active {
-            active_rows = active_rows.child(self.render_subagent_row(&sess.id, sub, p, cx));
+            let is_open_in_split = open_split_ids.contains(&normalize_subagent_id(&sub.id));
+            active_rows = active_rows.child(self.render_subagent_row(
+                id_prefix,
+                &sess.id,
+                sub,
+                is_open_in_split,
+                p,
+                view_entity.clone(),
+            ));
         }
 
         let mut card = div()
-            .id("subagents-card")
             .w_full()
-            .flex_shrink_0()
-            .px(px(16.0))
+            .px(px(10.0))
             .py(px(8.0))
-            .border_b_1()
+            .rounded(px(8.0))
+            .border_1()
             .border_color(p.border_hairline)
             .bg(p.bg_card)
             .flex()
@@ -2140,11 +2389,12 @@ impl AgentDeskView {
 
         if !finished.is_empty() {
             let toggle_sid = sess.id.clone();
+            let toggle_entity = view_entity.clone();
             let hover_bg = p.bg_hover;
             card = card.child(
                 div()
                     .id(SharedString::from(format!(
-                        "subagents-finished-toggle-{}",
+                        "{id_prefix}-subagents-finished-toggle-{}",
                         sess.id
                     )))
                     .w_full()
@@ -2157,9 +2407,15 @@ impl AgentDeskView {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
-                        this.toggle_finished_subagents_fold(&toggle_sid, cx);
-                    }))
+                    .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |_event, _window, cx| {
+                        let sid = toggle_sid.clone();
+                        toggle_entity.update(cx, |this, cx| {
+                            this.toggle_finished_subagents_fold(&sid, cx);
+                        });
+                    })
                     .child(icon(
                         if finished_expanded {
                             IconName::ChevronDown
@@ -2178,7 +2434,9 @@ impl AgentDeskView {
             );
             if finished_expanded {
                 let mut fin_rows = div()
-                    .id("subagents-finished-rows-scroll")
+                    .id(SharedString::from(format!(
+                        "{id_prefix}-subagents-finished-rows-scroll"
+                    )))
                     .w_full()
                     .max_h(px(160.0))
                     .overflow_y_scroll()
@@ -2187,7 +2445,15 @@ impl AgentDeskView {
                     .flex_col()
                     .gap(px(4.0));
                 for sub in finished {
-                    fin_rows = fin_rows.child(self.render_subagent_row(&sess.id, sub, p, cx));
+                    let is_open_in_split = open_split_ids.contains(&normalize_subagent_id(&sub.id));
+                    fin_rows = fin_rows.child(self.render_subagent_row(
+                        id_prefix,
+                        &sess.id,
+                        sub,
+                        is_open_in_split,
+                        p,
+                        view_entity.clone(),
+                    ));
                 }
                 card = card.child(fin_rows);
             }
@@ -2196,12 +2462,14 @@ impl AgentDeskView {
         Some(card)
     }
 
-    fn render_subagent_row(
+    pub(crate) fn render_subagent_row(
         &self,
+        id_prefix: &str,
         parent_id: &str,
         sub: &SubagentInfo,
+        is_open_in_split: bool,
         p: &'static ThemeTokens,
-        cx: &mut Context<Self>,
+        view_entity: Entity<Self>,
     ) -> Stateful<Div> {
         let active = is_subagent_active(sub);
         let is_stopping = self.state.subagent_stopping_ids.contains(&sub.id);
@@ -2250,6 +2518,22 @@ impl AgentDeskView {
                     .child(sub.role.trim().to_string()),
             );
         }
+        if sub.nesting_depth > 1 {
+            title_line = title_line.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(4.5))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_card)
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_muted)
+                    .child(format!("L{}", sub.nesting_depth)),
+            );
+        }
         left = left.child(title_line);
         if !detail.is_empty() {
             left = left.child(
@@ -2262,6 +2546,7 @@ impl AgentDeskView {
         }
 
         let hover_bg = p.bg_hover;
+        let view_click_entity = view_entity.clone();
         let mut right = div()
             .flex()
             .items_center()
@@ -2282,7 +2567,10 @@ impl AgentDeskView {
             )
             .child(
                 div()
-                    .id(SharedString::from(format!("subagent-view-{}", sub.id)))
+                    .id(SharedString::from(format!(
+                        "{id_prefix}-subagent-view-{}",
+                        sub.id
+                    )))
                     .px(px(7.0))
                     .py(px(2.0))
                     .rounded(px(5.0))
@@ -2300,15 +2588,14 @@ impl AgentDeskView {
                     .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
                         cx.stop_propagation();
                     })
-                    .on_click(cx.listener(move |this, _event, window, cx| {
+                    .on_click(move |_event, window, cx| {
                         cx.stop_propagation();
-                        this.handle_open_subagent_in_split(
-                            view_pid.clone(),
-                            view_sid.clone(),
-                            window,
-                            cx,
-                        );
-                    }))
+                        let pid = view_pid.clone();
+                        let sid = view_sid.clone();
+                        view_click_entity.update(cx, |this, cx| {
+                            this.handle_open_subagent_in_split(pid, sid, window, cx);
+                        });
+                    })
                     .child(icon(IconName::Eye, p.text_muted, px(11.0)))
                     .child("View"),
             );
@@ -2316,8 +2603,12 @@ impl AgentDeskView {
         if active {
             let stop_pid = parent_id.to_string();
             let stop_sid = sub.id.clone();
+            let stop_entity = view_entity.clone();
             let mut stop_btn = div()
-                .id(SharedString::from(format!("subagent-stop-{}", sub.id)))
+                .id(SharedString::from(format!(
+                    "{id_prefix}-subagent-stop-{}",
+                    sub.id
+                )))
                 .px(px(7.0))
                 .py(px(2.0))
                 .rounded(px(5.0))
@@ -2347,38 +2638,59 @@ impl AgentDeskView {
                     .hover(move |style| style.bg(stop_hover))
                     .cursor_pointer()
                     .text_color(p.status_negative_ink)
-                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                    .on_click(move |_event, _window, cx| {
                         cx.stop_propagation();
-                        this.handle_stop_subagent(stop_pid.clone(), stop_sid.clone(), cx);
-                    }))
+                        let pid = stop_pid.clone();
+                        let sid = stop_sid.clone();
+                        stop_entity.update(cx, |this, cx| {
+                            this.handle_stop_subagent(pid, sid, cx);
+                        });
+                    })
                     .child(icon(IconName::Square, p.status_negative_ink, px(9.0)))
                     .child("Stop");
             }
             right = right.child(stop_btn);
         }
 
+        let row_entity = view_entity;
         div()
-            .id(SharedString::from(format!("subagent-row-{}", sub.id)))
+            .id(SharedString::from(format!(
+                "{id_prefix}-subagent-row-{}",
+                sub.id
+            )))
             .w_full()
             .px(px(10.0))
             .py(px(6.0))
             .rounded(px(7.0))
             .border_1()
-            .border_color(if active {
+            .border_color(if is_open_in_split {
+                p.accent_primary
+            } else if active {
                 status_border
             } else {
                 p.border_hairline
             })
-            .bg(p.bg_raised)
+            .bg(if is_open_in_split {
+                tinted(p.accent_primary, 0.10)
+            } else {
+                p.bg_raised
+            })
             .hover(move |style| style.bg(hover_bg))
             .cursor_pointer()
             .flex()
             .items_center()
             .justify_between()
             .gap(px(10.0))
-            .on_click(cx.listener(move |this, _event, window, cx| {
-                this.handle_open_subagent_in_split(open_pid.clone(), open_sid.clone(), window, cx);
-            }))
+            .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |_event, window, cx| {
+                let pid = open_pid.clone();
+                let sid = open_sid.clone();
+                row_entity.update(cx, |this, cx| {
+                    this.handle_open_subagent_in_split(pid, sid, window, cx);
+                });
+            })
             .child(
                 div()
                     .flex_1()
@@ -3512,7 +3824,7 @@ impl AgentDeskView {
             ));
         }
 
-        if !msg.tool_name.trim().is_empty() {
+        if !msg.tool_name.trim().is_empty() && !should_hide_redundant_subagent_tool_block(msg) {
             container = container.child(self.render_message_tool(row_ix, msg, p, view_entity));
         }
 

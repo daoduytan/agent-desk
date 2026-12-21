@@ -364,6 +364,22 @@ pub struct SessionBranchOrigin {
     pub created_at_ms: i64,
 }
 
+/// Compact reference to a subagent spawned at a specific chat message step.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SpawnedSubagentRef {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub id: String,
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub name: String,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub role: String,
+}
+
 /// Runtime subagent metadata rolled up onto a root Antigravity [`Session`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -405,6 +421,14 @@ pub struct SubagentInfo {
         deserialize_with = "deserialize_null_default"
     )]
     pub has_pending_permission: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_step_index: Option<i64>,
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero_usize",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub spawn_order: usize,
     #[serde(
         rename = "updatedAt",
         alias = "updatedAtMs",
@@ -537,6 +561,12 @@ pub struct ChatMessage {
     pub source_step_index: Option<i64>,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub is_branch_context: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub spawned_subagents: Vec<SpawnedSubagentRef>,
     #[serde(
         rename = "createdAt",
         alias = "createdAtMs",
@@ -1029,5 +1059,58 @@ mod tests {
         };
         assert!(!running_parent_idle_subs.has_active_subagent());
         assert!(running_parent_idle_subs.is_status_or_subagent_active());
+    }
+
+    #[test]
+    fn spawned_subagent_ref_and_step_anchor_fields_serde_roundtrip_and_omit_defaults() {
+        let plain_sub = SubagentInfo {
+            id: "sub-1".into(),
+            ..SubagentInfo::default()
+        };
+        let plain_sub_json = serde_json::to_value(&plain_sub).unwrap();
+        assert!(plain_sub_json.get("parentStepIndex").is_none());
+        assert!(plain_sub_json.get("spawnOrder").is_none());
+
+        let anchored_sub = SubagentInfo {
+            id: "sub-2".into(),
+            parent_step_index: Some(12),
+            spawn_order: 2,
+            ..SubagentInfo::default()
+        };
+        let anchored_json = serde_json::to_value(&anchored_sub).unwrap();
+        assert_eq!(anchored_json["parentStepIndex"], 12);
+        assert_eq!(anchored_json["spawnOrder"], 2);
+        let roundtrip_sub: SubagentInfo = serde_json::from_value(anchored_json).unwrap();
+        assert_eq!(roundtrip_sub, anchored_sub);
+
+        let null_sub: SubagentInfo =
+            serde_json::from_str(r#"{"id":"sub-n","parentStepIndex":null,"spawnOrder":null}"#)
+                .unwrap();
+        assert_eq!(null_sub.parent_step_index, None);
+        assert_eq!(null_sub.spawn_order, 0);
+
+        let plain_msg = ChatMessage::default();
+        let plain_msg_json = serde_json::to_value(&plain_msg).unwrap();
+        assert!(plain_msg_json.get("spawnedSubagents").is_none());
+
+        let with_refs = ChatMessage {
+            id: "m-1".into(),
+            spawned_subagents: vec![SpawnedSubagentRef {
+                id: "sub-2".into(),
+                name: "Researcher".into(),
+                role: "research".into(),
+            }],
+            ..ChatMessage::default()
+        };
+        let with_refs_json = serde_json::to_value(&with_refs).unwrap();
+        assert_eq!(with_refs_json["spawnedSubagents"][0]["id"], "sub-2");
+        assert_eq!(with_refs_json["spawnedSubagents"][0]["name"], "Researcher");
+        assert_eq!(with_refs_json["spawnedSubagents"][0]["role"], "research");
+        let roundtrip_msg: ChatMessage = serde_json::from_value(with_refs_json).unwrap();
+        assert_eq!(roundtrip_msg, with_refs);
+
+        let null_msg: ChatMessage =
+            serde_json::from_str(r#"{"id":"m-n","spawnedSubagents":null}"#).unwrap();
+        assert!(null_msg.spawned_subagents.is_empty());
     }
 }

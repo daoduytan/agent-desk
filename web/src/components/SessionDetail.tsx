@@ -142,7 +142,11 @@ import { PermissionCard } from "./PermissionCard";
 import { QuestionWizardCard } from "./QuestionWizardCard";
 import { ScrollToBottomButton } from "./ScrollToBottomButton";
 import { ToolGroup } from "./ToolGroup";
-import { buildChatStreamItems } from "../lib/chatStream";
+import {
+  buildChatStreamItems,
+  shouldHideRedundantSubagentToolBlock,
+  type ResolvedInlineSubagent,
+} from "../lib/chatStream";
 import {
   WorkflowAttachBar,
   WorkflowAttachTrigger,
@@ -297,8 +301,163 @@ function MessageAttachments({
   );
 }
 
+type SubagentDisplayItem = Pick<
+  SubagentInfo,
+  "id" | "name" | "role" | "status" | "summary" | "activity" | "nestingDepth" | "hasPendingPermission"
+>;
+
+function SubagentItemRow({
+  parentSessionId,
+  sub,
+  isStopping,
+  onOpenSubagent,
+  onStopSubagent,
+}: {
+  parentSessionId: string;
+  sub: SubagentDisplayItem;
+  isStopping: boolean;
+  onOpenSubagent: (parentSessionId: string, subagentId: string) => void;
+  onStopSubagent: (subagentId: string) => void;
+}) {
+  const isActive = isSubagentActive(sub);
+  const st = effectiveSubagentStatus(sub);
+  const displayName = subagentDisplayName(sub.id, sub);
+  const role = sub.role?.trim() ?? "";
+  const nestingDepth = sub.nestingDepth ?? 0;
+  const detailText =
+    (sub.status === "running" ? sub.activity?.trim() : "") ||
+    sub.summary?.trim() ||
+    sub.activity?.trim() ||
+    "";
+
+  return (
+    <div className={`subagent-row subagent-row--${st}`}>
+      <button
+        type="button"
+        className="subagent-row-open"
+        onClick={() => onOpenSubagent(parentSessionId, sub.id)}
+      >
+        <span
+          className={`subagent-dot subagent-dot--${st}`}
+          aria-hidden="true"
+        />
+        <span className="subagent-row-main">
+          <span className="subagent-row-title-line">
+            <span className="subagent-row-name">{displayName}</span>
+            {role.length > 0 && (
+              <span className="subagent-role-badge">{role}</span>
+            )}
+            {nestingDepth > 1 && (
+              <span className="subagent-depth-badge">L{nestingDepth}</span>
+            )}
+          </span>
+          {detailText.length > 0 && (
+            <span className="subagent-row-summary">{detailText}</span>
+          )}
+        </span>
+        <span className={`subagent-row-state subagent-row-state--${st}`}>
+          {subagentStatusLabel(sub)}
+        </span>
+        <span className="subagent-row-chevron" aria-hidden="true">
+          ›
+        </span>
+      </button>
+
+      {isActive && (
+        <button
+          type="button"
+          className="btn btn--danger subagent-stop-btn"
+          disabled={isStopping}
+          aria-label={`Dừng ${displayName}`}
+          onClick={() => onStopSubagent(sub.id)}
+        >
+          {isStopping ? "..." : "■ Dừng"}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function InlineSubagentGroup({
+  parentSessionId,
+  items,
+  stoppingIds,
+  onOpenSubagent,
+  onStopSubagent,
+}: {
+  parentSessionId: string;
+  items: readonly ResolvedInlineSubagent[];
+  stoppingIds: Record<string, boolean>;
+  onOpenSubagent: (parentSessionId: string, subagentId: string) => void;
+  onStopSubagent: (subagentId: string) => void;
+}) {
+  if (items.length === 0) return null;
+
+  if (items.length === 1) {
+    const item = items[0];
+    return (
+      <section
+        className="inline-subagents-group inline-subagents-group--single"
+        aria-label={`Subagent ${subagentDisplayName(item.id, item)}`}
+      >
+        <SubagentItemRow
+          parentSessionId={parentSessionId}
+          sub={item}
+          isStopping={Boolean(stoppingIds[item.id])}
+          onOpenSubagent={onOpenSubagent}
+          onStopSubagent={onStopSubagent}
+        />
+      </section>
+    );
+  }
+
+  const activeCount = items.filter((item) => isSubagentActive(item)).length;
+  const hasWaitingPerm = items.some(
+    (item) =>
+      isSubagentActive(item) &&
+      (item.hasPendingPermission || item.status === "waiting_permission")
+  );
+
+  return (
+    <section
+      className="inline-subagents-group"
+      aria-label={`${items.length} subagents`}
+    >
+      <div className="inline-subagents-head">
+        <span className="inline-subagents-title">
+          {items.length} subagents
+        </span>
+        {activeCount > 0 && (
+          <span
+            className={`subagents-count-pill ${
+              hasWaitingPerm
+                ? "subagents-count-pill--warn"
+                : "subagents-count-pill--run"
+            }`}
+          >
+            {activeCount} đang chạy
+          </span>
+        )}
+      </div>
+      <div className="inline-subagents-list">
+        {items.map((item) => (
+          <SubagentItemRow
+            key={item.id}
+            parentSessionId={parentSessionId}
+            sub={item}
+            isStopping={Boolean(stoppingIds[item.id])}
+            onOpenSubagent={onOpenSubagent}
+            onStopSubagent={onStopSubagent}
+          />
+        ))}
+      </div>
+    </section>
+  );
+}
+
 function SubagentsCard({
   session,
+  subagents,
   stoppingIds,
   idleExpanded,
   finishedExpanded,
@@ -308,6 +467,7 @@ function SubagentsCard({
   onStopSubagent,
 }: {
   session: Session;
+  subagents: readonly SubagentInfo[];
   stoppingIds: Record<string, boolean>;
   idleExpanded: boolean;
   finishedExpanded: boolean;
@@ -316,68 +476,21 @@ function SubagentsCard({
   onOpenSubagent: (parentSessionId: string, subagentId: string) => void;
   onStopSubagent: (subagentId: string) => void;
 }) {
-  const subs = session.subagents ?? [];
-  if (subs.length === 0) return null;
+  if (subagents.length === 0) return null;
 
-  const active = subs.filter((sub) => isSubagentActive(sub));
-  const finished = subs.filter((sub) => !isSubagentActive(sub));
+  const active = subagents.filter((sub) => isSubagentActive(sub));
+  const finished = subagents.filter((sub) => !isSubagentActive(sub));
 
-  const renderRow = (sub: SubagentInfo) => {
-    const isActive = isSubagentActive(sub);
-    const st = effectiveSubagentStatus(sub);
-    const isStopping = Boolean(stoppingIds[sub.id]);
-    const displayName = subagentDisplayName(sub.id, sub);
-    const role = sub.role?.trim() ?? "";
-    const detailText =
-      (sub.status === "running" ? sub.activity?.trim() : "") ||
-      sub.summary?.trim() ||
-      sub.activity?.trim() ||
-      "";
-
-    return (
-      <div key={sub.id} className={`subagent-row subagent-row--${st}`}>
-        <button
-          type="button"
-          className="subagent-row-open"
-          onClick={() => onOpenSubagent(session.id, sub.id)}
-        >
-          <span
-            className={`subagent-dot subagent-dot--${st}`}
-            aria-hidden="true"
-          />
-          <span className="subagent-row-main">
-            <span className="subagent-row-title-line">
-              <span className="subagent-row-name">{displayName}</span>
-              {role.length > 0 && (
-                <span className="subagent-role-badge">{role}</span>
-              )}
-            </span>
-            {detailText.length > 0 && (
-              <span className="subagent-row-summary">{detailText}</span>
-            )}
-          </span>
-          <span className={`subagent-row-state subagent-row-state--${st}`}>
-            {subagentStatusLabel(sub)}
-          </span>
-          <span className="subagent-row-chevron" aria-hidden="true">
-            ›
-          </span>
-        </button>
-
-        {isActive && (
-          <button
-            type="button"
-            className="btn btn--danger subagent-stop-btn"
-            disabled={isStopping}
-            aria-label={`Dừng ${displayName}`}
-            onClick={() => onStopSubagent(sub.id)}
-          >
-            {isStopping ? "..." : "■ Dừng"}
-          </button>
-        )}
-      </div>
-    );
-  };
+  const renderRow = (sub: SubagentInfo) => (
+    <SubagentItemRow
+      key={sub.id}
+      parentSessionId={session.id}
+      sub={sub}
+      isStopping={Boolean(stoppingIds[sub.id])}
+      onOpenSubagent={onOpenSubagent}
+      onStopSubagent={onStopSubagent}
+    />
+  );
 
   if (active.length === 0) {
     return (
@@ -2345,21 +2458,6 @@ export function SessionDetail({
             </div>
           )}
 
-          <SubagentsCard
-            session={session}
-            stoppingIds={stoppingSubagentIds}
-            idleExpanded={idleSubagentsExpanded}
-            finishedExpanded={finishedSubagentsExpanded}
-            onToggleIdleExpanded={() =>
-              setIdleSubagentsExpanded((v) => !v)
-            }
-            onToggleFinishedExpanded={() =>
-              setFinishedSubagentsExpanded((v) => !v)
-            }
-            onOpenSubagent={onOpenSubagent}
-            onStopSubagent={(subId) => void handleQuickStopSubagent(subId)}
-          />
-
           <div className="chat-scroll-wrap">
           <div className="chat-scroll" ref={chatScrollRef}>
             {hasMore && nextBeforeStep !== null && (
@@ -2379,7 +2477,9 @@ export function SessionDetail({
               <div className="empty-state">
                 <p className="empty-state-title">Đang tải cuộc hội thoại...</p>
               </div>
-            ) : messages.length === 0 && !streamingTurn ? (
+            ) : messages.length === 0 &&
+              !streamingTurn &&
+              (session.subagents?.length ?? 0) === 0 ? (
               <div className="empty-state">
                 <p className="empty-state-title">Chưa có tin nhắn</p>
                 <p className="empty-state-desc">
@@ -2390,6 +2490,7 @@ export function SessionDetail({
               buildChatStreamItems(messages, {
                 hasBranchOrigin: Boolean(session.branchOrigin),
                 hasMoreMessages: hasMore,
+                subagents: session.subagents,
               }).map((streamItem) => {
                 if (streamItem.type === "branch_divider") {
                   return (
@@ -2406,6 +2507,38 @@ export function SessionDetail({
                 }
                 if (streamItem.type === "tool_group") {
                   return <ToolGroup key={streamItem.key} steps={streamItem.steps} />;
+                }
+                if (streamItem.type === "subagent_group") {
+                  return (
+                    <InlineSubagentGroup
+                      key={streamItem.key}
+                      parentSessionId={session.id}
+                      items={streamItem.items}
+                      stoppingIds={stoppingSubagentIds}
+                      onOpenSubagent={onOpenSubagent}
+                      onStopSubagent={(subId) => void handleQuickStopSubagent(subId)}
+                    />
+                  );
+                }
+                if (streamItem.type === "subagents_fallback") {
+                  return (
+                    <SubagentsCard
+                      key={streamItem.key}
+                      session={session}
+                      subagents={streamItem.subagents}
+                      stoppingIds={stoppingSubagentIds}
+                      idleExpanded={idleSubagentsExpanded}
+                      finishedExpanded={finishedSubagentsExpanded}
+                      onToggleIdleExpanded={() =>
+                        setIdleSubagentsExpanded((v) => !v)
+                      }
+                      onToggleFinishedExpanded={() =>
+                        setFinishedSubagentsExpanded((v) => !v)
+                      }
+                      onOpenSubagent={onOpenSubagent}
+                      onStopSubagent={(subId) => void handleQuickStopSubagent(subId)}
+                    />
+                  );
                 }
                 const msg = streamItem.message;
                 const isUser = msg.role === "user";
@@ -2431,12 +2564,14 @@ export function SessionDetail({
                         />
                       )}
 
-                      {!isUser && msg.toolName.trim().length > 0 && (
-                        <CollapsibleBlock
-                          label={`🛠 Tool: ${msg.toolName}`}
-                          content={prettyToolArgs || msg.toolArgs || "(không có tham số)"}
-                        />
-                      )}
+                      {!isUser &&
+                        msg.toolName.trim().length > 0 &&
+                        !shouldHideRedundantSubagentToolBlock(msg) && (
+                          <CollapsibleBlock
+                            label={`🛠 Tool: ${msg.toolName}`}
+                            content={prettyToolArgs || msg.toolArgs || "(không có tham số)"}
+                          />
+                        )}
 
                       {msg.content.trim().length > 0 &&
                         (isUser ? (

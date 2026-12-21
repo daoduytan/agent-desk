@@ -267,6 +267,7 @@ mod tests {
             backend_session_id: String::new(),
             source_step_index: None,
             is_branch_context: false,
+            spawned_subagents: Vec::new(),
             created_at_ms: 1_700_000_000_000,
         }
     }
