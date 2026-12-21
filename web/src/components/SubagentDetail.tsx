@@ -21,7 +21,6 @@ import {
   effectiveSubagentStatus,
   shouldAutoScrollSubagentDetail,
   subagentDisplayName,
-  subagentStatusLabel,
   type SubagentScrollSnapshot,
 } from "../lib/subagents";
 import {
@@ -37,6 +36,7 @@ import { CollapsibleBlock } from "./CollapsibleBlock";
 import { MarkdownContent } from "./MarkdownContent";
 import { PermissionCard } from "./PermissionCard";
 import { QuestionWizardCard } from "./QuestionWizardCard";
+import { StatusSpinner } from "./StatusSpinner";
 import { ToolGroup } from "./ToolGroup";
 import { buildChatStreamItems } from "../lib/chatStream";
 import { VoiceStatusStrip } from "./VoiceStatusStrip";
@@ -444,10 +444,6 @@ export function SubagentDetail({
     subagentPermissions.length > 0
       ? "waiting_permission"
       : effectiveSubagentStatus(activeSubagent);
-  const statusLabelText =
-    subagentPermissions.length > 0
-      ? "Cần duyệt"
-      : subagentStatusLabel(activeSubagent);
   const canStop =
     !notFound &&
     (Boolean(activeSubagent && isSubagentActive(activeSubagent)) ||
@@ -495,10 +491,7 @@ export function SubagentDetail({
         </div>
 
         <div className="detail-header-bar subagent-header-bar">
-          <span className={`status-pill status-pill--${effectiveStatus}`}>
-            <span className="status-dot" />
-            <span>{statusLabelText}</span>
-          </span>
+          <StatusSpinner status={effectiveStatus} />
 
           <button
             type="button"
