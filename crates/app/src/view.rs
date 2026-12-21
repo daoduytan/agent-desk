@@ -2083,11 +2083,14 @@ impl AgentDeskView {
                 Err(err) => WorkspaceState::from_error(format!("Không thể tải workspace: {err}")),
             };
         state.auto_approve = auto_approve.snapshot();
-        state.apply_models_catalog(acp.models_catalog());
         if let Some(store) = settings_store.as_deref() {
+            if let Ok(agent_settings) = store.get_coding_agent_settings() {
+                state.apply_coding_agent_settings(agent_settings);
+            }
             state.shortcut_overrides = load_shortcut_overrides(store);
             state.split_workspace = SplitWorkspaceManager::load_from_store(store);
         }
+        state.apply_models_catalog_with_statuses(acp.models_catalog(), acp.discovery_statuses());
         state.sync_split_layout_with_selection(init_now_ms);
         apply_workflow_engine_availability(&mut state.workflows, server_handle.is_some());
         apply_automation_engine_availability(&mut state.automations, server_handle.is_some());
@@ -3507,8 +3510,13 @@ impl AgentDeskView {
                 self.sync_subagent_polling(cx);
                 cx.notify();
             }
-            ServerUiEvent::ModelsCatalogUpdated(catalog) => {
-                self.state.apply_models_catalog(catalog);
+            ServerUiEvent::ModelsCatalogUpdated { catalog, statuses } => {
+                self.state
+                    .apply_models_catalog_with_statuses(catalog, statuses);
+                cx.notify();
+            }
+            ServerUiEvent::CodingAgentSettingsUpdated(settings) => {
+                self.state.apply_coding_agent_settings(settings);
                 cx.notify();
             }
             ServerUiEvent::ProjectCloneJobsUpdated(jobs) => {
@@ -6883,6 +6891,17 @@ impl AgentDeskView {
                 self.sync_composer_state(cx);
                 return;
             }
+            if !self.state.is_agent_enabled(&draft.agent_type) {
+                self.state.load_error = Some(format!(
+                    "{} đang bị tắt trong Settings — bật lại hoặc chọn agent khác để tạo phiên.",
+                    draft.agent_type.display_name()
+                ));
+                restore_quote(&mut self.state);
+                self.restore_composer_prompt_preserving_draft(&raw_prompt, cx);
+                self.sync_composer_state(cx);
+                cx.notify();
+                return;
+            }
             if !agent_supports_images(&draft.agent_type)
                 && ready_attachments.iter().any(|item| item.is_image)
             {
@@ -7588,13 +7607,34 @@ impl AgentDeskView {
             cx.notify();
             return;
         };
+        if !self.state.is_agent_enabled(&target_agent) {
+            self.state.session_errors.insert(
+                session_id,
+                format!(
+                    "{} đang bị tắt trong Settings — bật lại hoặc chọn agent khác để tiếp tục.",
+                    target_agent.display_name()
+                ),
+            );
+            self.restore_composer_prompt_preserving_draft(&prompt, cx);
+            cx.notify();
+            return;
+        }
         let acp = Arc::clone(&self.acp);
         let paths = self.paths.clone();
         let store = self.settings_store.clone();
         let now_ms = now_epoch_ms();
         let sid_bg = session_id.clone();
         let prompt_bg = prompt.clone();
-        let model_bg = dispatch_model;
+        let explicit_bg = if agent_model_locked(&target_agent) {
+            None
+        } else {
+            self.state.explicit_model_for_active().or(dispatch_model)
+        };
+        let settings_default_bg = self
+            .state
+            .coding_agent_settings
+            .default_model_for(&target_agent)
+            .map(str::to_string);
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -7607,7 +7647,8 @@ impl AgentDeskView {
                             session: session_obj,
                             target_agent,
                             prompt: prompt_bg,
-                            model: model_bg,
+                            model: explicit_bg,
+                            settings_default_model: settings_default_bg,
                             attachments: Vec::new(),
                             now_ms,
                             on_peer_create_failed: None,
@@ -7829,6 +7870,7 @@ impl AgentDeskView {
                                     target_agent: send_agent,
                                     prompt: prompt_bg,
                                     model: dispatch_model,
+                                    settings_default_model: None,
                                     attachments: resolved_bg,
                                     now_ms,
                                     on_peer_create_failed,
@@ -8000,6 +8042,7 @@ impl AgentDeskView {
                             target_agent: queued_agent,
                             prompt: prompt_bg,
                             model: queued_model,
+                            settings_default_model: None,
                             attachments: Vec::new(),
                             now_ms,
                             on_peer_create_failed: None,
@@ -8265,6 +8308,7 @@ impl AgentDeskView {
                                     target_agent: send_agent,
                                     prompt: prompt_bg,
                                     model: queued_send_model,
+                                    settings_default_model: None,
                                     attachments: resolved_bg,
                                     now_ms,
                                     on_peer_create_failed,
@@ -9115,27 +9159,47 @@ impl AgentDeskView {
         cx.notify();
     }
 
+    fn resolve_probe_workspace(&self) -> Option<String> {
+        if let Some(draft) = &self.state.new_session_draft {
+            let p = draft.workspace_path.trim();
+            if !p.is_empty() {
+                return Some(p.to_string());
+            }
+        }
+        if let Some(sess) = self.state.active_session() {
+            let p = sess.workspace_path.trim();
+            if !p.is_empty() {
+                return Some(p.to_string());
+            }
+        }
+        if let Some(proj) = self
+            .state
+            .snapshot
+            .projects
+            .iter()
+            .map(|p| p.path.trim().to_string())
+            .find(|p| !p.is_empty())
+        {
+            return Some(proj);
+        }
+        if let Some(store) = self.settings_store.as_deref()
+            && let Some(dir) = store.get_default_workspace_dir().ok().flatten()
+            && !dir.trim().is_empty()
+        {
+            return Some(dir);
+        }
+        std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).to_string_lossy().into_owned())
+            .filter(|s| !s.trim().is_empty())
+    }
+
     pub(crate) fn handle_refresh_models(&mut self, cx: &mut Context<Self>) {
         if self.state.models_refreshing {
             return;
         }
-        let probe_workspace = if let Some(draft) = &self.state.new_session_draft {
-            let p = draft.workspace_path.trim();
-            (!p.is_empty()).then(|| p.to_string())
-        } else if let Some(sess) = self.state.active_session() {
-            let p = sess.workspace_path.trim();
-            (!p.is_empty()).then(|| p.to_string())
-        } else {
-            None
-        }
-        .or_else(|| {
-            self.state
-                .snapshot
-                .projects
-                .iter()
-                .map(|p| p.path.trim().to_string())
-                .find(|p| !p.is_empty())
-        });
+        let probe_workspace = self.resolve_probe_workspace();
+        let enabled: std::collections::HashSet<AgentType> =
+            self.state.enabled_agents().into_iter().collect();
 
         self.state.models_refreshing = true;
         self.state.models_refresh_error = None;
@@ -9145,28 +9209,143 @@ impl AgentDeskView {
         let store = self.settings_store.clone();
         let server_handle = self.server_handle.clone();
         let task = cx.background_executor().spawn(async move {
-            let catalog = acp.refresh_models(probe_workspace.as_deref());
+            let result =
+                acp.refresh_models_with_options(probe_workspace.as_deref(), None, Some(&enabled));
             let mut save_error = None;
             if let Some(store) = store.as_deref()
-                && let Err(err) = save_cached_model_catalog(store, &catalog)
+                && let Err(err) = save_cached_model_catalog(store, &result.catalog)
             {
                 save_error = Some(format!("Không thể lưu cache model: {err}"));
             }
             if let Some(handle) = server_handle.as_deref() {
-                handle.update_models_catalog(catalog.clone());
+                handle.update_models_catalog_with_statuses(
+                    result.catalog.clone(),
+                    result.statuses.clone(),
+                );
             }
-            (catalog, save_error)
+            (result, save_error)
         });
         cx.spawn(async move |this, cx| {
-            let (catalog, save_error) = task.await;
+            let (result, save_error) = task.await;
             let _ = this.update(cx, |view, cx| {
                 view.state.models_refreshing = false;
                 view.state.models_refresh_error = save_error;
-                view.state.apply_models_catalog(catalog);
+                view.state
+                    .apply_models_catalog_with_statuses(result.catalog, result.statuses);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(crate) fn handle_refresh_models_for_agent(
+        &mut self,
+        agent: AgentType,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.models_refreshing || self.state.refreshing_agent.is_some() {
+            return;
+        }
+        let probe_workspace = self.resolve_probe_workspace();
+        self.state.refreshing_agent = Some(agent.clone());
+        self.state.remote_access.agent_settings_error = None;
+        cx.notify();
+
+        let acp = Arc::clone(&self.acp);
+        let store = self.settings_store.clone();
+        let server_handle = self.server_handle.clone();
+        let task = cx.background_executor().spawn(async move {
+            let result = acp.refresh_models_for_agent(&agent, probe_workspace.as_deref());
+            let mut save_error = None;
+            if let Some(store) = store.as_deref()
+                && let Err(err) = save_cached_model_catalog(store, &result.catalog)
+            {
+                save_error = Some(format!("Không thể lưu cache model: {err}"));
+            }
+            if let Some(handle) = server_handle.as_deref() {
+                handle.update_models_catalog_with_statuses(
+                    result.catalog.clone(),
+                    result.statuses.clone(),
+                );
+            }
+            (result, save_error)
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, save_error) = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.state.refreshing_agent = None;
+                if let Some(err) = save_error {
+                    view.state.remote_access.agent_settings_error = Some(err);
+                }
+                view.state
+                    .apply_models_catalog_with_statuses(result.catalog, result.statuses);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn persist_and_sync_coding_agent_settings(
+        &mut self,
+        next: agent_desk_core::coding_agents::CodingAgentSettings,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(store) = self.settings_store.as_deref()
+            && let Err(err) = store.set_coding_agent_settings(&next)
+        {
+            self.state.remote_access.agent_settings_error =
+                Some(format!("Không thể lưu cài đặt agent: {err}"));
+            cx.notify();
+            return;
+        }
+        self.state.remote_access.agent_settings_error = None;
+        self.state.apply_coding_agent_settings(next.clone());
+        if let Some(handle) = self.server_handle.as_deref() {
+            handle.update_coding_agent_settings(next);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_set_default_agent(&mut self, agent: AgentType, cx: &mut Context<Self>) {
+        let mut next = self.state.coding_agent_settings.clone();
+        if let Err(err) = next.set_default_agent(agent) {
+            self.state.remote_access.agent_settings_error = Some(err.to_string());
+            cx.notify();
+            return;
+        }
+        self.persist_and_sync_coding_agent_settings(next, cx);
+    }
+
+    pub(crate) fn handle_toggle_agent_enabled(
+        &mut self,
+        agent: AgentType,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.state.coding_agent_settings.clone();
+        let active = self.state.active_session_count_for_agent(&agent);
+        if let Err(err) = next.set_agent_enabled(agent, enabled, active) {
+            self.state.remote_access.agent_settings_error = Some(err.to_string());
+            cx.notify();
+            return;
+        }
+        self.persist_and_sync_coding_agent_settings(next, cx);
+    }
+
+    pub(crate) fn handle_set_agent_default_model(
+        &mut self,
+        agent: AgentType,
+        model_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.state.coding_agent_settings.clone();
+        if let Err(err) = next.set_default_model(&agent, model_id.as_deref()) {
+            self.state.remote_access.agent_settings_error = Some(err.to_string());
+            cx.notify();
+            return;
+        }
+        self.state.remote_access.open_agent_model_picker = None;
+        self.persist_and_sync_coding_agent_settings(next, cx);
     }
 
     fn handle_select_model(&mut self, model_id: Option<String>, cx: &mut Context<Self>) {
@@ -12420,7 +12599,10 @@ impl AgentDeskView {
                 AgentType::Cline,
                 AgentType::Cursor,
                 AgentType::Devin,
-            ] {
+            ]
+            .into_iter()
+            .filter(|a| self.state.is_agent_enabled(a) || *a == active_agent)
+            {
                 let is_sel = agent == active_agent;
                 let row_id = match agent {
                     AgentType::Antigravity => "agent-picker-row-antigravity",
@@ -15113,16 +15295,23 @@ impl AgentDeskView {
 
         let is_spotlight = self.state.active_modal == ActiveModal::Spotlight;
         let vp = window.viewport_size();
+        let mut dialog = dialog;
+        if !is_spotlight {
+            let max_modal_w = (f32::from(vp.width) - 40.0).max(280.0);
+            let max_modal_h = (f32::from(vp.height) - 40.0).max(240.0);
+            let style = dialog.style();
+            style.max_size.width = Some(clamp_modal_dimension(style.max_size.width, max_modal_w));
+            style.max_size.height = Some(clamp_modal_dimension(style.max_size.height, max_modal_h));
+        }
+        let backdrop_bg = crate::theme::modal_backdrop_color(self.state.theme.mode, p);
         let backdrop_base = if is_spotlight {
             let geom = spotlight_modal_geometry(f32::from(vp.width), f32::from(vp.height));
             div()
                 .id(backdrop_id)
+                .occlude()
                 .absolute()
                 .inset_0()
-                .bg(Rgba {
-                    a: 0.68,
-                    ..p.bg_deep
-                })
+                .bg(backdrop_bg)
                 .flex()
                 .items_start()
                 .justify_center()
@@ -15132,9 +15321,10 @@ impl AgentDeskView {
         } else {
             div()
                 .id(backdrop_id)
+                .occlude()
                 .absolute()
                 .inset_0()
-                .bg(crate::theme::status_tint_for_hex(0x000000, 0.667, p))
+                .bg(backdrop_bg)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -15170,9 +15360,10 @@ impl AgentDeskView {
         let p = crate::theme::palette(self.state.theme.scheme, self.state.theme.mode);
         div()
             .id("image-lightbox-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
-            .bg(crate::theme::status_tint_for_hex(0x000000, 0.667, p))
+            .bg(crate::theme::modal_backdrop_color(self.state.theme.mode, p))
             .flex()
             .items_center()
             .justify_center()
@@ -16157,6 +16348,7 @@ impl AgentDeskView {
             .py(px(8.0))
             .border_t_1()
             .border_color(p.border_hairline)
+            .rounded_b(px(15.0))
             .bg(strip_bg)
             .flex()
             .items_center()
@@ -16398,13 +16590,8 @@ impl AgentDeskView {
         }
 
         let mut list_box = div()
-            .id("label-manager-scroll")
-            .flex_1()
-            .min_h(px(120.0))
-            .max_h(px(340.0))
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .track_scroll(&self.label_manager_scroll)
+            .w_full()
+            .min_w_0()
             .p(px(10.0))
             .flex()
             .flex_col()
@@ -16572,7 +16759,17 @@ impl AgentDeskView {
             .overflow_hidden()
             .child(header)
             .child(form_box)
-            .child(list_box)
+            .child(
+                div()
+                    .id("label-manager-scroll")
+                    .flex_1()
+                    .min_h(px(120.0))
+                    .max_h(px(340.0))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .track_scroll(&self.label_manager_scroll)
+                    .child(list_box),
+            )
     }
 
     fn render_group_manager_modal(
@@ -16884,13 +17081,8 @@ impl AgentDeskView {
         }
 
         let mut list_box = div()
-            .id("group-manager-scroll")
-            .flex_1()
-            .min_h(px(100.0))
-            .max_h(px(240.0))
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .track_scroll(&self.group_manager_scroll)
+            .w_full()
+            .min_w_0()
             .p(px(10.0))
             .flex()
             .flex_col()
@@ -17086,7 +17278,17 @@ impl AgentDeskView {
             .overflow_hidden()
             .child(header)
             .child(form_box)
-            .child(list_box)
+            .child(
+                div()
+                    .id("group-manager-scroll")
+                    .flex_1()
+                    .min_h(px(100.0))
+                    .max_h(px(240.0))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .track_scroll(&self.group_manager_scroll)
+                    .child(list_box),
+            )
     }
 
     fn render_attach_parent_modal(
@@ -17198,13 +17400,8 @@ impl AgentDeskView {
         }
 
         let mut list_box = div()
-            .id("attach-parent-scroll")
-            .flex_1()
-            .min_h(px(120.0))
-            .max_h(px(380.0))
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .track_scroll(&self.attach_parent_scroll)
+            .w_full()
+            .min_w_0()
             .p(px(12.0))
             .flex()
             .flex_col()
@@ -17303,7 +17500,17 @@ impl AgentDeskView {
             }
         }
 
-        modal.child(list_box)
+        modal.child(
+            div()
+                .id("attach-parent-scroll")
+                .flex_1()
+                .min_h(px(120.0))
+                .max_h(px(380.0))
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .track_scroll(&self.attach_parent_scroll)
+                .child(list_box),
+        )
     }
 
     fn render_move_project_modal(&self, session_id: &str, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -17429,13 +17636,8 @@ impl AgentDeskView {
         }
 
         let mut list_box = div()
-            .id("move-project-scroll")
-            .flex_1()
-            .min_h(px(120.0))
-            .max_h(px(360.0))
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .track_scroll(&self.move_project_scroll)
+            .w_full()
+            .min_w_0()
             .p(px(12.0))
             .flex()
             .flex_col()
@@ -17546,7 +17748,17 @@ impl AgentDeskView {
             }
         }
 
-        modal.child(list_box)
+        modal.child(
+            div()
+                .id("move-project-scroll")
+                .flex_1()
+                .min_h(px(120.0))
+                .max_h(px(360.0))
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .track_scroll(&self.move_project_scroll)
+                .child(list_box),
+        )
     }
 
     fn render_delete_session_confirm_modal(
@@ -17701,6 +17913,7 @@ impl AgentDeskView {
             .py(px(10.0))
             .border_t_1()
             .border_color(p.border_hairline)
+            .rounded_b(px(11.0))
             .bg(p.bg_card)
             .flex()
             .items_center()
@@ -18208,6 +18421,16 @@ fn should_show_external_running_notice(
         state.composer_eligibility() == ComposerEligibility::Enabled
             && state.has_external_running_status(sess)
     })
+}
+
+fn clamp_modal_dimension(existing: Option<gpui::Length>, viewport_max_px: f32) -> gpui::Length {
+    match existing {
+        Some(gpui::Length::Definite(gpui::DefiniteLength::Absolute(
+            gpui::AbsoluteLength::Pixels(existing_px),
+        ))) => px(f32::from(existing_px).min(viewport_max_px)).into(),
+        Some(other) => other,
+        None => px(viewport_max_px).into(),
+    }
 }
 
 #[cfg(test)]
@@ -20952,6 +21175,23 @@ mod tests {
         assert_eq!(
             compute_chat_list_splice(&prev_rows, &prev_snap, &next_rows, &next_snap),
             Some((2..3, 2))
+        );
+    }
+
+    #[test]
+    fn clamp_modal_dimension_caps_pixel_limits_and_preserves_relative_bounds() {
+        assert_eq!(
+            clamp_modal_dimension(Some(px(720.0).into()), 600.0),
+            px(600.0).into()
+        );
+        assert_eq!(
+            clamp_modal_dimension(Some(px(520.0).into()), 600.0),
+            px(520.0).into()
+        );
+        assert_eq!(clamp_modal_dimension(None, 600.0), px(600.0).into());
+        assert_eq!(
+            clamp_modal_dimension(Some(gpui::relative(0.9).into()), 600.0),
+            gpui::relative(0.9).into()
         );
     }
 

@@ -27,6 +27,7 @@ use crate::attachments::ResolvedPromptAttachment;
 use crate::auto_approve::{
     AutoApproveConfig, AutoApproveManager, AutoApproveVerdict, evaluate_auto_approve,
 };
+use crate::coding_agents::ModelDiscoverySource;
 use crate::model_catalog::{
     DEFAULT_MODEL_DISCOVERY_TIMEOUT, discover_antigravity_models, discover_opencode_models,
     merge_model_lists, parse_cursor_available_models,
@@ -1015,6 +1016,11 @@ impl AcpManager {
         count
     }
 
+    /// Returns the resolved CLI binary path for this agent, if configured.
+    pub fn binary_path(&self) -> Option<&Path> {
+        self.inner.cfg.binary_path.as_deref()
+    }
+
     /// Returns a copy of the latest discovered model catalog cached by this manager.
     pub fn cached_models(&self) -> Vec<AgentModelInfo> {
         lock_unpoisoned(&self.inner.state).cached_models.clone()
@@ -1027,16 +1033,75 @@ impl AcpManager {
         &self,
         probe_workspace: Option<&str>,
     ) -> Result<Vec<AgentModelInfo>, CoreError> {
+        self.discover_models_detailed(probe_workspace)
+            .map(|(models, _, _)| models)
+    }
+
+    /// Probes available models via ACP `session/new` without sending any prompt,
+    /// emitting `SessionCreated`, or inserting into `loaded_sessions` / `active_turns`.
+    fn probe_models_via_acp_session_new(
+        &self,
+        workspace_path: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<AgentModelInfo>, Option<String>), CoreError> {
+        let managed = ensure_process(&self.inner, cancel)?;
+        let res = managed
+            .proc
+            .call_with_cancel(
+                "session/new",
+                build_session_new_params(workspace_path),
+                cancel,
+                DEFAULT_MODEL_DISCOVERY_TIMEOUT,
+            )
+            .map_err(|err| {
+                CoreError::Acp(
+                    self.inner
+                        .map_agent_error_text(&format!("acp session/new probe: {err}")),
+                )
+            })?;
+        let wire_sid = res
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if self.inner.cfg.forces_auto_approve_off()
+            && config_option_is_true(&res, "auto_approve")
+            && let Some(sid) = wire_sid.as_deref()
+        {
+            let _ = managed.proc.call_with_cancel(
+                "session/set_config_option",
+                build_session_set_config_option_params(sid, "auto_approve", Value::Bool(false)),
+                cancel,
+                DEFAULT_MODEL_DISCOVERY_TIMEOUT,
+            );
+        }
+        if let Some(sid) = wire_sid.as_deref() {
+            let _ = enforce_devin_safe_mode(&self.inner, &managed, sid, &res, cancel);
+        }
+        let models = parse_acp_models(&res).models;
+        let app_sid = wire_sid.map(|sid| self.inner.to_app_session_id(&sid));
+        Ok((models, app_sid))
+    }
+
+    /// Queries available models and reports both the [`ModelDiscoverySource`] and any
+    /// probed app-level session id (so callers can tombstone Antigravity probes).
+    pub fn discover_models_detailed(
+        &self,
+        probe_workspace: Option<&str>,
+    ) -> Result<(Vec<AgentModelInfo>, ModelDiscoverySource, Option<String>), CoreError> {
         if self.inner.shutting_down.load(Ordering::Acquire) {
             return Err(CoreError::Acp("acp manager closed".to_string()));
         }
         let Some(binary_path) = self.inner.cfg.binary_path.as_deref() else {
-            return Ok(self.cached_models());
+            return Err(CoreError::Acp("CLI binary not found".to_string()));
         };
         let cancel = AtomicBool::new(false);
+        let trimmed_ws = probe_workspace.map(str::trim).filter(|s| !s.is_empty());
+
         match self.inner.cfg.agent_type {
             AgentType::Antigravity => {
-                match discover_antigravity_models(
+                let primary_err = match discover_antigravity_models(
                     Some(binary_path),
                     DEFAULT_MODEL_DISCOVERY_TIMEOUT,
                 ) {
@@ -1044,114 +1109,165 @@ impl AcpManager {
                         let mut state = lock_unpoisoned(&self.inner.state);
                         let merged = merge_model_lists(&models, &state.cached_models);
                         state.cached_models = merged.clone();
-                        Ok(merged)
+                        return Ok((merged, ModelDiscoverySource::Cli, None));
                     }
-                    Ok(_) => Ok(self.cached_models()),
-                    Err(err) => {
-                        let cached = self.cached_models();
-                        if cached.is_empty() {
-                            Err(err)
-                        } else {
-                            Ok(cached)
+                    Ok(_) => CoreError::Acp("agy models returned no models".to_string()),
+                    Err(err) => err,
+                };
+                if let Some(ws) = trimmed_ws {
+                    match self.probe_models_via_acp_session_new(ws, &cancel) {
+                        Ok((models, probed_sid)) if !models.is_empty() => {
+                            let mut state = lock_unpoisoned(&self.inner.state);
+                            let merged = merge_model_lists(&models, &state.cached_models);
+                            state.cached_models = merged.clone();
+                            return Ok((merged, ModelDiscoverySource::AcpSessionProbe, probed_sid));
+                        }
+                        Ok((_, probed_sid)) => {
+                            return Err(CoreError::Acp(format!(
+                                "{primary_err}; acp probe returned no models{}",
+                                probed_sid
+                                    .as_deref()
+                                    .map(|s| format!(" (session {s})"))
+                                    .unwrap_or_default()
+                            )));
+                        }
+                        Err(probe_err) => {
+                            return Err(CoreError::Acp(format!(
+                                "{primary_err}; acp probe failed: {probe_err}"
+                            )));
                         }
                     }
                 }
+                Err(primary_err)
             }
             AgentType::OpenCode => {
-                match discover_opencode_models(
+                let primary_err = match discover_opencode_models(
                     Some(binary_path),
                     self.inner.cfg.home_dir.as_deref(),
                     DEFAULT_MODEL_DISCOVERY_TIMEOUT,
                 ) {
                     Ok(models) if !models.is_empty() => {
-                        let mut state = lock_unpoisoned(&self.inner.state);
-                        state.cached_models = models.clone();
-                        Ok(models)
+                        lock_unpoisoned(&self.inner.state).cached_models = models.clone();
+                        return Ok((models, ModelDiscoverySource::Cli, None));
                     }
-                    Ok(_) => Ok(self.cached_models()),
-                    Err(err) => {
-                        let cached = self.cached_models();
-                        if cached.is_empty() {
-                            Err(err)
-                        } else {
-                            Ok(cached)
+                    Ok(_) => CoreError::Acp("opencode models returned no models".to_string()),
+                    Err(err) => err,
+                };
+                if let Some(ws) = trimmed_ws {
+                    match self.probe_models_via_acp_session_new(ws, &cancel) {
+                        Ok((models, probed_sid)) if !models.is_empty() => {
+                            lock_unpoisoned(&self.inner.state).cached_models = models.clone();
+                            return Ok((models, ModelDiscoverySource::AcpSessionProbe, probed_sid));
+                        }
+                        Ok(_) => {
+                            return Err(CoreError::Acp(format!(
+                                "{primary_err}; acp probe returned no models"
+                            )));
+                        }
+                        Err(probe_err) => {
+                            return Err(CoreError::Acp(format!(
+                                "{primary_err}; acp probe failed: {probe_err}"
+                            )));
                         }
                     }
                 }
+                Err(primary_err)
             }
             AgentType::Cursor => {
-                let managed = ensure_process(&self.inner, &cancel)?;
-                let res = managed.proc.call_with_cancel(
-                    "cursor/list_available_models",
-                    json!({}),
-                    &cancel,
-                    DEFAULT_MODEL_DISCOVERY_TIMEOUT,
-                )?;
-                let models = parse_cursor_available_models(&res);
-                if !models.is_empty() {
-                    lock_unpoisoned(&self.inner.state).cached_models = models.clone();
-                    Ok(models)
-                } else {
-                    Ok(self.cached_models())
+                let primary_err = match ensure_process(&self.inner, &cancel).and_then(|managed| {
+                    let res = managed.proc.call_with_cancel(
+                        "cursor/list_available_models",
+                        json!({}),
+                        &cancel,
+                        DEFAULT_MODEL_DISCOVERY_TIMEOUT,
+                    )?;
+                    Ok(parse_cursor_available_models(&res))
+                }) {
+                    Ok(models) if !models.is_empty() => {
+                        lock_unpoisoned(&self.inner.state).cached_models = models.clone();
+                        return Ok((models, ModelDiscoverySource::Rpc, None));
+                    }
+                    Ok(_) => CoreError::Acp(
+                        "cursor/list_available_models returned no models".to_string(),
+                    ),
+                    Err(err) => err,
+                };
+                if let Some(ws) = trimmed_ws {
+                    match self.probe_models_via_acp_session_new(ws, &cancel) {
+                        Ok((models, probed_sid)) if !models.is_empty() => {
+                            lock_unpoisoned(&self.inner.state).cached_models = models.clone();
+                            return Ok((models, ModelDiscoverySource::AcpSessionProbe, probed_sid));
+                        }
+                        Ok(_) => {
+                            return Err(CoreError::Acp(format!(
+                                "{primary_err}; acp probe returned no models"
+                            )));
+                        }
+                        Err(probe_err) => {
+                            return Err(CoreError::Acp(format!(
+                                "{primary_err}; acp probe failed: {probe_err}"
+                            )));
+                        }
+                    }
                 }
+                Err(primary_err)
             }
             AgentType::Devin => {
-                let Some(ws) = probe_workspace.map(str::trim).filter(|s| !s.is_empty()) else {
-                    return Ok(self.cached_models());
+                let Some(ws) = trimmed_ws else {
+                    return Err(CoreError::Acp(
+                        "No workspace path available to probe Devin models".to_string(),
+                    ));
                 };
-                let managed = ensure_process(&self.inner, &cancel)?;
-                let res = managed.proc.call_with_cancel(
-                    "_cognition.ai/session/defaultConfigOptions",
-                    json!({ "cwd": ws }),
-                    &cancel,
-                    DEFAULT_MODEL_DISCOVERY_TIMEOUT,
-                )?;
-                let models = parse_config_option_models(&res).models;
-                if !models.is_empty() {
-                    lock_unpoisoned(&self.inner.state).cached_models = models.clone();
-                    Ok(models)
-                } else {
-                    Ok(self.cached_models())
+                let primary_err = match ensure_process(&self.inner, &cancel).and_then(|managed| {
+                    let res = managed.proc.call_with_cancel(
+                        "_cognition.ai/session/defaultConfigOptions",
+                        json!({ "cwd": ws }),
+                        &cancel,
+                        DEFAULT_MODEL_DISCOVERY_TIMEOUT,
+                    )?;
+                    Ok(parse_config_option_models(&res).models)
+                }) {
+                    Ok(models) if !models.is_empty() => {
+                        lock_unpoisoned(&self.inner.state).cached_models = models.clone();
+                        return Ok((models, ModelDiscoverySource::Rpc, None));
+                    }
+                    Ok(_) => CoreError::Acp(
+                        "_cognition.ai/session/defaultConfigOptions returned no models".to_string(),
+                    ),
+                    Err(err) => err,
+                };
+                match self.probe_models_via_acp_session_new(ws, &cancel) {
+                    Ok((models, probed_sid)) if !models.is_empty() => {
+                        lock_unpoisoned(&self.inner.state).cached_models = models.clone();
+                        Ok((models, ModelDiscoverySource::AcpSessionProbe, probed_sid))
+                    }
+                    Ok(_) => Err(CoreError::Acp(format!(
+                        "{primary_err}; acp probe returned no models"
+                    ))),
+                    Err(probe_err) => Err(CoreError::Acp(format!(
+                        "{primary_err}; acp probe failed: {probe_err}"
+                    ))),
                 }
             }
             AgentType::Cline => {
-                let Some(ws) = probe_workspace.map(str::trim).filter(|s| !s.is_empty()) else {
-                    return Ok(self.cached_models());
+                let Some(ws) = trimmed_ws else {
+                    return Err(CoreError::Acp(
+                        "No workspace path available to probe Cline models".to_string(),
+                    ));
                 };
-                let managed = ensure_process(&self.inner, &cancel)?;
-                let res = managed.proc.call_with_cancel(
-                    "session/new",
-                    build_session_new_params(ws),
-                    &cancel,
-                    DEFAULT_MODEL_DISCOVERY_TIMEOUT,
-                )?;
-                if config_option_is_true(&res, "auto_approve")
-                    && let Some(wire_sid) = res
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                {
-                    let _ = managed.proc.call_with_cancel(
-                        "session/set_config_option",
-                        build_session_set_config_option_params(
-                            wire_sid,
-                            "auto_approve",
-                            Value::Bool(false),
-                        ),
-                        &cancel,
-                        DEFAULT_MODEL_DISCOVERY_TIMEOUT,
-                    );
-                }
-                let models = parse_acp_models(&res).models;
+                let (models, probed_sid) = self.probe_models_via_acp_session_new(ws, &cancel)?;
                 if !models.is_empty() {
                     lock_unpoisoned(&self.inner.state).cached_models = models.clone();
-                    Ok(models)
+                    Ok((models, ModelDiscoverySource::AcpSessionProbe, probed_sid))
                 } else {
-                    Ok(self.cached_models())
+                    Err(CoreError::Acp(
+                        "Cline session/new returned no models".to_string(),
+                    ))
                 }
             }
-            _ => Ok(self.cached_models()),
+            _ => Err(CoreError::Acp(
+                "Agent does not support model discovery".to_string(),
+            )),
         }
     }
 
@@ -8824,5 +8940,71 @@ mod tests {
         }));
         cline_mgr.shutdown();
         cline_starter.join_servers();
+    }
+
+    #[test]
+    fn discover_models_detailed_returns_error_when_binary_missing() {
+        let starter = ScriptedAcpStarter::new(|_| Ok(Box::new(|_, _, _| {})));
+        let (mgr, _rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
+            binary_path: None,
+            app_data_dir: String::new(),
+            disable_sandbox: true,
+            agent_type: AgentType::Antigravity,
+            starter,
+        });
+        let err = mgr.discover_models_detailed(Some("/ws")).unwrap_err();
+        assert!(err.to_string().contains("CLI binary not found"));
+        mgr.shutdown();
+    }
+
+    #[test]
+    fn discover_models_detailed_falls_back_to_acp_session_new_without_emitting_session_created() {
+        let starter = ScriptedAcpStarter::new(|_| {
+            Ok(Box::new(|_, mut reader, mut writer| {
+                while let Some(msg) = read_json_line(&mut reader) {
+                    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                    let resp = match method {
+                        "initialize" => json!({ "protocolVersion": 1 }),
+                        "session/new" => json!({
+                            "sessionId": "probe-sid-1",
+                            "models": {
+                                "currentModelId": "gemini-4-neon-high",
+                                "availableModels": [
+                                    { "modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)" }
+                                ]
+                            }
+                        }),
+                        _ => json!({}),
+                    };
+                    write_json_line(
+                        &mut writer,
+                        &json!({ "jsonrpc": "2.0", "id": msg["id"], "result": resp }),
+                    );
+                }
+            }))
+        });
+        let (mgr, rx) = AcpManager::new(AcpConfig {
+            home_dir: None,
+            binary_path: Some(PathBuf::from("/nonexistent/fake-agy-for-probe")),
+            app_data_dir: "antigravity".to_string(),
+            disable_sandbox: true,
+            agent_type: AgentType::Antigravity,
+            starter: starter.clone(),
+        });
+        let (models, source, probed_sid) = mgr
+            .discover_models_detailed(Some("/ws"))
+            .expect("fallback probe should succeed");
+        assert_eq!(source, ModelDiscoverySource::AcpSessionProbe);
+        assert_eq!(probed_sid.as_deref(), Some("probe-sid-1"));
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "gemini-4-neon-high");
+        assert!(
+            rx.try_recv().is_err(),
+            "probe must not emit SessionCreated or any AcpEvent"
+        );
+        assert!(lock_unpoisoned(&mgr.inner.state).loaded_sessions.is_empty());
+        mgr.shutdown();
+        starter.join_servers();
     }
 }

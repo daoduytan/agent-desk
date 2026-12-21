@@ -23,6 +23,7 @@ const REMOTE_SERVER_SETTINGS_KEY: &str = "remote_server_settings";
 const VOICE_SETTINGS_KEY: &str = "voice_settings_v1";
 const DEFAULT_WORKSPACE_DIR_KEY: &str = "default_workspace_dir";
 const DEFAULT_EDITOR_KEY: &str = "default_editor";
+const CODING_AGENT_SETTINGS_KEY: &str = "coding_agent_settings_v1";
 const AUTO_APPROVE_BUCKET: &str = "auto_approve_config";
 const AUTO_APPROVE_ID: &str = "default";
 
@@ -390,6 +391,41 @@ impl SettingsStore {
     /// Persists the default local editor ID into `setting/default_editor`.
     pub fn set_default_editor(&self, editor_id: &str) -> Result<(), CoreError> {
         self.set_string_setting(DEFAULT_EDITOR_KEY, editor_id.trim())
+    }
+
+    /// Reads persisted coding agent settings, normalizing invariants and recovering
+    /// to defaults if the stored JSON is missing or corrupt.
+    pub fn get_coding_agent_settings(
+        &self,
+    ) -> Result<crate::coding_agents::CodingAgentSettings, CoreError> {
+        let Some(raw) = self.get_kv(SETTING_BUCKET, CODING_AGENT_SETTINGS_KEY)? else {
+            return Ok(crate::coding_agents::CodingAgentSettings::default());
+        };
+        match serde_json::from_str::<crate::coding_agents::CodingAgentSettings>(raw.trim()) {
+            Ok(mut settings) => {
+                settings.normalize();
+                Ok(settings)
+            }
+            Err(err) => {
+                eprintln!("[agent-desk] warning: ignoring corrupt coding_agent_settings_v1: {err}");
+                Ok(crate::coding_agents::CodingAgentSettings::default())
+            }
+        }
+    }
+
+    /// Normalizes and persists coding agent settings into `setting/coding_agent_settings_v1`.
+    pub fn set_coding_agent_settings(
+        &self,
+        settings: &crate::coding_agents::CodingAgentSettings,
+    ) -> Result<(), CoreError> {
+        let mut normalized = settings.clone();
+        normalized.normalize();
+        let payload = serde_json::to_string(&normalized).map_err(|err| {
+            CoreError::Parse(format!(
+                "failed to serialize coding_agent_settings_v1: {err}"
+            ))
+        })?;
+        self.set_kv(SETTING_BUCKET, CODING_AGENT_SETTINGS_KEY, &payload)
     }
 
     fn get_optional_string_setting(&self, key: &str) -> Result<Option<String>, CoreError> {
@@ -929,5 +965,45 @@ mod tests {
             .unwrap();
         let fallback = store.load_voice_settings().unwrap();
         assert_eq!(fallback, crate::voice::settings::VoiceSettings::default());
+    }
+
+    #[test]
+    fn settings_store_roundtrips_and_recovers_from_corrupt_coding_agent_settings() {
+        use crate::coding_agents::CodingAgentSettings;
+        use crate::models::AgentType;
+
+        let dir = TempDir::new("coding-agent-settings");
+        let store = SettingsStore::open(dir.path().join("state.db")).unwrap();
+
+        let initial = store.get_coding_agent_settings().unwrap();
+        assert_eq!(initial, CodingAgentSettings::default());
+
+        let mut dirty = CodingAgentSettings {
+            default_agent: AgentType::Codex,
+            disabled_agents: vec![AgentType::Codex, AgentType::Cline, AgentType::Cline],
+            default_models: std::collections::BTreeMap::from([
+                ("codex".to_string(), "  gpt-5-codex  ".to_string()),
+                ("unknown".to_string(), "ignored".to_string()),
+            ]),
+        };
+        store.set_coding_agent_settings(&dirty).unwrap();
+
+        dirty.normalize();
+        let loaded = store.get_coding_agent_settings().unwrap();
+        assert_eq!(loaded, dirty);
+        assert_eq!(loaded.default_agent, AgentType::Codex);
+        assert_eq!(loaded.disabled_agents, vec![AgentType::Cline]);
+        assert_eq!(
+            loaded.default_model_for(&AgentType::Codex),
+            Some("gpt-5-codex")
+        );
+
+        store
+            .set_kv(SETTING_BUCKET, CODING_AGENT_SETTINGS_KEY, "{corrupt json")
+            .unwrap();
+        assert_eq!(
+            store.get_coding_agent_settings().unwrap(),
+            CodingAgentSettings::default()
+        );
     }
 }

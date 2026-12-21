@@ -3,6 +3,7 @@ import type {
   AgentModelCatalog,
   AgentModelInfo,
   AgentType,
+  CodingAgentSettings,
 } from "../types.ts";
 
 export type SelectableAgentType =
@@ -96,12 +97,52 @@ export function modelsForAgent(
   return agentType === "antigravity" ? fallbackAvailableModels : [];
 }
 
-/** Returns the default model id for `agentType`, falling back to legacy `defaultModelId` for Antigravity only. */
+/** Returns whether `agentType` is enabled under `settings` (defaults to true for integrated agents). */
+export function isAgentEnabled(
+  settings: CodingAgentSettings | null | undefined,
+  agentType: AgentType
+): boolean {
+  if (!isPromptCapableAgent(agentType)) return false;
+  const disabled = settings?.disabledAgents ?? [];
+  return !disabled.includes(agentType);
+}
+
+/** Returns the effective default coding agent (falling back to the first enabled integrated agent). */
+export function effectiveDefaultAgent(
+  settings: CodingAgentSettings | null | undefined
+): SelectableAgentType {
+  const configured = settings?.defaultAgent;
+  if (
+    configured &&
+    isPromptCapableAgent(configured) &&
+    isAgentEnabled(settings, configured)
+  ) {
+    return configured as SelectableAgentType;
+  }
+  const firstEnabled = SUPPORTED_AGENT_OPTIONS.find((opt) =>
+    isAgentEnabled(settings, opt.value)
+  );
+  return firstEnabled ? firstEnabled.value : "antigravity";
+}
+
+/** Returns only the integrated agent options enabled in Settings. */
+export function enabledAgentOptions(
+  settings: CodingAgentSettings | null | undefined
+): ReadonlyArray<{ value: SelectableAgentType; label: string }> {
+  return SUPPORTED_AGENT_OPTIONS.filter((opt) =>
+    isAgentEnabled(settings, opt.value)
+  );
+}
+
+/** Returns the default model id for `agentType`, preferring saved Settings override over catalog `isDefault`. */
 export function defaultModelIdForAgent(
   catalog: AgentModelCatalog | null | undefined,
   agentType: AgentType,
-  fallbackDefaultModelId: string | null = null
+  fallbackDefaultModelId: string | null = null,
+  settings?: CodingAgentSettings | null
 ): string | null {
+  const userOverride = settings?.defaultModels?.[agentType]?.trim();
+  if (userOverride) return userOverride;
   const models = modelsForAgent(catalog, agentType, []);
   const marked = models.find((m) => m.isDefault);
   if (marked) return marked.id;

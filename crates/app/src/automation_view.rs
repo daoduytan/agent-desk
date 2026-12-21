@@ -1314,12 +1314,8 @@ impl AgentDeskView {
             );
 
         let mut body = div()
-            .id("aut-modal-scroll")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .track_scroll(&self.wf_modal_scroll)
+            .w_full()
+            .min_w_0()
             .p(px(14.0))
             .flex()
             .flex_col()
@@ -1667,6 +1663,7 @@ impl AgentDeskView {
             .py(px(10.0))
             .border_t_1()
             .border_color(p.border_hairline)
+            .rounded_b(px(11.0))
             .bg(p.bg_card)
             .flex()
             .items_center()
@@ -1722,7 +1719,16 @@ impl AgentDeskView {
             .flex_col()
             .overflow_hidden()
             .child(header)
-            .child(body)
+            .child(
+                div()
+                    .id("aut-modal-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .track_scroll(&self.wf_modal_scroll)
+                    .child(body),
+            )
             .child(footer)
     }
 
@@ -2724,6 +2730,7 @@ impl AgentDeskView {
             .py(px(10.0))
             .border_t_1()
             .border_color(p.border_hairline)
+            .rounded_b(px(11.0))
             .bg(p.bg_card)
             .flex()
             .items_center()

@@ -6,7 +6,6 @@ use agent_desk_core::hooks::{
     default_antigravity_hooks_path, inspect_antigravity_hooks, install_antigravity_hooks,
     uninstall_antigravity_hooks,
 };
-use agent_desk_core::models::AgentType;
 use agent_desk_core::network::{AccessEndpoint, access_url_priority, slugify_node_id};
 use agent_desk_core::qr::QrMatrix;
 use agent_desk_core::settings_store::generate_access_pin;
@@ -587,6 +586,7 @@ impl AgentDeskView {
         let header = div()
             .h(px(52.0))
             .px(px(20.0))
+            .rounded_t(px(11.0))
             .border_b_1()
             .border_color(p.border_hairline)
             .bg(p.bg_page)
@@ -597,39 +597,48 @@ impl AgentDeskView {
             .gap(px(12.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(10.0))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_base()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
                             .child("Settings"),
                     )
-                    .child(div().text_xs().text_color(p.text_muted).child(
-                        match &self.server_status {
-                            ServerRuntimeStatus::Running {
-                                bind_addr,
-                                auth_enabled,
-                                ..
-                            } => format!(
-                                "{bind_addr} · {}",
-                                if *auth_enabled {
-                                    "PIN protected"
-                                } else {
-                                    "Open access"
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(match &self.server_status {
+                                ServerRuntimeStatus::Running {
+                                    bind_addr,
+                                    auth_enabled,
+                                    ..
+                                } => format!(
+                                    "{bind_addr} · {}",
+                                    if *auth_enabled {
+                                        "PIN protected"
+                                    } else {
+                                        "Open access"
+                                    }
+                                ),
+                                ServerRuntimeStatus::Failed(err) => {
+                                    format!("Server error: {err}")
                                 }
-                            ),
-                            ServerRuntimeStatus::Failed(err) => {
-                                format!("Server error: {err}")
-                            }
-                        },
-                    )),
+                            }),
+                    ),
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -658,6 +667,7 @@ impl AgentDeskView {
             .w(px(224.0))
             .h_full()
             .flex_shrink_0()
+            .rounded_bl(px(11.0))
             .border_r_1()
             .border_color(p.border_hairline)
             .bg(p.bg_deep)
@@ -669,7 +679,7 @@ impl AgentDeskView {
             .gap(px(18.0));
 
         for (g_idx, group) in SettingsNavGroup::ALL.into_iter().enumerate() {
-            let mut section = div().flex().flex_col().gap(px(2.0)).child(
+            let mut section = div().flex_shrink_0().flex().flex_col().gap(px(2.0)).child(
                 div()
                     .px(px(10.0))
                     .pb(px(4.0))
@@ -786,6 +796,7 @@ impl AgentDeskView {
         let mut content = div()
             .w_full()
             .max_w(px(720.0))
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(22.0))
@@ -850,6 +861,8 @@ impl AgentDeskView {
             .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
+            .overflow_x_hidden()
+            .rounded_br(px(11.0))
             .bg(p.bg_page)
             .px(px(28.0))
             .py(px(24.0))
@@ -999,11 +1012,13 @@ impl AgentDeskView {
             .px(px(2.0))
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(10.0))
             .child(
                 div()
+                    .min_w_0()
                     .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_primary)
@@ -1028,6 +1043,7 @@ impl AgentDeskView {
     fn settings_card(&self, p: &ThemeTokens) -> Div {
         div()
             .w_full()
+            .min_w_0()
             .rounded(px(12.0))
             .border_1()
             .border_color(p.border_hairline)
@@ -1052,21 +1068,25 @@ impl AgentDeskView {
             .py(px(14.0))
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(18.0));
+            .gap(px(12.0));
         if with_divider {
             row = row.border_t_1().border_color(p.border_hairline);
         }
         row.child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(180.0))
+                .max_w_full()
                 .flex()
                 .flex_col()
                 .gap(px(3.0))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(14.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_primary)
@@ -1074,12 +1094,21 @@ impl AgentDeskView {
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .text_size(px(12.5))
                         .text_color(p.text_muted)
                         .child(desc.into()),
                 ),
         )
-        .child(div().flex_shrink_0().child(control))
+        .child(
+            div()
+                .max_w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .child(control),
+        )
     }
 
     /// Switch matching Go's `Switch` (green default or amber for auto-approve).
@@ -1152,6 +1181,7 @@ impl AgentDeskView {
         };
         let mut btn = div()
             .id(id)
+            .flex_shrink_0()
             .h(px(30.0))
             .px(px(11.0))
             .rounded(px(7.0))
@@ -1164,6 +1194,7 @@ impl AgentDeskView {
             .flex_row()
             .items_center()
             .gap(px(6.0))
+            .whitespace_nowrap()
             .text_xs()
             .font_weight(FontWeight::MEDIUM)
             .text_color(fg);
@@ -1189,6 +1220,7 @@ impl AgentDeskView {
             .px(px(12.0))
             .py(px(5.0))
             .rounded(px(6.0))
+            .whitespace_nowrap()
             .text_xs()
             .font_weight(if active {
                 FontWeight::SEMIBOLD
@@ -1219,8 +1251,10 @@ impl AgentDeskView {
 
         // 1. Appearance section
         let theme_segmented = div()
+            .max_w_full()
             .flex()
             .flex_row()
+            .flex_wrap()
             .gap(px(3.0))
             .p(px(3.0))
             .rounded(px(8.0))
@@ -1264,6 +1298,7 @@ impl AgentDeskView {
                 div()
                     .id(("theme-scheme-card", idx))
                     .w(px(162.0))
+                    .max_w_full()
                     .cursor_pointer()
                     .p(px(10.0))
                     .rounded(px(10.0))
@@ -1420,6 +1455,8 @@ impl AgentDeskView {
             .child(
                 div()
                     .id("appearance-global-auto-approve-row")
+                    .w_full()
+                    .min_w_0()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _event, _window, cx| {
                         let next = !this.state.auto_approve.global;
@@ -1584,13 +1621,15 @@ impl AgentDeskView {
                 .py(px(14.0))
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(16.0))
+                .gap(px(12.0))
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(180.0))
+                        .max_w_full()
                         .flex()
                         .flex_col()
                         .gap(px(5.0))
@@ -1764,13 +1803,15 @@ impl AgentDeskView {
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(12.0))
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(180.0))
+                                .max_w_full()
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
@@ -1828,6 +1869,8 @@ impl AgentDeskView {
         let system_card = self.settings_card(p).child(
             div()
                 .id("appearance-keep-awake-row")
+                .w_full()
+                .min_w_0()
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _event, _window, cx| {
                     this.toggle_keep_awake(cx);
@@ -1858,41 +1901,77 @@ impl AgentDeskView {
         body
     }
 
-    /// **Coding Agents** tab mirroring Go `CodingAgentsPanel` using real
-    /// embedded logos and discovered models from `state.models_catalog`.
+    /// **Coding Agents** tab mirroring Go `CodingAgentsPanel` with default agent
+    /// selection, enable/disable guardrails, per-agent default model overrides,
+    /// binary resolution status, and per-agent model refresh.
     fn append_agents_tab(
         &self,
         mut body: Stateful<Div>,
         p: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let agents = [
-            AgentType::Antigravity,
-            AgentType::OpenCode,
-            AgentType::Codex,
-            AgentType::Cline,
-            AgentType::Cursor,
-            AgentType::Devin,
-        ];
+        use agent_desk_core::coding_agents::INTEGRATED_CODING_AGENTS;
+
         let refreshing = self.state.models_refreshing;
+        let enabled_count = INTEGRATED_CODING_AGENTS
+            .iter()
+            .filter(|a| self.state.is_agent_enabled(a))
+            .count();
+        let installed_count = INTEGRATED_CODING_AGENTS
+            .iter()
+            .filter(|a| {
+                self.state
+                    .discovery_status_for(a)
+                    .is_some_and(|s| s.installed)
+            })
+            .count();
+        let home_prefix = std::env::var("HOME").ok().filter(|h| !h.is_empty());
+        let shorten_bin = |path: &str| -> String {
+            if let Some(home) = home_prefix.as_deref()
+                && let Some(rest) = path.strip_prefix(home)
+            {
+                return format!("~{rest}");
+            }
+            path.to_string()
+        };
+
         let topbar = div()
             .w_full()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .child(div().text_xs().text_color(p.text_muted).child(
-                if let Some(err) = self.state.models_refresh_error.as_ref() {
-                    format!("Model discovery error: {err}")
-                } else {
-                    format!("{} integrated coding agents", agents.len())
-                },
-            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(if self.state.models_refresh_error.is_some() {
+                        p.status_negative
+                    } else {
+                        p.text_muted
+                    })
+                    .child(
+                        if let Some(err) = self.state.models_refresh_error.as_ref() {
+                            format!("Model discovery error: {err}")
+                        } else {
+                            format!(
+                                "{enabled_count}/{} enabled · {installed_count} CLI installed",
+                                INTEGRATED_CODING_AGENTS.len()
+                            )
+                        },
+                    ),
+            )
             .child(
                 self.settings_button(
                     "settings-refresh-models-btn",
-                    if refreshing { "Scanning..." } else { "Refresh" },
+                    if refreshing {
+                        "Scanning..."
+                    } else {
+                        "Refresh All"
+                    },
                     Some(IconName::RefreshCw),
                     false,
                     p,
@@ -1903,99 +1982,445 @@ impl AgentDeskView {
             );
         body = body.child(topbar);
 
+        if let Some(err) = self.state.remote_access.agent_settings_error.as_ref() {
+            body = body.child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(token_alpha(p.status_negative, 0.35))
+                    .bg(token_alpha(p.status_negative, 0.1))
+                    .text_xs()
+                    .text_color(p.status_negative)
+                    .child(err.clone()),
+            );
+        }
+
+        let effective_default_agent = self.state.coding_agent_settings.effective_default_agent();
         let mut list_card = self.settings_card(p);
-        for (idx, agent) in agents.iter().enumerate() {
+        for (idx, agent) in INTEGRATED_CODING_AGENTS.iter().enumerate() {
             let models = self.state.models_catalog.models_for(agent);
-            let is_default = matches!(agent, AgentType::Antigravity);
-            let mut row = div()
-                .w_full()
-                .px(px(18.0))
-                .py(px(14.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0));
-            if idx > 0 {
-                row = row.border_t_1().border_color(p.border_hairline);
-            }
+            let is_default = *agent == effective_default_agent;
+            let is_enabled = self.state.is_agent_enabled(agent);
+            let disable_guard = if is_enabled {
+                self.state.can_disable_agent(agent).err()
+            } else {
+                None
+            };
+            let status = self.state.discovery_status_for(agent);
+            let installed = status.is_some_and(|s| s.installed);
+            let last_error = status.and_then(|s| s.last_error.clone());
+            let binary_label = match status.and_then(|s| s.binary_path.as_deref()) {
+                Some(path) if !path.trim().is_empty() => {
+                    format!("Installed ({})", shorten_bin(path))
+                }
+                _ => "CLI not found".to_string(),
+            };
             let model_summary = if models.is_empty() {
-                "No models discovered yet".to_string()
+                "No models yet".to_string()
             } else if models.len() == 1 {
                 "1 model".to_string()
             } else {
                 format!("{} models", models.len())
             };
-            row = row
+            let status_color = if !installed {
+                p.border_strong
+            } else if !models.is_empty() && last_error.is_none() {
+                p.status_positive
+            } else {
+                p.accent_primary
+            };
+            let is_agent_refreshing = self.state.refreshing_agent.as_ref() == Some(agent);
+            let saved_default_model = self
+                .state
+                .coding_agent_settings
+                .default_model_for(agent)
+                .map(str::to_string);
+            let picker_open =
+                self.state.remote_access.open_agent_model_picker.as_ref() == Some(agent);
+            let model_button_label = match saved_default_model.as_deref() {
+                None => "Auto (Agent default)".to_string(),
+                Some(id) => match models.iter().find(|m| m.id == id) {
+                    Some(info) if !info.name.trim().is_empty() => info.name.clone(),
+                    Some(info) => info.id.clone(),
+                    None => format!("{id} (saved)"),
+                },
+            };
+
+            let mut block = div()
+                .w_full()
+                .px(px(18.0))
+                .py(px(14.0))
+                .flex()
+                .flex_col()
+                .gap(px(10.0));
+            if idx > 0 {
+                block = block.border_t_1().border_color(p.border_hairline);
+            }
+
+            let agent_for_default = agent.clone();
+            let agent_for_refresh = agent.clone();
+            let agent_for_toggle = agent.clone();
+            let agent_for_picker = agent.clone();
+            let toggle_blocked = disable_guard.is_some();
+
+            let header_row =
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .max_w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .w(px(34.0))
+                                    .h(px(34.0))
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(p.border_hairline)
+                                    .bg(p.bg_raised)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(agent_logo(agent, p.text_primary, px(20.0))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if is_enabled {
+                                                        p.text_primary
+                                                    } else {
+                                                        p.text_muted
+                                                    })
+                                                    .child(agent.display_name().to_string()),
+                                            )
+                                            .when(is_default, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(7.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(999.0))
+                                                        .border_1()
+                                                        .border_color(token_alpha(
+                                                            p.accent_primary,
+                                                            0.35,
+                                                        ))
+                                                        .bg(token_alpha(p.accent_primary, 0.12))
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.accent_primary)
+                                                        .child("Default"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child(
+                                                ui_kit::status_dot(status_color, px(6.0))
+                                                    .flex_shrink_0(),
+                                            )
+                                            .child(div().flex_1().min_w_0().truncate().child(
+                                                format!("{binary_label} · {model_summary}"),
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .max_w_full()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_shrink_0()
+                            .when(!is_default && is_enabled, |el| {
+                                el.child(
+                                    self.settings_button(
+                                        SharedString::from(format!(
+                                            "settings-agent-default-{}",
+                                            agent.as_str()
+                                        )),
+                                        "Set Default",
+                                        None,
+                                        false,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _event, _window, cx| {
+                                            this.handle_set_default_agent(
+                                                agent_for_default.clone(),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(
+                                self.settings_button(
+                                    SharedString::from(format!(
+                                        "settings-agent-refresh-{}",
+                                        agent.as_str()
+                                    )),
+                                    if is_agent_refreshing {
+                                        "..."
+                                    } else {
+                                        "Refresh"
+                                    },
+                                    Some(IconName::RefreshCw),
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _event, _window, cx| {
+                                        this.handle_refresh_models_for_agent(
+                                            agent_for_refresh.clone(),
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "settings-agent-toggle-{}",
+                                        agent.as_str()
+                                    )))
+                                    .w(px(36.0))
+                                    .h(px(20.0))
+                                    .rounded(px(999.0))
+                                    .bg(if is_enabled {
+                                        p.accent_primary
+                                    } else {
+                                        p.border_strong
+                                    })
+                                    .opacity(if toggle_blocked { 0.55 } else { 1.0 })
+                                    .flex()
+                                    .items_center()
+                                    .px(px(2.0))
+                                    .when(is_enabled, |el| el.justify_end())
+                                    .when(!is_enabled, |el| el.justify_start())
+                                    .when(!toggle_blocked, |el| el.cursor_pointer())
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        if toggle_blocked {
+                                            return;
+                                        }
+                                        this.handle_toggle_agent_enabled(
+                                            agent_for_toggle.clone(),
+                                            !is_enabled,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .rounded(px(999.0))
+                                            .bg(p.bg_card),
+                                    ),
+                            ),
+                    );
+
+            block = block.child(header_row);
+
+            if let Some(reason) = disable_guard {
+                block = block.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.text_muted)
+                        .child(reason),
+                );
+            }
+
+            if let Some(err) = last_error {
+                block = block.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.status_negative)
+                        .child(format!("Discovery error: {err}")),
+                );
+            }
+
+            let model_row = div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
                 .child(
                     div()
-                        .w(px(34.0))
-                        .h(px(34.0))
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(p.border_hairline)
-                        .bg(p.bg_raised)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .flex_shrink_0()
-                        .child(agent_logo(agent, p.text_primary, px(20.0))),
+                        .text_xs()
+                        .text_color(p.text_muted)
+                        .child("Default model"),
                 )
                 .child(
                     div()
-                        .flex_1()
+                        .id(SharedString::from(format!(
+                            "settings-agent-model-btn-{}",
+                            agent.as_str()
+                        )))
+                        .max_w(px(280.0))
                         .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .text_size(px(14.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text_primary)
-                                        .child(agent.display_name().to_string()),
-                                )
-                                .when(is_default, |el| {
-                                    el.child(
-                                        div()
-                                            .px(px(7.0))
-                                            .py(px(1.0))
-                                            .rounded(px(999.0))
-                                            .border_1()
-                                            .border_color(token_alpha(p.accent_primary, 0.35))
-                                            .bg(token_alpha(p.accent_primary, 0.12))
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.accent_primary)
-                                            .child("Default"),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .child(ui_kit::status_dot(
-                                    if !models.is_empty() {
-                                        p.status_positive
-                                    } else {
-                                        p.border_strong
-                                    },
-                                    px(6.0),
-                                ))
-                                .child(model_summary),
-                        ),
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(if picker_open {
+                            p.accent_primary
+                        } else {
+                            p.border_strong
+                        })
+                        .bg(p.bg_raised)
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(p.text_primary)
+                        .truncate()
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            let cur = this.state.remote_access.open_agent_model_picker.as_ref();
+                            this.state.remote_access.open_agent_model_picker =
+                                if cur == Some(&agent_for_picker) {
+                                    None
+                                } else {
+                                    Some(agent_for_picker.clone())
+                                };
+                            cx.notify();
+                        }))
+                        .child(model_button_label),
                 );
-            list_card = list_card.child(row);
+            block = block.child(model_row);
+
+            if picker_open {
+                let mut options_inner = div().w_full().min_w_0().flex().flex_col();
+                let auto_agent = agent.clone();
+                let auto_selected = saved_default_model.is_none();
+                options_inner = options_inner.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "settings-agent-model-auto-{}",
+                            agent.as_str()
+                        )))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .cursor_pointer()
+                        .bg(if auto_selected {
+                            token_alpha(p.accent_primary, 0.12)
+                        } else {
+                            p.bg_card
+                        })
+                        .hover(|s| s.bg(p.menu_hover_bg))
+                        .text_xs()
+                        .text_color(if auto_selected {
+                            p.accent_primary
+                        } else {
+                            p.text_primary
+                        })
+                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                            this.handle_set_agent_default_model(auto_agent.clone(), None, cx);
+                        }))
+                        .child("Auto (Agent default)"),
+                );
+                for model in models {
+                    let opt_agent = agent.clone();
+                    let opt_id = model.id.clone();
+                    let selected = saved_default_model.as_deref() == Some(model.id.as_str());
+                    let label = if !model.provider.trim().is_empty() {
+                        format!("{} ({})", model.name, model.provider)
+                    } else {
+                        model.name.clone()
+                    };
+                    options_inner = options_inner.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "settings-agent-model-opt-{}-{}",
+                                agent.as_str(),
+                                model.id
+                            )))
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .border_t_1()
+                            .border_color(p.border_hairline)
+                            .cursor_pointer()
+                            .bg(if selected {
+                                token_alpha(p.accent_primary, 0.12)
+                            } else {
+                                p.bg_card
+                            })
+                            .hover(|s| s.bg(p.menu_hover_bg))
+                            .text_xs()
+                            .text_color(if selected {
+                                p.accent_primary
+                            } else {
+                                p.text_primary
+                            })
+                            .on_click(cx.listener(move |this, _event, _window, cx| {
+                                this.handle_set_agent_default_model(
+                                    opt_agent.clone(),
+                                    Some(opt_id.clone()),
+                                    cx,
+                                );
+                            }))
+                            .child(label),
+                    );
+                }
+                let options = div()
+                    .id(SharedString::from(format!(
+                        "settings-agent-model-list-{}",
+                        agent.as_str()
+                    )))
+                    .w_full()
+                    .max_h(px(190.0))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(p.border_hairline)
+                    .bg(p.bg_card)
+                    .child(options_inner);
+                block = block.child(options);
+            }
+
+            list_card = list_card.child(block);
         }
 
         body = body.child(self.settings_section(
@@ -2023,6 +2448,7 @@ impl AgentDeskView {
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .text_xs()
                         .text_color(p.text_muted)
                         .child("Local CLI auto-installation and quota polling from the Go server are not yet ported to Agent Desk. Use Refresh above to re-scan installed agent models."),
@@ -2145,6 +2571,7 @@ impl AgentDeskView {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(if tunnel_running {
                                         p.status_positive_ink
@@ -2181,8 +2608,10 @@ impl AgentDeskView {
 
         // 1. General
         let lang_seg = div()
+            .max_w_full()
             .flex()
             .flex_row()
+            .flex_wrap()
             .gap(px(3.0))
             .p(px(3.0))
             .rounded(px(8.0))
@@ -2231,6 +2660,8 @@ impl AgentDeskView {
             .child(
                 div()
                     .id("s-voice-enabled-row")
+                    .w_full()
+                    .min_w_0()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _e, _w, cx| {
                         this.handle_toggle_voice_enabled(cx);
@@ -2265,8 +2696,10 @@ impl AgentDeskView {
 
         // 2. TTS
         let verb_seg = div()
+            .max_w_full()
             .flex()
             .flex_row()
+            .flex_wrap()
             .gap(px(3.0))
             .p(px(3.0))
             .rounded(px(8.0))
@@ -2326,8 +2759,10 @@ impl AgentDeskView {
             );
 
         let scope_seg = div()
+            .max_w_full()
             .flex()
             .flex_row()
+            .flex_wrap()
             .gap(px(3.0))
             .p(px(3.0))
             .rounded(px(8.0))
@@ -2438,8 +2873,10 @@ impl AgentDeskView {
             format!("{}x", raw.strip_suffix('0').unwrap_or(&raw))
         };
         let rate_controls = div()
+            .max_w_full()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .gap(px(6.0))
             .child(
@@ -2502,6 +2939,8 @@ impl AgentDeskView {
             .child(
                 div()
                     .id("s-voice-auto-speak-row")
+                    .w_full()
+                    .min_w_0()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _e, _w, cx| {
                         let next = !this.state.voice.settings.auto_speak;
@@ -2550,10 +2989,15 @@ impl AgentDeskView {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
+                            .gap(px(12.0))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(160.0))
+                                    .max_w_full()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
@@ -2610,8 +3054,10 @@ impl AgentDeskView {
         body = body.child(self.render_voice_tcc_status_box(true, p, cx));
 
         let trigger_seg = div()
+            .max_w_full()
             .flex()
             .flex_row()
+            .flex_wrap()
             .gap(px(3.0))
             .p(px(3.0))
             .rounded(px(8.0))
@@ -2665,6 +3111,8 @@ impl AgentDeskView {
             .child(
                 div()
                     .id("s-voice-auto-send-row")
+                    .w_full()
+                    .min_w_0()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _e, _w, cx| {
                         let next = !this.state.voice.settings.auto_send;
@@ -2688,6 +3136,8 @@ impl AgentDeskView {
             .child(
                 div()
                     .id("s-voice-commands-row")
+                    .w_full()
+                    .min_w_0()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _e, _w, cx| {
                         let next = !this.state.voice.settings.voice_commands;
@@ -2762,8 +3212,10 @@ impl AgentDeskView {
         let mut accounts_stack = div().flex().flex_col().gap(px(12.0));
         if show_add {
             let provider_seg = div()
+                .max_w_full()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .gap(px(3.0))
                 .p(px(3.0))
                 .rounded(px(8.0))
@@ -2945,13 +3397,15 @@ impl AgentDeskView {
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(12.0))
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(160.0))
+                                .max_w_full()
                                 .flex()
                                 .flex_col()
                                 .gap(px(3.0))
@@ -2959,6 +3413,7 @@ impl AgentDeskView {
                                     div()
                                         .flex()
                                         .flex_row()
+                                        .flex_wrap()
                                         .items_center()
                                         .gap(px(8.0))
                                         .child(
@@ -3078,11 +3533,13 @@ impl AgentDeskView {
                     .bg(token_alpha(p.bg_deep, 0.35))
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(160.0))
                             .px(px(10.0))
                             .py(px(6.0))
                             .rounded(px(7.0))
@@ -3127,13 +3584,15 @@ impl AgentDeskView {
                     .bg(token_alpha(p.accent_primary, 0.04))
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(160.0))
+                            .max_w_full()
                             .flex()
                             .flex_col()
                             .gap(px(1.0))
@@ -3191,6 +3650,7 @@ impl AgentDeskView {
                     .py(px(12.0))
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(12.0));
@@ -3201,7 +3661,8 @@ impl AgentDeskView {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(160.0))
+                            .max_w_full()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -3209,6 +3670,7 @@ impl AgentDeskView {
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(
@@ -3311,12 +3773,15 @@ impl AgentDeskView {
             .w_full()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(12.0))
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(160.0))
+                    .max_w_full()
                     .text_xs()
                     .text_color(p.text_muted)
                     .child("Click any key chip to rebind. Press Backspace while recording to unassign, or Esc to cancel."),
@@ -3362,12 +3827,15 @@ impl AgentDeskView {
                     .bg(p.accent_amber_surface)
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(160.0))
+                            .max_w_full()
                             .text_xs()
                             .text_color(p.accent_amber_ink)
                             .child(format!(
@@ -3378,6 +3846,7 @@ impl AgentDeskView {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .gap(px(6.0))
                             .child(
                                 self.settings_button("s-sc-conflict-reassign", "Reassign", None, true, p)
@@ -3459,8 +3928,10 @@ impl AgentDeskView {
                     });
 
                 let mut controls = div()
+                    .max_w_full()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
                     .child(record_btn);
@@ -3560,6 +4031,7 @@ impl AgentDeskView {
 
         let qr_url_opt = ra.effective_qr_url(&self.access_urls, active_token);
         let qr_box = div()
+            .w_full()
             .p(px(14.0))
             .rounded(px(10.0))
             .border_1()
@@ -3567,6 +4039,7 @@ impl AgentDeskView {
             .bg(p.bg_raised)
             .flex()
             .flex_row()
+            .flex_wrap()
             .gap(px(16.0))
             .items_center()
             .child(match ra.qr_matrix(&self.access_urls, active_token) {
@@ -3606,7 +4079,13 @@ impl AgentDeskView {
                     .into_any_element(),
             })
             .child({
-                let mut info_col = div().flex_1().min_w_0().flex().flex_col().gap(px(8.0));
+                let mut info_col = div()
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0));
                 if let Some(ep) = selected_ep {
                     info_col = info_col.child(
                         div()
@@ -3622,6 +4101,8 @@ impl AgentDeskView {
                     info_col = info_col
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .p(px(8.0))
                                 .rounded(px(6.0))
                                 .border_1()
@@ -3709,12 +4190,15 @@ impl AgentDeskView {
                     .bg(p.accent_amber_surface)
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(160.0))
+                            .max_w_full()
                             .text_xs()
                             .text_color(p.accent_amber_ink)
                             .child("A public tunnel is on but no PIN is set. Anyone with the link can connect."),
@@ -3759,11 +4243,15 @@ impl AgentDeskView {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .max_w_full()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -3771,6 +4259,7 @@ impl AgentDeskView {
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(px(6.0))
                                     .child(
@@ -3895,10 +4384,13 @@ impl AgentDeskView {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
+                            .min_w_0()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
@@ -3908,6 +4400,7 @@ impl AgentDeskView {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .gap(px(6.0))
                             .child(
                                 div()
@@ -4031,7 +4524,9 @@ impl AgentDeskView {
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .justify_between()
+                                .gap(px(6.0))
                                 .child(
                                     div()
                                         .text_xs()
@@ -4179,7 +4674,7 @@ impl AgentDeskView {
         };
         let port_mismatch = ra.hooks_port_mismatch(live_configured_port);
 
-        let mut hooks_actions = div().flex().flex_row().gap(px(8.0)).child(
+        let mut hooks_actions = div().flex().flex_row().flex_wrap().gap(px(8.0)).child(
             div()
                 .id("ra-install-hooks-btn")
                 .cursor_pointer()
@@ -4238,10 +4733,13 @@ impl AgentDeskView {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
+                            .min_w_0()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)

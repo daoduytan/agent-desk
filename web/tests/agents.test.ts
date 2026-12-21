@@ -6,10 +6,13 @@ import {
   canBranchOrCreateSubSession,
   CLINE_IMAGE_UNSUPPORTED_MESSAGE,
   defaultModelIdForAgent,
+  effectiveDefaultAgent,
+  enabledAgentOptions,
   fileAcceptForAgent,
   formatModelOptionLabel,
   hasImageAttachment,
   inferAgentTypeFromSessionId,
+  isAgentEnabled,
   isExternalPermissionId,
   isModelReadOnlyAgent,
   isPromptCapableAgent,
@@ -241,6 +244,33 @@ test("resolveSessionModelForTargetAgent never leaks old agent model across agent
   assert.equal(
     resolveSessionModelForTargetAgent(catalog, session, "opencode", ""),
     ""
+  );
+});
+
+test("coding agent settings helpers enforce enabled checks and default model override", () => {
+  const settings = {
+    defaultAgent: "codex" as const,
+    disabledAgents: ["codex" as const, "cline" as const],
+    defaultModels: { antigravity: "gemini-4-neon-high" },
+  };
+  assert.equal(isAgentEnabled(settings, "antigravity"), true);
+  assert.equal(isAgentEnabled(settings, "cline"), false);
+  // Disabled configured default falls back to first enabled integrated agent.
+  assert.equal(effectiveDefaultAgent(settings), "antigravity");
+  assert.deepEqual(
+    enabledAgentOptions(settings).map((o) => o.value),
+    ["antigravity", "cursor", "devin", "opencode"]
+  );
+  assert.equal(
+    defaultModelIdForAgent(
+      {
+        antigravity: [{ id: "cli-def", name: "CLI Def", isDefault: true }],
+      },
+      "antigravity",
+      "legacy",
+      settings
+    ),
+    "gemini-4-neon-high"
   );
 });
 

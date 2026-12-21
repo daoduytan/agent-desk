@@ -24,6 +24,7 @@ use crate::attachments::ResolvedPromptAttachment;
 use crate::auto_approve::{
     AutoApproveConfig, AutoApproveManager, AutoApproveVerdict, evaluate_auto_approve,
 };
+use crate::coding_agents::ModelDiscoverySource;
 use crate::model_catalog::{
     DEFAULT_MODEL_DISCOVERY_TIMEOUT, default_codex_models_cache_path,
     parse_codex_models_list_response, read_cached_codex_models,
@@ -922,6 +923,11 @@ impl CodexManager {
         write_res
     }
 
+    /// Returns the resolved CLI binary path for Codex, if configured.
+    pub fn binary_path(&self) -> Option<&Path> {
+        self.inner.cfg.binary_path.as_deref()
+    }
+
     /// Returns a copy of the latest discovered model catalog cached by this manager.
     pub fn cached_models(&self) -> Vec<AgentModelInfo> {
         lock_unpoisoned(&self.inner.state).cached_models.clone()
@@ -929,6 +935,13 @@ impl CodexManager {
 
     /// Queries live Codex models via `model/list`, falling back to `~/.codex/models_cache.json`.
     pub fn discover_models(&self) -> Result<Vec<AgentModelInfo>, CoreError> {
+        self.discover_models_detailed().map(|(models, _)| models)
+    }
+
+    /// Queries live Codex models and reports the [`ModelDiscoverySource`].
+    pub fn discover_models_detailed(
+        &self,
+    ) -> Result<(Vec<AgentModelInfo>, ModelDiscoverySource), CoreError> {
         if self.inner.shutting_down.load(Ordering::Acquire) {
             return Err(CoreError::Acp("codex manager closed".to_string()));
         }
@@ -944,7 +957,7 @@ impl CodexManager {
                         let models = parse_codex_models_list_response(&resp);
                         if !models.is_empty() {
                             lock_unpoisoned(&self.inner.state).cached_models = models.clone();
-                            return Ok(models);
+                            return Ok((models, ModelDiscoverySource::Rpc));
                         }
                     }
                     Err(err) => live_err = Some(err),
@@ -958,17 +971,18 @@ impl CodexManager {
             let cached_file = read_cached_codex_models(&cache_path);
             if !cached_file.is_empty() {
                 lock_unpoisoned(&self.inner.state).cached_models = cached_file.clone();
-                return Ok(cached_file);
+                return Ok((cached_file, ModelDiscoverySource::CacheFile));
             }
-        }
-        let mem = self.cached_models();
-        if !mem.is_empty() {
-            return Ok(mem);
         }
         if let Some(err) = live_err {
             return Err(err);
         }
-        Ok(Vec::new())
+        if self.inner.cfg.binary_path.is_none() {
+            return Err(CoreError::Acp("CLI binary not found".to_string()));
+        }
+        Err(CoreError::Acp(
+            "Codex model/list and models_cache.json returned no models".to_string(),
+        ))
     }
 
     /// Sweeps pending Codex permissions and auto-approves eligible ones.
@@ -2857,5 +2871,47 @@ mod tests {
             current_model_id: Some("gpt-5-mini".to_string()),
         }));
         mgr.shutdown();
+    }
+
+    #[test]
+    fn discover_models_detailed_reports_missing_binary_and_cache_file() {
+        struct SpawnFailStarter;
+        impl AcpStarter for SpawnFailStarter {
+            fn start(&self, _bin: &str, _args: &[String]) -> Result<AcpTransport, CoreError> {
+                Err(CoreError::Acp("spawn failed".to_string()))
+            }
+        }
+
+        let home = TempDir::new("codex-detailed-models");
+        let (missing_mgr, _rx) = CodexManager::new(CodexConfig {
+            binary_path: None,
+            home_dir: Some(home.path().to_path_buf()),
+            decision_timeout: Duration::from_secs(5),
+            starter: Arc::new(SpawnFailStarter),
+        });
+        let err = missing_mgr.discover_models_detailed().unwrap_err();
+        assert!(err.to_string().contains("CLI binary not found"));
+        missing_mgr.shutdown();
+
+        let codex_dir = home.path().join(".codex");
+        std::fs::create_dir_all(&codex_dir).expect("mkdir .codex");
+        std::fs::write(
+            codex_dir.join("models_cache.json"),
+            r#"{"models":[{"slug":"gpt-5-cache","display_name":"GPT-5 Cache","visibility":"list","priority":1}]}"#,
+        )
+        .expect("write cache");
+        let (cache_mgr, _rx) = CodexManager::new(CodexConfig {
+            binary_path: Some(PathBuf::from("/fake/codex")),
+            home_dir: Some(home.path().to_path_buf()),
+            decision_timeout: Duration::from_secs(5),
+            starter: Arc::new(SpawnFailStarter),
+        });
+        let (models, source) = cache_mgr
+            .discover_models_detailed()
+            .expect("cache fallback should succeed");
+        assert_eq!(source, ModelDiscoverySource::CacheFile);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "gpt-5-cache");
+        cache_mgr.shutdown();
     }
 }

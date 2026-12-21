@@ -18,6 +18,9 @@ use agent_desk_core::attachments::{
 use agent_desk_core::auto_approve::{AutoApproveConfig, AutoApproveScope};
 use agent_desk_core::automation::AutomationJob;
 use agent_desk_core::branch::strip_nested_handoff_blocks;
+use agent_desk_core::coding_agents::{
+    AgentDiscoveryStatus, CodingAgentSettings, INTEGRATED_CODING_AGENTS,
+};
 use agent_desk_core::gitdiff::{DiffFileSummary, SessionDiffSummary, SessionFileDiff};
 use agent_desk_core::metadata::{
     StateOverrides, apply_state_overrides_to_session, is_deleted_in_state_overrides,
@@ -1150,6 +1153,9 @@ pub struct WorkspaceState {
     pub available_models: Vec<AgentModelInfo>,
     pub default_model_id: Option<String>,
     pub models_catalog: AgentModelCatalog,
+    pub coding_agent_settings: CodingAgentSettings,
+    pub agent_discovery_statuses: Vec<AgentDiscoveryStatus>,
+    pub refreshing_agent: Option<AgentType>,
     pub models_refreshing: bool,
     pub models_refresh_error: Option<String>,
     pub selected_model_by_session: HashMap<String, String>,
@@ -1268,6 +1274,9 @@ impl WorkspaceState {
             available_models: Vec::new(),
             default_model_id: None,
             models_catalog: AgentModelCatalog::default(),
+            coding_agent_settings: CodingAgentSettings::default(),
+            agent_discovery_statuses: Vec::new(),
+            refreshing_agent: None,
             models_refreshing: false,
             models_refresh_error: None,
             selected_model_by_session: HashMap::new(),
@@ -2983,7 +2992,7 @@ impl WorkspaceState {
             group_id,
             group_name,
             branch_source: None,
-            agent_type: AgentType::Antigravity,
+            agent_type: self.coding_agent_settings.effective_default_agent(),
         });
         self.chat_view_mode = ChatViewMode::Chat;
         self.subagent_loading = None;
@@ -4679,26 +4688,99 @@ impl WorkspaceState {
         }
     }
 
-    /// Returns the default model id for `agent` (falling back to legacy
-    /// `default_model_id` for Antigravity when absent from `models_catalog`).
+    /// Returns the default model id for `agent`, prioritizing the user's saved
+    /// override in `coding_agent_settings` over the catalog default and legacy fallback.
     pub fn default_model_id_for_agent(&self, agent: &AgentType) -> Option<String> {
-        self.models_catalog.default_model_id_for(agent).or_else(|| {
-            if *agent == AgentType::Antigravity {
-                self.default_model_id.clone()
-            } else {
-                None
-            }
-        })
+        self.coding_agent_settings
+            .resolve_effective_default_model(&self.models_catalog, agent)
+            .or_else(|| {
+                if *agent == AgentType::Antigravity {
+                    self.default_model_id.clone()
+                } else {
+                    None
+                }
+            })
     }
 
-    /// Replaces the per-agent model catalog and mirrors Antigravity's slice into
-    /// legacy `available_models` / `default_model_id`.
-    pub fn apply_models_catalog(&mut self, catalog: AgentModelCatalog) {
-        self.models_catalog = catalog;
-        self.available_models = self.models_catalog.antigravity.clone();
+    /// Returns whether `agent` is enabled in `coding_agent_settings`.
+    pub fn is_agent_enabled(&self, agent: &AgentType) -> bool {
+        self.coding_agent_settings.is_enabled(agent)
+    }
+
+    /// Returns the integrated coding agents currently enabled in Settings.
+    pub fn enabled_agents(&self) -> Vec<AgentType> {
+        INTEGRATED_CODING_AGENTS
+            .iter()
+            .filter(|agent| self.coding_agent_settings.is_enabled(agent))
+            .cloned()
+            .collect()
+    }
+
+    /// Counts active runs for `agent` (running / waiting_permission sessions, plus
+    /// active Workflow and dispatching Automation runs for Antigravity).
+    pub fn active_session_count_for_agent(&self, agent: &AgentType) -> usize {
+        let session_count = self
+            .snapshot
+            .sessions
+            .iter()
+            .filter(|sess| {
+                &sess.agent_type == agent
+                    && matches!(
+                        sess.status,
+                        SessionStatus::Running | SessionStatus::WaitingPermission
+                    )
+            })
+            .count();
+        if *agent == AgentType::Antigravity {
+            let wf_active = self
+                .workflows
+                .runs
+                .iter()
+                .filter(|run| run.status.is_active())
+                .count();
+            let auto_active = self
+                .automations
+                .runs
+                .iter()
+                .filter(|run| {
+                    run.status == agent_desk_core::automation::AutomationRunStatus::Dispatching
+                })
+                .count();
+            session_count
+                .saturating_add(wf_active)
+                .saturating_add(auto_active)
+        } else {
+            session_count
+        }
+    }
+
+    /// Checks whether `agent` can be disabled right now, returning a clear reason if not.
+    pub fn can_disable_agent(&self, agent: &AgentType) -> Result<(), String> {
+        let mut trial = self.coding_agent_settings.clone();
+        let active = self.active_session_count_for_agent(agent);
+        trial
+            .set_agent_enabled(agent.clone(), false, active)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Looks up the latest binary & model discovery status for `agent`.
+    pub fn discovery_status_for(&self, agent: &AgentType) -> Option<&AgentDiscoveryStatus> {
+        self.agent_discovery_statuses
+            .iter()
+            .find(|status| &status.agent_type == agent)
+    }
+
+    /// Replaces user coding agent settings and recomputes the legacy Antigravity default model id.
+    pub fn apply_coding_agent_settings(&mut self, mut settings: CodingAgentSettings) {
+        settings.normalize();
+        self.coding_agent_settings = settings;
+        self.recompute_legacy_default_model_id();
+    }
+
+    fn recompute_legacy_default_model_id(&mut self) {
         if let Some(default_id) = self
-            .models_catalog
-            .default_model_id_for(&AgentType::Antigravity)
+            .coding_agent_settings
+            .resolve_effective_default_model(&self.models_catalog, &AgentType::Antigravity)
         {
             self.default_model_id = Some(default_id);
         } else if self
@@ -4708,6 +4790,44 @@ impl WorkspaceState {
         {
             self.default_model_id = None;
         }
+    }
+
+    /// Replaces the per-agent model catalog and mirrors Antigravity's slice into
+    /// legacy `available_models` / `default_model_id` (respecting user overrides).
+    pub fn apply_models_catalog(&mut self, catalog: AgentModelCatalog) {
+        self.models_catalog = catalog;
+        self.available_models = self.models_catalog.antigravity.clone();
+        self.recompute_legacy_default_model_id();
+    }
+
+    /// Replaces both the model catalog and per-agent discovery statuses.
+    pub fn apply_models_catalog_with_statuses(
+        &mut self,
+        catalog: AgentModelCatalog,
+        statuses: Vec<AgentDiscoveryStatus>,
+    ) {
+        self.agent_discovery_statuses = statuses;
+        self.apply_models_catalog(catalog);
+    }
+
+    /// Returns only an explicit user-selected model override for the active draft or
+    /// session (excluding Settings/catalog defaults so handoff preserves `model_by_agent`).
+    pub fn explicit_model_for_active(&self) -> Option<String> {
+        if self.new_session_draft.is_some() {
+            return self
+                .draft_selected_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        let session = self.active_session()?;
+        self.selected_model_by_session
+            .get(&session.id)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     }
 
     /// Resolves the effective model ID for the active draft or session.
@@ -16422,6 +16542,80 @@ mod tests {
             std::slice::from_ref(&persisted_before_rehydrate),
             &turn
         ));
+    }
+
+    #[test]
+    fn coding_agent_settings_state_defaults_guardrails_and_overrides() {
+        let mut state = WorkspaceState::new(WorkspaceSnapshot::default());
+        state.snapshot.projects.push(Project {
+            id: "p1".into(),
+            name: "demo".into(),
+            path: "/tmp/demo".into(),
+            ..Project::default()
+        });
+
+        let catalog = AgentModelCatalog {
+            antigravity: vec![
+                AgentModelInfo {
+                    id: "cli-default".into(),
+                    name: "CLI Default".into(),
+                    provider: String::new(),
+                    is_default: true,
+                },
+                AgentModelInfo {
+                    id: "user-pick".into(),
+                    name: "User Pick".into(),
+                    provider: String::new(),
+                    is_default: false,
+                },
+            ],
+            ..Default::default()
+        };
+        state.apply_models_catalog(catalog.clone());
+        assert_eq!(
+            state.default_model_id_for_agent(&AgentType::Antigravity),
+            Some("cli-default".into())
+        );
+
+        let mut settings = CodingAgentSettings::default();
+        settings
+            .set_default_agent(AgentType::Codex)
+            .expect("set default codex");
+        settings
+            .set_default_model(&AgentType::Antigravity, Some("user-pick"))
+            .expect("set override");
+        state.apply_coding_agent_settings(settings);
+
+        assert_eq!(
+            state.default_model_id_for_agent(&AgentType::Antigravity),
+            Some("user-pick".into())
+        );
+        // Refreshing catalog never overwrites the user's saved default model.
+        state.apply_models_catalog_with_statuses(catalog, Vec::new());
+        assert_eq!(
+            state.default_model_id_for_agent(&AgentType::Antigravity),
+            Some("user-pick".into())
+        );
+
+        // New draft inherits effective_default_agent.
+        state.begin_new_session_draft().expect("begin draft");
+        assert_eq!(
+            state.new_session_draft.as_ref().map(|d| &d.agent_type),
+            Some(&AgentType::Codex)
+        );
+
+        // Cannot disable default agent.
+        assert!(state.can_disable_agent(&AgentType::Codex).is_err());
+        // Can disable Antigravity when idle, blocked when active workflow exists.
+        assert!(state.can_disable_agent(&AgentType::Antigravity).is_ok());
+        state
+            .workflows
+            .runs
+            .push(agent_desk_core::workflow::WorkflowRun {
+                status: agent_desk_core::workflow::WorkflowRunStatus::Running,
+                ..agent_desk_core::workflow::WorkflowRun::default()
+            });
+        assert!(state.can_disable_agent(&AgentType::Antigravity).is_err());
     }
 
     #[test]

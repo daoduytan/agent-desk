@@ -103,13 +103,15 @@ fn voice_setting_row(
         .border_color(p.border_hairline)
         .bg(p.bg_card)
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(12.0))
         .child(
             div()
                 .flex_1()
-                .min_w(px(0.0))
+                .min_w(px(160.0))
+                .max_w_full()
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
@@ -1279,12 +1281,9 @@ impl AgentDeskView {
             );
         }
 
-        let content = div()
-            .id("voice-settings-scroll")
+        let content_inner = div()
             .w_full()
-            .max_h(px(520.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.voice_settings_modal_scroll)
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -1577,6 +1576,17 @@ impl AgentDeskView {
                     })),
                 ), p));
 
+        let content = div()
+            .id("voice-settings-scroll")
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0))
+            .max_h(px(520.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.voice_settings_modal_scroll)
+            .child(content_inner);
+
         div()
             .id("voice-settings-modal")
             .w(px(620.0))
@@ -1667,13 +1677,15 @@ impl AgentDeskView {
             .border_color(border_color)
             .bg(bg_color)
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(12.0))
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(0.0))
+                    .min_w(px(180.0))
+                    .max_w_full()
                     .flex()
                     .items_start()
                     .gap(px(9.0))

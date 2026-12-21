@@ -12375,7 +12375,7 @@ async fn models_refresh_endpoint_updates_state_db_ws_ui_and_forwards_models() {
 
     let mut saw_ui_event = false;
     while let Ok(ev) = ui_rx.recv_timeout(Duration::from_millis(250)) {
-        if let ServerUiEvent::ModelsCatalogUpdated(cat) = ev
+        if let ServerUiEvent::ModelsCatalogUpdated { catalog: cat, .. } = ev
             && cat.codex.len() == 2
         {
             saw_ui_event = true;

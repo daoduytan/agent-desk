@@ -473,6 +473,24 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
                 ),
             });
         }
+        let settings_default_model = {
+            let live = self
+                .live
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !live
+                .coding_agent_settings
+                .is_enabled(&AgentType::Antigravity)
+            {
+                return Err(WorkflowError::InvalidInput {
+                    code: "agent_disabled",
+                    message: "Coding agent is disabled in Settings (Antigravity)".to_string(),
+                });
+            }
+            live.coding_agent_settings
+                .default_model_for(&AgentType::Antigravity)
+                .map(str::to_string)
+        };
         if prompt.trim().is_empty() && attachments.is_empty() {
             return Err(WorkflowError::InvalidInput {
                 code: "invalid_prompt",
@@ -488,7 +506,8 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
         let clean_ws = canonical_ws.to_string_lossy().into_owned();
         let normalized_model = model
             .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty());
+            .filter(|m| !m.is_empty())
+            .or(settings_default_model);
         let dispatched_prompt = build_dispatched_prompt(hidden_context.as_deref(), &prompt);
         let resolved = resolve_prompt_attachments(
             self.settings_store.as_deref(),
@@ -698,9 +717,28 @@ impl WorkflowSessionRunner for ServerWorkflowRunner {
                 message: err.message,
             })?;
         let clean_ws = canonical_ws.to_string_lossy().into_owned();
+        let settings_default_model = {
+            let live = self
+                .live
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !live
+                .coding_agent_settings
+                .is_enabled(&AgentType::Antigravity)
+            {
+                return Err(WorkflowError::InvalidInput {
+                    code: "agent_disabled",
+                    message: "Coding agent is disabled in Settings (Antigravity)".to_string(),
+                });
+            }
+            live.coding_agent_settings
+                .default_model_for(&AgentType::Antigravity)
+                .map(str::to_string)
+        };
         let normalized_model = model
             .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty());
+            .filter(|m| !m.is_empty())
+            .or(settings_default_model);
         let dispatched_prompt = build_dispatched_prompt(hidden_context.as_deref(), &prompt);
         let resolved = resolve_prompt_attachments(
             self.settings_store.as_deref(),

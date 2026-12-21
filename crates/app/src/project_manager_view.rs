@@ -1062,16 +1062,7 @@ impl AgentDeskView {
             );
         }
 
-        let mut body = div()
-            .id("project-manager-scroll")
-            .flex_1()
-            .min_h(px(0.0))
-            .max_h(px(460.0))
-            .overflow_y_scroll()
-            .track_scroll(&self.project_manager_scroll)
-            .flex()
-            .flex_col()
-            .gap(px(10.0));
+        let mut body = div().w_full().min_w_0().flex().flex_col().gap(px(10.0));
 
         if let Some(err) = &pm.error {
             body = body.child(
@@ -1117,10 +1108,20 @@ impl AgentDeskView {
             }
         }
 
+        let body_scroll = div()
+            .id("project-manager-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .max_h(px(460.0))
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .track_scroll(&self.project_manager_scroll)
+            .child(body);
+
         div()
             .id("project-manager-dialog")
             .w(px(720.0))
-            .max_w(px(760.0))
+            .max_w_full()
             .max_h(px(640.0))
             .p(px(18.0))
             .rounded(px(12.0))
@@ -1160,7 +1161,7 @@ impl AgentDeskView {
                     ),
             )
             .child(tab_bar)
-            .child(body)
+            .child(body_scroll)
     }
 
     fn render_pm_import_tab(&self, cx: &mut Context<Self>) -> Div {
